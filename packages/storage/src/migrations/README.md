@@ -4,8 +4,9 @@
 
 | 文件 | 内容 | 事务 |
 |---|---|---|
-| `0000_extensions.sql` | `vector` / `pg_trgm` / `pgcrypto`（架构 §5.4-4：扩展必须最先建） | 是 |
+| `0000_extensions.sql` | `vector` / `pg_trgm` / `pgcrypto`（架构 §5.4-5：扩展必须最先建） | 是 |
 | `0001_schema_v1.sql` | 47 张业务表 + 索引 + 外键 + `schema_meta` 种子（`schema_version=1`、`vector_dim=1024`） | 是 |
+| `0002_align_status_enums.sql` | `works.status` / `chapters.status` 的 CHECK 取值对齐 PRD §9.2–9.3（删 `paused`/`revised`/`archived`，补 `review`/`failed`） | 是 |
 
 - 由 `src/migrator.ts` 按文件名排序逐条执行，每条一个事务（PG 的 DDL 可回滚），并把
   `id / checksum / app_version / duration_ms` 写入 `schema_migrations` 账本。

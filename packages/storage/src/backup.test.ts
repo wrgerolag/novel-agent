@@ -15,9 +15,12 @@ describe('isNoTransaction（§5.4-3④）', () => {
 });
 
 describe('迁移目录清单', () => {
-  it('0000_extensions 必须最先，0001_schema_v1 紧随；两者都走事务（无 no-transaction 标记）', async () => {
+  it('0000_extensions 必须最先，0001_schema_v1 紧随；全部走事务（无 no-transaction 标记）', async () => {
     const files = await loadMigrationFiles(MIGRATIONS_DIR);
-    expect(files.map((f) => f.id)).toEqual(['0000_extensions.sql', '0001_schema_v1.sql']);
+    // 不断言完整清单（新增迁移是常态），只钉住顺序不变量与 checksum 形态
+    expect(files[0]?.id).toBe('0000_extensions.sql');
+    expect(files[1]?.id).toBe('0001_schema_v1.sql');
+    expect(files.length).toBeGreaterThanOrEqual(2);
     expect(files.every((f) => f.noTransaction === false)).toBe(true);
     expect(files.every((f) => /^[0-9a-f]{64}$/.test(f.checksum))).toBe(true);
   });

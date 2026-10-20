@@ -1,0 +1,207 @@
+/**
+ * 仓储层接口（ADR-21：业务代码只依赖接口，不 import 驱动）。
+ *
+ * 三个设计约束（都来自验收口径，不是风格偏好）：
+ * 1. **所有写操作走 `UnitOfWork`**：仓储方法接收 `Executor`，不自己开事务、不自己拿连接；
+ * 2. **可写实体用 `row_version` 乐观锁**：更新影响 0 行 → `RowVersionConflictError`（409）；
+ * 3. **章边界事务 5 条语句**（§9.2/§9.3）：版本插入 / 章节更新 / step done / 任务游标 / 用量账本，
+ *    必须同一 client 提交——这是「不重复扣费 + 不留半成品」的实现点。
+ */
+'use strict';
+
+/** 存储能力自述（ADR-21：换实现时由实现方返回，业务层据此选检索策略）。 */
+export interface StorageCapabilities {
+  /** 向量索引类型（PG 实现 = 'hnsw'）。 */
+  readonly vectorIndex: 'hnsw' | 'none';
+  /** 是否支持 jsonb（含 jsonb 索引）。 */
+  readonly jsonb: boolean;
+  /** 是否支持 trigram（中文 2–3 字子集检索）。 */
+  readonly trigram: boolean;
+  /** 连接池上限（>20 视为泄漏，AR-11）。 */
+  readonly maxConns: number;
+}
+
+/** 查询结果（只暴露仓储需要的最小面）。 */
+export interface QueryResult<R> {
+  readonly rows: R[];
+  readonly rowCount: number | null;
+}
+
+/** SQL 执行器：事务内是 client，事务外是 pool（同一签名，故可移植）。 */
+export interface Executor {
+  query<R extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<QueryResult<R>>;
+}
+
+/** 事务上下文（同 client + 磁盘闸门）。 */
+export interface TxContext {
+  readonly executor: Executor;
+  /**
+   * 磁盘闸门（EX-13）：正文落库前先确认卷可写。
+   * 空间不足或写入探针失败 → `DiskFullError`，由调用方整章回滚。
+   */
+  ensureDiskCapacity(bytes: number): Promise<void>;
+}
+
+/** UnitOfWork：唯一的事务抽象（业务层禁止裸 BEGIN）。 */
+export interface UnitOfWork {
+  run<T>(fn: (tx: TxContext) => Promise<T>): Promise<T>;
+}
+
+// ─────────────────────────── 行类型（camelCase，与 SQL 列名解耦） ───────────────────────────
+
+export interface WorkRecord {
+  readonly id: string;
+  readonly title: string;
+  readonly status: string;
+  readonly rowVersion: number;
+  readonly wordCountCached: number;
+  readonly chapterCountCached: number;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+  readonly deletedAt: Date | null;
+}
+
+export interface ChapterRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly chapterNo: number;
+  readonly status: string;
+  readonly rowVersion: number;
+  readonly currentVersionId: string | null;
+  readonly wordCount: number;
+  readonly deletedAt: Date | null;
+}
+
+export interface ChapterVersionRecord {
+  readonly id: string;
+  readonly chapterId: string;
+  readonly versionNo: number;
+  readonly wordCount: number;
+  readonly origin: string;
+  readonly createdAt: Date;
+}
+
+export interface TaskRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly type: string;
+  readonly status: string;
+  readonly doneUnits: number;
+  readonly totalUnits: number;
+  readonly currentUnit: string | null;
+  readonly rowVersion: number;
+}
+
+export interface TaskStepRecord {
+  readonly id: string;
+  readonly taskId: string;
+  readonly unitKey: string;
+  readonly status: string;
+  readonly attempt: number;
+  readonly resultVersionId: string | null;
+}
+
+export interface GenerationRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly chapterId: string | null;
+  readonly kind: string;
+  readonly role: string | null;
+  readonly status: string;
+}
+
+// ─────────────────────────── 仓储接口 ───────────────────────────
+
+export interface WorksRepository {
+  create(input: { title: string; genre?: string; status?: string }): Promise<WorkRecord>;
+  getById(id: string): Promise<WorkRecord | null>;
+  list(input?: { status?: string; limit?: number }): Promise<WorkRecord[]>;
+  /** 乐观锁更新：影响 0 行 → RowVersionConflictError（409）。 */
+  updateStatus(id: string, expectedRowVersion: number, status: string): Promise<WorkRecord>;
+  softDelete(id: string, expectedRowVersion: number): Promise<void>;
+}
+
+/** 章边界提交入参（对应 §9.3 的 5 条语句）。 */
+export interface CommitChapterInput {
+  readonly workId: string;
+  readonly chapterId: string;
+  readonly expectedChapterRowVersion: number;
+  /** 正文（长度用于磁盘闸门估算）。 */
+  readonly body: string;
+  readonly origin: 'ai' | 'human' | 'mixed' | 'import';
+  readonly generationId?: string | null;
+  /** 任务与检查点（章边界提交必须属于某个任务的某个 unit）。 */
+  readonly taskId: string;
+  readonly unitKey: string;
+  readonly usage: {
+    readonly modelId?: string | null;
+    readonly mode?: 'byok' | 'platform' | null;
+    readonly role?: 'memory' | 'writer' | 'auditor' | null;
+    readonly tokensIn: number;
+    readonly tokensOut: number;
+    readonly costMicro: bigint;
+  };
+}
+
+export interface CommitChapterResult {
+  readonly versionId: string;
+  readonly versionNo: number;
+  readonly chapter: ChapterRecord;
+}
+
+export interface ChaptersRepository {
+  create(input: {
+    workId: string;
+    chapterNo: number;
+    title?: string;
+    status?: string;
+    volumeNo?: number;
+  }): Promise<ChapterRecord>;
+  getById(id: string): Promise<ChapterRecord | null>;
+  updateStatus(id: string, expectedRowVersion: number, status: string): Promise<ChapterRecord>;
+  listVersions(chapterId: string): Promise<ChapterVersionRecord[]>;
+  /** 章边界事务：必须由 `UnitOfWork.run` 提供 tx。 */
+  commitChapter(tx: TxContext, input: CommitChapterInput): Promise<CommitChapterResult>;
+}
+
+export interface TasksRepository {
+  create(input: {
+    workId: string;
+    type: string;
+    totalUnits?: number;
+    status?: string;
+    autonomyMode?: string;
+  }): Promise<TaskRecord>;
+  getById(id: string): Promise<TaskRecord | null>;
+  addStep(input: { taskId: string; unitKey: string; status?: string }): Promise<TaskStepRecord>;
+  getStep(taskId: string, unitKey: string): Promise<TaskStepRecord | null>;
+  updateStatus(id: string, expectedRowVersion: number, status: string): Promise<TaskRecord>;
+}
+
+export interface GenerationsRepository {
+  /** 建活跃生成：partial unique（ux_active_generation，仅 kind='chapter'）由 DB 兜底。 */
+  create(input: {
+    workId: string;
+    chapterId?: string | null;
+    kind?: string;
+    role?: 'memory' | 'writer' | 'auditor' | null;
+    taskId?: string | null;
+    mode?: 'byok' | 'platform' | null;
+  }): Promise<GenerationRecord>;
+  getById(id: string): Promise<GenerationRecord | null>;
+  finish(id: string, status: 'completed' | 'failed' | 'aborted'): Promise<GenerationRecord>;
+}
+
+/** 仓储集合（业务层只拿到这个对象，不关心 PG 细节）。 */
+export interface RepositorySet {
+  readonly works: WorksRepository;
+  readonly chapters: ChaptersRepository;
+  readonly tasks: TasksRepository;
+  readonly generations: GenerationsRepository;
+  readonly capabilities: StorageCapabilities;
+  /** 事务抽象（唯一入口）。 */
+  readonly uow: UnitOfWork;
+}

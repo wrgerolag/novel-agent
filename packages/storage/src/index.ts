@@ -52,6 +52,36 @@ export {
 } from './backup';
 export type { BackupKind, DumpOptions, DumpResult, RestoreOptions } from './backup';
 
+// ── 仓储层（S1-DATA-02；ADR-21 接口 + PG 实现） ──
+export { createRepositories } from './repositories';
+export type { CreateRepositoriesOptions } from './repositories';
+export {
+  ActiveConflictError,
+  DiskFullError,
+  RowVersionConflictError,
+  StateConflictError,
+} from './repository/errors';
+export type {
+  ChapterRecord,
+  ChaptersRepository,
+  ChapterVersionRecord,
+  CommitChapterInput,
+  CommitChapterResult,
+  Executor,
+  GenerationRecord,
+  GenerationsRepository,
+  QueryResult,
+  RepositorySet,
+  StorageCapabilities,
+  TaskRecord,
+  TasksRepository,
+  TaskStepRecord,
+  TxContext,
+  UnitOfWork,
+  WorkRecord,
+  WorksRepository,
+} from './repository/ports';
+
 // ── 测试注入点（§3.4；S1-QA-06 注册替身） ──
 export {
   clearSeams,
