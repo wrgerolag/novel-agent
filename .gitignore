@@ -19,3 +19,6 @@ ops/*.pid
 
 # 性能基准报告（bench 归后续 WBS）
 bench/reports/
+
+# vite 构建残留（config 依赖时间戳临时文件）
+*.timestamp-*.mjs

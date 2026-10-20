@@ -1,15 +1,12 @@
+/**
+ * 存储与基础设施层对外出口（架构 §3.2）。
+ *
+ * 业务层（server / ai-engine）只经此文件消费存储能力：
+ * 驱动（pg / drizzle-orm / ioredis / better-sqlite3）只出现在
+ * src/drivers/** 与 src/redis/**（ADR-21 的缝，见 drivers/pg/README.md）。
+ */
 import type { DomainId, TransitionResult } from '@novel/core-domain';
 import type { NovelId } from '@novel/shared-types';
-
-/**
- * 存储与基础设施层（架构 §3.2）。
- *
- * 骨架期占位：PG schema / 仓储接口与 PG 实现 / UnitOfWork / 向量与全文检索 /
- * Redis 适配器 / 备份 / KeyVault / 测试注入点在 S1-DATA-* 与 S1-INF-03 展开。
- *
- * 纪律：基础设施驱动（pg / drizzle-orm / ioredis / better-sqlite3）只允许出现在
- * src/drivers/**（ADR-21；见 src/drivers/pg/README.md），业务层一律面向仓储接口编程。
- */
 
 /** 仓储层主键（与领域层同口径，避免跨层转换）。 */
 export type RepoId = NovelId;
@@ -18,3 +15,54 @@ export type RepoId = NovelId;
 export type RepoResult<T> = TransitionResult<T>;
 
 export type { DomainId };
+
+// ── 驱动与探针（S1-INF-02） ──
+export { createPgPool, NOVEL_APPLICATION_NAME } from './drivers/pg/pool';
+export type { PgPool } from './drivers/pg/pool';
+export { createPgProbe, mapPgErrorCause } from './drivers/pg/probe';
+export { createRedisProbe } from './redis/probe';
+
+// ── 迁移（EX-14 / §11 启动序） ──
+export {
+  computeChecksum,
+  loadMigrationFiles,
+  MigrationChecksumError,
+  runMigrations,
+  sortMigrationIds,
+} from './migrator';
+export type {
+  AppliedMigration,
+  MigrateReport,
+  MigrationFile,
+} from './migrator';
+
+// ── 测试注入点（§3.4；S1-QA-06 注册替身） ──
+export {
+  clearSeams,
+  getOverride,
+  isProbeMode,
+  seam,
+  setSeam,
+} from './probes/registry';
+export {
+  createRealSseRecorder,
+  realClock,
+  realDiskProbe,
+  realFetchStub,
+  unconfiguredKeyVault,
+} from './probes/real';
+export type {
+  Clock,
+  DbFailCause,
+  DbPingResult,
+  DbProbe,
+  DiskProbe,
+  FetchStub,
+  KeyVault,
+  KeyVaultStatus,
+  RedisPingResult,
+  RedisProbe,
+  SeamName,
+  SseFrame,
+  SseRecorder,
+} from './probes/types';

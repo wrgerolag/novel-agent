@@ -15,10 +15,13 @@
   },
   "dependencies": {
     "@novel/core-domain": "workspace:*",
-    "@novel/shared-types": "workspace:*"
+    "@novel/shared-types": "workspace:*",
+    "ioredis": "^5.4.1",
+    "pg": "^8.13.1"
   },
   "devDependencies": {
     "@types/node": "^22",
+    "@types/pg": "^8.11.10",
     "typescript": "~5.6",
     "vitest": "^2"
   }

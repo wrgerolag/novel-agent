@@ -11,7 +11,7 @@
   },
   "scripts": {
     "postinstall": "node scripts/fix-workspace-links.cjs",
-    "dev": "node scripts/stub.cjs dev S1-INF-02",
+    "dev": "pnpm --filter @novel/server dev",
     "build": "pnpm -r build",
     "test": "vitest run --passWithNoTests",
     "e2e": "node scripts/stub.cjs e2e S1-QA-02",
@@ -21,6 +21,7 @@
     "db:restore": "node scripts/stub.cjs db:restore S1-INF-03",
     "db:test:init": "node scripts/stub.cjs db:test:init S1-INF-03",
     "redis:rebuild": "node scripts/stub.cjs redis:rebuild S1-INF-03",
+    "healthcheck": "pnpm --filter @novel/server exec tsx ../../ops/healthcheck.ts",
     "verify": "depcruise --config .dependency-cruiser.cjs --output-type err packages apps"
   },
   "devDependencies": {

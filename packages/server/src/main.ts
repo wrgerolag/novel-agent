@@ -1,0 +1,162 @@
+/**
+ * 服务入口 —— 启动序（架构 §11 / 任务分解 §11.2，严格顺序，不可调换）：
+ *
+ *   1. 读配置（.env 13 键；缺失即拒绝启动）
+ *   2. 建数据目录（data/{backups,logs,tmp,refs,exports}）
+ *   3. 探测 PG（≤10 次 × 500ms 重试；每次 2s 超时）
+ *        - 可达 → 继续；不可达 → **进程不退出**，进入降级只读模式（EX-22），db:fail
+ *   4. 迁移（PG 可达时；含 checksum 校验）
+ *        - 篡改/执行失败 → **拒绝启动**（EX-14）
+ *   5. 探测 Redis（不阻塞；500ms 超时；不可用只报 redis:degraded，EX-23）
+ *   6. 任务引擎（骨架期占位日志；reconcile/队列重建归 S1-AI-08）
+ *   7. listen 127.0.0.1:7801 → 打印 /doctor 摘要
+ */
+'use strict';
+
+import { createApp } from './app';
+import { applyMigrations, createDoctorRuntime, ensureDataDirs } from './doctor';
+import { ConfigError, loadConfig } from './config';
+import { createLogger } from './logger';
+
+/** PG 探测重试参数（§11：≤10 次 × 500ms；单次 2s 超时）。 */
+const PG_PROBE_ATTEMPTS = 10;
+const PG_PROBE_INTERVAL_MS = 500;
+const PG_PROBE_TIMEOUT_MS = 2000;
+const REDIS_PROBE_TIMEOUT_MS = 500;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function main(): Promise<void> {
+  // 1) 配置
+  let config;
+  try {
+    config = loadConfig();
+  } catch (error) {
+    if (error instanceof ConfigError) {
+      process.stderr.write(
+        `${JSON.stringify({ level: 'error', scope: 'startup', msg: error.message })}\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+    throw error;
+  }
+  const logger = createLogger('startup', config.logLevel);
+  logger.info('配置就绪', {
+    version: config.version,
+    envFile: config.envFile,
+    port: config.port,
+    dataDir: config.dataDir,
+    syncMode: config.syncMode,
+    testProbe: config.testProbe,
+    fakeModel: config.fakeModel,
+  });
+  if (config.testProbe) {
+    logger.warn('NOVEL_TEST_PROBE=1：7 个注入点可注入替身（S1-QA-06）；生产模式不可达');
+  }
+
+  // 2) 数据目录
+  await ensureDataDirs(config);
+
+  const doctor = createDoctorRuntime(config, logger);
+
+  // 3) 探测 PG（≤10×500ms；seam 感知——probe 模式下 FakeDbProbe 可替换真实连接）
+  let dbAvailable = false;
+  for (let attempt = 1; attempt <= PG_PROBE_ATTEMPTS; attempt += 1) {
+    const result = await doctor.probePg(PG_PROBE_TIMEOUT_MS);
+    if (result.ok) {
+      dbAvailable = true;
+      logger.info(`PostgreSQL 可达（第 ${attempt} 次探测，往返 ${result.roundTripMs ?? 0}ms）`);
+      break;
+    }
+    logger.warn(`PostgreSQL 探测失败（${attempt}/${PG_PROBE_ATTEMPTS}）`, {
+      cause: result.cause,
+      err: result.message,
+    });
+    if (attempt < PG_PROBE_ATTEMPTS) await sleep(PG_PROBE_INTERVAL_MS);
+  }
+
+  // 4) 迁移（PG 可达才做；篡改/执行失败拒绝启动）
+  if (dbAvailable) {
+    if (doctor.pool === null) {
+      logger.warn('probe 模式（db seam 被替身替换）：跳过真实迁移执行');
+    } else {
+      try {
+        const report = await applyMigrations(config, doctor.pool);
+        logger.info('迁移完成', {
+          applied: report.applied,
+          alreadyApplied: report.alreadyApplied.length,
+          expected: report.expected.length,
+        });
+      } catch (error) {
+        logger.error('迁移失败，拒绝启动（EX-14）', { err: (error as Error).message });
+        await doctor.dispose();
+        process.exitCode = 1;
+        return;
+      }
+    }
+  } else {
+    logger.error('PostgreSQL 不可用：进入降级只读模式（EX-22），进程不退出', {
+      hint: '启动 PostgreSQL 服务后 /doctor 会自动变绿；写操作暂不可用',
+    });
+  }
+
+  // 5) 探测 Redis（不阻塞；不可用只告警）
+  const redisResult = await doctor.probeRedis(REDIS_PROBE_TIMEOUT_MS);
+  if (redisResult.ok) {
+    logger.info(`Redis 可达（PING ${redisResult.roundTripMs ?? 0}ms）`);
+  } else {
+    logger.warn('Redis 不可用（EX-23：不影响写作，仅队列/扇出降级）', {
+      cause: redisResult.cause,
+    });
+  }
+
+  // 6) 任务引擎（骨架期占位）
+  logger.info('任务引擎：骨架期占位（reconcile + 队列重建归 S1-AI-08，ADR-07）');
+
+  // 7) listen + /doctor 摘要
+  const app = await createApp({ config, logger, doctor });
+  try {
+    await app.listen({ host: config.host, port: config.port });
+  } catch (error) {
+    logger.error('listen 失败', { err: (error as Error).message, port: config.port });
+    await doctor.dispose();
+    process.exitCode = 1;
+    return;
+  }
+  logger.info(`服务已监听 http://${config.host}:${config.port}`, { doctor: '/doctor' });
+
+  const summary = await doctor.runDoctor();
+  logger.info('/doctor 摘要', {
+    overall: summary.overall,
+    items: summary.items.map((i) => `${i.name}:${i.status}`),
+  });
+  const listenScope = summary.items[0]?.subItems?.find((s) => s.name === 'db_listen_scope');
+  if (listenScope?.status === 'degraded') {
+    logger.warn('db_listen_scope 告警：PG 监听非回环地址（§6.1，不阻塞启动）');
+  }
+
+  // 优雅退出
+  const shutdown = async (signal: string): Promise<void> => {
+    logger.info('收到退出信号，正在关闭', { signal });
+    await app.close().catch(() => undefined);
+    await doctor.dispose();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+}
+
+void main().catch((error: unknown) => {
+  process.stderr.write(
+    `${JSON.stringify({
+      level: 'error',
+      scope: 'startup',
+      msg: '启动失败',
+      err: (error as Error).message,
+    })}\n`,
+  );
+  process.exit(1);
+});
