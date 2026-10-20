@@ -1,0 +1,23 @@
+/**
+ * 全局类型契约（架构 §3.2：纯类型 + 常量，无运行时逻辑；不依赖任何包）。
+ *
+ * 骨架期只放最小公共契约；DTO / 错误码 / 事件名 / 状态枚举在后续 WBS 展开
+ * （src/dto/*、src/errors.ts、src/events.ts、src/enums.ts、src/sse.ts）。
+ */
+
+/** 全系统统一主键别名（UUIDv7 的文本值，架构 §5.1）。 */
+export type NovelId = string;
+
+/** 统一错误形状（与 src/errors.ts 的 ErrorCode 枚举配套）。 */
+export interface AppError {
+  readonly code: string;
+  readonly message: string;
+}
+
+/** 统一结果类型：失败走错误码，不抛异常。 */
+export type Result<T, E = AppError> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: E };
+
+/** schema 版本哨兵（真实值由 storage 的迁移账本维护，架构 §5.1）。 */
+export const SCHEMA_VERSION = 1;

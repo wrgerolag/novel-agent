@@ -1,0 +1,32 @@
+{
+  "name": "novel-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "小说创作智能体 — 本地 Web 应用（Node + TS monorepo + PostgreSQL 16 + Redis）",
+  "type": "module",
+  "packageManager": "pnpm@12.11.2",
+  "engines": {
+    "node": ">=22",
+    "pnpm": ">=12"
+  },
+  "scripts": {
+    "postinstall": "node scripts/fix-workspace-links.cjs",
+    "dev": "node scripts/stub.cjs dev S1-INF-02",
+    "build": "pnpm -r build",
+    "test": "vitest run --passWithNoTests",
+    "e2e": "node scripts/stub.cjs e2e S1-QA-02",
+    "eval": "node scripts/stub.cjs eval S1-QA-03",
+    "db:migrate": "node scripts/stub.cjs db:migrate S1-INF-03",
+    "db:backup": "node scripts/stub.cjs db:backup S1-INF-03",
+    "db:restore": "node scripts/stub.cjs db:restore S1-INF-03",
+    "db:test:init": "node scripts/stub.cjs db:test:init S1-INF-03",
+    "redis:rebuild": "node scripts/stub.cjs redis:rebuild S1-INF-03",
+    "verify": "depcruise --config .dependency-cruiser.cjs --output-type err packages apps"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "dependency-cruiser": "^16",
+    "typescript": "~5.6",
+    "vitest": "^2"
+  }
+}

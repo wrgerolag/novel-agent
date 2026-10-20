@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "exactOptionalPropertyTypes": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "forceConsistentCasingInFileNames": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "sourceMap": true,
+    "baseUrl": ".",
+    "paths": {
+      "@shared": ["packages/shared-types/src/index.ts"],
+      "@shared/*": ["packages/shared-types/src/*"],
+      "@domain": ["packages/core-domain/src/index.ts"],
+      "@domain/*": ["packages/core-domain/src/*"],
+      "@storage": ["packages/storage/src/index.ts"],
+      "@storage/*": ["packages/storage/src/*"],
+      "@ai": ["packages/ai-engine/src/index.ts"],
+      "@ai/*": ["packages/ai-engine/src/*"],
+      "@prompt": ["packages/prompt-kit/src/index.ts"],
+      "@prompt/*": ["packages/prompt-kit/src/*"],
+      "@server": ["packages/server/src/index.ts"],
+      "@server/*": ["packages/server/src/*"]
+    },
+    "types": ["node"]
+  }
+}

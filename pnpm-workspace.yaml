@@ -1,0 +1,17 @@
+packages:
+  - 'apps/*'
+  - 'packages/*'
+
+# pnpm 10+ 起设置从 package.json 的 "pnpm" 字段迁到本文件（Build Settings）。
+# esbuild 需要其 postinstall 放置平台二进制，否则 vite build / vitest 无法运行。
+allowBuilds:
+  esbuild: true
+
+# 链接器选择（2026-10-20 实测决策）：
+# 本机 pnpm 12.11.2 的原生链接器（@pnpm/exe.win32-x64）在 isolated 模式下
+# 静默跳过 junction/符号链接创建（虚拟仓库 .pnpm 与 .bin 均生成，但各 workspace
+# 包的 node_modules 依赖链接全部缺失，退出码仍为 0；node 手工创建 junction 正常，
+# 排除 node 二进制 / NODE_OPTIONS 垫片 / 磁盘空间因素）。
+# hoisted（npm 同款平铺布局）实测可用，故本期采用；架构 §3.2 的依赖治理由
+# dependency-cruiser 对源码 import 断言，不依赖 node_modules 布局，切换无副作用。
+nodeLinker: hoisted
