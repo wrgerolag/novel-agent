@@ -1,0 +1,21 @@
+.env
+.env.local
+.env.*.local
+
+# 运行期数据目录（PG/Redis 自身数据目录不在其中；此处为导出/备份/日志/临时文件）
+data/
+*.rdb
+*.aof
+
+# 依赖与构建产物
+node_modules/
+dist/
+
+# 运维进程文件（dev-up 等脚本的 pid）
+ops/*.pid
+
+# 工具与工作区私有目录
+.workbuddy/
+
+# 性能基准报告（bench 归后续 WBS）
+bench/reports/

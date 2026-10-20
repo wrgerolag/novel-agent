@@ -1,0 +1,307 @@
+%% 小说创作智能体 v1.3 — 核心类图（数据模型 + 服务）
+%% 与《架构设计-小说创作智能体-v1.0.md》§13.2 附录 B 完全一致（v1.3：VectorStore/QueueStore/UnitOfWork/StorageCapabilities/PgPool）
+classDiagram
+    class Work {
+        +string id
+        +string title
+        +WorkStatus status
+        +int targetLength
+        +int wordCountCached
+        +int rowVersion
+        +transition(event) WorkStatus
+    }
+    class WorkSettings {
+        +string workId
+        +int refCount
+        +ImitationStrength strength
+        +AutonomyMode autonomy
+        +bool autoRevise
+    }
+    class Reference {
+        +string id
+        +string workId
+        +RefFormat format
+        +RefStatus status
+        +string errorCode
+        +int wordCount
+    }
+    class RefChunk {
+        +string id
+        +string refId
+        +string text
+        +int tokenEst
+        +float[] embedding
+    }
+    class Archive {
+        +string id
+        +string workId
+        +int version
+        +string plotSummary
+        +ArchiveCharacter[] characters
+        +ArchiveStyle style
+    }
+    class StoryBible {
+        +string id
+        +string workId
+        +int version
+        +BibleCharacter[] characters
+        +TimelineEvent[] timeline
+        +Foreshadow[] foreshadows
+    }
+    class Outline {
+        +string id
+        +OutlineLevel level
+        +int version
+        +OutlineStatus status
+        +json payload
+        +confirm() void
+        +invalidate(reason) void
+    }
+    class OutlineChapter {
+        +string id
+        +int chapterNo
+        +string[] events
+        +string[] characters
+        +string infoGain
+        +string hook
+        +int wordTarget
+    }
+    class Chapter {
+        +string id
+        +string workId
+        +int chapterNo
+        +ChapterStatus status
+        +string currentVersionId
+        +string adoptedVersionId
+        +int rowVersion
+    }
+    class ChapterVersion {
+        +string id
+        +int versionNo
+        +string body
+        +Origin origin
+        +float humanEditRatio
+        +string generationId
+    }
+    class Generation {
+        +string id
+        +GenerationKind kind
+        +string promptBundleHash
+        +int tokensIn
+        +int tokensOut
+        +bigint costMicro
+        +int ttftMs
+        +GenerationStatus status
+    }
+    class ConsistencyIssue {
+        +string id
+        +IssueDimension dimension
+        +Severity severity
+        +int spanStart
+        +int spanEnd
+        +json evidence
+        +IssueStatus status
+        +ignore(reason) void
+    }
+    class StyleReport {
+        +string id
+        +json metrics
+        +json hits
+        +string detectorVersion
+    }
+    class StyleRevision {
+        +string id
+        +string sourceVersionId
+        +string resultVersionId
+        +json diff
+        +bool accepted
+    }
+    class Task {
+        +string id
+        +TaskType type
+        +TaskStatus status
+        +int totalUnits
+        +int doneUnits
+        +json resumeCursor
+        +pause() void
+        +resume() void
+        +cancel() void
+        +reconcile() void
+    }
+    class TaskStep {
+        +string unitKey
+        +StepStatus status
+        +int attempt
+        +json checkpoint
+    }
+    class PromptTemplate {
+        +string id
+        +PromptLayer layer
+        +string key
+        +string scope
+        +string currentVersionId
+    }
+    class PromptVersion {
+        +string id
+        +int versionNo
+        +string content
+        +string contentHash
+        +json purityResult
+    }
+    class ModelConfig {
+        +string id
+        +ModelMode mode
+        +ModelKind kind
+        +string provider
+        +string keyCipher
+        +string keyLast4
+        +json capabilities
+        +ModelStatus status
+    }
+    class ModelRoute {
+        +string taskType
+        +string primaryModelId
+        +string[] fallbackIds
+    }
+    class UsageLedger {
+        +string id
+        +int tokensIn
+        +int tokensOut
+        +bigint costMicro
+        +string mode
+    }
+    class Budget {
+        +string workId
+        +bigint limitMicro
+        +bool alert80Sent
+        +BudgetAction action
+    }
+    class ContextAssembler {
+        +build(workId, chapterNo) ContextManifest
+        -cropByPriority(segments, budget) Segment[]
+        -estimateTokens(text, k) int
+    }
+    class PromptAssembler {
+        +assemble(input) PromptBundle
+        +computeBundleHash(layers) string
+    }
+    class PurityGuard {
+        +check(content, layer) PurityResult
+    }
+    class ModelGateway {
+        +streamChat(req) AsyncIterable~Chunk~
+        +chat(req) ChatResult
+        +embed(texts) floatMatrix
+        -resolveRoute(taskType) ModelConfig[]
+        -failover(candidates) Chunk
+    }
+    class ConsistencyChecker {
+        +check(draft, bible, outline) ConsistencyIssue[]
+        -ruleLayer() Issue[]
+        -llmLayer() Issue[]
+    }
+    class StyleChecker {
+        +report(body) StyleReport
+        +revise(body, hits) StyleRevision
+        -assertPlotInvariant(before, after) bool
+    }
+    class Meter {
+        +record(usage) UsageLedger
+        +checkBefore(workId, estCost) void
+    }
+    class TaskRunner {
+        +start(taskId) void
+        +pause(taskId) void
+        +resume(taskId) void
+        +reconcileOnBoot() void
+        -runChapterBatch(task) void
+    }
+    class VectorStore {
+        +upsert(chunks) void
+        +hybridSearch(query, workId, k) Hit[]
+        +reindex(scopeId) void
+        +rebuildHnsw() void
+        -vectorChannel(workId, q, k) Hit[]
+        -lexicalChannel(workId, kw, k) Hit[]
+        -rrf(lists, k) Hit[]
+    }
+    class QueueStore {
+        +wake(taskId) bool
+        +acquireLease(taskId, ttlMs) Lease
+        +renewLease(lease) bool
+        +releaseLease(taskId) void
+        +broadcast(channel, event) void
+        +rateLimit(key, rule) bool
+        +rebuildFromPg(repo) RebuildReport
+    }
+    class TaskLease {
+        +string taskId
+        +string token
+        +int ttlMs
+        +renew() bool
+        +release() void
+    }
+    class UnitOfWork {
+        +run(fn) T
+        +now() Date
+    }
+    class StorageCapabilities {
+        +string vectorIndex
+        +bool jsonb
+        +bool trigram
+        +bool supportsCopy
+        +int maxConns
+    }
+    class PgPool {
+        +query(sql, params) Row[]
+        +connect() Client
+        +on(event, handler) void
+        +healthCheck() ProbeResult
+    }
+    class KeyVault {
+        +put(id, plainKey) void
+        +get(id) string
+        +delete(id) void
+        +mask(id) string
+    }
+
+    Work "1" *-- "1" WorkSettings
+    Work "1" *-- "1" StoryBible
+    Work "1" o-- "0..10" Reference
+    Work "1" o-- "0..*" Archive
+    Work "1" o-- "0..*" Outline
+    Work "1" o-- "0..2000" Chapter
+    Work "1" o-- "0..*" Task
+    Work "1" o-- "0..*" UsageLedger
+    Work "1" *-- "1" Budget
+    Reference "1" *-- "0..*" RefChunk
+    Outline "1" *-- "0..*" OutlineChapter
+    OutlineChapter "1" o-- "0..1" Chapter
+    Chapter "1" *-- "1..*" ChapterVersion
+    ChapterVersion "1" o-- "0..*" StyleRevision
+    Chapter "1" o-- "0..*" ConsistencyIssue
+    Chapter "1" o-- "0..1" StyleReport
+    Generation "1" o-- "0..1" ChapterVersion
+    Generation "1" *-- "0..*" UsageLedger
+    Task "1" *-- "1..*" TaskStep
+    Task "1" o-- "0..*" Generation
+    PromptTemplate "1" *-- "1..*" PromptVersion
+    PromptVersion "1" o-- "0..*" Generation
+    ModelConfig "1" o-- "0..*" Generation
+    ModelConfig "1" o-- "0..*" ModelRoute
+    ContextAssembler ..> VectorStore
+    ContextAssembler ..> PromptAssembler
+    PromptAssembler ..> PurityGuard
+    TaskRunner ..> QueueStore
+    TaskRunner ..> UnitOfWork
+    QueueStore ..> TaskLease
+    VectorStore ..> PgPool
+    UnitOfWork ..> PgPool
+    PgPool ..> StorageCapabilities
+    TaskRunner ..> ContextAssembler
+    TaskRunner ..> ModelGateway
+    TaskRunner ..> ConsistencyChecker
+    TaskRunner ..> StyleChecker
+    ModelGateway ..> Meter
+    Meter ..> UsageLedger
+    ModelConfig ..> KeyVault

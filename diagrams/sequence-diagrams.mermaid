@@ -1,0 +1,254 @@
+% 小说创作智能体 v1.3 — 核心时序图（6 张）
+% 与《架构设计-小说创作智能体-v1.0.md》§7 一致（v1.3：storage=PostgreSQL，TaskRunner 增 Redis 租约/对账）
+
+% ============ 7.1 时序一：参考书上传 → 解析 → 切块 → 向量化 → 档案抽取 ============
+sequenceDiagram
+    autonumber
+    participant U as 用户 UI
+    participant S as server routes
+    participant T as TaskRunner
+    participant W as worker 解析
+    participant DB as storage PostgreSQL
+    participant E as EmbeddingProvider
+    participant G as ModelGateway
+    participant A as 档案抽取器
+
+    U->>S: POST /works/{id}/refs 上传文件
+    S->>S: 校验格式 txt docx epub 与字数上限 100万
+    S->>DB: 落 refs 状态 pending 并保存原文件
+    S-->>U: refId 与状态
+    U->>S: POST /refs/{refId}/parse
+    S->>DB: 建 tasks type ref_parse 状态 queued
+    S-->>U: taskId 打开进度流
+    T->>DB: 领取任务 置 running
+    T->>W: 解析 docx/epub 抽纯文本与章节标题
+    W-->>T: chapters 文本
+    T->>DB: 写 ref_chapters 与统计
+    T->>T: 切块 500字 重叠80
+    T->>DB: 批量写 ref_chunks 与 body 多值 INSERT 事务每500行（trgm GIN 自动维护）
+    T->>E: 批量嵌入 chunks 并发4 批32
+    E-->>T: 向量 float 1024
+    T->>DB: 先 DROP HNSW 索引 再写 chunk_vec embedding 与 model_id dim scope
+    T->>DB: CREATE INDEX chunk_vec_hnsw CONCURRENTLY（一次性，5万块约12s）
+    T->>DB: refs 置 ready 写 events ref_uploaded
+    Note over T,DB: 单本失败只置 failed 不影响其他本 EX-01
+    U->>S: POST /works/{id}/archives
+    S->>DB: 建 tasks type archive_extract
+    T->>A: 逐章调用 LLM 抽四类档案
+    A->>G: streamChat 结构化 JSON schema
+    G-->>A: 人物 关系 世界观 文风
+    A->>DB: 写 archives 与 archive_characters 等四表
+    T->>DB: 任务 done 写 events archive_generated
+    U->>S: GET /works/{id}/archives/latest
+    S-->>U: 四类档案 可编辑 来源定位
+
+% ============ 7.2 时序二：需求澄清 → L0/L1/L2 生成与逐级确认 ============
+sequenceDiagram
+    autonumber
+    participant U as 用户 UI
+    participant S as server
+    participant P as 规划器 planner
+    participant CA as ContextAssembler
+    participant PA as PromptAssembler
+    participant G as ModelGateway
+    participant DB as storage
+
+    U->>S: POST /works/{id}/clarify 自然语言需求
+    S->>P: clarify 判断缺失维度 题材 视角 篇幅 读者 雷区
+    alt 缺失信息
+        P->>G: L4 澄清模板 一次最多3问
+        G-->>P: questions 3条
+        P-->>S: questions
+        S->>DB: 写 events requirement_clarified
+        S-->>U: 反问 3 个问题
+        U->>S: 回答
+    end
+    P->>G: L4 方案模板
+    G-->>P: 方案六要素
+    P-->>S: proposal 一句话故事 核心冲突 主角 节奏 篇幅 融合策略
+    S-->>U: 可编辑方案
+    U->>S: POST /outlines 生成 L0
+    S->>CA: build 方案 加档案摘要 加圣经空
+    CA->>PA: assemble L1 L4 加方案
+    PA-->>CA: PromptBundle 与预算
+    CA-->>S: manifest
+    S->>G: streamChat
+    G-->>S: L0 十字段 JSON
+    S->>DB: 写 outlines level L0 version 1 status draft
+    S-->>U: 展示 L0 可编辑
+    U->>S: POST /outlines/{id}/confirm
+    S->>DB: status confirmed 写 events outline_adopted
+    U->>S: 生成 L1 卷纲
+    S->>G: 以 L0 confirmed 为父 生成 3-6 事件 每卷 加卷末钩子
+    G-->>S: L1
+    S->>DB: 写 outlines L1 parent L0
+    U->>S: 确认 L1 生成 L2
+    S->>G: 逐卷生成章纲六字段
+    G-->>S: L2 chapters
+    S->>DB: 写 outline_chapters 六字段
+    Note over S,DB: L0 改动则 L1/L2 置 invalidated 并提示 EX-16
+    S-->>U: 章纲列表 可抽查 10 章
+
+% ============ 7.3 时序三：单章创作主链路（组装 → 生成 → 校验 → 文风 → 修订 → 落盘 → 检查点） ============
+sequenceDiagram
+    autonumber
+    participant U as 用户 UI
+    participant S as server
+    participant TR as TaskRunner
+    participant CA as ContextAssembler
+    participant VI as VectorStore pgvector
+    participant PA as PromptAssembler
+    participant MG as ModelGateway
+    participant CC as ConsistencyChecker
+    participant SC as StyleChecker
+    participant DB as storage
+    participant Q as QueueStore Redis
+
+    U->>S: POST /chapters/{id}/generations 带 Idempotency-Key
+    S->>DB: 幂等检查 与 partial unique 索引
+    alt 已有活跃生成
+        S-->>U: 200 generationId deduped true 文案 任务已在执行
+    else 新建
+        S->>DB: 事务 建 generations queued 与 chapters 置 generating
+        S->>Q: LPUSH queue:wake（失败则忽略，进程内直跑并广播 E_REDIS_DEGRADED）
+        S-->>U: generationId 前端开 SSE
+        TR->>Q: SET lease:task:{id} NX PX 30000（拿不到则跳过本轮）
+        TR->>CA: build work chapterNo
+        CA->>DB: 读 圣经 章纲 前文摘要 风格档案
+        CA->>VI: hybrid search 向量 加 FTS 加 RRF top8
+        VI-->>CA: 片段与参考书块
+        CA->>CA: 按预算表裁剪 记录 manifest
+        CA->>PA: assemble L1-L7
+        PA-->>CA: bundle 与 bundleHash
+        CA-->>TR: context
+        TR->>MG: streamChat prompt 模型路由
+        MG-->>TR: token 流
+        TR-->>S: 转发 token 帧
+        S-->>U: SSE token 逐字上屏
+        MG-->>TR: 完成 usage
+        TR->>DB: 写 chapter_versions 草稿 事务
+        TR->>CC: check draft
+        CC->>CC: 规则层 人物 时间线 伏笔 章纲 一致性
+        CC->>MG: LLM 结构化校验 超时25s
+        MG-->>CC: issues
+        CC->>DB: 写 consistency_issues
+        TR->>SC: report draft
+        SC->>DB: 写 style_reports
+        alt 自动修订开启
+            SC->>MG: L6 修订 只改语言
+            MG-->>SC: revised text 与 diff
+            SC->>DB: 写 style_revisions 待裁决 与 chapter_versions 候选
+        end
+        TR->>DB: **单事务**：chapter_versions 插入 + chapters.current_version_id 更新 + task_steps done + tasks 游标 + generations done + usage_ledger
+        TR->>Q: DEL lease:task:{id}（释放；失败不影响正确性，30s 后自然过期）
+        TR->>Q: PUBLISH events:task:{id}（多标签页扇出）
+        TR-->>S: checkpoint consistency style cost done
+        S-->>U: SSE done 与 versionId
+        U->>S: POST /chapters/{id}/adopt
+        S->>DB: chapters 置 adopted 写 events chapter_adopted
+    end
+
+% ============ 7.4 时序四：全自动连写 + 暂停 + 断点恢复 ============
+sequenceDiagram
+    autonumber
+    participant U as 用户 UI
+    participant S as server
+    participant TR as TaskRunner
+    participant DB as storage PostgreSQL
+    participant Q as QueueStore Redis
+    participant MG as ModelGateway
+
+    U->>S: POST /tasks type chapter_batch 自 13 章 至 30 章 autonomy auto
+    S->>DB: 事务 建 tasks 与 18 条 task_steps pending
+    S->>Q: LPUSH queue:wake {taskId}（Redis 不可用则跳过，5s 轮询兜底）
+    S-->>U: taskId
+    loop 每章 直到暂停或完成
+        TR->>Q: SET lease:task:{taskId} NX PX 30000 并每 10s 续租
+        TR->>DB: 读 resume_cursor 取下一个 pending step
+        TR->>DB: 置 step running 写 heartbeat_at
+        TR->>MG: 生成该章 含重试3次 递增间隔
+        alt 成功
+            MG-->>TR: 正文与 usage
+            TR->>DB: 事务 写 chapter_versions 与 step done 与 cursor 前进
+            TR-->>S: 进度事件 当前章 已完成字数 ETA
+            S-->>U: 任务抽屉进度更新
+        else 单章失败3次
+            TR->>DB: step failed 与 tasks paused 与 error
+            TR-->>U: 暂停 保留已完成 EX-12
+        end
+        TR->>TR: 检查 pauseRequested
+    end
+    U->>S: 点暂停
+    S->>DB: tasks 置 pause_requested
+    Note over TR: 不在章中途中断 保证草稿完整 下一个章边界生效
+    TR->>DB: 当前章完成后 置 paused 写 task_paused 事件
+    S-->>U: 暂停成功 草稿完整
+    Note over U,DB: 用户关闭浏览器 服务继续跑 任务不受影响
+    Note over TR,DB: 进程被杀或断电后重启
+    S->>DB: main 启动 reconcile 把 running 置 paused（audit_log 记 task_reconciled）
+    S->>Q: 清孤儿租约 + 按 PG 的 queued 重建 queue:wake
+    U->>S: 打开应用 GET /tasks/{id}
+    S-->>U: 已暂停 已完成 12 章 可继续
+    U->>S: POST /tasks/{id}/resume
+    S->>TR: 从 cursor 下一章继续 不重做已完成 step
+    Note over Q,DB: Redis 数据全丢（FLUSHDB / 进程被清）
+    S->>DB: 读 tasks 与 task_steps（**唯一事实源，不受影响**）
+    S->>Q: ops/redis-rebuild：按 PG 重建 queue:wake 与 queue:delayed
+    S-->>U: SSE warning E_QUEUE_REBUILT repaired=n；任务照常继续
+
+% ============ 7.5 时序五：改纲确认与后续章纲失效重算 ============
+sequenceDiagram
+    autonumber
+    participant A as 写手 writer
+    participant S as server
+    participant DB as storage
+    participant U as 用户 UI
+    participant P as 规划器 planner
+
+    A->>S: 第30章生成时发现更优支线 提交改纲提案
+    S->>DB: 写 outline_change_requests pending 记录受影响 31-34
+    S-->>U: 右栏 改纲建议卡 显示影响章节数
+    U->>S: GET /outline-changes/{id} 查看 原章纲 vs 建议章纲
+    alt 拒绝
+        U->>S: decide reject
+        S->>DB: status rejected 写 events
+        S-->>U: 继续原计划
+    else 仅改本章
+        U->>S: decide partial 仅本章
+        S->>DB: 更新当前章 outline_chapters 单条
+    else 确认改纲
+        U->>S: decide accept
+        S->>DB: 事务 更新 31-34 outline_chapters 与 outlines 版本 加1
+        S->>DB: 受影响章节 若已生成 置 stale 需重算 提示受影响章节 EX-16
+        S->>P: 以新章纲重算 31-34 摘要与依赖
+        P-->>S: 新章纲
+        S->>DB: 写新版本 旧版本 superseded 保留
+        S-->>U: 改纲完成 提示 4 章需重新生成
+    end
+
+% ============ 7.6 时序六：文风修订与 diff 裁决 ============
+sequenceDiagram
+    autonumber
+    participant U as 用户 UI
+    participant S as server
+    participant SC as StyleChecker
+    participant MG as ModelGateway
+    participant DB as storage
+
+    S->>SC: report versionBody
+    SC->>SC: 负面清单命中 句长变异系数 4-gram 重复率
+    SC->>DB: 写 style_reports metrics 与 hits
+    SC-->>S: 报告
+    S->>MG: L6 修订 指令 只改语言不改剧情 保留事件列表
+    MG-->>S: 修订稿
+    S->>SC: differ 原文 vs 修订稿 字符级 diff
+    SC->>SC: 事件一致性自检 事件数 人物 结局 未变
+    alt 事件发生变化
+        S->>DB: 拒绝该修订 记录 reason 违规改剧情
+    else 仅语言变化
+        S->>DB: 写 style_revisions 与 候选 chapter_version v+1
+        S-->>U: 展示 diff 可整段拒绝 或 逐条采纳
+        U->>S: POST /revisions/{id}/decide accept false reason 语气更生硬
+        S->>DB: accepted 0 保留原文 记录拒绝原因 写 events style_revision
+    end
+

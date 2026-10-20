@@ -1,0 +1,2087 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>墨行 · 小说创作智能体 原型 v0.2</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/lxgw-wenkai-webfont@1.7.0/style.css">
+<style>
+/* ---------- Design Tokens ---------- */
+:root{
+  --paper:#F5F2EA;
+  --paper-2:#FBF9F3;
+  --paper-3:#EFEBE0;
+  --ink:#1B1917;
+  --ink-2:#5C564C;
+  --ink-3:#8C8577;
+  --rule:#DDD6C7;
+  --rule-strong:#C6BCA7;
+  --accent:#B5382E;
+  --accent-ink:#8C2820;
+  --accent-weak:#F2E1DC;
+  --green:#2F5D4E;
+  --green-weak:#E3EDE7;
+  --amber:#94642A;
+  --amber-weak:#F3E8D6;
+  --sans:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  --serif:"LXGW WenKai Screen","LXGW WenKai","Songti SC","Source Han Serif SC","SimSun",serif;
+  --mono:"JetBrains Mono","SFMono-Regular",Consolas,monospace;
+  --r1:4px; --r2:8px; --r3:14px;
+  --sh1:0 1px 2px rgba(27,25,23,.05);
+  --sh2:0 10px 30px rgba(27,25,23,.08);
+  --t-fast:160ms; --t-base:320ms;
+  --ease:cubic-bezier(.16,1,.3,1);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  background:var(--paper);
+  color:var(--ink);
+  font-family:var(--sans);
+  font-size:14px;
+  line-height:1.6;
+  -webkit-font-smoothing:antialiased;
+  overflow:hidden;
+  background-image:radial-gradient(rgba(27,25,23,.035) .5px, transparent .5px);
+  background-size:3px 3px;
+}
+button{font-family:inherit;font-size:inherit;color:inherit;background:none;border:none;cursor:pointer}
+input,textarea,select{font-family:inherit;font-size:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+::selection{background:var(--accent-weak)}
+
+/* ---------- Layout ---------- */
+.app{display:flex;height:100vh}
+.rail{
+  width:78px;flex:0 0 78px;border-right:1px solid var(--rule);
+  display:flex;flex-direction:column;align-items:center;padding:18px 0;
+  background:linear-gradient(180deg,#F7F4EC,#F1EDE2);
+  z-index:20;
+}
+.brand{
+  width:44px;height:44px;border:1.5px solid var(--ink);border-radius:2px;
+  display:grid;place-items:center;font-family:var(--serif);font-size:22px;
+  position:relative;margin-bottom:26px;
+}
+.brand::after{
+  content:"";position:absolute;inset:3px;border:1px solid var(--rule-strong);
+}
+.rail nav{display:flex;flex-direction:column;gap:4px;width:100%}
+.rail button{
+  width:100%;padding:9px 0 7px;display:flex;flex-direction:column;align-items:center;gap:3px;
+  color:var(--ink-3);position:relative;transition:color var(--t-fast);
+}
+.rail button svg{width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:1.5}
+.rail button span{font-size:10.5px;letter-spacing:.12em}
+.rail button:hover{color:var(--ink-2)}
+.rail button.active{color:var(--accent)}
+.rail button.active::before{
+  content:"";position:absolute;left:0;top:12px;bottom:12px;width:2px;background:var(--accent);
+}
+.rail .foot{margin-top:auto;display:flex;flex-direction:column;align-items:center;gap:10px}
+.avatar{width:32px;height:32px;border-radius:50%;background:var(--ink);color:var(--paper);
+  display:grid;place-items:center;font-size:12px;letter-spacing:.02em}
+.stage{flex:1;min-width:0;overflow:hidden;position:relative}
+.screen{position:absolute;inset:0;overflow-y:auto;padding:34px 40px 60px;display:none}
+.screen.active{display:block;animation:rise .5s var(--ease) both}
+@keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+
+/* ---------- Typographic primitives ---------- */
+.eyebrow{
+  font-size:10.5px;letter-spacing:.22em;color:var(--ink-3);text-transform:uppercase;
+  display:flex;align-items:center;gap:10px;margin-bottom:14px;
+}
+.eyebrow::after{content:"";height:1px;flex:1;background:var(--rule)}
+h1{font-family:var(--serif);font-size:38px;font-weight:400;letter-spacing:-.01em;line-height:1.15}
+h2{font-family:var(--serif);font-size:22px;font-weight:400;letter-spacing:0}
+h3{font-size:13px;font-weight:600;letter-spacing:.02em}
+.muted{color:var(--ink-3)}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.rule{height:1px;background:var(--rule);border:0}
+
+/* ---------- Buttons ---------- */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:7px;
+  min-height:36px;padding:0 15px;border:1px solid var(--rule-strong);border-radius:var(--r1);
+  background:var(--paper-2);transition:all var(--t-fast);letter-spacing:.02em;font-size:13px;
+}
+.btn:hover{border-color:var(--ink-3);background:#fff}
+.btn.primary{background:var(--ink);border-color:var(--ink);color:var(--paper-2)}
+.btn.primary:hover{background:#000}
+.btn.accent{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.accent:hover{background:var(--accent-ink);border-color:var(--accent-ink)}
+.btn.ghost{border-color:transparent;background:transparent}
+.btn.ghost:hover{background:var(--paper-3)}
+.btn.sm{min-height:30px;padding:0 11px;font-size:12px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.icon{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.6}
+
+/* ---------- Cards / panels ---------- */
+.panel{border:1px solid var(--rule);background:var(--paper-2);border-radius:var(--r2)}
+.chip{
+  display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border-radius:2px;
+  font-size:11px;letter-spacing:.04em;border:1px solid transparent;
+}
+.chip.dot::before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}
+.chip.green{background:var(--green-weak);color:var(--green)}
+.chip.amber{background:var(--amber-weak);color:var(--amber)}
+.chip.red{background:var(--accent-weak);color:var(--accent-ink)}
+.chip.gray{background:var(--paper-3);color:var(--ink-2)}
+
+/* ---------- Library ---------- */
+.lib-head{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin-bottom:28px}
+.stat-strip{display:flex;gap:0;border-top:1px solid var(--ink);border-bottom:1px solid var(--rule);margin-bottom:34px}
+.stat-strip > div{flex:1;padding:16px 18px 14px;border-right:1px solid var(--rule)}
+.stat-strip > div:last-child{border-right:0}
+.stat-strip .k{font-size:10.5px;letter-spacing:.16em;color:var(--ink-3);margin-bottom:6px}
+.stat-strip .v{font-family:var(--serif);font-size:26px;line-height:1}
+.stat-strip .v small{font-family:var(--sans);font-size:12px;color:var(--ink-3);margin-left:4px}
+.works{display:grid;grid-template-columns:repeat(3,1fr);gap:22px;margin-bottom:40px}
+.work{
+  border:1px solid var(--rule);background:var(--paper-2);border-radius:var(--r2);
+  display:flex;min-height:196px;overflow:hidden;transition:all var(--t-base);cursor:pointer;
+  box-shadow:var(--sh1);
+}
+.work:hover{transform:translateY(-3px);box-shadow:var(--sh2);border-color:var(--rule-strong)}
+.work .spine{
+  width:46px;flex:0 0 46px;border-right:1px solid var(--rule);display:grid;place-items:center;
+  background:linear-gradient(180deg,#F3EEE2,#EAE4D5);
+}
+.work .spine span{
+  writing-mode:vertical-rl;font-family:var(--serif);font-size:15px;letter-spacing:.24em;color:var(--ink-2);
+}
+.work .body{padding:16px 16px 14px;display:flex;flex-direction:column;flex:1}
+.work .title{font-family:var(--serif);font-size:19px;margin-bottom:6px}
+.work .meta{font-size:11.5px;color:var(--ink-3);display:flex;gap:10px;margin-bottom:auto}
+.progress{height:3px;background:var(--paper-3);margin:14px 0 10px;position:relative;overflow:hidden}
+.progress i{position:absolute;inset:0 auto 0 0;background:var(--accent);transition:width .6s var(--ease)}
+.work .foot{display:flex;align-items:center;justify-content:space-between}
+.section-title{display:flex;align-items:baseline;gap:14px;margin-bottom:16px}
+.section-title h2{font-size:19px}
+.section-title .count{font-size:11px;color:var(--ink-3);letter-spacing:.1em}
+.activity{border-top:1px solid var(--rule)}
+.activity li{list-style:none;display:flex;align-items:center;gap:14px;padding:12px 2px;border-bottom:1px solid var(--rule);font-size:12.5px}
+.activity .time{color:var(--ink-3);font-size:11.5px;width:88px;flex:0 0 88px}
+.activity .txt{flex:1}
+.activity .act{color:var(--ink-3);font-size:11.5px}
+
+/* ---------- Workspace ---------- */
+.ws{position:absolute;inset:0;display:flex;flex-direction:column;background:var(--paper)}
+.ws-top{
+  height:58px;flex:0 0 58px;border-bottom:1px solid var(--rule);display:flex;align-items:center;
+  gap:16px;padding:0 22px;background:var(--paper-2);
+}
+.ws-top .t{font-family:var(--serif);font-size:17px}
+.ws-top .sep{width:1px;height:22px;background:var(--rule)}
+.ws-top .spacer{flex:1}
+.ws-main{flex:1;display:flex;min-height:0}
+.chapters{
+  width:236px;flex:0 0 236px;border-right:1px solid var(--rule);
+  display:flex;flex-direction:column;background:var(--paper-2);min-height:0;
+}
+.chapters .hd{padding:14px 16px 10px;display:flex;align-items:center;justify-content:space-between}
+.chapters .hd span{font-size:10.5px;letter-spacing:.16em;color:var(--ink-3)}
+.chapters .list{overflow-y:auto;flex:1;padding-bottom:20px}
+.vol{padding:12px 16px 6px;font-size:10.5px;letter-spacing:.14em;color:var(--ink-3);display:flex;gap:8px;align-items:center}
+.vol::after{content:"";height:1px;flex:1;background:var(--rule)}
+.ch{
+  display:flex;align-items:center;gap:9px;padding:8px 16px;cursor:pointer;border-left:2px solid transparent;
+  font-size:12.5px;color:var(--ink-2);
+}
+.ch:hover{background:var(--paper-3)}
+.ch.active{background:var(--paper-3);border-left-color:var(--accent);color:var(--ink)}
+.ch .n{font-family:var(--mono);font-size:10.5px;color:var(--ink-3);width:20px}
+.ch .name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ch .st{width:6px;height:6px;border-radius:50%;background:var(--rule-strong)}
+.ch .st.done{background:var(--green)}
+.ch .st.draft{background:var(--amber)}
+.ch .st.gen{background:var(--accent);animation:pulse 1.4s infinite}
+@keyframes pulse{50%{opacity:.3}}
+.ch .wc{font-size:10.5px;color:var(--ink-3);font-family:var(--mono)}
+.editor{flex:1;min-width:0;display:flex;flex-direction:column;background:var(--paper)}
+.ed-head{
+  padding:26px 44px 0;display:flex;align-items:flex-end;justify-content:space-between;gap:20px;
+}
+.ed-head .chapter-no{font-size:10.5px;letter-spacing:.2em;color:var(--ink-3);margin-bottom:8px}
+.ed-head h2{font-size:26px}
+.ed-meta{display:flex;gap:14px;font-size:11.5px;color:var(--ink-3);align-items:center}
+.ed-body{
+  flex:1;overflow-y:auto;padding:22px 44px 60px;display:flex;justify-content:center;
+}
+.prose{max-width:640px;width:100%}
+.prose p{
+  font-family:var(--serif);font-size:17px;line-height:1.95;color:#241F1A;margin-bottom:1.15em;
+  text-align:justify;letter-spacing:.01em;
+}
+.prose p:first-child::first-letter{
+  float:left;font-size:52px;line-height:.95;padding:4px 10px 0 0;color:var(--accent);font-family:var(--serif);
+}
+.prose mark{
+  background:linear-gradient(transparent 62%, var(--accent-weak) 62%);
+  padding:0 1px;position:relative;cursor:help;
+}
+.prose mark.style{background:linear-gradient(transparent 62%, #F0E3C8 62%)}
+.prose sup{
+  font-family:var(--mono);font-size:9px;color:var(--accent);margin-left:2px;cursor:pointer;
+}
+.ed-foot{
+  border-top:1px solid var(--rule);height:44px;display:flex;align-items:center;gap:16px;padding:0 44px;
+  font-size:11.5px;color:var(--ink-3);background:var(--paper-2);
+}
+.ed-foot .dot{width:5px;height:5px;border-radius:50%;background:var(--green)}
+.ed-foot .spacer{flex:1}
+.agent{
+  width:330px;flex:0 0 330px;border-left:1px solid var(--rule);background:var(--paper-2);
+  display:flex;flex-direction:column;min-height:0;
+}
+.agent .hd{padding:14px 16px 0;border-bottom:1px solid var(--rule)}
+.agent .tabs{display:flex;gap:18px}
+.agent .tab{
+  padding:0 0 10px;font-size:12px;color:var(--ink-3);position:relative;letter-spacing:.03em;
+}
+.agent .tab.on{color:var(--ink)}
+.agent .tab.on::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--accent)}
+.agent .tab .badge{font-family:var(--mono);font-size:9.5px;color:var(--accent);margin-left:3px}
+.agent .body{flex:1;overflow-y:auto;padding:16px}
+.tabpane{display:none}
+.tabpane.on{display:block;animation:fade .3s var(--ease)}
+@keyframes fade{from{opacity:0}to{opacity:1}}
+
+.checkpoint{border:1px solid var(--rule);border-left:2px solid var(--accent);background:#fff;padding:13px 13px 12px;border-radius:var(--r1)}
+.checkpoint .k{font-size:10px;letter-spacing:.16em;color:var(--accent);margin-bottom:6px}
+.checkpoint .title{font-family:var(--serif);font-size:15px;margin-bottom:4px}
+.checkpoint .desc{font-size:11.5px;color:var(--ink-3);line-height:1.55;margin-bottom:12px}
+.checkpoint .acts{display:flex;gap:8px}
+.genbar{margin-top:12px;display:none}
+.genbar.on{display:block}
+.genbar .bar{height:3px;background:var(--paper-3);overflow:hidden;margin-bottom:6px}
+.genbar .bar i{display:block;height:100%;width:0;background:var(--accent);transition:width .3s linear}
+.genbar .lbl{font-size:11px;color:var(--ink-3);display:flex;justify-content:space-between}
+.issue{border-bottom:1px solid var(--rule);padding:11px 2px}
+.issue:last-child{border-bottom:0}
+.issue .top{display:flex;align-items:center;gap:7px;margin-bottom:4px}
+.issue .se{font-size:10px;letter-spacing:.06em;color:var(--accent)}
+.issue .who{font-size:11px;color:var(--ink-3);margin-left:auto}
+.issue p{font-size:11.8px;color:var(--ink-2);line-height:1.6}
+.issue .quote{font-family:var(--serif);font-size:12px;color:var(--ink-3);margin:5px 0;padding-left:9px;border-left:1px solid var(--rule-strong)}
+.issue .ops{display:flex;gap:12px;margin-top:6px}
+.issue .ops button{font-size:11px;color:var(--ink-3);text-decoration:underline;text-underline-offset:3px}
+.issue .ops button:hover{color:var(--accent)}
+.cost-row{display:flex;justify-content:space-between;font-size:12px;padding:7px 0;border-bottom:1px dashed var(--rule)}
+.cost-row:last-child{border-bottom:0}
+.cost-row b{font-family:var(--mono);font-weight:500}
+.budget{height:4px;background:var(--paper-3);margin-top:10px}
+.budget i{display:block;height:100%;background:var(--amber);width:46%}
+.style-meter{margin:10px 0 14px}
+.style-meter .row{display:flex;align-items:center;gap:10px;margin-bottom:7px;font-size:11.5px}
+.style-meter .row span:first-child{width:64px;color:var(--ink-3)}
+.style-meter .track{flex:1;height:5px;background:var(--paper-3);position:relative}
+.style-meter .track i{position:absolute;inset:0 auto 0 0;background:var(--ink-2)}
+.style-meter .val{font-family:var(--mono);font-size:10.5px;color:var(--ink-3);width:46px;text-align:right}
+
+/* ---------- Outline ---------- */
+.outline-grid{display:grid;grid-template-columns:1.35fr .95fr;gap:26px}
+.l0{display:grid;grid-template-columns:1fr 1fr;gap:0;border-top:1px solid var(--ink)}
+.l0 .cell{padding:13px 14px;border-bottom:1px solid var(--rule);border-right:1px solid var(--rule)}
+.l0 .cell:nth-child(2n){border-right:0}
+.l0 .k{font-size:10px;letter-spacing:.14em;color:var(--ink-3);margin-bottom:4px}
+.l0 .v{font-family:var(--serif);font-size:14.5px}
+.volcard{border:1px solid var(--rule);background:var(--paper-2);margin-bottom:12px}
+.volcard .h{display:flex;align-items:center;gap:10px;padding:11px 13px;border-bottom:1px solid var(--rule)}
+.volcard .h .name{font-family:var(--serif);font-size:15px}
+.volcard .h .spacer{flex:1}
+.volcard ul{list-style:none;padding:9px 13px 11px}
+.volcard li{font-size:12px;color:var(--ink-2);padding:4px 0 4px 14px;position:relative}
+.volcard li::before{content:"";position:absolute;left:0;top:11px;width:5px;height:1px;background:var(--ink-3)}
+table.grid{width:100%;border-collapse:collapse;font-size:12px}
+table.grid th{
+  text-align:left;font-weight:500;font-size:10.5px;letter-spacing:.12em;color:var(--ink-3);
+  padding:8px 8px;border-bottom:1px solid var(--ink);
+}
+table.grid td{padding:9px 8px;border-bottom:1px solid var(--rule);vertical-align:top}
+table.grid tr:hover td{background:var(--paper-3)}
+table.grid .hook{color:var(--ink-3);font-size:11.5px}
+
+/* ---------- Archive ---------- */
+.arch-tabs{display:flex;gap:24px;border-bottom:1px solid var(--rule);margin-bottom:24px}
+.arch-tabs button{padding:0 0 11px;font-size:13px;color:var(--ink-3);position:relative}
+.arch-tabs button.on{color:var(--ink)}
+.arch-tabs button.on::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--accent)}
+.archpane{display:none}
+.archpane.on{display:block}
+.person-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:16px}
+.person{border:1px solid var(--rule);background:var(--paper-2);padding:15px 16px}
+.person .top{display:flex;align-items:baseline;gap:8px;margin-bottom:10px}
+.person .nm{font-family:var(--serif);font-size:17px}
+.person .role{font-size:11px;color:var(--ink-3)}
+.person .rows{display:grid;grid-template-columns:64px 1fr;gap:6px 10px;font-size:12px}
+.person .rows .k{color:var(--ink-3);font-size:11px}
+.editable{outline:none;border-bottom:1px dashed transparent;transition:border-color var(--t-fast)}
+.editable:focus{border-bottom-color:var(--accent);background:#fff}
+.wen {display:grid;grid-template-columns:1fr 1fr;gap:22px}
+.sample{border-left:2px solid var(--rule-strong);padding:4px 0 4px 14px;font-family:var(--serif);font-size:14px;line-height:1.9;color:var(--ink-2)}
+
+/* ---------- Stats ---------- */
+.metric-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:0;border-top:1px solid var(--ink);margin-bottom:34px}
+.metric{padding:18px 18px 16px;border-right:1px solid var(--rule);border-bottom:1px solid var(--rule)}
+.metric:nth-child(4n){border-right:0}
+.metric .k{font-size:10.5px;letter-spacing:.14em;color:var(--ink-3);margin-bottom:8px}
+.metric .v{font-family:var(--serif);font-size:30px;line-height:1}
+.metric .v small{font-family:var(--sans);font-size:12px;color:var(--ink-3);margin-left:3px}
+.metric .n{font-size:11px;color:var(--ink-3);margin-top:7px}
+.bars{display:flex;align-items:flex-end;gap:14px;height:150px;padding:10px 0 0;border-bottom:1px solid var(--rule)}
+.bars .bar{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:6px;height:100%}
+.bars .bar i{width:100%;background:var(--paper-3);position:relative;transition:height .6s var(--ease)}
+.bars .bar i::after{content:"";position:absolute;inset:0;background:var(--ink-2);opacity:.18}
+.bars .bar.hi i::after{background:var(--accent);opacity:1}
+.bars .bar span{font-size:10px;color:var(--ink-3);font-family:var(--mono)}
+
+/* ---------- Settings ---------- */
+.set-tabs{display:flex;gap:26px;border-bottom:1px solid var(--rule);margin-bottom:26px}
+.set-tabs button{padding:0 0 11px;font-size:13px;color:var(--ink-3);position:relative}
+.set-tabs button.on{color:var(--ink)}
+.set-tabs button.on::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--accent)}
+.setpane{display:none}
+.setpane.on{display:block}
+.set-block{border:1px solid var(--rule);background:var(--paper-2);padding:20px 22px;margin-bottom:18px}
+.set-block .h{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+.set-block .h h3{font-family:var(--serif);font-size:16px;font-weight:400}
+.set-block .h .spacer{flex:1}
+.model{display:flex;align-items:center;gap:14px;padding:12px 0;border-bottom:1px solid var(--rule)}
+.model:last-child{border-bottom:0}
+.model .nm{font-size:13px;width:190px}
+.model .nm small{display:block;font-size:11px;color:var(--ink-3);margin-top:2px}
+.model .key{font-family:var(--mono);font-size:11px;color:var(--ink-3);width:150px}
+.model .spacer{flex:1}
+.model .ok{font-size:11px;color:var(--green)}
+.slider-row{display:flex;align-items:center;gap:18px;margin:10px 0 6px}
+input[type=range]{-webkit-appearance:none;appearance:none;height:2px;background:var(--rule-strong);flex:1}
+input[type=range]::-webkit-slider-thumb{
+  -webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:var(--ink);cursor:pointer;
+  border:3px solid var(--paper-2);box-shadow:0 0 0 1px var(--ink);
+}
+.range-val{font-family:var(--mono);font-size:16px;width:56px;text-align:right}
+.note{font-size:12px;color:var(--ink-2);background:var(--paper-3);padding:10px 12px;border-left:2px solid var(--rule-strong);line-height:1.6}
+.segmented{display:inline-flex;border:1px solid var(--rule-strong);border-radius:var(--r1);overflow:hidden}
+.segmented button{padding:7px 16px;font-size:12.5px;border-right:1px solid var(--rule);min-height:34px}
+.segmented button:last-child{border-right:0}
+.segmented button.on{background:var(--ink);color:var(--paper-2)}
+.layer-row{display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid var(--rule);font-size:12.5px}
+.layer-row .tag{font-family:var(--mono);font-size:10.5px;color:var(--accent);width:34px}
+.layer-row .nm{width:130px}
+.layer-row .ver{font-family:var(--mono);font-size:11px;color:var(--ink-3)}
+.layer-row .spacer{flex:1}
+.prompt-form{display:none;margin-top:14px;padding:14px;border:1px dashed var(--rule-strong);background:#fff}
+.prompt-form.on{display:block}
+textarea{width:100%;min-height:76px;border:1px solid var(--rule-strong);background:var(--paper-2);padding:10px;border-radius:var(--r1);resize:vertical;font-size:12.5px;line-height:1.6}
+.check-msg{margin-top:9px;font-size:12px;display:none}
+.check-msg.on{display:block}
+.check-msg.err{color:var(--accent-ink)}
+.check-msg.ok{color:var(--green)}
+
+/* ---------- Modal ---------- */
+.overlay{
+  position:fixed;inset:0;background:rgba(27,25,23,.32);backdrop-filter:blur(2px);
+  display:none;place-items:center;z-index:60;
+}
+.overlay.on{display:grid;animation:fade .22s ease}
+.modal{
+  width:560px;max-width:92vw;background:var(--paper-2);border:1px solid var(--rule-strong);
+  border-radius:var(--r2);box-shadow:0 30px 80px rgba(27,25,23,.25);overflow:hidden;
+  animation:pop .35s var(--ease) both;
+}
+@keyframes pop{from{opacity:0;transform:translateY(14px) scale(.985)}to{opacity:1;transform:none}}
+.modal .hd{padding:20px 24px 14px;border-bottom:1px solid var(--rule);display:flex;align-items:center;gap:12px}
+.modal .hd .steps{display:flex;gap:8px;margin-left:auto;align-items:center}
+.modal .hd .steps i{width:22px;height:2px;background:var(--rule-strong);display:block}
+.modal .hd .steps i.on{background:var(--accent)}
+.modal .bd{padding:22px 24px;min-height:220px}
+.modal .ft{padding:14px 24px;border-top:1px solid var(--rule);display:flex;justify-content:flex-end;gap:10px}
+.field{margin-bottom:16px}
+.field label{display:block;font-size:11px;letter-spacing:.1em;color:var(--ink-3);margin-bottom:6px}
+.field input,.field select{width:100%;height:38px;border:1px solid var(--rule-strong);background:var(--paper);padding:0 11px;border-radius:var(--r1)}
+.upload{
+  border:1px dashed var(--rule-strong);background:var(--paper);padding:22px;text-align:center;font-size:12.5px;color:var(--ink-3);
+}
+.upload b{display:block;color:var(--ink);font-weight:500;margin-bottom:4px;font-size:13px}
+.parselist{margin-top:14px;font-size:12px}
+.parselist .item{display:flex;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid var(--rule)}
+.parselist .st{font-size:10.5px;margin-left:auto;font-family:var(--mono)}
+.step{display:none}
+.step.on{display:block;animation:fade .25s ease}
+
+/* ---------- Toast ---------- */
+.toasts{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);z-index:90;display:flex;flex-direction:column;gap:8px;align-items:center}
+.toast{
+  background:var(--ink);color:var(--paper-2);padding:10px 18px;border-radius:2px;font-size:12.5px;
+  box-shadow:var(--sh2);animation:toastin .3s var(--ease) both;letter-spacing:.02em;
+}
+@keyframes toastin{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+
+/* ---------- v0.2 新增：导入、版本对比、抽屉、命令面板 ---------- */
+.stepper{display:flex;align-items:center;margin:6px 0 26px;border-top:1px solid var(--ink);border-bottom:1px solid var(--rule)}
+.stepper .s{flex:1;padding:12px 14px;display:flex;align-items:center;gap:10px;border-right:1px solid var(--rule);color:var(--ink-3);font-size:12px}
+.stepper .s:last-child{border-right:0}
+.stepper .s b{font-family:var(--mono);font-size:10.5px;width:20px;height:20px;border:1px solid var(--rule-strong);border-radius:50%;display:grid;place-items:center;font-weight:400;flex:0 0 20px}
+.stepper .s.on{color:var(--ink)}
+.stepper .s.on b{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+.stepper .s.done b{background:var(--green);border-color:var(--green);color:#fff}
+.stepbody{display:none}
+.stepbody.on{display:block;animation:fade .3s var(--ease)}
+.dropzone{border:1px dashed var(--rule-strong);background:var(--paper-2);padding:34px 20px;text-align:center}
+.dropzone b{display:block;font-family:var(--serif);font-size:17px;font-weight:400;margin-bottom:6px}
+.filelist{margin-top:16px;border-top:1px solid var(--rule)}
+.filerow{display:flex;align-items:center;gap:12px;padding:11px 2px;border-bottom:1px solid var(--rule);font-size:12.5px}
+.filerow .nm{flex:1}
+.filerow .sz{font-family:var(--mono);font-size:11px;color:var(--ink-3)}
+.filerow .st{font-size:11px;width:92px;text-align:right}
+.filerow .st.ok{color:var(--green)}
+.filerow .st.err{color:var(--accent-ink)}
+.filerow .st.run{color:var(--amber)}
+.diff{display:grid;grid-template-columns:1fr 1fr;border:1px solid var(--rule)}
+.diff .col{border-right:1px solid var(--rule);min-width:0}
+.diff .col:last-child{border-right:0}
+.diff .h{padding:8px 12px;border-bottom:1px solid var(--rule);background:var(--paper-3);font-size:11px;letter-spacing:.1em;color:var(--ink-3)}
+.diff .c{padding:14px;font-family:var(--serif);font-size:14px;line-height:1.95;height:280px;overflow:auto}
+.diff .c p{margin-bottom:.8em}
+.diff del{background:#F3DAD6;text-decoration:none;color:#7A2A22}
+.diff ins{background:#DCEBE2;text-decoration:none;color:#24493C}
+.modal.wide{width:820px}
+.radio-row{display:flex;gap:18px;flex-wrap:wrap;font-size:12.5px;margin:8px 0 14px}
+.radio-row label{display:flex;gap:7px;align-items:center}
+.chk-list{border:1px solid var(--rule);max-height:148px;overflow:auto;padding:6px 12px;font-size:12px;background:var(--paper)}
+.chk-list label{display:flex;gap:8px;align-items:center;padding:5px 0;border-bottom:1px solid var(--rule)}
+.chk-list label:last-child{border-bottom:0}
+.chk-list.off{opacity:.4;pointer-events:none}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:400px;max-width:92vw;background:var(--paper-2);border-left:1px solid var(--rule-strong);box-shadow:-20px 0 60px rgba(27,25,23,.14);transform:translateX(102%);transition:transform .35s var(--ease);z-index:70;display:flex;flex-direction:column}
+.drawer.on{transform:none}
+.drawer .hd{padding:18px 20px 14px;border-bottom:1px solid var(--rule);display:flex;align-items:center;gap:10px}
+.drawer .hd h3{font-family:var(--serif);font-size:18px;font-weight:400}
+.drawer .hd .spacer{flex:1}
+.drawer .bd{flex:1;overflow:auto;padding:18px 20px}
+.task{border:1px solid var(--rule);padding:12px 13px;margin-bottom:12px;background:#fff}
+.task .t{font-size:12.5px;margin-bottom:6px;display:flex;gap:8px;align-items:center}
+.task .bar{height:3px;background:var(--paper-3);margin:8px 0 6px}
+.task .bar i{display:block;height:100%;background:var(--accent)}
+.task .m{font-size:11px;color:var(--ink-3);display:flex;justify-content:space-between}
+.task .acts{display:flex;gap:8px;margin-top:9px}
+.palette{position:fixed;inset:0;background:rgba(27,25,23,.28);display:none;place-items:start center;padding-top:14vh;z-index:80}
+.palette.on{display:grid}
+.palette .box{width:560px;max-width:92vw;background:var(--paper-2);border:1px solid var(--rule-strong);box-shadow:0 40px 100px rgba(27,25,23,.28)}
+.palette input{width:100%;height:48px;border:0;border-bottom:1px solid var(--rule);background:transparent;padding:0 18px;font-size:14px;outline:none}
+.palette .list{max-height:320px;overflow:auto;padding:6px}
+.palette .it{display:flex;align-items:center;gap:10px;padding:9px 12px;font-size:12.5px;cursor:pointer;border-radius:2px}
+.palette .it:hover,.palette .it.sel{background:var(--paper-3)}
+.palette .it .k{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--ink-3)}
+.palette .empty{display:none;padding:20px;text-align:center;color:var(--ink-3);font-size:12px}
+.kbd{font-family:var(--mono);font-size:10.5px;border:1px solid var(--rule-strong);border-bottom-width:2px;padding:1px 5px;border-radius:3px;color:var(--ink-2);background:var(--paper-2)}
+.flowlist{list-style:none}
+.flowlist li{padding:11px 0;border-bottom:1px solid var(--rule);font-size:12.5px;display:flex;gap:10px;align-items:center}
+.flowlist .spacer{flex:1}
+.danger-note{border:1px solid #E7C3BE;background:#FBF0EE;color:#7A2A22;padding:12px 14px;font-size:12px;line-height:1.7;margin-bottom:14px}
+.modal .ft .danger{background:var(--accent);border-color:var(--accent);color:#fff}
+.rail .help{width:34px;height:34px;border:1px solid var(--rule-strong);border-radius:50%;display:grid;place-items:center;color:var(--ink-3);font-size:13px}
+.rail .help:hover{color:var(--accent);border-color:var(--accent)}
+
+/* ---------- Responsive / motion ---------- */
+@media (max-width:1180px){
+  .agent{width:290px;flex-basis:290px}
+  .works{grid-template-columns:repeat(2,1fr)}
+  .outline-grid{grid-template-columns:1fr}
+}
+@media (max-width:980px){
+  .chapters{width:200px;flex-basis:200px}
+  .agent{display:none}
+  .metric-grid{grid-template-columns:repeat(2,1fr)}
+  .metric:nth-child(2n){border-right:0}
+  .editor .ed-head,.editor .ed-body,.editor .ed-foot{padding-left:26px;padding-right:26px}
+  .person-grid,.wen{grid-template-columns:1fr}
+}
+@media (prefers-reduced-motion:reduce){
+  *{animation:none !important;transition:none !important}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- 左侧导航 -->
+  <aside class="rail" aria-label="主导航">
+    <div class="brand" aria-label="墨行">墨</div>
+    <nav>
+      <button class="active" data-nav="library" aria-label="作品库">
+        <svg viewBox="0 0 24 24"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H10v16H5.5A1.5 1.5 0 0 1 4 18.5zM10 4h8.5A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5H10"/></svg>
+        <span>作品</span>
+      </button>
+      <button data-nav="workspace" aria-label="工作台">
+        <svg viewBox="0 0 24 24"><path d="M4 19h16M6 19V9m6 10V5m6 14v-7"/></svg>
+        <span>工作台</span>
+      </button>
+      <button data-nav="archive" aria-label="作品档案">
+        <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M4 9h16M9 9v11"/></svg>
+        <span>档案</span>
+      </button>
+      <button data-nav="outline" aria-label="多级大纲">
+        <svg viewBox="0 0 24 24"><path d="M4 6h4M4 12h4M4 18h4M11 6h9M11 12h9M11 18h9"/></svg>
+        <span>大纲</span>
+      </button>
+      <button data-nav="materials" aria-label="灵感素材库">
+        <svg viewBox="0 0 24 24"><path d="M6 4h12v16l-6-4-6 4z"/></svg>
+        <span>素材</span>
+      </button>
+      <button data-nav="stats" aria-label="统计与成本">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 12V6M12 12l4.5 3"/></svg>
+        <span>统计</span>
+      </button>
+      <button data-nav="settings" aria-label="设置">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6 2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>
+        <span>设置</span>
+      </button>
+    </nav>
+    <div class="foot">
+      <button class="help" id="btn-help" aria-label="原型导览">?</button>
+      <div class="avatar">我</div>
+    </div>
+  </aside>
+
+  <div class="stage">
+    <!-- ================= 作品库 ================= -->
+    <section class="screen active" id="screen-library">
+      <div class="lib-head">
+        <div>
+          <div class="eyebrow">01 · 作品库</div>
+          <h1>你的稿子</h1>
+        </div>
+        <div style="display:flex;gap:10px">
+          <button class="btn" id="btn-import">导入半成品</button>
+          <button class="btn accent" id="btn-new">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+            新建作品
+          </button>
+        </div>
+      </div>
+
+      <div class="stat-strip">
+        <div><div class="k">在写作品</div><div class="v">3<small>部</small></div></div>
+        <div><div class="k">累计字数</div><div class="v">12.6<small>万字</small></div></div>
+        <div><div class="k">参考书档案</div><div class="v">9<small>份</small></div></div>
+        <div><div class="k">本月模型成本</div><div class="v">¥86.40</div></div>
+        <div><div class="k">真人感盲评</div><div class="v">62<small>%</small></div></div>
+      </div>
+
+      <div class="works">
+        <article class="work" data-open="workspace">
+          <div class="spine"><span>长夜灯行</span></div>
+          <div class="body">
+            <div class="title">长夜灯行</div>
+            <div class="meta"><span>都市异能</span><span>12 章</span><span>4.2 万字</span></div>
+            <div class="progress"><i style="width:34%"></i></div>
+            <div class="foot">
+              <span class="chip dot amber">创作中</span>
+              <span class="muted" style="font-size:11px">全自动 · 抽检</span>
+            </div>
+          </div>
+        </article>
+        <article class="work">
+          <div class="spine"><span>白露未晞</span></div>
+          <div class="body">
+            <div class="title">白露未晞</div>
+            <div class="meta"><span>古言</span><span>28 章</span><span>7.1 万字</span></div>
+            <div class="progress"><i style="width:58%"></i></div>
+            <div class="foot">
+              <span class="chip dot green">连载中</span>
+              <span class="muted" style="font-size:11px">逐章确认</span>
+            </div>
+          </div>
+        </article>
+        <article class="work">
+          <div class="spine"><span>第七个房间</span></div>
+          <div class="body">
+            <div class="title">第七个房间</div>
+            <div class="meta"><span>悬疑短篇</span><span>6 章</span><span>1.3 万字</span></div>
+            <div class="progress"><i style="width:100%;background:var(--green)"></i></div>
+            <div class="foot">
+              <span class="chip dot gray">已完成</span>
+              <span class="muted" style="font-size:11px">轻仿写</span>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="section-title"><h2>最近活动</h2><span class="count">近 7 天</span></div>
+      <ul class="activity">
+        <li><span class="time">21:38</span><span class="txt">第 12 章《断电之后》生成完成，含 2 处一致性提示</span><span class="act">工作台</span></li>
+        <li><span class="time">20:12</span><span class="txt">《长夜灯行》章纲第 13–18 章已确认</span><span class="act">大纲</span></li>
+        <li><span class="time">昨天</span><span class="txt">上传参考书《夜行档案》，解析 38.2 万字，用时 4 分 12 秒</span><span class="act">档案</span></li>
+        <li><span class="time">昨天</span><span class="txt">文风检测命中 3 处套话，已自动修订并采纳 2 处</span><span class="act">工作台</span></li>
+      </ul>
+    </section>
+
+    <!-- ================= 导入半成品 ================= -->
+    <section class="screen" id="screen-import">
+      <div class="eyebrow">01b · 导入</div>
+      <div class="lib-head" style="margin-bottom:16px">
+        <div>
+          <h1 style="font-size:32px">导入半成品</h1>
+          <p class="muted" style="font-size:13px;margin-top:6px">已有稿件先解析、建档、体检，再续写。自有档案与参考书档案分开存放。</p>
+        </div>
+        <span class="chip gray">支持 txt / docx</span>
+      </div>
+
+      <div class="stepper" id="imp-steps">
+        <div class="s on"><b>1</b>选择文件</div>
+        <div class="s"><b>2</b>解析章节</div>
+        <div class="s"><b>3</b>一致性体检</div>
+        <div class="s"><b>4</b>建档完成</div>
+      </div>
+
+      <div class="stepbody on" data-imp="0">
+        <div class="dropzone">
+          <b>拖入旧稿，或点击选择文件</b>
+          <span class="muted" style="font-size:12px">单本 ≤100 万字 · 自动识别「第 N 章 / Chapter N」</span>
+        </div>
+        <div class="filelist">
+          <div class="filerow">
+            <span class="nm">旧城笔记_第1-46章.docx</span>
+            <span class="sz">15.2 万字</span>
+            <span class="st run" id="imp-s1">待解析</span>
+          </div>
+        </div>
+        <div class="note" style="margin-top:14px">解析只读取文本与章节结构，不改动原文件；导入后可随时删除，不影响本地原稿。</div>
+      </div>
+
+      <div class="stepbody" data-imp="1">
+        <div class="panel" style="padding:6px 14px 10px;border-radius:var(--r1)">
+          <table class="grid">
+            <thead><tr><th style="width:64px">序号</th><th>识别标题</th><th style="width:100px">字数</th><th style="width:120px">识别状态</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">01</td><td>第一章 旧城的雨</td><td class="mono">3,240</td><td><span class="chip green">已识别</span></td></tr>
+              <tr><td class="mono">02</td><td>第二章 空屋</td><td class="mono">3,015</td><td><span class="chip green">已识别</span></td></tr>
+              <tr><td class="mono">03</td><td>第三章 没有寄出的信</td><td class="mono">2,880</td><td><span class="chip green">已识别</span></td></tr>
+              <tr><td class="mono">…</td><td class="muted">共 46 章</td><td class="mono">152,000</td><td><span class="chip gray">全部识别</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="note" style="margin-top:14px">章标题识别异常时可手工调整：合并、拆分或重命名，确认后再进入体检。</div>
+      </div>
+
+      <div class="stepbody" data-imp="2">
+        <div style="display:flex;gap:10px;align-items:center;margin-bottom:14px">
+          <span class="chip red">12 处疑点</span>
+          <span class="chip amber">人物 5</span>
+          <span class="chip amber">时间线 4</span>
+          <span class="chip amber">伏笔 3</span>
+          <span class="muted" style="font-size:11.5px;margin-left:auto">未处理项会在续写时持续提示</span>
+        </div>
+        <div class="panel" style="padding:6px 16px 8px">
+          <div class="issue">
+            <div class="top"><span class="se">人物属性</span><span class="who">第 12 章</span></div>
+            <p>「陈默」在第 3 章写为独生子，第 12 章出现「他妹妹」。</p>
+            <div class="ops"><button>查看原文</button><button data-ignore>忽略</button></div>
+          </div>
+          <div class="issue">
+            <div class="top"><span class="se">时间线</span><span class="who">第 18 章</span></div>
+            <p>「三个月前」与第 5 章的「去年冬天」指向同一事件，时间不一致。</p>
+            <div class="ops"><button>查看原文</button><button data-ignore>忽略</button></div>
+          </div>
+          <div class="issue">
+            <div class="top"><span class="se">伏笔</span><span class="who">第 27 章</span></div>
+            <p>第 9 章埋下的「半枚钥匙」至第 46 章未回收。</p>
+            <div class="ops"><button>加入待回收</button><button data-ignore>忽略</button></div>
+          </div>
+        </div>
+        <div class="note" style="margin-top:14px">体检不阻断导入；处理结果会写入设定圣经，供后续章节参考。</div>
+      </div>
+
+      <div class="stepbody" data-imp="3">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:18px">
+          <div class="panel" style="padding:16px 18px">
+            <h3 style="margin-bottom:10px">自有档案</h3>
+            <div class="cost-row"><span>人物</span><b>14 名</b></div>
+            <div class="cost-row"><span>章节</span><b>46 章 / 15.2 万字</b></div>
+            <div class="cost-row"><span>时间线</span><b>已生成</b></div>
+            <div class="cost-row"><span>伏笔</span><b>7 条（含 1 条未回收）</b></div>
+          </div>
+          <div class="panel" style="padding:16px 18px">
+            <h3 style="margin-bottom:10px">参考书档案</h3>
+            <div class="cost-row"><span>《夜行档案》</span><b>38.2 万字</b></div>
+            <div class="cost-row"><span>《空城记》</span><b>24.6 万字</b></div>
+            <div class="cost-row"><span>《旧灯》</span><b>19.1 万字</b></div>
+            <div class="muted" style="font-size:11px;margin-top:8px">两类档案分开存放，注入时自有档案优先。</div>
+          </div>
+        </div>
+        <div style="display:flex;gap:10px;margin-top:18px">
+          <button class="btn accent" data-nav-go="outline">进入大纲规划</button>
+          <button class="btn" data-nav-go="workspace">先去工作台看看</button>
+        </div>
+      </div>
+
+      <div style="display:flex;gap:10px;margin-top:24px">
+        <button class="btn" id="imp-prev">上一步</button>
+        <button class="btn primary" id="imp-next">下一步</button>
+      </div>
+    </section>
+
+    <!-- ================= 工作台 ================= -->
+    <section class="screen" id="screen-workspace">
+      <div class="ws">
+        <div class="ws-top">
+          <span class="t">长夜灯行</span>
+          <span class="sep"></span>
+          <span class="chip gray">都市异能</span>
+          <span class="chip amber">全自动 · 抽检</span>
+          <span class="spacer"></span>
+          <span class="muted" style="font-size:11.5px">已保存 · 21:38</span>
+          <button class="btn sm" id="btn-search">检索</button>
+          <button class="btn sm" id="btn-tasks">任务 <span class="mono" style="color:var(--accent);font-size:10.5px">1</span></button>
+          <button class="btn sm" id="btn-pause">暂停</button>
+          <button class="btn sm primary" id="btn-export">导出</button>
+        </div>
+        <div class="ws-main">
+          <div class="chapters">
+            <div class="hd"><span>章节</span><button class="btn ghost sm">＋</button></div>
+            <div class="list">
+              <div class="vol">卷一 · 雨夜</div>
+              <div class="ch"><span class="n">01</span><span class="name">雨夜来客</span><span class="st done"></span><span class="wc">3.2k</span></div>
+              <div class="ch"><span class="n">02</span><span class="name">旧楼的灯</span><span class="st done"></span><span class="wc">3.5k</span></div>
+              <div class="ch"><span class="n">03</span><span class="name">第七次停电</span><span class="st done"></span><span class="wc">3.1k</span></div>
+              <div class="ch"><span class="n">04</span><span class="name">借阅记录</span><span class="st done"></span><span class="wc">2.9k</span></div>
+              <div class="ch"><span class="n">05</span><span class="name">空号 0417</span><span class="st done"></span><span class="wc">3.4k</span></div>
+              <div class="ch"><span class="n">06</span><span class="name">第二个证人</span><span class="st done"></span><span class="wc">3.0k</span></div>
+              <div class="ch"><span class="n">07</span><span class="name">灯影</span><span class="st done"></span><span class="wc">3.6k</span></div>
+              <div class="ch"><span class="n">08</span><span class="name">档案室的黑</span><span class="st done"></span><span class="wc">3.3k</span></div>
+              <div class="ch"><span class="n">09</span><span class="name">老周的手</span><span class="st done"></span><span class="wc">3.1k</span></div>
+              <div class="ch"><span class="n">10</span><span class="name">失踪的三天</span><span class="st done"></span><span class="wc">3.7k</span></div>
+              <div class="ch"><span class="n">11</span><span class="name">雨停了</span><span class="st done"></span><span class="wc">3.2k</span></div>
+              <div class="ch active"><span class="n">12</span><span class="name">断电之后</span><span class="st draft"></span><span class="wc">2.8k</span></div>
+              <div class="vol">卷二 · 灯影</div>
+              <div class="ch"><span class="n">13</span><span class="name">未生成</span><span class="st"></span><span class="wc">—</span></div>
+              <div class="ch"><span class="n">14</span><span class="name">未生成</span><span class="st"></span><span class="wc">—</span></div>
+            </div>
+          </div>
+
+          <div class="editor">
+            <div class="ed-head">
+              <div>
+                <div class="chapter-no">第 12 章 · 草稿</div>
+                <h2>断电之后</h2>
+              </div>
+              <div class="ed-meta">
+                <span class="chip gray">AI 稿</span>
+                <span>2,846 字</span>
+                <span>·</span>
+                <span>v3</span>
+                <button class="btn sm ghost" id="btn-version" style="margin-left:6px">历史版本</button>
+              </div>
+            </div>
+            <div class="ed-body">
+              <article class="prose" id="prose">
+                <p>雨是后半夜停的。</p>
+                <p>林晚把最后一册档案归位，指腹在牛皮纸脊上停了一下——那一格是空的，编号 0417，借阅记录停在三个月前。她把抽屉推回去，木头发出很轻的一声。<sup title="一致性提示">1</sup></p>
+                <p><mark title="一致性：人物卡记「林晚怕黑」，此处表现过于镇定">楼道的声控灯没有亮。她站在黑暗里数了三秒</mark>，听见楼下有人用钥匙开门，一下，两下，第三下卡住了。</p>
+                <p>她没有开手机的手电。脚步声沿着楼梯上来，在二层停住，又退回去。林晚把手按在档案柜上，铁皮的凉意顺着手腕爬上来。</p>
+                <p id="gen-target"><mark class="style" title="文风：高频过渡词「就在这时」">就在这时</mark>，走廊尽头传来一阵脚步声，<mark class="style" title="文风：情绪直述「心猛地一沉」">她的心猛地一沉</mark>。</p>
+              </article>
+            </div>
+            <div class="ed-foot">
+              <span class="dot"></span><span>已自动保存</span>
+              <span>·</span><span>上下文占用 62%</span>
+              <span>·</span><span>提示词 L5-v3</span>
+              <span class="spacer"></span>
+              <span>模型 DeepSeek V4</span>
+            </div>
+          </div>
+
+          <aside class="agent" aria-label="智能体面板">
+            <div class="hd">
+              <div class="tabs">
+                <button class="tab on" data-tab="checkpoint">检查点</button>
+                <button class="tab" data-tab="issues">校验 <span class="badge">2</span></button>
+                <button class="tab" data-tab="style">文风 <span class="badge">3</span></button>
+                <button class="tab" data-tab="cost">成本</button>
+              </div>
+            </div>
+            <div class="body">
+              <div class="tabpane on" id="pane-checkpoint">
+                <div class="checkpoint">
+                  <div class="k">检查点 · 第 12 章</div>
+                  <div class="title">草稿已生成，等待抽检</div>
+                  <div class="desc">一致性 2 处、文风 3 处。采纳后智能体将继续第 13 章。</div>
+                  <div class="acts">
+                    <button class="btn sm accent" id="btn-adopt">采纳并继续</button>
+                    <button class="btn sm" id="btn-regen">重生成</button>
+                  </div>
+                  <div class="genbar" id="genbar">
+                    <div class="bar"><i id="genfill"></i></div>
+                    <div class="lbl"><span id="genlabel">正在生成第 13 章…</span><span id="genpct">0%</span></div>
+                  </div>
+                </div>
+                <div style="margin-top:16px">
+                  <div class="cost-row"><span>本章耗时</span><b>48s</b></div>
+                  <div class="cost-row"><span>本章成本</span><b>¥2.86</b></div>
+                  <div class="cost-row"><span>累计 / 预算</span><b>¥37.40 / ¥80</b></div>
+                  <div class="budget"><i></i></div>
+                </div>
+                <div class="checkpoint" style="margin-top:16px;border-left-color:var(--amber)">
+                  <div class="k" style="color:var(--amber)">改纲建议 · 第 31 章</div>
+                  <div class="title">支线「老周的旧伤」提前</div>
+                  <div class="desc">建议把第 33 章的旧伤线索提前到第 31 章，影响第 31–34 章章纲。</div>
+                  <div class="acts">
+                    <button class="btn sm" data-modal-open="modal-outline">查看变更</button>
+                    <button class="btn sm ghost" data-dismiss-outline>忽略</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="tabpane" id="pane-issues">
+                <div class="issue">
+                  <div class="top"><span class="se">人物属性</span><span class="who">第 12 章 · 第 3 段</span></div>
+                  <p>人物卡记录「林晚怕黑，夜间需光源」，此处她在完全黑暗中停留并行动，未体现恐惧。</p>
+                  <div class="quote">她站在黑暗里数了三秒…</div>
+                  <div class="ops"><button>定位</button><button data-ignore>忽略</button></div>
+                </div>
+                <div class="issue">
+                  <div class="top"><span class="se">时间线</span><span class="who">第 12 章 · 第 2 段</span></div>
+                  <p>档案编号 0417 的借阅记录「停在三个月前」，与第 5 章「上个月刚归还」冲突。以设定圣经为准。</p>
+                  <div class="quote">借阅记录停在三个月前</div>
+                  <div class="ops"><button>定位</button><button data-ignore>忽略</button></div>
+                </div>
+                <p class="muted" style="font-size:11px;margin-top:12px">校验只提示，不阻断生成；忽略后不再重复提示。</p>
+              </div>
+
+              <div class="tabpane" id="pane-style">
+                <div class="style-meter">
+                  <div class="row"><span>平均句长</span><span class="track"><i style="width:62%"></i></span><span class="val">18.6 字</span></div>
+                  <div class="row"><span>对话占比</span><span class="track"><i style="width:42%"></i></span><span class="val">42%</span></div>
+                  <div class="row"><span>比喻密度</span><span class="track"><i style="width:26%"></i></span><span class="val">1.3‰</span></div>
+                </div>
+                <div class="issue">
+                  <div class="top"><span class="se">套话</span><span class="who">1 处</span></div>
+                  <p>「就在这时」属于高频过渡词，命中 L5 负面清单第 4 条。</p>
+                  <div class="ops"><button>替换</button><button data-ignore>保留</button></div>
+                </div>
+                <div class="issue">
+                  <div class="top"><span class="se">情绪直述</span><span class="who">1 处</span></div>
+                  <p>「心猛地一沉」直接陈述情绪，建议改为身体反应。</p>
+                  <div class="ops"><button>替换</button><button data-ignore>保留</button></div>
+                </div>
+                <div class="issue">
+                  <div class="top"><span class="se">句长均匀</span><span class="who">1 处</span></div>
+                  <p>连续 4 句长度 14–17 字，节奏趋于机械。</p>
+                  <div class="ops"><button>调整</button><button data-ignore>保留</button></div>
+                </div>
+                <label style="display:flex;align-items:center;gap:8px;margin-top:14px;font-size:12px">
+                  <input type="checkbox" checked> 自动修订（只改语言，不改剧情）
+                </label>
+              </div>
+
+              <div class="tabpane" id="pane-cost">
+                <div class="cost-row"><span>本作品累计</span><b>¥37.40</b></div>
+                <div class="cost-row"><span>单章平均</span><b>¥2.72</b></div>
+                <div class="cost-row"><span>预算上限</span><b>¥80.00</b></div>
+                <div class="cost-row"><span>预估本章剩余</span><b>¥1.10</b></div>
+                <p class="muted" style="font-size:11px;margin-top:10px">计费按平台模式价目表估算，误差约 ±10%。</p>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= 大纲 ================= -->
+    <section class="screen" id="screen-outline">
+      <div class="eyebrow">03 · 规划</div>
+      <div class="lib-head" style="margin-bottom:22px">
+        <h1 style="font-size:32px">多级大纲</h1>
+        <div style="display:flex;gap:10px">
+          <span class="chip green">总纲已确认</span>
+          <span class="chip amber">卷纲确认中</span>
+          <button class="btn sm">重新生成 L2</button>
+        </div>
+      </div>
+
+      <div class="outline-grid">
+        <div>
+          <div class="section-title"><h2>L0 总纲</h2><span class="count">十字段 · v4</span></div>
+          <div class="l0 panel" style="border-radius:0">
+            <div class="cell"><div class="k">题材</div><div class="v">都市异能 · 悬疑</div></div>
+            <div class="cell"><div class="k">主题</div><div class="v">记忆如何被机构保存与篡改</div></div>
+            <div class="cell"><div class="k">核心冲突</div><div class="v">林晚要找回被删掉的三个月</div></div>
+            <div class="cell"><div class="k">结局方向</div><div class="v">开放式：她选择留下档案</div></div>
+            <div class="cell"><div class="k">叙事视角</div><div class="v">第三人称限知</div></div>
+            <div class="cell"><div class="k">节奏基调</div><div class="v">冷静克制，慢热</div></div>
+            <div class="cell"><div class="k">篇幅目标</div><div class="v">30 万字 / 110 章</div></div>
+            <div class="cell"><div class="k">主要人物</div><div class="v">林晚、陈默、老周</div></div>
+            <div class="cell"><div class="k">世界观钩子</div><div class="v">断电后出现的「灯影」</div></div>
+            <div class="cell"><div class="k">卖点</div><div class="v">档案员视角的都市怪谈</div></div>
+          </div>
+
+          <div class="section-title" style="margin-top:28px"><h2>L1 卷纲</h2><span class="count">3 卷</span></div>
+          <div class="volcard">
+            <div class="h"><span class="chip green">已确认</span><span class="name">卷一 · 雨夜</span><span class="spacer"></span><span class="muted" style="font-size:11px">第 1–18 章</span></div>
+            <ul>
+              <li>雨夜停电引出空号档案 0417</li>
+              <li>林晚发现借阅记录被系统性修改</li>
+              <li>卷末钩子：镜子里多出一个人的影子</li>
+            </ul>
+          </div>
+          <div class="volcard">
+            <div class="h"><span class="chip amber">待确认</span><span class="name">卷二 · 灯影</span><span class="spacer"></span><span class="muted" style="font-size:11px">第 19–64 章</span></div>
+            <ul>
+              <li>灯影出现规律与城市断电地图重合</li>
+              <li>陈默身份反转，老周失踪</li>
+              <li>卷末钩子：林晚自己的档案出现在库里</li>
+            </ul>
+          </div>
+          <div class="volcard">
+            <div class="h"><span class="chip gray">草稿</span><span class="name">卷三 · 归零</span><span class="spacer"></span><span class="muted" style="font-size:11px">第 65–110 章</span></div>
+            <ul>
+              <li>档案馆的真实用途被揭开</li>
+              <li>林晚必须在记忆与真相之间选择</li>
+            </ul>
+          </div>
+        </div>
+
+        <div>
+          <div class="section-title"><h2>L2 章纲</h2><span class="count">卷一部分</span></div>
+          <div class="panel" style="padding:6px 12px 10px;border-radius:var(--r1)">
+            <table class="grid">
+              <thead><tr><th>章</th><th>核心事件</th><th>信息增量</th><th>状态</th></tr></thead>
+              <tbody>
+                <tr><td class="mono">09</td><td>老周的手</td><td>老周右手有旧伤</td><td><span class="chip green">已采纳</span></td></tr>
+                <tr><td class="mono">10</td><td>失踪的三天</td><td>停电集中在三个街区</td><td><span class="chip green">已采纳</span></td></tr>
+                <tr><td class="mono">11</td><td>雨停了</td><td>0417 借阅人出现</td><td><span class="chip green">已采纳</span></td></tr>
+                <tr><td class="mono">12</td><td>断电之后</td><td>林晚进入地下档案室</td><td><span class="chip amber">草稿</span></td></tr>
+                <tr><td class="mono">13</td><td>空白的登记簿</td><td>登记簿缺了 3 页</td><td><span class="chip gray">待生成</span></td></tr>
+                <tr><td class="mono">14</td><td>第二个影子</td><td>灯影开始模仿人</td><td><span class="chip gray">待生成</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="note" style="margin-top:14px">
+            章纲即执行计划。修改总纲或卷纲会提示下级大纲失效，需确认后重新生成。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= 档案 ================= -->
+    <section class="screen" id="screen-archive">
+      <div class="eyebrow">02 · 资产</div>
+      <div class="lib-head" style="margin-bottom:18px">
+        <h1 style="font-size:32px">作品档案</h1>
+        <div style="display:flex;gap:10px">
+          <span class="chip gray">来源：3 本参考书</span>
+          <button class="btn sm" id="btn-edit-arch">编辑</button>
+          <button class="btn sm primary" id="btn-save-arch">保存为新版本</button>
+        </div>
+      </div>
+
+      <div class="arch-tabs">
+        <button class="on" data-arch="plot">剧情</button>
+        <button data-arch="people">人物</button>
+        <button data-arch="world">世界观</button>
+        <button data-arch="style">文风</button>
+        <button data-arch="refs">参考书</button>
+      </div>
+
+      <div class="archpane on" id="arch-plot">
+        <div class="panel" style="padding:20px 22px">
+          <h3 style="margin-bottom:10px">主线梗概</h3>
+          <p class="editable" contenteditable="false" style="font-family:var(--serif);font-size:14.5px;line-height:1.9">
+            市档案馆在连续七次夜间断电后，出现了一批「空号档案」——编号存在，内容空白，借阅记录却持续更新。档案员林晚在整理 0417 号档案时，发现自己的名字出现在三个月前的借阅人一栏，而那三个月她没有任何记忆。她开始追查档案的修改记录，逐渐发现整座城市的记忆正在被有选择地保存与删除。
+          </p>
+        </div>
+        <div class="panel" style="padding:20px 22px;margin-top:16px">
+          <h3 style="margin-bottom:10px">关键事件时间线</h3>
+          <table class="grid">
+            <thead><tr><th>时间</th><th>事件</th><th>涉及人物</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">3 个月前</td><td>0417 号档案最后一次被借阅</td><td>林晚（记录）</td></tr>
+              <tr><td class="mono">第 1 夜</td><td>第一次全城断电</td><td>—</td></tr>
+              <tr><td class="mono">第 7 夜</td><td>林晚发现空号档案</td><td>林晚、老周</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="archpane" id="arch-people">
+        <div class="person-grid">
+          <div class="person">
+            <div class="top"><span class="nm">林晚</span><span class="role">主角 · 档案馆员 · 27 岁</span></div>
+            <div class="rows">
+              <div class="k">性格</div><div>克制、执拗，怕黑但从不承认</div>
+              <div class="k">说话</div><div>短句，常用反问，很少解释</div>
+              <div class="k">关系</div><div>陈默（旧识）、老周（上司）</div>
+              <div class="k">首次出场</div><div>第 1 章</div>
+            </div>
+          </div>
+          <div class="person">
+            <div class="top"><span class="nm">陈默</span><span class="role">关键配角 · 记者 · 31 岁</span></div>
+            <div class="rows">
+              <div class="k">性格</div><div>热络表面下的多疑</div>
+              <div class="k">说话</div><div>爱用比喻，句子长</div>
+              <div class="k">关系</div><div>林晚（旧识）、老周（调查对象）</div>
+              <div class="k">首次出场</div><div>第 4 章</div>
+            </div>
+          </div>
+          <div class="person">
+            <div class="top"><span class="nm">老周</span><span class="role">配角 · 档案室主任 · 54 岁</span></div>
+            <div class="rows">
+              <div class="k">性格</div><div>沉默、护短、有旧伤</div>
+              <div class="k">说话</div><div>省略主语，爱说「你晓得」</div>
+              <div class="k">关系</div><div>林晚（下属）</div>
+              <div class="k">首次出场</div><div>第 2 章</div>
+            </div>
+          </div>
+          <div class="person" style="border-style:dashed;display:grid;place-items:center;color:var(--ink-3);font-size:12px">
+            ＋ 新增人物
+          </div>
+        </div>
+      </div>
+
+      <div class="archpane" id="arch-world">
+        <div class="panel" style="padding:20px 22px">
+          <h3 style="margin-bottom:12px">设定条目</h3>
+          <table class="grid">
+            <thead><tr><th style="width:150px">条目</th><th>规则</th><th style="width:180px">禁忌</th></tr></thead>
+            <tbody>
+              <tr><td>灯影</td><td>断电后出现在光源残留处的影子，会模仿人的动作</td><td>不可直视超过 3 秒</td></tr>
+              <tr><td>空号档案</td><td>编号存在、内容为空，但借阅记录持续更新</td><td>不可自行填写内容</td></tr>
+              <tr><td>档案馆</td><td>地下三层，只在夜间开放</td><td>不可带出任何纸质材料</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="archpane" id="arch-style">
+        <div class="wen">
+          <div>
+            <h3 style="margin-bottom:12px">风格特征（3–6 条可执行）</h3>
+            <div class="style-meter">
+              <div class="row"><span>平均句长</span><span class="track"><i style="width:58%"></i></span><span class="val">18.6 字</span></div>
+              <div class="row"><span>对话占比</span><span class="track"><i style="width:42%"></i></span><span class="val">42%</span></div>
+              <div class="row"><span>比喻密度</span><span class="track"><i style="width:26%"></i></span><span class="val">1.3‰</span></div>
+              <div class="row"><span>成语密度</span><span class="track"><i style="width:18%"></i></span><span class="val">0.6‰</span></div>
+            </div>
+            <div class="note">特征从参考书与本人旧稿提取，可手工修改；修改后仅对后续章节生效。</div>
+          </div>
+          <div>
+            <h3 style="margin-bottom:12px">原句样本（2–5 段）</h3>
+            <div class="sample">雨是后半夜停的。她把档案归位，指腹在纸脊上停了一下。</div>
+            <div class="sample" style="margin-top:12px">楼道的灯没有亮。她数了三秒，听见钥匙插进锁孔，第三下卡住了。</div>
+            <div class="note" style="margin-top:12px">个人自用可直接引用参考书原句；对外售卖前须改为用户自备样本。</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="archpane" id="arch-refs">
+        <div class="panel" style="padding:18px 20px">
+          <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
+            <h3 style="font-family:var(--serif);font-size:16px;font-weight:400">参考书（3 本）</h3>
+            <span class="chip amber">1 本解析失败</span>
+            <span class="spacer" style="flex:1"></span>
+            <button class="btn sm">上传更多</button>
+          </div>
+          <div class="filerow">
+            <span class="nm">夜行档案.txt</span>
+            <span class="sz">38.2 万字</span>
+            <span class="st ok">已索引</span>
+            <button class="btn sm ghost">移除</button>
+          </div>
+          <div class="filerow">
+            <span class="nm">空城记.docx</span>
+            <span class="sz">24.6 万字</span>
+            <span class="st ok">已索引</span>
+            <button class="btn sm ghost">移除</button>
+          </div>
+          <div class="filerow">
+            <span class="nm">旧灯.epub</span>
+            <span class="sz">19.1 万字</span>
+            <span class="st err">解析失败 · 编码异常</span>
+            <button class="btn sm" data-retry>重试</button>
+          </div>
+          <div class="note" style="margin-top:14px">单本失败不影响其他参考书；可重试或转为 txt 后重新上传。参考书档案与自有稿件档案分开存放。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= 素材库 ================= -->
+    <section class="screen" id="screen-materials">
+      <div class="eyebrow">04 · 素材</div>
+      <div class="lib-head" style="margin-bottom:18px">
+        <div>
+          <h1 style="font-size:32px">灵感素材库</h1>
+          <p class="muted" style="font-size:13px;margin-top:6px">按作品归属；注入优先级低于作品档案。</p>
+        </div>
+        <div style="display:flex;gap:10px">
+          <button class="btn">从参考书摘录</button>
+          <button class="btn accent">新建素材</button>
+        </div>
+      </div>
+
+      <div style="display:flex;gap:8px;margin-bottom:20px;flex-wrap:wrap">
+        <span class="chip amber">全部 12</span>
+        <span class="chip gray">片段 6</span>
+        <span class="chip gray">梗概 3</span>
+        <span class="chip gray">灵感 2</span>
+        <span class="chip gray">参考摘录 1</span>
+        <span class="spacer" style="flex:1"></span>
+        <input placeholder="搜索素材…" style="height:32px;border:1px solid var(--rule-strong);background:var(--paper-2);padding:0 10px;border-radius:var(--r1);font-size:12px;width:220px">
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:16px">
+        <article class="panel" style="padding:16px 17px">
+          <div class="muted" style="font-size:10.5px;letter-spacing:.14em;margin-bottom:8px">片段 · 第 7 章</div>
+          <div style="font-family:var(--serif);font-size:14px;line-height:1.85;margin-bottom:10px">灯影不是影子。影子跟着人动，灯影比人慢半拍。</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap"><span class="chip gray">灯影</span><span class="chip gray">规则</span></div>
+        </article>
+        <article class="panel" style="padding:16px 17px">
+          <div class="muted" style="font-size:10.5px;letter-spacing:.14em;margin-bottom:8px">梗概 · 备用支线</div>
+          <div style="font-family:var(--serif);font-size:14px;line-height:1.85;margin-bottom:10px">档案馆地下三层的登记簿缺了三页，恰好是林晚失忆的那三天。</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap"><span class="chip gray">地下三层</span><span class="chip gray">伏笔</span></div>
+        </article>
+        <article class="panel" style="padding:16px 17px">
+          <div class="muted" style="font-size:10.5px;letter-spacing:.14em;margin-bottom:8px">参考摘录 · 夜行档案</div>
+          <div style="font-family:var(--serif);font-size:14px;line-height:1.85;margin-bottom:10px">雨停之后，城市像被谁按了静音键。</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap"><span class="chip gray">氛围</span><span class="chip gray">来源已标注</span></div>
+        </article>
+        <article class="panel" style="padding:16px 17px;border-style:dashed;display:grid;place-items:center;min-height:132px;color:var(--ink-3);font-size:12px">＋ 新建素材</article>
+      </div>
+
+      <div class="note" style="margin-top:22px">素材可勾选后注入当前章；参考摘录会保留来源，仅供个人自用。</div>
+    </section>
+
+    <!-- ================= 统计 ================= -->
+    <section class="screen" id="screen-stats">
+      <div class="eyebrow">05 · 度量</div>
+      <div class="lib-head" style="margin-bottom:20px">
+        <h1 style="font-size:32px">统计与成本</h1>
+        <div class="segmented">
+          <button class="on">本作品</button><button>全部作品</button>
+        </div>
+      </div>
+
+      <div class="metric-grid">
+        <div class="metric"><div class="k">总字数</div><div class="v">4.2<small>万</small></div><div class="n">AI 生成 3.1 万 · 人工修改 1.1 万</div></div>
+        <div class="metric"><div class="k">人工修改率</div><div class="v">26<small>%</small></div><div class="n">目标 ≤30% · 字符 diff 口径</div></div>
+        <div class="metric"><div class="k">一致性错误</div><div class="v">0.6<small>处/万字</small></div><div class="n">目标 ≤1 · 月度抽查 30 章</div></div>
+        <div class="metric"><div class="k">模型成本</div><div class="v">¥37.4</div><div class="n">预算 ¥80 · 已用 46%</div></div>
+      </div>
+
+      <div class="section-title"><h2>单章成本</h2><span class="count">近 12 章 · 元</span></div>
+      <div class="bars" aria-label="单章成本柱状图">
+        <div class="bar"><i style="height:42%"></i><span>03</span></div>
+        <div class="bar"><i style="height:55%"></i><span>04</span></div>
+        <div class="bar"><i style="height:48%"></i><span>05</span></div>
+        <div class="bar"><i style="height:62%"></i><span>06</span></div>
+        <div class="bar"><i style="height:58%"></i><span>07</span></div>
+        <div class="bar"><i style="height:70%"></i><span>08</span></div>
+        <div class="bar"><i style="height:52%"></i><span>09</span></div>
+        <div class="bar"><i style="height:66%"></i><span>10</span></div>
+        <div class="bar"><i style="height:60%"></i><span>11</span></div>
+        <div class="bar hi"><i style="height:74%"></i><span>12</span></div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:26px;margin-top:32px">
+        <div>
+          <div class="section-title"><h2>质量趋势</h2><span class="count">每 10 章复测</span></div>
+          <div class="panel" style="padding:16px 18px">
+            <div class="cost-row"><span>真人感盲评（n=100）</span><b>62%（CI 52–71%）</b></div>
+            <div class="cost-row"><span>套话密度</span><b>1.4 次/千字</b></div>
+            <div class="cost-row"><span>大纲一次可用率</span><b>67%（n=12）</b></div>
+            <div class="cost-row"><span>风格漂移（句长偏差）</span><b>8%</b></div>
+          </div>
+        </div>
+        <div>
+          <div class="section-title"><h2>说明</h2><span class="count">口径</span></div>
+          <div class="note" style="line-height:1.8">
+            所有指标来自本地事件日志，不上传。样本不足时只显示「观察」，不判定通过。<br>
+            盲评样本 100 段、间隔 2 周复判 30 段；一致性每月抽查 30 章。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= 设置 ================= -->
+    <section class="screen" id="screen-settings">
+      <div class="eyebrow">06 · 配置</div>
+      <h1 style="font-size:32px;margin-bottom:20px">设置</h1>
+
+      <div class="set-tabs">
+        <button class="on" data-set="model">模型</button>
+        <button data-set="params">创作参数</button>
+        <button data-set="prompt">提示词</button>
+        <button data-set="data">数据与备份</button>
+      </div>
+
+      <div class="setpane on" id="set-model">
+        <div class="set-block">
+          <div class="h"><h3>BYOK · 自带 Key</h3><span class="chip green">已连接</span><span class="spacer"></span><button class="btn sm">添加模型</button></div>
+          <div class="model">
+            <div class="nm">DeepSeek V4 <small>写作 · 对话模型</small></div>
+            <div class="key">sk-••••••••••3f7a</div>
+            <div class="spacer"></div>
+            <div class="ok">可用 · 128k · 实测 112 tok/s</div>
+            <button class="btn sm" data-test>测试连接</button>
+          </div>
+          <div class="model">
+            <div class="nm">text-embedding-3-small <small>检索 · 嵌入模型</small></div>
+            <div class="key">sk-••••••••••91c2</div>
+            <div class="spacer"></div>
+            <div class="ok">可用 · 8k</div>
+            <button class="btn sm" data-test>测试连接</button>
+          </div>
+          <div class="model">
+            <div class="nm">GPT-5.5 <small>大纲与校验 · 备用</small></div>
+            <div class="key">sk-••••••••••08be</div>
+            <div class="spacer"></div>
+            <div class="muted" style="font-size:11px">未测试</div>
+            <button class="btn sm" data-test>测试连接</button>
+          </div>
+        </div>
+
+        <div class="set-block">
+          <div class="h"><h3>平台托管</h3><span class="chip amber">本期实现</span><span class="spacer"></span>
+            <label style="display:flex;align-items:center;gap:8px;font-size:12px"><input type="checkbox" checked> 启用</label>
+          </div>
+          <p class="muted" style="font-size:12.5px;margin-bottom:12px">无需配置 Key，按任务路由模型；计量与成本看板自动开启。</p>
+          <div class="cost-row"><span>单部作品预算</span><b>¥80.00</b></div>
+          <div class="cost-row"><span>告警阈值</span><b>80% / 100%</b></div>
+          <div class="cost-row"><span>超限行为</span><b>暂停生成</b></div>
+        </div>
+      </div>
+
+      <div class="setpane" id="set-params">
+        <div class="set-block">
+          <div class="h"><h3>参考书数量</h3><span class="spacer"></span><span class="range-val" id="refcount">3 本</span></div>
+          <div class="slider-row">
+            <input type="range" min="1" max="10" value="3" id="refslider" aria-label="参考书数量">
+            <span class="muted" style="font-size:11px;width:34px">1–10</span>
+          </div>
+          <div class="note" id="refnote">2–3 本：文风与结构可交叉融合，档案冲突少，稳定性最佳（推荐）。</div>
+        </div>
+        <div class="set-block">
+          <div class="h"><h3>仿写强度</h3><span class="spacer"></span>
+            <div class="segmented" id="strength">
+              <button data-s="light">轻</button><button class="on" data-s="mid">中</button><button data-s="heavy">重</button>
+            </div>
+          </div>
+          <div class="note" id="strnote">中：参考文风与叙事结构，情节骨架可借鉴、人物关系重写。仅对后续章节生效。</div>
+        </div>
+        <div class="set-block">
+          <div class="h"><h3>默认自主档位</h3></div>
+          <div style="display:flex;gap:22px;font-size:12.5px;flex-wrap:wrap">
+            <label style="display:flex;gap:7px;align-items:center"><input type="radio" name="auto"> 逐章确认</label>
+            <label style="display:flex;gap:7px;align-items:center"><input type="radio" name="auto" checked> 大纲确认后全自动 + 抽检</label>
+            <label style="display:flex;gap:7px;align-items:center"><input type="radio" name="auto"> 关键节点确认</label>
+          </div>
+        </div>
+      </div>
+
+      <div class="setpane" id="set-prompt">
+        <div class="set-block">
+          <div class="h"><h3>提示词资产库</h3><span class="chip green">纯净原则已启用</span><span class="spacer"></span>
+            <button class="btn sm" id="btn-new-prompt">＋ 新增模板</button>
+          </div>
+          <div class="layer-row"><span class="tag">L1</span><span class="nm">系统提示</span><span class="ver">v7</span><span class="spacer"></span><span class="chip gray">只含文学规则</span></div>
+          <div class="layer-row"><span class="tag">L2</span><span class="nm">风格档案</span><span class="ver">作品级</span><span class="spacer"></span><span class="chip green">已提取</span></div>
+          <div class="layer-row"><span class="tag">L3</span><span class="nm">原句样本</span><span class="ver">4 段</span><span class="spacer"></span><span class="chip green">按章召回</span></div>
+          <div class="layer-row"><span class="tag">L4</span><span class="nm">任务模板</span><span class="ver">6 类 · v3</span><span class="spacer"></span><span class="chip gray">可编辑</span></div>
+          <div class="layer-row"><span class="tag">L5</span><span class="nm">负面清单</span><span class="ver">v3 · 12 条</span><span class="spacer"></span><span class="chip gray">仅文学表达层</span></div>
+          <div class="layer-row"><span class="tag">L6</span><span class="nm">检测与修订</span><span class="ver">v2</span><span class="spacer"></span><span class="chip gray">不做合规检测</span></div>
+          <div class="layer-row"><span class="tag">L7</span><span class="nm">评测与版本</span><span class="ver">盲评 n=100</span><span class="spacer"></span><span class="chip green">达标</span></div>
+
+          <div class="prompt-form" id="prompt-form">
+            <label style="display:block;font-size:11px;letter-spacing:.1em;color:var(--ink-3);margin-bottom:6px">模板内容</label>
+            <textarea id="prompt-text" placeholder="粘贴或编写模板内容…"></textarea>
+            <div class="check-msg" id="prompt-msg"></div>
+            <div style="display:flex;gap:8px;margin-top:10px">
+              <button class="btn sm primary" id="btn-save-prompt">保存并检查</button>
+              <button class="btn sm ghost" id="btn-cancel-prompt">取消</button>
+            </div>
+          </div>
+        </div>
+        <div class="note">提示词纯净原则：所有模板禁止包含内容安全审核、敏感词审核、合规提示类指令；保存时自动检查。</div>
+      </div>
+
+      <div class="setpane" id="set-data">
+        <div class="set-block">
+          <div class="h"><h3>本地数据</h3></div>
+          <div class="cost-row"><span>存储位置</span><b>D:\墨行\data</b></div>
+          <div class="cost-row"><span>自动备份</span><b>每日 · 保留 7 份</b></div>
+          <div class="cost-row"><span>最近备份</span><b>今天 21:00</b></div>
+          <div class="cost-row"><span>模型调用出域</span><b>已提示 · 可查看清单</b></div>
+          <div style="display:flex;gap:10px;margin-top:14px">
+            <button class="btn sm">立即备份</button>
+            <button class="btn sm">导出备份包</button>
+            <button class="btn sm" style="color:var(--accent-ink)" data-modal-open="modal-delete">删除全部数据</button>
+          </div>
+        </div>
+        <div class="set-block">
+          <div class="h"><h3>应用</h3><span class="chip gray">桌面应用 · S3 交付</span></div>
+          <div class="cost-row"><span>当前版本</span><b>0.2.0 原型</b></div>
+          <div class="cost-row"><span>打包方式</span><b>Electron / Tauri（待选型）</b></div>
+          <div class="cost-row"><span>更新方式</span><b>手动检查</b></div>
+          <div class="cost-row"><span>最小窗口</span><b>1280 × 800</b></div>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- ================= 新建作品弹窗 ================= -->
+<div class="overlay" id="overlay">
+  <div class="modal" role="dialog" aria-modal="true" aria-label="新建作品">
+    <div class="hd">
+      <strong style="font-family:var(--serif);font-size:17px;font-weight:400">新建作品</strong>
+      <div class="steps"><i class="on"></i><i></i><i></i><i></i></div>
+    </div>
+    <div class="bd">
+      <div class="step on" data-step="0">
+        <div class="field"><label>作品名</label><input value="长夜灯行"></div>
+        <div class="field"><label>题材</label><input value="都市异能 · 悬疑"></div>
+        <div class="field"><label>参考书数量</label>
+          <select><option>1 本 · 文风最纯，创新度较低</option><option selected>3 本 · 稳定性最佳（推荐）</option><option>5 本 · 需人工校正</option></select>
+        </div>
+      </div>
+      <div class="step" data-step="1">
+        <div class="upload"><b>拖入参考小说，或点击选择</b>支持 txt / docx / epub · 单本 ≤100 万字</div>
+        <div class="parselist">
+          <div class="item"><span>夜行档案.txt</span><span class="muted">38.2 万字</span><span class="st" id="p1">等待</span></div>
+          <div class="item"><span>空城记.docx</span><span class="muted">24.6 万字</span><span class="st" id="p2">等待</span></div>
+          <div class="item"><span>旧灯.epub</span><span class="muted">19.1 万字</span><span class="st" id="p3">等待</span></div>
+        </div>
+      </div>
+      <div class="step" data-step="2">
+        <h3 style="margin-bottom:8px">档案已生成</h3>
+        <p class="muted" style="font-size:12.5px;line-height:1.8;margin-bottom:14px">
+          四类档案已提取：剧情梗概、人物 18 名、世界观 6 条、文风特征 5 条。<br>
+          你可以先校正档案，再进入大纲规划。
+        </p>
+        <div class="note">提示：档案越准确，后续章节的一致性与文风稳定性越好。</div>
+      </div>
+      <div class="step" data-step="3">
+        <h3 style="margin-bottom:10px">还有 3 个问题，回答后生成创作方案</h3>
+        <div class="field">
+          <label>叙事视角</label>
+          <div class="radio-row">
+            <label><input type="radio" name="pov"> 第一人称</label>
+            <label><input type="radio" name="pov" checked> 第三人称限知</label>
+            <label><input type="radio" name="pov"> 全知</label>
+          </div>
+        </div>
+        <div class="field">
+          <label>篇幅目标</label>
+          <div class="radio-row">
+            <label><input type="radio" name="len"> 短篇 1–3 万字</label>
+            <label><input type="radio" name="len"> 中篇 10–30 万字</label>
+            <label><input type="radio" name="len" checked> 长篇 60 万字以上</label>
+          </div>
+        </div>
+        <div class="field">
+          <label>雷区（可多选）</label>
+          <div class="radio-row">
+            <label><input type="checkbox"> 不写主要角色死亡</label>
+            <label><input type="checkbox"> 不写感情线</label>
+            <label><input type="checkbox" checked> 无</label>
+          </div>
+        </div>
+        <div class="note">回答后智能体将给出创作方案（一句话故事 / 核心冲突 / 主角设定 / 节奏基调）。</div>
+      </div>
+    </div>
+    <div class="ft">
+      <button class="btn" id="modal-prev">上一步</button>
+      <button class="btn accent" id="modal-next">下一步</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 历史版本 ================= -->
+<div class="overlay" id="modal-version">
+  <div class="modal wide" role="dialog" aria-modal="true" aria-label="章节历史版本">
+    <div class="hd">
+      <strong style="font-family:var(--serif);font-size:17px;font-weight:400">历史版本 · 第 12 章</strong>
+      <span class="chip gray" style="margin-left:auto">共 3 个版本</span>
+    </div>
+    <div class="bd">
+      <div style="display:flex;gap:10px;align-items:center;margin-bottom:12px;font-size:12px">
+        <span class="muted">对比</span>
+        <span class="chip gray">v2 · 20:41 · AI 稿</span>
+        <span class="muted">→</span>
+        <span class="chip amber">v3 · 21:38 · 人工稿（当前）</span>
+      </div>
+      <div class="diff">
+        <div class="col">
+          <div class="h">v2 · AI 初稿</div>
+          <div class="c">
+            <p>雨是后半夜停的。</p>
+            <p>林晚把最后一册档案归位，指腹在牛皮纸脊上停了一下——那一格是空的，编号 0417。</p>
+            <p><del>楼道的声控灯坏了。她摸黑站着，心里有些发紧。</del></p>
+            <p>她没有开手机的手电。脚步声沿着楼梯上来，在二层停住，又退回去。</p>
+          </div>
+        </div>
+        <div class="col">
+          <div class="h">v3 · 人工稿（当前）</div>
+          <div class="c">
+            <p>雨是后半夜停的。</p>
+            <p>林晚把最后一册档案归位，指腹在牛皮纸脊上停了一下——那一格是空的，编号 0417，借阅记录停在三个月前。</p>
+            <p><ins>楼道的声控灯没有亮。她站在黑暗里数了三秒</ins>，听见楼下有人用钥匙开门，一下，两下，第三下卡住了。</p>
+            <p>她没有开手机的手电。脚步声沿着楼梯上来，在二层停住，又退回去。</p>
+          </div>
+        </div>
+      </div>
+      <div class="note" style="margin-top:12px">回滚不会删除历史：选择旧版本后会生成一个新版本，内容等于所选版本。</div>
+    </div>
+    <div class="ft">
+      <button class="btn" data-close>关闭</button>
+      <button class="btn danger" data-rollback>回滚到 v2</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 导出 ================= -->
+<div class="overlay" id="modal-export">
+  <div class="modal" role="dialog" aria-modal="true" aria-label="导出作品">
+    <div class="hd">
+      <strong style="font-family:var(--serif);font-size:17px;font-weight:400">导出作品</strong>
+      <span class="chip gray" style="margin-left:auto">4.2 万字 · 12 章</span>
+    </div>
+    <div class="bd">
+      <div class="field">
+        <label>导出范围</label>
+        <div class="radio-row">
+          <label><input type="radio" name="exp" value="all" checked> 全书</label>
+          <label><input type="radio" name="exp" value="vol"> 当前卷（卷一 · 1–18 章）</label>
+          <label><input type="radio" name="exp" value="pick"> 选定章节</label>
+        </div>
+        <div class="chk-list off" id="exp-list">
+          <label><input type="checkbox" checked> 第 1 章 雨夜来客（3,240 字）</label>
+          <label><input type="checkbox" checked> 第 2 章 旧楼的灯（3,512 字）</label>
+          <label><input type="checkbox" checked> 第 3 章 第七次停电（3,108 字）</label>
+          <label><input type="checkbox"> 第 4 章 借阅记录（2,904 字）</label>
+        </div>
+      </div>
+      <div class="field">
+        <label>格式</label>
+        <div class="segmented" id="exp-fmt">
+          <button class="on">txt</button><button>docx</button><button>epub</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>选项</label>
+        <div class="radio-row">
+          <label><input type="checkbox" checked> 含目录</label>
+          <label><input type="checkbox" checked> 保留章节标题</label>
+          <label><input type="checkbox"> 附创作统计</label>
+        </div>
+      </div>
+      <div class="danger-note" style="border-color:var(--rule-strong);background:var(--paper-3);color:var(--ink-2)">导出内容为 AI 辅助创作，请自行确认使用场景。</div>
+    </div>
+    <div class="ft">
+      <button class="btn" data-close>取消</button>
+      <button class="btn accent" data-export>导出</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 改纲确认 ================= -->
+<div class="overlay" id="modal-outline">
+  <div class="modal wide" role="dialog" aria-modal="true" aria-label="改纲建议">
+    <div class="hd">
+      <strong style="font-family:var(--serif);font-size:17px;font-weight:400">改纲建议 · 影响第 31–34 章</strong>
+      <span class="chip amber" style="margin-left:auto">等待确认</span>
+    </div>
+    <div class="bd">
+      <p class="muted" style="font-size:12.5px;line-height:1.8;margin-bottom:12px">智能体发现「老周的旧伤」线索更适合提前，建议调整后续 4 章章纲。已写章节不受影响。</p>
+      <div class="diff">
+        <div class="col">
+          <div class="h">原章纲</div>
+          <div class="c">
+            <p>第 31 章 · 雨夜访客：林晚拜访老周，得知他右手有旧伤。</p>
+            <p>第 33 章 · 档案室：老周阻止林晚进入地下三层，情绪失控。</p>
+          </div>
+        </div>
+        <div class="col">
+          <div class="h">建议章纲</div>
+          <div class="c">
+            <p><ins>第 31 章 · 雨夜访客：老周倒茶时露出右手旧伤，林晚注意到。</ins></p>
+            <p><ins>第 33 章 · 档案室：老周不再阻止，改为交出钥匙。</ins></p>
+          </div>
+        </div>
+      </div>
+      <div class="note" style="margin-top:12px">确认后将重新生成第 31–34 章章纲；未生成章节按新纲执行。</div>
+    </div>
+    <div class="ft">
+      <button class="btn" data-close>拒绝</button>
+      <button class="btn" data-outline-single>仅改本章</button>
+      <button class="btn accent" data-outline-ok>确认改纲</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 删除确认 ================= -->
+<div class="overlay" id="modal-delete">
+  <div class="modal" role="dialog" aria-modal="true" aria-label="删除全部数据">
+    <div class="hd">
+      <strong style="font-family:var(--serif);font-size:17px;font-weight:400">删除全部数据</strong>
+      <span class="chip red" style="margin-left:auto">不可恢复</span>
+    </div>
+    <div class="bd">
+      <div class="danger-note">将删除所有作品、参考书、档案与生成记录。执行前会自动创建一份本地备份；删除后仍可从备份包恢复。</div>
+      <div class="field">
+        <label>输入「删除」以确认</label>
+        <input id="del-input" placeholder="删除">
+      </div>
+      <label style="display:flex;gap:8px;align-items:center;font-size:12.5px">
+        <input type="checkbox" id="del-backup" checked> 执行前自动备份
+      </label>
+    </div>
+    <div class="ft">
+      <button class="btn" data-close>取消</button>
+      <button class="btn danger" id="del-confirm" disabled>确认删除</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 检索与设定速查 ================= -->
+<div class="drawer" id="drawer-search" aria-label="检索与设定速查">
+  <div class="hd">
+    <h3>检索</h3><span class="spacer"></span>
+    <button class="btn ghost sm" data-close>关闭</button>
+  </div>
+  <div class="bd">
+    <input placeholder="搜索参考片段、设定、人物…" style="width:100%;height:36px;border:1px solid var(--rule-strong);background:var(--paper);padding:0 11px;border-radius:var(--r1);font-size:12.5px">
+    <div style="margin-top:16px">
+      <div class="muted" style="font-size:10.5px;letter-spacing:.14em;margin-bottom:8px">设定与人物 · 2</div>
+      <div class="issue" style="padding-top:0">
+        <div class="top"><span class="se">设定</span><span class="who">灯影</span></div>
+        <p>断电后出现在光源残留处的影子，会模仿人的动作；不可直视超过 3 秒。</p>
+        <div class="ops"><button>插入引用</button><button>编辑设定</button></div>
+      </div>
+      <div class="issue">
+        <div class="top"><span class="se">人物</span><span class="who">老周</span></div>
+        <p>档案室主任，54 岁；说话省略主语，爱说「你晓得」；右手有旧伤。</p>
+        <div class="ops"><button>插入引用</button><button>查看人物卡</button></div>
+      </div>
+      <div class="muted" style="font-size:10.5px;letter-spacing:.14em;margin:16px 0 8px">参考片段 · 1</div>
+      <div class="issue" style="padding-top:0">
+        <div class="top"><span class="se">《夜行档案》第 12 节</span><span class="who">相似度 0.82</span></div>
+        <div class="quote" style="margin:6px 0">雨停之后，城市像被谁按了静音键。</div>
+        <div class="ops"><button>插入引用</button><button>查看上下文</button></div>
+      </div>
+    </div>
+    <div class="note" style="margin-top:16px">检索不跳出写作流程；插入内容会标注来源，且不改变剧情。</div>
+  </div>
+</div>
+
+<!-- ================= 任务中心 ================= -->
+<div class="drawer" id="drawer-tasks" aria-label="任务中心">
+  <div class="hd">
+    <h3>任务中心</h3><span class="spacer"></span>
+    <button class="btn ghost sm" data-close>关闭</button>
+  </div>
+  <div class="bd">
+    <div class="task">
+      <div class="t"><span class="chip red">运行中</span>第 13 章 · 空白的登记簿</div>
+      <div class="bar"><i style="width:62%"></i></div>
+      <div class="m"><span>62% · 约 18 秒</span><span>DeepSeek V4 · ¥2.71</span></div>
+      <div class="acts"><button class="btn sm" data-task-pause>暂停</button><button class="btn sm ghost" data-task-cancel>取消</button></div>
+    </div>
+    <div class="task">
+      <div class="t"><span class="chip gray">排队</span>第 14 章 · 第二个影子</div>
+      <div class="m" style="margin-top:8px"><span>等待第 13 章完成</span><span>—</span></div>
+    </div>
+    <div class="task">
+      <div class="t"><span class="chip gray">排队</span>第 15 章 · 登记簿的缺页</div>
+      <div class="m" style="margin-top:8px"><span>等待第 14 章完成</span><span>—</span></div>
+    </div>
+    <div class="task" style="opacity:.65">
+      <div class="t"><span class="chip green">已完成</span>第 12 章 · 断电之后</div>
+      <div class="m" style="margin-top:8px"><span>48 秒 · 2,846 字</span><span>¥2.86</span></div>
+    </div>
+    <div class="note">关闭浏览器后任务仍在本地服务继续；重新打开会从断点恢复。</div>
+  </div>
+</div>
+
+<!-- ================= 原型导览 ================= -->
+<div class="drawer" id="drawer-help" aria-label="原型导览">
+  <div class="hd">
+    <h3>原型导览</h3><span class="spacer"></span>
+    <button class="btn ghost sm" data-close>关闭</button>
+  </div>
+  <div class="bd">
+    <p class="muted" style="font-size:12.5px;line-height:1.8;margin-bottom:8px">这一版覆盖 PRD v1.1 的核心交互，按顺序点一遍即可走完全流程。</p>
+    <ul class="flowlist">
+      <li><span class="mono muted">01</span>新建作品（三步）<span class="spacer"></span><button class="btn sm" data-go-new>开始</button></li>
+      <li><span class="mono muted">02</span>导入半成品（解析→体检→建档）<span class="spacer"></span><button class="btn sm" data-go-import>开始</button></li>
+      <li><span class="mono muted">03</span>工作台生成与抽检<span class="spacer"></span><button class="btn sm" data-go="workspace">进入</button></li>
+      <li><span class="mono muted">04</span>章节历史版本对比<span class="spacer"></span><button class="btn sm" data-modal-open="modal-version">查看</button></li>
+      <li><span class="mono muted">05</span>导出（范围 / 格式）<span class="spacer"></span><button class="btn sm" data-modal-open="modal-export">查看</button></li>
+      <li><span class="mono muted">06</span>改纲确认<span class="spacer"></span><button class="btn sm" data-modal-open="modal-outline">查看</button></li>
+      <li><span class="mono muted">07</span>任务中心与断点恢复<span class="spacer"></span><button class="btn sm" data-drawer="drawer-tasks">查看</button></li>
+      <li><span class="mono muted">08</span>提示词准入检查<span class="spacer"></span><button class="btn sm" data-go-settings>去设置</button></li>
+      <li><span class="mono muted">09</span>素材库与检索速查<span class="spacer"></span><button class="btn sm" data-go="materials">查看</button></li>
+    </ul>
+    <div style="margin-top:18px">
+      <h3 style="margin-bottom:8px">快捷键</h3>
+      <div class="cost-row"><span>命令面板</span><b><span class="kbd">⌘</span>/<span class="kbd">Ctrl</span>+<span class="kbd">K</span></b></div>
+      <div class="cost-row"><span>关闭浮层</span><b><span class="kbd">Esc</span></b></div>
+      <div class="cost-row"><span>本导览</span><b><span class="kbd">?</span></b></div>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 命令面板 ================= -->
+<div class="palette" id="palette" aria-label="命令面板">
+  <div class="box">
+    <input id="pal-input" placeholder="输入命令：新建 / 导入 / 生成 / 导出 / 版本 / 改纲 / 设置…" aria-label="命令搜索">
+    <div class="list" id="pal-list">
+      <div class="it" data-cmd="new">新建作品<span class="k">N</span></div>
+      <div class="it" data-cmd="import">导入半成品<span class="k">I</span></div>
+      <div class="it" data-cmd="workspace">进入工作台<span class="k">G W</span></div>
+      <div class="it" data-cmd="generate">生成下一章<span class="k">↵</span></div>
+      <div class="it" data-cmd="export">导出作品<span class="k">E</span></div>
+      <div class="it" data-cmd="version">查看历史版本<span class="k">V</span></div>
+      <div class="it" data-cmd="outline">查看改纲建议<span class="k">O</span></div>
+      <div class="it" data-cmd="tasks">任务中心<span class="k">T</span></div>
+      <div class="it" data-cmd="settings">设置 · 提示词<span class="k">P</span></div>
+      <div class="empty" id="pal-empty">没有匹配的命令</div>
+    </div>
+  </div>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<script>
+/* ---------- 导航 ---------- */
+const railButtons = document.querySelectorAll('.rail button[data-nav]');
+const screens = document.querySelectorAll('.screen');
+function go(name){
+  screens.forEach(s=>s.classList.toggle('active', s.id === 'screen-'+name));
+  railButtons.forEach(b=>b.classList.toggle('active', b.dataset.nav === name));
+  document.querySelectorAll('.screen.active')[0]?.scrollTo?.({top:0});
+}
+railButtons.forEach(b=>b.addEventListener('click', ()=>go(b.dataset.nav)));
+document.querySelectorAll('[data-open]').forEach(el=>el.addEventListener('click', ()=>go(el.dataset.open)));
+
+/* ---------- 通用 Toast ---------- */
+function toast(msg){
+  const t=document.createElement('div');
+  t.className='toast'; t.textContent=msg;
+  document.getElementById('toasts').appendChild(t);
+  setTimeout(()=>{t.style.opacity='0'; t.style.transition='opacity .3s'; setTimeout(()=>t.remove(),320)}, 2200);
+}
+
+/* ---------- 智能体面板 Tab ---------- */
+document.querySelectorAll('.agent .tab').forEach(tab=>{
+  tab.addEventListener('click', ()=>{
+    document.querySelectorAll('.agent .tab').forEach(t=>t.classList.remove('on'));
+    document.querySelectorAll('.tabpane').forEach(p=>p.classList.remove('on'));
+    tab.classList.add('on');
+    document.getElementById('pane-'+tab.dataset.tab).classList.add('on');
+  });
+});
+
+/* ---------- 生成模拟 ---------- */
+let timer=null, pct=0, paused=false;
+const genbar=document.getElementById('genbar');
+const genfill=document.getElementById('genfill');
+const genpct=document.getElementById('genpct');
+const genlabel=document.getElementById('genlabel');
+
+function startGen(){
+  if(timer) return;
+  genbar.classList.add('on'); paused=false; pct=0;
+  document.getElementById('btn-adopt').disabled=true;
+  document.getElementById('btn-regen').disabled=true;
+  genlabel.textContent='正在生成第 13 章…';
+  timer=setInterval(()=>{
+    if(paused) return;
+    pct += Math.random()*9+3;
+    if(pct>=100){
+      pct=100; clearInterval(timer); timer=null;
+      genfill.style.width='100%'; genpct.textContent='100%';
+      genlabel.textContent='第 13 章已生成，等待抽检';
+      document.getElementById('btn-adopt').disabled=false;
+      document.getElementById('btn-regen').disabled=false;
+      document.getElementById('btn-adopt').textContent='采纳并继续';
+      toast('第 13 章《空白的登记簿》已生成 · 46 秒 · ¥2.71');
+      return;
+    }
+    genfill.style.width=pct+'%';
+    genpct.textContent=Math.round(pct)+'%';
+  }, 260);
+}
+document.getElementById('btn-adopt').addEventListener('click', startGen);
+document.getElementById('btn-regen').addEventListener('click', ()=>{
+  document.getElementById('prose').style.opacity='.35';
+  toast('正在重生成当前章…');
+  setTimeout(()=>{document.getElementById('prose').style.opacity='1'; toast('已生成新版本 v4，可对比');}, 1400);
+});
+
+/* ---------- 暂停 ---------- */
+const pauseBtn=document.getElementById('btn-pause');
+pauseBtn.addEventListener('click', ()=>{
+  if(timer){
+    paused=!paused;
+    pauseBtn.textContent = paused ? '继续' : '暂停';
+    genlabel.textContent = paused ? '已暂停，进度已保留' : '正在生成第 13 章…';
+    toast(paused ? '任务已暂停，草稿与进度已保留' : '已继续生成');
+  }else{
+    toast('当前没有执行中的任务');
+  }
+});
+
+/* ---------- 忽略校验 ---------- */
+document.querySelectorAll('[data-ignore]').forEach(b=>{
+  b.addEventListener('click', ()=>{
+    const card=b.closest('.issue');
+    card.style.opacity='.38';
+    card.querySelectorAll('button').forEach(x=>x.disabled=true);
+    toast('已忽略，不再重复提示（已记录原因）');
+  });
+});
+
+/* ---------- 文风自动修订 ---------- */
+document.querySelectorAll('#pane-style input[type=checkbox]').forEach(c=>{
+  c.addEventListener('change', ()=>{
+    if(c.checked){
+      document.querySelectorAll('.prose mark.style').forEach(m=>{
+        m.style.background='linear-gradient(transparent 62%, #E3EDE7 62%)';
+        m.title='已按建议修订';
+      });
+      toast('已自动修订 3 处（只改语言，不改剧情）');
+    }else{
+      document.querySelectorAll('.prose mark.style').forEach(m=>{
+        m.style.background='linear-gradient(transparent 62%, #F0E3C8 62%)';
+      });
+    }
+  });
+});
+
+/* ---------- 大纲确认 ---------- */
+document.querySelectorAll('.volcard .chip').forEach(ch=>{
+  ch.addEventListener('click', ()=>{
+    if(ch.textContent.includes('待确认') || ch.textContent.includes('草稿')){
+      ch.textContent='已确认'; ch.className='chip green';
+      toast('卷纲已确认，可继续生成章纲');
+    }
+  });
+});
+
+/* ---------- 档案编辑 ---------- */
+let editing=false;
+const archBtn=document.getElementById('btn-edit-arch');
+archBtn.addEventListener('click', ()=>{
+  editing=!editing;
+  document.querySelectorAll('.editable').forEach(el=>el.setAttribute('contenteditable', editing?'true':'false'));
+  archBtn.textContent = editing ? '退出编辑' : '编辑';
+  if(editing) toast('编辑模式：修改后点「保存为新版本」');
+});
+document.getElementById('btn-save-arch').addEventListener('click', ()=>{
+  toast('已保存为档案 v2，后续生成将使用新档案');
+});
+
+/* ---------- 设置：Tab ---------- */
+document.querySelectorAll('.set-tabs button').forEach(b=>{
+  b.addEventListener('click', ()=>{
+    document.querySelectorAll('.set-tabs button').forEach(x=>x.classList.remove('on'));
+    document.querySelectorAll('.setpane').forEach(x=>x.classList.remove('on'));
+    b.classList.add('on');
+    document.getElementById('set-'+b.dataset.set).classList.add('on');
+  });
+});
+
+/* ---------- 设置：参考书数量 ---------- */
+const slider=document.getElementById('refslider');
+const refcount=document.getElementById('refcount');
+const refnote=document.getElementById('refnote');
+const notes=[
+  '1 本：文风最纯、套路最集中，但易过度接近原作，创新度较低。',
+  '2–3 本：文风与结构可交叉融合，档案冲突少，稳定性最佳（推荐）。',
+  '2–3 本：文风与结构可交叉融合，档案冲突少，稳定性最佳（推荐）。',
+  '4–5 本：素材与设定更丰富，但人物/设定冲突概率上升，需人工校正。',
+  '4–5 本：素材与设定更丰富，但人物/设定冲突概率上升，需人工校正。',
+  '6 本以上：风格稀释、召回噪声增大，一致性维护成本显著上升，不推荐。',
+  '6 本以上：风格稀释、召回噪声增大，一致性维护成本显著上升，不推荐。',
+  '6 本以上：风格稀释、召回噪声增大，一致性维护成本显著上升，不推荐。',
+  '6 本以上：风格稀释、召回噪声增大，一致性维护成本显著上升，不推荐。',
+  '6 本以上：风格稀释、召回噪声增大，一致性维护成本显著上升，不推荐。'
+];
+slider.addEventListener('input', ()=>{
+  const n=+slider.value;
+  refcount.textContent=n+' 本';
+  refnote.textContent=notes[n-1];
+  if(n>5) refnote.style.borderLeftColor='var(--accent)';
+  else refnote.style.borderLeftColor='var(--rule-strong)';
+});
+
+/* ---------- 设置：仿写强度 ---------- */
+document.querySelectorAll('#strength button').forEach(b=>{
+  b.addEventListener('click', ()=>{
+    document.querySelectorAll('#strength button').forEach(x=>x.classList.remove('on'));
+    b.classList.add('on');
+    const map={
+      light:'轻：仅参考文风与句式，情节与人物关系完全原创。',
+      mid:'中：参考文风与叙事结构，情节骨架可借鉴、人物关系重写。仅对后续章节生效。',
+      heavy:'重：文风、结构、世界观元素深度融合，校验频率更高。仅对后续章节生效。'
+    };
+    document.getElementById('strnote').textContent=map[b.dataset.s];
+  });
+});
+
+/* ---------- 设置：测试连接 ---------- */
+document.querySelectorAll('[data-test]').forEach(b=>{
+  b.addEventListener('click', ()=>{
+    b.textContent='测试中…'; b.disabled=true;
+    setTimeout(()=>{
+      b.textContent='已连接'; b.disabled=false;
+      toast('连接正常 · 延迟 420ms');
+    }, 800);
+  });
+});
+
+/* ---------- 设置：提示词准入检查 ---------- */
+const pForm=document.getElementById('prompt-form');
+const pMsg=document.getElementById('prompt-msg');
+document.getElementById('btn-new-prompt').addEventListener('click', ()=>{
+  pForm.classList.toggle('on');
+  pMsg.classList.remove('on');
+});
+document.getElementById('btn-cancel-prompt').addEventListener('click', ()=>{
+  pForm.classList.remove('on'); document.getElementById('prompt-text').value='';
+});
+document.getElementById('btn-save-prompt').addEventListener('click', ()=>{
+  const v=document.getElementById('prompt-text').value.trim();
+  const bad=['敏感词','内容审核','安全审核','合规过滤','违禁词','政治审查'];
+  const hit=bad.find(w=>v.includes(w));
+  pMsg.classList.add('on');
+  if(!v){
+    pMsg.className='check-msg on err';
+    pMsg.textContent='模板内容不能为空。';
+    return;
+  }
+  if(hit){
+    pMsg.className='check-msg on err';
+    pMsg.textContent='已阻止保存：检测到「'+hit+'」，违反提示词纯净原则。审核只能作为独立输出过滤层，不能写入创作提示词。';
+    return;
+  }
+  pMsg.className='check-msg on ok';
+  pMsg.textContent='检查通过：未含审核类指令，已保存为 v4。';
+  toast('模板已保存 · 通过准入检查');
+});
+
+/* ---------- 新建作品弹窗 ---------- */
+const overlay=document.getElementById('overlay');
+let step=0;
+document.getElementById('btn-new').addEventListener('click', ()=>{
+  step=0; renderStep(); overlay.classList.add('on');
+});
+function renderStep(){
+  document.querySelectorAll('.step').forEach(s=>s.classList.toggle('on', +s.dataset.step===step));
+  document.querySelectorAll('.modal .steps i').forEach((el,i)=>el.classList.toggle('on', i<=step));
+  document.getElementById('modal-prev').style.visibility = step===0 ? 'hidden' : 'visible';
+  document.getElementById('modal-next').textContent = step===3 ? '生成方案' : (step===1 ? '开始解析' : '下一步');
+}
+document.getElementById('modal-prev').addEventListener('click', ()=>{ if(step>0){step--;renderStep()} });
+document.getElementById('modal-next').addEventListener('click', ()=>{
+  if(step===1) parseFiles();
+  if(step===3){
+    overlay.classList.remove('on');
+    toast('创作方案已生成，进入大纲规划');
+    go('outline');
+    return;
+  }
+  step++; renderStep();
+});
+overlay.addEventListener('click', e=>{ if(e.target===overlay) overlay.classList.remove('on'); });
+
+function parseFiles(){
+  const ids=['p1','p2','p3'];
+  ids.forEach((id,i)=>{
+    const el=document.getElementById(id);
+    el.textContent='解析中…'; el.style.color='var(--amber)';
+    setTimeout(()=>{
+      el.textContent='完成 · 4:12'; el.style.color='var(--green)';
+    }, 700+i*650);
+  });
+  setTimeout(()=>{ step=2; renderStep(); }, 2400);
+}
+
+/* ================= v0.2：浮层、抽屉、命令面板、导入流程 ================= */
+
+function openOverlay(id){
+  document.querySelectorAll('.drawer').forEach(d=>d.classList.remove('on'));
+  document.getElementById(id)?.classList.add('on');
+}
+function closeAll(){
+  document.querySelectorAll('.overlay').forEach(o=>o.classList.remove('on'));
+  document.querySelectorAll('.drawer').forEach(d=>d.classList.remove('on'));
+  document.getElementById('palette')?.classList.remove('on');
+}
+
+document.querySelectorAll('[data-modal-open]').forEach(b=>{
+  b.addEventListener('click', e=>{ e.stopPropagation(); openOverlay(b.dataset.modalOpen); });
+});
+document.querySelectorAll('[data-close]').forEach(b=>b.addEventListener('click', closeAll));
+document.querySelectorAll('.overlay').forEach(o=>o.addEventListener('click', e=>{ if(e.target===o) o.classList.remove('on'); }));
+document.querySelectorAll('[data-drawer]').forEach(b=>b.addEventListener('click', ()=>{
+  document.querySelectorAll('.drawer').forEach(d=>d.classList.remove('on'));
+  document.getElementById(b.dataset.drawer)?.classList.add('on');
+}));
+
+/* 导览跳转 */
+document.querySelectorAll('[data-go]').forEach(b=>b.addEventListener('click',()=>{ go(b.dataset.go); closeAll(); }));
+document.querySelectorAll('[data-nav-go]').forEach(b=>b.addEventListener('click',()=>{ go(b.dataset.navGo); closeAll(); }));
+document.querySelectorAll('[data-go-new]').forEach(b=>b.addEventListener('click',()=>{ closeAll(); document.getElementById('btn-new').click(); }));
+document.querySelectorAll('[data-go-import]').forEach(b=>b.addEventListener('click',()=>{ closeAll(); go('import'); }));
+document.querySelectorAll('[data-go-settings]').forEach(b=>b.addEventListener('click',()=>{
+  closeAll(); go('settings');
+  document.querySelector('.set-tabs button[data-set="prompt"]')?.click();
+}));
+
+/* 入口 */
+document.getElementById('btn-import')?.addEventListener('click',()=>go('import'));
+document.getElementById('btn-version')?.addEventListener('click',()=>openOverlay('modal-version'));
+document.getElementById('btn-export')?.addEventListener('click',()=>openOverlay('modal-export'));
+document.getElementById('btn-tasks')?.addEventListener('click',()=>document.getElementById('drawer-tasks')?.classList.add('on'));
+document.getElementById('btn-help')?.addEventListener('click',()=>document.getElementById('drawer-help')?.classList.add('on'));
+document.getElementById('btn-search')?.addEventListener('click',()=>{
+  document.querySelectorAll('.drawer').forEach(d=>d.classList.remove('on'));
+  document.getElementById('drawer-search')?.classList.add('on');
+});
+
+/* 版本回滚 / 导出 / 改纲 */
+document.querySelector('[data-rollback]')?.addEventListener('click',()=>{ closeAll(); toast('已回滚到 v2，并生成新版本 v4（历史保留）'); });
+document.querySelector('[data-export]')?.addEventListener('click',()=>{ closeAll(); toast('已导出：全书 · epub · 4.2 万字'); });
+document.querySelector('[data-outline-ok]')?.addEventListener('click',()=>{ closeAll(); toast('已确认改纲：第 31–34 章章纲将重新生成'); });
+document.querySelector('[data-outline-single]')?.addEventListener('click',()=>{ closeAll(); toast('仅调整第 31 章，其余章纲不变'); });
+document.querySelectorAll('[data-dismiss-outline]').forEach(b=>b.addEventListener('click',()=>{
+  b.closest('.checkpoint')?.remove(); toast('已忽略改纲建议');
+}));
+
+/* 导出范围与格式 */
+document.querySelectorAll('input[name=exp]').forEach(r=>{
+  r.addEventListener('change',()=>{
+    const pick = document.querySelector('input[name=exp]:checked')?.value === 'pick';
+    document.getElementById('exp-list')?.classList.toggle('off', !pick);
+  });
+});
+document.querySelectorAll('#exp-fmt button').forEach(b=>{
+  b.addEventListener('click',()=>{
+    document.querySelectorAll('#exp-fmt button').forEach(x=>x.classList.remove('on'));
+    b.classList.add('on');
+  });
+});
+
+/* 删除确认 */
+const delInput=document.getElementById('del-input');
+const delBtn=document.getElementById('del-confirm');
+delInput?.addEventListener('input',()=>{ if(delBtn) delBtn.disabled = delInput.value.trim() !== '删除'; });
+delBtn?.addEventListener('click',()=>{ closeAll(); toast('已创建备份并删除全部数据（可从备份包恢复）'); });
+
+/* 任务中心 */
+document.querySelector('[data-task-pause]')?.addEventListener('click',e=>{
+  const b=e.currentTarget;
+  b.textContent = b.textContent === '暂停' ? '继续' : '暂停';
+  toast(b.textContent === '继续' ? '任务已暂停，进度保留' : '任务已继续');
+});
+document.querySelector('[data-task-cancel]')?.addEventListener('click',()=>toast('已取消排队与运行中的任务，已完成章节保留'));
+
+/* 导入半成品步进 */
+let impStep=0;
+const impNext=document.getElementById('imp-next');
+const impPrev=document.getElementById('imp-prev');
+function renderImp(){
+  document.querySelectorAll('[data-imp]').forEach(el=>el.classList.toggle('on', +el.dataset.imp === impStep));
+  document.querySelectorAll('#imp-steps .s').forEach((el,i)=>{
+    el.classList.toggle('on', i === impStep);
+    el.classList.toggle('done', i < impStep);
+  });
+  if(impPrev) impPrev.style.visibility = impStep === 0 ? 'hidden' : 'visible';
+  if(impNext) impNext.textContent = impStep === 3 ? '完成' : (impStep === 0 ? '开始解析' : '下一步');
+}
+impNext?.addEventListener('click',()=>{
+  if(impStep === 0){
+    const st=document.getElementById('imp-s1');
+    if(st){ st.textContent='解析中…'; st.className='st run'; }
+    setTimeout(()=>{ if(st){ st.textContent='完成 · 46 章'; st.className='st ok'; } }, 900);
+  }
+  if(impStep === 3){ go('library'); toast('半成品已导入并建档'); return; }
+  impStep=Math.min(3, impStep+1); renderImp();
+});
+impPrev?.addEventListener('click',()=>{ impStep=Math.max(0, impStep-1); renderImp(); });
+
+/* 参考书失败重试 */
+document.querySelectorAll('[data-retry]').forEach(b=>{
+  b.addEventListener('click',()=>{
+    const row=b.closest('.filerow');
+    const st=row?.querySelector('.st');
+    if(st){ st.textContent='重试中…'; st.className='st run'; }
+    b.disabled=true;
+    setTimeout(()=>{
+      if(st){ st.textContent='已索引'; st.className='st ok'; }
+      b.textContent='移除';
+      toast('《旧灯》解析成功，已加入索引');
+    }, 1200);
+  });
+});
+
+/* 命令面板 */
+const pal=document.getElementById('palette');
+const palInput=document.getElementById('pal-input');
+const palItems=[...document.querySelectorAll('#pal-list .it')];
+let palSel=0;
+function visiblePal(){ return palItems.filter(i=>i.style.display !== 'none'); }
+function paintPal(){
+  palItems.forEach(i=>i.classList.remove('sel'));
+  const vis=visiblePal(); if(vis[palSel]) vis[palSel].classList.add('sel');
+}
+function filterPal(q){
+  let any=false;
+  palItems.forEach(it=>{ const ok=it.textContent.includes(q); it.style.display = ok ? '' : 'none'; if(ok) any=true; });
+  const empty=document.getElementById('pal-empty'); if(empty) empty.style.display = any ? 'none' : 'block';
+}
+function openPal(){ pal?.classList.add('on'); if(palInput){ palInput.value=''; palInput.focus(); } palSel=0; filterPal(''); paintPal(); }
+function closePal(){ pal?.classList.remove('on'); }
+palInput?.addEventListener('input',()=>{ filterPal(palInput.value.trim()); palSel=0; paintPal(); });
+palInput?.addEventListener('keydown',e=>{
+  const vis=visiblePal();
+  if(e.key==='ArrowDown'){ e.preventDefault(); palSel=(palSel+1)%Math.max(vis.length,1); paintPal(); }
+  if(e.key==='ArrowUp'){ e.preventDefault(); palSel=(palSel-1+vis.length)%Math.max(vis.length,1); paintPal(); }
+  if(e.key==='Enter'){ e.preventDefault(); const it=vis[palSel]; if(it) runCmd(it.dataset.cmd); }
+});
+palItems.forEach(it=>it.addEventListener('click',()=>runCmd(it.dataset.cmd)));
+function runCmd(cmd){
+  closePal();
+  const map={
+    new:()=>document.getElementById('btn-new')?.click(),
+    import:()=>go('import'),
+    workspace:()=>go('workspace'),
+    generate:()=>{ go('workspace'); startGen(); },
+    export:()=>openOverlay('modal-export'),
+    version:()=>openOverlay('modal-version'),
+    outline:()=>openOverlay('modal-outline'),
+    tasks:()=>document.getElementById('drawer-tasks')?.classList.add('on'),
+    settings:()=>{ go('settings'); document.querySelector('.set-tabs button[data-set="prompt"]')?.click(); }
+  };
+  (map[cmd] || (()=>toast('该命令在原型中未实现')))();
+}
+
+/* 键盘：⌘/Ctrl+K 命令面板、Esc 关闭、? 导览 */
+document.addEventListener('keydown', e=>{
+  if((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k'){
+    e.preventDefault();
+    pal?.classList.contains('on') ? closePal() : openPal();
+    return;
+  }
+  if(e.key === 'Escape'){ closeAll(); return; }
+  const tag=document.activeElement?.tagName || '';
+  if(e.key === '?' && !/INPUT|TEXTAREA|SELECT/.test(tag)){
+    document.getElementById('drawer-help')?.classList.add('on');
+  }
+});
+
+renderImp();
+</script>
+</body>
+</html>
