@@ -201,7 +201,68 @@ export interface RepositorySet {
   readonly chapters: ChaptersRepository;
   readonly tasks: TasksRepository;
   readonly generations: GenerationsRepository;
+  /** 模型配置（S1-AI-01：BYOK 一档 chat 模型即可跑通网关）。
+   *  名字用 `models` 而非 `modelConfigs`，与表名的常见简称一致（`model_configs`）。 */
+  readonly models: ModelConfigsRepository;
+  /** 用量账本（每次模型调用必须落一条，FR-14/18）。 */
+  readonly usage: UsageLedgerRepository;
   readonly capabilities: StorageCapabilities;
   /** 事务抽象（唯一入口）。 */
   readonly uow: UnitOfWork;
+}
+
+/** 模型配置行（Key 只出密文与末四位，明文永不出库——ADR-13）。 */
+export interface ModelConfigRecord {
+  readonly id: string;
+  readonly mode: 'byok' | 'platform';
+  readonly provider: string;
+  readonly kind: 'chat' | 'embedding';
+  readonly modelName: string;
+  readonly baseUrl: string | null;
+  readonly keyLast4: string | null;
+  readonly capabilities: Record<string, unknown> | null;
+  readonly status: 'unverified' | 'verified' | 'disabled';
+  readonly priority: number;
+}
+
+export interface ModelConfigsRepository {
+  create(input: {
+    mode: 'byok' | 'platform';
+    provider: string;
+    kind: 'chat' | 'embedding';
+    modelName: string;
+    baseUrl?: string | null;
+    keyCipher?: string | null;
+    keyLast4?: string | null;
+    capabilities?: Record<string, unknown> | null;
+    status?: 'unverified' | 'verified' | 'disabled';
+  }): Promise<ModelConfigRecord>;
+  getById(id: string): Promise<ModelConfigRecord | null>;
+  /** 按类型列候选（status 缺省 = 不筛；'disabled' 永不参与路由）。 */
+  listByKind(kind: 'chat' | 'embedding', status?: 'unverified' | 'verified' | 'disabled'): Promise<ModelConfigRecord[]>;
+  setStatus(id: string, status: 'unverified' | 'verified' | 'disabled'): Promise<ModelConfigRecord>;
+}
+
+/** 一次调用的计量记录（token 数必须非空——验收②的「每次调用写 usage_ledger」）。 */
+export interface UsageRecordInput {
+  readonly workId?: string | null;
+  readonly chapterId?: string | null;
+  readonly taskId?: string | null;
+  readonly generationId?: string | null;
+  readonly modelId?: string | null;
+  readonly mode?: 'byok' | 'platform' | null;
+  readonly role?: 'memory' | 'writer' | 'auditor' | null;
+  readonly tokensIn: number;
+  readonly tokensOut: number;
+  readonly cacheHitInputTokens?: number;
+  readonly cacheMissInputTokens?: number;
+  /** 微元（1e-6 元）；无价目表时传 0n（PRD 13.2 只显示 token 数）。 */
+  readonly costMicro: bigint;
+}
+
+export interface UsageLedgerRepository {
+  record(input: UsageRecordInput): Promise<{ id: string }>;
+  /** 作品累计成本（微元；bigint 语义，禁止在 SQL 里 SUM 后当 number 用）。 */
+  sumCostMicro(workId: string): Promise<bigint>;
+  countByGeneration(generationId: string): Promise<number>;
 }

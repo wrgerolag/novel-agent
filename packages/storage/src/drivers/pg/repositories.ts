@@ -25,9 +25,12 @@ import type {
   CommitChapterResult,
   GenerationRecord,
   GenerationsRepository,
+  ModelConfigRecord,
+  ModelConfigsRepository,
   TaskRecord,
   TaskStepRecord,
   TasksRepository,
+  UsageLedgerRepository,
   TxContext,
   WorkRecord,
   WorksRepository,
@@ -47,6 +50,8 @@ const TASK_COLUMNS =
   'id, work_id, type, status, done_units, total_units, current_unit, row_version';
 const STEP_COLUMNS = 'id, task_id, unit_key, status, attempt, result_version_id';
 const GENERATION_COLUMNS = 'id, work_id, chapter_id, kind, role, status';
+const MODEL_COLUMNS =
+  'id, mode, provider, kind, model_name, base_url, key_last4, capabilities_json, status, priority';
 
 interface WorkRow extends Record<string, unknown> {
   id: string;
@@ -151,6 +156,30 @@ const toGeneration = (row: GenerationRow): GenerationRecord => ({
   role: row.role,
   status: row.status,
 });
+interface ModelRow extends Record<string, unknown> {
+  id: string;
+  mode: 'byok' | 'platform';
+  provider: string;
+  kind: 'chat' | 'embedding';
+  model_name: string;
+  base_url: string | null;
+  key_last4: string | null;
+  capabilities_json: Record<string, unknown> | null;
+  status: 'unverified' | 'verified' | 'disabled';
+  priority: number;
+}
+const toModel = (row: ModelRow): ModelConfigRecord => ({
+  id: row.id,
+  mode: row.mode,
+  provider: row.provider,
+  kind: row.kind,
+  modelName: row.model_name,
+  baseUrl: row.base_url,
+  keyLast4: row.key_last4,
+  capabilities: row.capabilities_json,
+  status: row.status,
+  priority: row.priority,
+});
 const toVersion = (row: VersionRow): ChapterVersionRecord => ({
   id: row.id,
   chapterId: row.chapter_id,
@@ -175,6 +204,8 @@ export function createPgRepositories(pool: Pool): {
   chapters: ChaptersRepository;
   tasks: TasksRepository;
   generations: GenerationsRepository;
+  models: ModelConfigsRepository;
+  usage: UsageLedgerRepository;
 } {
   const db = createExecutor(pool);
 
@@ -457,5 +488,104 @@ export function createPgRepositories(pool: Pool): {
     },
   };
 
-  return { works, chapters, tasks, generations };
+  const models: ModelConfigsRepository = {
+    async create(input) {
+      const result = await db.query<ModelRow>(
+        `INSERT INTO model_configs
+            (mode, provider, kind, model_name, base_url, key_cipher, key_last4, capabilities_json, status)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, COALESCE($9, 'unverified'))
+          RETURNING ${MODEL_COLUMNS}`,
+        [
+          input.mode,
+          input.provider,
+          input.kind,
+          input.modelName,
+          input.baseUrl ?? null,
+          input.keyCipher ?? null,
+          input.keyLast4 ?? null,
+          input.capabilities === undefined || input.capabilities === null
+            ? null
+            : JSON.stringify(input.capabilities),
+          input.status ?? null,
+        ],
+      );
+      return toModel(result.rows[0] as ModelRow);
+    },
+
+    async getById(id) {
+      const result = await db.query<ModelRow>(
+        `SELECT ${MODEL_COLUMNS} FROM model_configs WHERE id = $1`,
+        [id],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toModel(row);
+    },
+
+    async listByKind(kind, status) {
+      const result = await db.query<ModelRow>(
+        `SELECT ${MODEL_COLUMNS} FROM model_configs
+           WHERE kind = $1 AND ($2::text IS NULL OR status = $2) AND status <> 'disabled'
+           ORDER BY priority DESC, created_at`,
+        [kind, status ?? null],
+      );
+      return result.rows.map(toModel);
+    },
+
+    async setStatus(id, status) {
+      const result = await db.query<ModelRow>(
+        `UPDATE model_configs SET status = $2, updated_at = now()
+           WHERE id = $1 RETURNING ${MODEL_COLUMNS}`,
+        [id, status],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('model_configs', `模型配置 ${id} 不存在`);
+      return toModel(row);
+    },
+  };
+
+  const usage: UsageLedgerRepository = {
+    async record(input) {
+      const result = await db.query<{ id: string }>(
+        `INSERT INTO usage_ledger
+            (work_id, chapter_id, task_id, generation_id, model_id, mode, role,
+             tokens_in, tokens_out, cache_hit_input_tokens, cache_miss_input_tokens, cost_micro)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+          RETURNING id`,
+        [
+          input.workId ?? null,
+          input.chapterId ?? null,
+          input.taskId ?? null,
+          input.generationId ?? null,
+          input.modelId ?? null,
+          input.mode ?? null,
+          input.role ?? null,
+          input.tokensIn,
+          input.tokensOut,
+          input.cacheHitInputTokens ?? 0,
+          input.cacheMissInputTokens ?? input.tokensIn,
+          input.costMicro.toString(),
+        ],
+      );
+      return { id: result.rows[0]?.id ?? '' };
+    },
+
+    async sumCostMicro(workId) {
+      // bigint 走字符串读回再转 BigInt（§9.4：禁止 SUM 后直接当 number）
+      const result = await db.query<{ total: string }>(
+        'SELECT COALESCE(SUM(cost_micro), 0)::text AS total FROM usage_ledger WHERE work_id = $1',
+        [workId],
+      );
+      return BigInt(result.rows[0]?.total ?? '0');
+    },
+
+    async countByGeneration(generationId) {
+      const result = await db.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM usage_ledger WHERE generation_id = $1',
+        [generationId],
+      );
+      return result.rows[0]?.n ?? 0;
+    },
+  };
+
+  return { works, chapters, tasks, generations, models, usage };
 }

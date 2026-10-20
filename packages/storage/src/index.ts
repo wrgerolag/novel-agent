@@ -70,6 +70,8 @@ export type {
   Executor,
   GenerationRecord,
   GenerationsRepository,
+  ModelConfigRecord,
+  ModelConfigsRepository,
   QueryResult,
   RepositorySet,
   StorageCapabilities,
@@ -78,6 +80,8 @@ export type {
   TaskStepRecord,
   TxContext,
   UnitOfWork,
+  UsageLedgerRepository,
+  UsageRecordInput,
   WorkRecord,
   WorksRepository,
 } from './repository/ports';

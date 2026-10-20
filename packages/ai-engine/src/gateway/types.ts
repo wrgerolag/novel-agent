@@ -1,0 +1,56 @@
+/**
+ * 模型网关的类型契约（FR-13 基础 / 架构 §3.2 ai-engine）。
+ *
+ * 设计要点：
+ * - **网关只做「一次调用」**：不读库、不管重试策略、不管成本——那些属于用例层与 S1-AI-04。
+ * - **流式优先**：`streamChat` 是所有调用的唯一入口（非流式由 `stream:false` 兼容），
+ *   因为 FR-02 要求逐字上屏；把两条路径分开会得到两套错误映射。
+ * - **计量随结果返回**：`usage` 与文本同源产出，避免「正文回来了但 token 丢了」。
+ */
+'use strict';
+
+/** 支持的角色（与 OpenAI 兼容协议一致）。 */
+export type ChatRole = 'system' | 'user' | 'assistant';
+
+export interface ChatMessage {
+  readonly role: ChatRole;
+  readonly content: string;
+}
+
+export interface ChatRequest {
+  readonly messages: readonly ChatMessage[];
+  readonly temperature?: number;
+  readonly maxTokens?: number;
+  /**
+   * 前缀缓存分界（v1.5 `generations.cache_prefix_hash` 的输入；S1 只透传不解释）。
+   * 协议侧对应 `cache_prefix` / `prompt_cache_key` 之类的厂商扩展。
+   */
+  readonly cachePrefix?: string;
+}
+
+/** token 计量（缺失时由 meter 估算，见 meter/usage.ts）。 */
+export interface ChatUsage {
+  readonly tokensIn: number;
+  readonly tokensOut: number;
+  readonly cacheHitInputTokens?: number;
+}
+
+export interface ChatResult {
+  readonly text: string;
+  readonly usage: ChatUsage;
+  readonly finishReason: string | null;
+  readonly model: string;
+  /** 首字延迟（ms）；流式才有。 */
+  readonly ttftMs: number | null;
+  readonly durationMs: number;
+}
+
+/** 流式回调（每收到一段增量调用一次；SSE 帧序与文本一一对应）。 */
+export type ChunkHandler = (delta: string, meta: { readonly index: number }) => void;
+
+/** 网关接口（FakeProvider 与真实 provider 实现同一个面）。 */
+export interface ChatGateway {
+  readonly provider: string;
+  readonly model: string;
+  streamChat(request: ChatRequest, onChunk?: ChunkHandler): Promise<ChatResult>;
+}

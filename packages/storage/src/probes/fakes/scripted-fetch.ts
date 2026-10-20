@@ -86,9 +86,17 @@ export class ScriptedFetch implements FetchStub {
     }
     if (script.kind === 'truncated') {
       const encoder = new TextEncoder();
+      // 关键：**先交付前缀，再在下次 pull 时报错**。
+      // 若在 start() 里「enqueue 后立刻 error」，WHATWG 流会丢弃已入队的分片，
+      // 读取方永远拿不到 partialText —— 那就测不出「EX-06 保留已上屏内容」。
+      let delivered = false;
       const stream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(encoder.encode(script.body.slice(0, script.cutAt)));
+        pull(controller) {
+          if (!delivered) {
+            delivered = true;
+            controller.enqueue(encoder.encode(script.body.slice(0, script.cutAt)));
+            return;
+          }
           controller.error(new Error('ScriptedFetch：流中途截断'));
         },
       });
