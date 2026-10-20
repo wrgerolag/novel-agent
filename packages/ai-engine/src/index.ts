@@ -35,6 +35,22 @@ export type {
   ChunkHandler,
 } from './gateway/types';
 
+// ── 参考书解析与切块（S1-AI-02；FR-01） ──
+export { detectChapters, matchHeading, MAX_TITLE_LEN } from './refs/chapter-split';
+export type { DetectedChapter } from './refs/chapter-split';
+export { chunkDocument, DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE } from './refs/chunk';
+export type { ChunkDraft, ChunkOptions } from './refs/chunk';
+export { asRefParseError, RefParseError } from './refs/errors';
+export type { RefErrorCode } from './refs/errors';
+export { MAX_REF_BYTES, detectFormat, parseBook } from './refs/parse-ref';
+export type { ParsedBook, ParseBookInput, RefFormat } from './refs/parse-ref';
+export { countWords, normalizeText, xmlToText } from './refs/text';
+export { hashBytes, importReferenceBook } from './refs/import-ref';
+export type { ImportOutcome, ImportRefInput, ImportStorage } from './refs/import-ref';
+export { decodePlainText, gbkAvailable } from './refs/formats/txt';
+export { extractDocxText, parseDocx } from './refs/formats/docx';
+export { extractXhtmlText, parseEpub } from './refs/formats/epub';
+
 // ── 计量（S1-AI-01） ──
 export { createChatMeter, estimateTokens, UsageRecordError } from './meter/usage';
 export type { ChatCallContext, ChatMeter } from './meter/usage';

@@ -30,7 +30,9 @@
     "verify": "depcruise --config .dependency-cruiser.cjs --output-type err packages apps",
     "db:verify-schema": "tsx ops/verify-schema.ts",
     "ops:reconcile": "tsx ops/reconcile.ts",
-    "ops:queue-smoke": "tsx ops/queue-smoke.ts"
+    "ops:queue-smoke": "tsx ops/queue-smoke.ts",
+    "fixtures:refs": "tsx ops/fixtures-refs.ts",
+    "refs:verify": "tsx ops/refs-acceptance.ts"
   },
   "devDependencies": {
     "@types/node": "^22",

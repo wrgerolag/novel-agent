@@ -1,0 +1,281 @@
+/**
+ * S1-AI-02 参考书解析与切块：结构性验收（不依赖 PG）。
+ * 真库写入与性能门槛见 `refs.integration.test.ts`。
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import { detectChapters, matchHeading, MAX_TITLE_LEN } from './chapter-split';
+import { chunkDocument, DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE } from './chunk';
+import { countWords, normalizeText, xmlToText } from './text';
+import { writeZip } from './zip';
+import { extractDocxText } from './formats/docx';
+import { decodePlainText, gbkAvailable } from './formats/txt';
+import { detectFormat, parseBook } from './parse-ref';
+import { RefParseError } from './errors';
+
+const encoder = new TextEncoder();
+
+// ── 章节识别 ────────────────────────────────────────────────────────────────
+
+describe('① 章节标题判定', () => {
+  it('四类体例都能识别', () => {
+    expect(matchHeading('第一章 夜雨')).toBe('第一章 夜雨');
+    expect(matchHeading('第 12 章')).toBe('第 12 章');
+    expect(matchHeading('第一百零八回 风雪')).toBe('第一百零八回 风雪');
+    expect(matchHeading('楔子')).toBe('楔子');
+    expect(matchHeading('尾声')).toBe('尾声');
+    expect(matchHeading('Chapter 3 The Road')).toBe('Chapter 3 The Road');
+    expect(matchHeading('12、归途')).toBe('12、归途');
+  });
+
+  it('负例：正文中提及「第二章」不算标题（不能因为含词组就切章）', () => {
+    expect(matchHeading('他忽然想起第二章里那句誓言。')).toBeNull(); // 含句号
+    expect(matchHeading('第二章里说过的事，此刻都涌上来。')).toBeNull();
+    expect(matchHeading('  ')).toBeNull();
+    expect(
+      matchHeading(
+        `第一章的开头总是这样写${'啊'.repeat(MAX_TITLE_LEN)}`,
+      ),
+    ).toBeNull(); // 超长
+  });
+
+  it('无标题体例 → 整本 1 章；有前导 → idx=0 记为「开篇」', () => {
+    const noHeadings = detectChapters('正文第一段。\n正文第二段。', countWords);
+    expect(noHeadings).toHaveLength(1);
+    expect(noHeadings[0]?.title).toBeNull();
+
+    const withPrelude = detectChapters('作者的话：本书纯属虚构。\n\n第一章 夜雨\n正文。', countWords);
+    expect(withPrelude).toHaveLength(2);
+    expect(withPrelude[0]?.title).toBe('开篇');
+    expect(withPrelude[1]?.title).toBe('第一章 夜雨');
+  });
+
+  it('偏移严格递增且不越界，slice 后能拼回原文', () => {
+    const text = '楔子\n甲内容。\n第一章 乙\n乙内容。\n第二章 丙\n丙内容。';
+    const chapters = detectChapters(text, countWords);
+    expect(chapters).toHaveLength(3); // 无前导 → 楔子 / 第一章 / 第二章
+    let prev = 0;
+    for (const ch of chapters) {
+      expect(ch.charStart).toBeGreaterThanOrEqual(prev);
+      expect(ch.charEnd).toBeGreaterThan(ch.charStart);
+      expect(ch.charEnd).toBeLessThanOrEqual(text.length);
+      prev = ch.charEnd;
+    }
+    expect(chapters.map((c) => c.idx)).toEqual(chapters.map((_, i) => i));
+    expect(chapters[chapters.length - 1]?.charEnd).toBe(text.length);
+  });
+});
+
+// ── 切块 ────────────────────────────────────────────────────────────────────
+
+describe('② 切块：500 字 / 80 重叠 / 不跨章', () => {
+  const para = (seed: number, n: number): string =>
+    Array.from({ length: n }, (_, i) => `第${seed}段第${i}句的内容在风中散开。`).join('');
+
+  const buildBook = (perChapter: number, chapters: number): string => {
+    const parts: string[] = [];
+    for (let c = 0; c < chapters; c += 1) {
+      parts.push(`第${c + 1}章 标题\n${para(c, perChapter)}`);
+    }
+    return parts.join('\n\n');
+  };
+
+  it('每块 ≤ size（按字数口径），且相邻块有重叠但不是整段重复', () => {
+    const text = buildBook(40, 3); // 每章约 40 句 ≈ 480 字 → 每章 1–2 块
+    const chapters = detectChapters(text, countWords);
+    const chunks = chunkDocument(text, chapters);
+
+    expect(chunks.length).toBeGreaterThanOrEqual(3);
+    for (const ch of chunks) {
+      expect(countWords(ch.body)).toBeLessThanOrEqual(DEFAULT_CHUNK_SIZE + 1);
+      expect(ch.charLen).toBe(ch.body.length);
+      expect(ch.tokenEst).toBeGreaterThan(0);
+    }
+    expect(chunks.map((c) => c.idx)).toEqual(chunks.map((_, i) => i));
+  });
+
+  it('绝不跨章：同一块的 chapterIdx 唯一，且 body 不越出该章区间', () => {
+    const text = buildBook(120, 4);
+    const chapters = detectChapters(text, countWords);
+    const chunks = chunkDocument(text, chapters);
+    for (const chunk of chunks) {
+      const chapter = chapters[chunk.chapterIdx];
+      expect(chapter).toBeDefined();
+      const absStart = text.indexOf(chunk.body);
+      expect(absStart).toBeGreaterThanOrEqual(chapter?.charStart ?? 0);
+      expect(absStart + chunk.body.length).toBeLessThanOrEqual(chapter?.charEnd ?? 0);
+    }
+  });
+
+  it('size 的单位是「字」不是「字符」：单块实际字数 ≤ size 且尽量接近', () => {
+    // 每个点与 dashes/punct 混合，验证不会因为标点被少算成更短的块
+    const sentences = '雨还在下，风把门吹得吱呀响。屋里没人应声，只有炭盆里的火星子在跳。';
+    const text = `第一章 夜雨\n${sentences.repeat(30)}`;
+    const chapters = detectChapters(text, countWords);
+    const chunks = chunkDocument(text, chapters);
+    const words = chunks.map((c) => countWords(c.body));
+    expect(Math.max(...words)).toBeLessThanOrEqual(DEFAULT_CHUNK_SIZE);
+    // 标点不计字：若实现误用字符偏移，最大块字数会明显小于 size（≥10% 差距）
+    expect(Math.max(...words)).toBeGreaterThan(DEFAULT_CHUNK_SIZE * 0.9);
+  });
+
+  it('重叠区间落在 [1, overlap+容差] 字内（不丢上下文，也不重复过多）', () => {
+    const text = buildBook(200, 1);
+    const chapters = detectChapters(text, countWords);
+    const chunks = chunkDocument(text, chapters);
+    expect(chunks.length).toBeGreaterThan(2);
+
+    const first = chunks[0]?.body ?? '';
+    const second = chunks[1]?.body ?? '';
+    let overlapChars = 0;
+    for (let k = Math.min(first.length, second.length); k > 0; k -= 1) {
+      if (first.endsWith(second.slice(0, k))) {
+        overlapChars = k;
+        break;
+      }
+    }
+    expect(overlapChars).toBeGreaterThan(0);
+    expect(countWords(second.slice(0, overlapChars))).toBeLessThanOrEqual(DEFAULT_CHUNK_OVERLAP + 40);
+  });
+
+  it('整本无章节标题时不退化：单章也能按 size 切完（性能 + 正确性）', () => {
+    const text = '他没有说话，只是把灯芯又挑亮了一点。'.repeat(600); // ≈ 1 万字
+    const chapters = detectChapters(text, countWords);
+    expect(chapters).toHaveLength(1);
+    const chunks = chunkDocument(text, chapters);
+    expect(chunks.length).toBeGreaterThan(15);
+    for (const chunk of chunks) expect(countWords(chunk.body)).toBeLessThanOrEqual(DEFAULT_CHUNK_SIZE);
+  });
+
+  it('参数非法立刻报错，不留静默默认值', () => {
+    expect(() => chunkDocument('abc', [], { size: 0 })).toThrow(RangeError);
+    expect(() => chunkDocument('abc', [], { overlap: DEFAULT_CHUNK_SIZE })).toThrow(RangeError);
+  });
+});
+
+// ── 文本与编码 ──────────────────────────────────────────────────────────────
+
+describe('③ 文本清洗与编码', () => {
+  it('实体还原 + 去标签 + 不可见字符', () => {
+    expect(xmlToText('<w:t>A &amp; B</w:t>')).toBe('A & B');
+    expect(xmlToText('<!-- 注释 --><p>正文&#20320;</p>')).toBe('正文你');
+    expect(normalizeText('a\u200b\r\nb\n\n\n\nc')).toBe('a\nb\n\nc');
+  });
+
+  it('字数口径：CJK 逐字、拉丁按词、标点不计', () => {
+    expect(countWords('一二三四')).toBe(4);
+    expect(countWords('hello world')).toBe(2);
+    expect(countWords('。，！？')).toBe(0);
+    expect(countWords('奈特 Kaito said OK')).toBe(2 + 3); // 奈特 + Kaito/said/OK
+  });
+
+  it('UTF-8 / BOM / UTF-16LE 都能读', () => {
+    expect(decodePlainText(encoder.encode('你好'))).toBe('你好');
+    expect(decodePlainText(new Uint8Array([0xef, 0xbb, 0xbf, ...encoder.encode('你好')]))).toBe('你好');
+    const utf16 = Buffer.from('你好', 'utf16le');
+    expect(decodePlainText(new Uint8Array([0xff, 0xfe, ...utf16]))).toBe('你好');
+  });
+
+  it('非法 UTF-8 落到 GBK/GB18030；全不可解则抛 E_REF_ENCODING', () => {
+    const gbk = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4]); // 中文
+    if (gbkAvailable()) {
+      expect(decodePlainText(gbk)).toBe('中文');
+    } else {
+      expect(() => decodePlainText(gbk)).toThrow(/无法识别编码/);
+    }
+    expect(() => decodePlainText(new Uint8Array([0xff, 0xfe, 0x00]))).not.toThrow(); // UTF-16 分支
+    expect(() => decodePlainText(new Uint8Array(0))).toThrow(/为空/);
+  });
+});
+
+// ── 三格式解析 ──────────────────────────────────────────────────────────────
+
+describe('④ txt / docx / epub 解析', () => {
+  const docxXml = `<?xml version="1.0"?>
+<w:document><w:body>
+  <w:p><w:r><w:t>第一章 夜雨</w:t></w:r></w:p>
+  <w:p><w:r><w:t>雨下了整夜。</w:t></w:r><w:r><w:t>他一直没有睡。</w:t></w:r></w:p>
+  <w:p><w:r><w:t>第二章 拂晓</w:t></w:r></w:p>
+  <w:p><w:r><w:t>天亮时才停。</w:t></w:r></w:p>
+</w:body></w:document>`;
+
+  it('docx：同一段落被多个 run 切开也能拼回一句', () => {
+    const text = extractDocxText(docxXml);
+    expect(text).toContain('雨下了整夜。他一直没有睡。');
+    expect(text.split('\n')).toHaveLength(4);
+  });
+
+  it('docx 端到端（真实 zip）', async () => {
+    const bytes = await writeZip([{ name: 'word/document.xml', data: docxXml }]);
+    const book = await parseBook({ bytes, fileName: 'x.docx' });
+    expect(book.format).toBe('docx');
+    expect(book.chapters.length).toBeGreaterThanOrEqual(2);
+    expect(book.chunks.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('epub：按 spine 顺序而不是文件名顺序', async () => {
+    const epub = await writeZip([
+      { name: 'META-INF/container.xml', data: `<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>` },
+      {
+        name: 'OEBPS/content.opf',
+        data: `<package><manifest>
+          <item id="a" href="p003.xhtml" media-type="application/xhtml+xml"/>
+          <item id="b" href="p001.xhtml" media-type="application/xhtml+xml"/>
+        </manifest><spine><itemref idref="b"/><itemref idref="a"/></spine></package>`,
+      },
+      { name: 'OEBPS/p001.xhtml', data: '<html><body><h1>第一章 夜雨</h1><p>雨下了整夜。</p></body></html>' },
+      { name: 'OEBPS/p003.xhtml', data: '<html><body><h1>第二章 拂晓</h1><p>天亮时才停。</p></body></html>' },
+    ]);
+    const book = await parseBook({ bytes: epub, fileName: 'x.epub' });
+    expect(book.format).toBe('epub');
+    expect(book.text.indexOf('第一章 夜雨')).toBeLessThan(book.text.indexOf('第二章 拂晓'));
+    expect(book.text).toContain('雨下了整夜。\n');
+  });
+
+  it('txt 端到端', async () => {
+    const book = await parseBook({
+      bytes: encoder.encode('第一章 夜雨\n雨下了整夜。\n\n第二章 拂晓\n天亮时才停。'),
+      fileName: 'x.txt',
+    });
+    expect(book.format).toBe('txt');
+    expect(book.chapters.length).toBe(2);
+  });
+
+  it('格式判定：先看魔数，扩展名与内容不符时报得准', () => {
+    expect(detectFormat(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), 'a.docx')).toBe('docx');
+    expect(() => detectFormat(new Uint8Array([1, 2, 3]), 'a.docx')).toThrow(/假的 \.docx|下载不完整/);
+    expect(() => detectFormat(new Uint8Array([1, 2, 3]), 'a.pdf')).toThrow(/不支持的格式/);
+    expect(() => detectFormat(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), 'noext')).toThrow(/扩展名/);
+  });
+});
+
+// ── 损坏件（EX-01：只失败这一本） ───────────────────────────────────────────
+
+describe('⑤ 损坏件必须给出明确 code，且不被误判为「解析成功 0 章」', () => {
+  it.each([
+    ['空文件', new Uint8Array(0), 'E_REF_EMPTY'],
+    ['乱码 docx（非 zip）', new Uint8Array([1, 2, 3, 4]), 'E_REF_ZIP_INVALID'],
+    ['docx 包内缺 document.xml', new Uint8Array([0x50, 0x4b, 0x03, 0x04]), 'E_REF_ZIP_INVALID'],
+  ])('%s → %s', async (_label, bytes, code) => {
+    await expect(parseBook({ bytes, fileName: 'bad.docx' })).rejects.toMatchObject({ code });
+  });
+
+  it('截断的 docx（有 central directory 缺失）→ ZIP_INVALID 而不是静默 0 章', async () => {
+    const full = await writeZip([{ name: 'word/document.xml', data: '<w:document/>' }]);
+    const truncated = new Uint8Array(full.subarray(0, Math.floor(full.length / 2)));
+    await expect(parseBook({ bytes: truncated, fileName: 'cut.docx' })).rejects.toBeInstanceOf(
+      RefParseError,
+    );
+  });
+
+  it('epub 缺 spine/manifest → 不是 md 静默跳过，而是明确报正文为空', async () => {
+    const epub = await writeZip([
+      { name: 'META-INF/container.xml', data: '<container><rootfiles><rootfile full-path="a.opf"/></rootfiles></container>' },
+      { name: 'a.opf', data: '<package><manifest></manifest><spine></spine></package>' },
+    ]);
+    await expect(parseBook({ bytes: epub, fileName: 'empty.epub' })).rejects.toMatchObject({
+      code: 'E_REF_EMPTY',
+    });
+  });
+});

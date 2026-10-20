@@ -195,6 +195,83 @@ export interface GenerationsRepository {
   finish(id: string, status: 'completed' | 'failed' | 'aborted'): Promise<GenerationRecord>;
 }
 
+/**
+ * 参考书（refs）写入批次。
+ *
+ * 幂等的关键：`UNIQUE(ref_id, idx)` + `ON CONFLICT DO UPDATE`——**保留原有 uuid**。
+ * 一旦换 uuid，`chunk_vec.chunk_id`（多态主键、无外键）就会指向不存在的行，
+ * 向量与文本悄悄脱钩，而表面上「重跑后行数不变」依然成立（这种假绿最危险）。
+ */
+export interface RefChapterUpsertRow {
+  readonly idx: number;
+  readonly title: string | null;
+  readonly charStart: number;
+  readonly charEnd: number;
+  readonly wordCount: number;
+}
+
+export interface RefChunkUpsertRow {
+  readonly idx: number;
+  readonly chapterId: string;
+  readonly body: string;
+  readonly charLen: number;
+  readonly tokenEst: number;
+}
+
+export interface RefRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly title: string;
+  readonly format: string;
+  readonly filePath: string;
+  readonly fileHash: string;
+  readonly sizeBytes: number;
+  readonly wordCount: number;
+  readonly chapterCount: number;
+  readonly status: string;
+  readonly errorCode: string | null;
+  readonly parseVersion: number;
+}
+
+export interface RefsRepository {
+  create(input: {
+    workId: string;
+    title: string;
+    format: 'txt' | 'docx' | 'epub';
+    filePath: string;
+    fileHash: string;
+    sizeBytes: number;
+  }): Promise<RefRecord>;
+  getById(id: string): Promise<RefRecord | null>;
+  /**
+   * 批量 upsert 章节（多值 INSERT，默认 500 行/批）。
+   * 必须在事务内调用（`TxContext`）：封面 half-written 的中间态会让 trgm 索引
+   * 里出现这本书的一半内容，而 `refs.status` 还停在 parsing（EX-01 隔离的前提是原子）。
+   */
+  upsertChapters(
+    tx: TxContext,
+    refId: string,
+    rows: readonly RefChapterUpsertRow[],
+    options?: { batchSize?: number },
+  ): Promise<readonly { id: string; idx: number }[]>;
+  /** 批量 upsert 分块（同上，500 行/批）。 */
+  upsertChunks(
+    tx: TxContext,
+    refId: string,
+    workId: string,
+    rows: readonly RefChunkUpsertRow[],
+    options?: { batchSize?: number },
+  ): Promise<number>;
+  /** 删除 `idx >= fromIdx` 的旧章节（级联其分块）——换书重收稿或章节数变少时用。 */
+  deleteChaptersFrom(tx: TxContext, refId: string, fromIdx: number): Promise<number>;
+  markReady(
+    tx: TxContext,
+    id: string,
+    patch: { wordCount: number; chapterCount: number },
+  ): Promise<RefRecord>;
+  markFailed(id: string, errorCode: string, message?: string): Promise<RefRecord>;
+}
+
 /** 仓储集合（业务层只拿到这个对象，不关心 PG 细节）。 */
 export interface RepositorySet {
   readonly works: WorksRepository;
@@ -206,6 +283,8 @@ export interface RepositorySet {
   readonly models: ModelConfigsRepository;
   /** 用量账本（每次模型调用必须落一条，FR-14/18）。 */
   readonly usage: UsageLedgerRepository;
+  /** 参考书及其章节/分块（S1-AI-02：批量 upsert 是幂等的唯一保证）。 */
+  readonly refs: RefsRepository;
   readonly capabilities: StorageCapabilities;
   /** 事务抽象（唯一入口）。 */
   readonly uow: UnitOfWork;

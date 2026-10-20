@@ -27,6 +27,8 @@ import type {
   GenerationsRepository,
   ModelConfigRecord,
   ModelConfigsRepository,
+  RefRecord,
+  RefsRepository,
   TaskRecord,
   TaskStepRecord,
   TasksRepository,
@@ -52,6 +54,16 @@ const STEP_COLUMNS = 'id, task_id, unit_key, status, attempt, result_version_id'
 const GENERATION_COLUMNS = 'id, work_id, chapter_id, kind, role, status';
 const MODEL_COLUMNS =
   'id, mode, provider, kind, model_name, base_url, key_last4, capabilities_json, status, priority';
+
+const REF_COLUMNS =
+  'id, work_id, title, format, file_path, file_hash, size_bytes, word_count, chapter_count, status, error_code, parse_version';
+
+/**
+ * 批量写入的批大小：**500 行/批**（验收硬指标）。
+ * 上限来自 PG 的参数上限 65535：ref_chunks 每行 6 个参数，500 行 = 3000，安全；
+ * 每行 body 只占 1 个参数（不展开成大对象），所以这里不会被大文本顶爆。
+ */
+export const REF_BATCH_SIZE = 500;
 
 interface WorkRow extends Record<string, unknown> {
   id: string;
@@ -156,6 +168,36 @@ const toGeneration = (row: GenerationRow): GenerationRecord => ({
   role: row.role,
   status: row.status,
 });
+interface RefRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  title: string;
+  format: string;
+  file_path: string;
+  file_hash: string;
+  size_bytes: string;
+  word_count: number;
+  chapter_count: number;
+  status: string;
+  error_code: string | null;
+  parse_version: number;
+}
+
+const toRef = (row: RefRow): RefRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  title: row.title,
+  format: row.format,
+  filePath: row.file_path,
+  fileHash: row.file_hash,
+  sizeBytes: Number(row.size_bytes),
+  wordCount: row.word_count,
+  chapterCount: row.chapter_count,
+  status: row.status,
+  errorCode: row.error_code,
+  parseVersion: row.parse_version,
+});
+
 interface ModelRow extends Record<string, unknown> {
   id: string;
   mode: 'byok' | 'platform';
@@ -206,6 +248,7 @@ export function createPgRepositories(pool: Pool): {
   generations: GenerationsRepository;
   models: ModelConfigsRepository;
   usage: UsageLedgerRepository;
+  refs: RefsRepository;
 } {
   const db = createExecutor(pool);
 
@@ -587,5 +630,130 @@ export function createPgRepositories(pool: Pool): {
     },
   };
 
-  return { works, chapters, tasks, generations, models, usage };
+  const refs: RefsRepository = {
+    async create(input) {
+      const result = await db.query<RefRow>(
+        `INSERT INTO refs (work_id, title, format, file_path, file_hash, size_bytes)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           ON CONFLICT (work_id, file_hash) DO UPDATE
+             SET file_path = EXCLUDED.file_path, updated_at = now()
+           RETURNING ${REF_COLUMNS}`,
+        [
+          input.workId,
+          input.title,
+          input.format,
+          input.filePath,
+          input.fileHash,
+          input.sizeBytes,
+        ],
+      );
+      return toRef(result.rows[0] as RefRow);
+    },
+
+    async getById(id) {
+      const result = await db.query<RefRow>(
+        `SELECT ${REF_COLUMNS} FROM refs WHERE id = $1`,
+        [id],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toRef(row);
+    },
+
+    async upsertChapters(tx, refId, rows, options) {
+      const batch = options?.batchSize ?? REF_BATCH_SIZE;
+      const out: { id: string; idx: number }[] = [];
+      for (let i = 0; i < rows.length; i += batch) {
+        const slice = rows.slice(i, i + batch);
+        const params: unknown[] = [refId];
+        const tuples: string[] = [];
+        slice.forEach((row, k) => {
+          const base = k * 5;
+          // ref_id 是 $1（整批共用），其余 5 列逐行排到 $2..
+          tuples.push(
+            `($1, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6})`,
+          );
+          params.push(row.idx, row.title, row.charStart, row.charEnd, row.wordCount);
+        });
+        const result = await tx.executor.query<{ id: string; idx: number }>(
+          `INSERT INTO ref_chapters (ref_id, idx, title, char_start, char_end, word_count)
+             VALUES ${tuples.join(', ')}
+             ON CONFLICT (ref_id, idx) DO UPDATE
+               SET title = EXCLUDED.title,
+                   char_start = EXCLUDED.char_start,
+                   char_end = EXCLUDED.char_end,
+                   word_count = EXCLUDED.word_count,
+                   updated_at = now()
+             RETURNING id, idx`,
+          params,
+        );
+        out.push(...result.rows);
+      }
+      return out;
+    },
+
+    async upsertChunks(tx, refId, workId, rows, options) {
+      const batch = options?.batchSize ?? REF_BATCH_SIZE;
+      let written = 0;
+      for (let i = 0; i < rows.length; i += batch) {
+        const slice = rows.slice(i, i + batch);
+        const params: unknown[] = [refId, workId];
+        const tuples: string[] = [];
+        slice.forEach((row, k) => {
+          const base = 2 + k * 5;
+          // $1=ref_id、$2=work_id 整批共用，其余 5 列逐行
+          tuples.push(
+            `($1, $2, $${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5})`,
+          );
+          params.push(row.chapterId, row.idx, row.body, row.charLen, row.tokenEst);
+        });
+        const result = await tx.executor.query(
+          `INSERT INTO ref_chunks (ref_id, work_id, ref_chapter_id, idx, body, char_len, token_est)
+             VALUES ${tuples.join(', ')}
+             ON CONFLICT (ref_id, idx) DO UPDATE
+               SET ref_chapter_id = EXCLUDED.ref_chapter_id,
+                   body = EXCLUDED.body,
+                   char_len = EXCLUDED.char_len,
+                   token_est = EXCLUDED.token_est,
+                   updated_at = now()`,
+          params,
+        );
+        written += result.rowCount ?? slice.length;
+      }
+      return written;
+    },
+
+    async deleteChaptersFrom(tx, refId, fromIdx) {
+      const result = await tx.executor.query(
+        'DELETE FROM ref_chapters WHERE ref_id = $1 AND idx >= $2',
+        [refId, fromIdx],
+      );
+      return result.rowCount ?? 0;
+    },
+
+    async markReady(tx, id, patch) {
+      const result = await tx.executor.query<RefRow>(
+        `UPDATE refs SET word_count = $2, chapter_count = $3, status = 'ready',
+                error_code = NULL, updated_at = now()
+           WHERE id = $1 RETURNING ${REF_COLUMNS}`,
+        [id, patch.wordCount, patch.chapterCount],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('refs', `参考书 ${id} 不存在`);
+      return toRef(row);
+    },
+
+    async markFailed(id, errorCode, message) {
+      const result = await db.query<RefRow>(
+        `UPDATE refs SET status = 'failed', error_code = $2,
+                error_message = $3, updated_at = now()
+           WHERE id = $1 RETURNING ${REF_COLUMNS}`,
+        [id, errorCode, message ?? null],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('refs', `参考书 ${id} 不存在`);
+      return toRef(row);
+    },
+  };
+
+  return { works, chapters, tasks, generations, models, usage, refs };
 }

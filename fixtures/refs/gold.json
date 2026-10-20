@@ -1,0 +1,31 @@
+{
+  "generatedAt": "2026-10-20",
+  "seedFixed": true,
+  "totalWords": 1210653,
+  "books": [
+    {
+      "file": "ref-a-50w.txt",
+      "format": "txt",
+      "chapters": 201,
+      "words": 505249,
+      "sha256": "b10b46f679bba523cb7154d05c979cb8e3bdfd95c745adc94f01ec38a3eeb381",
+      "bytes": 1877117
+    },
+    {
+      "file": "ref-b-50w.docx",
+      "format": "docx",
+      "chapters": 181,
+      "words": 504086,
+      "sha256": "43ef0d8740ba6b258883733cba07f3deed8ca441481914176f356c16d851f1e0",
+      "bytes": 185513
+    },
+    {
+      "file": "ref-c-20w.epub",
+      "format": "epub",
+      "chapters": 61,
+      "words": 201318,
+      "sha256": "3474c567b51655ee855056b5812e852370d36690855a6404220eaa6fed5815eb",
+      "bytes": 147854
+    }
+  ]
+}
