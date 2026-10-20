@@ -17,7 +17,7 @@ import type { DbFailCause, DbProbe, DbPingResult } from '../../probes/types';
 /** PG SQLSTATE → EX-22 的 detail.cause 口径（§9.2 错误表）。 */
 export function mapPgErrorCause(error: unknown): DbFailCause {
   const code = (error as { code?: string } | null)?.code;
-  const errno = (error as { errno?: string } | null)?.errno;
+  const errno = (error as { errno?: string | number } | null)?.errno;
   switch (code) {
     case '3D000':
       return 'database_missing';
@@ -31,7 +31,18 @@ export function mapPgErrorCause(error: unknown): DbFailCause {
     default:
       break;
   }
-  if (errno === 'ECONNREFUSED' || errno === 'EHOSTUNREACH' || errno === 'ENOTFOUND' || errno === 'EAI_AGAIN') {
+  // 连接层错误：pg（node-postgres）把它们放在 error.code（不是 errno），
+  // 如 connect ECONNREFUSED 127.0.0.1:5433 → code='ECONNREFUSED'。
+  if (
+    code === 'ECONNREFUSED' ||
+    code === 'EHOSTUNREACH' ||
+    code === 'ENOTFOUND' ||
+    code === 'EAI_AGAIN' ||
+    errno === 'ECONNREFUSED' ||
+    errno === 'EHOSTUNREACH' ||
+    errno === 'ENOTFOUND' ||
+    errno === 'EAI_AGAIN'
+  ) {
     return 'connect_failed';
   }
   if ((error as { message?: string } | null)?.message?.includes('timeout')) {
