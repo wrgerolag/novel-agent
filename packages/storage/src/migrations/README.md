@@ -35,11 +35,13 @@ ALTER TABLE ... ;
   `-- migrate:no-transaction`（`CONCURRENTLY` 不能在事务里；迁移器识别该标记后不包 BEGIN）。
 - 加列带 `NOT NULL DEFAULT`（PG 11+ 是元数据操作，不重写表）；删列直接 `DROP COLUMN`。
 
-## 与架构文档的两处口径差异（有意为之，已在交付说明登记）
+## 两条已定稿口径（架构 §5.4-0 / §5.4-3，不再作为「待裁决差异」）
 
-1. **迁移文件由手写 SQL 承担，未引入 drizzle-kit**：drizzle-kit 需要一份 48 张表的 TS schema
-   作为生成源，会与 SQL 迁移形成「双写」；而本项目 `migrator` 已自带 §5.4 要求的 checksum 账本、
-   逐条事务、升级前备份、`no-transaction` 逃生口。若后续需要 drizzle 的类型推导，可在 S2 引入并
-   让 drizzle-kit **从 TS schema 生成 SQL**，再把生成物与本目录对拍（迁移文件仍是唯一执行事实源）。
-2. **`schema_migrations` 记录数 = 迁移文件数（当前 2 条）**，不是 1 条：§5.4-4 要求扩展单独成
-   `0000_extensions.sql`，故「1 条」是单文件模型下的写法；口径实质是「每条迁移都有 checksum 账本行」。
+1. **手写 SQL 是唯一执行事实源，不引入 drizzle-kit**：drizzle-kit 需要一份 48 张表的 TS schema
+   作为生成源，会与 SQL 迁移「双写」；而 HNSW 参数、`gin_trgm_ops`、带 `kind='chapter'` 谓词的
+   partial unique 这些只能在 SQL 里精确表达。自有 `migrator` 已覆盖 §5.4 的全部硬要求
+   （逐条事务、checksum 账本、篡改/降级拒启动、升级前备份、`no-transaction` 逃生口）。
+   **若 S2 需要类型推导**：只允许 introspect 反向生成 `src/schema/*.ts`，**禁止**用 TS 反向生成 SQL；
+   生成物与迁移文件不一致视为 CI 失败。
+2. **迁移粒度 = 一条文件一件事**：`schema_migrations` 行数 = 迁移文件数（当前 2 条，随迁移增长），
+   不是恒等于 1。粒度越细，失败回滚边界越小、账本定位越快、checksum 变更范围越小。

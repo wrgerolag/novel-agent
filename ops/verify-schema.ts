@@ -120,7 +120,7 @@ async function main(): Promise<void> {
       pass1,
       `applied=${report.applied.join(',')}；schema_version=${metaMap.get('schema_version')}；` +
         `vector_dim=${metaMap.get('vector_dim')}；账本 ${ledger.rows.length}/${files.length} 行，checksum 格式 ${checksumOk ? '全部合法' : '存在非法'}` +
-        `（口径说明：§5.4-4 要求扩展单独成 0000，故账本 2 行 = 迁移文件数；原验收「1 条」是单文件模型下的写法）`,
+        `（口径：§5.4-3 一条文件一件事 → 账本行数 = 迁移文件数；变更边界最小、定位最快）`,
     );
 
     // ── ② 48 张表 ──
