@@ -84,7 +84,7 @@ async function main(): Promise<void> {
       logger.warn('probe 模式（db seam 被替身替换）：跳过真实迁移执行');
     } else {
       try {
-        const report = await applyMigrations(config, doctor.pool);
+        const report = await applyMigrations(config, doctor.pool, logger);
         logger.info('迁移完成', {
           applied: report.applied,
           alreadyApplied: report.alreadyApplied.length,

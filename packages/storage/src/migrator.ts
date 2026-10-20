@@ -1,19 +1,31 @@
 /**
- * 迁移运行器（EX-14 / §11 启动序「迁移」步）。
+ * 迁移运行器（EX-14 / 架构 §5.4 / §11 启动序「迁移」步）。
  *
- * 口径（架构 §9.5、§5.2、§11）：
- * - 迁移文件 = src/migrations/*.sql，按文件名排序执行（drizzle-kit 生成，S1-DATA-01 起落文件）
- * - 每条迁移一个事务（PG 的 DDL 可回滚，失败时该条自动回滚）
- * - 账本表 schema_migrations：id/checksum/applied_at/app_version/duration_ms
- * - **已应用迁移文件的 checksum 与账本不一致 = 篡改 → 抛错**（§11「可维护」行：
- *   篡改任一已应用迁移文件的 checksum → 启动必须失败）
+ * 口径：
+ * - 迁移文件 = src/migrations/*.sql，按文件名排序执行（0000_extensions → 0001_schema_v1 …）
+ * - **每条迁移一个事务**（PG 的 DDL 可回滚，失败时该条自动回滚）
+ * - 文件含 `-- migrate:no-transaction` 时该条**不进事务**（§5.4-3④：CONCURRENTLY 不能在事务里）
+ * - 账本表 schema_migrations：id/checksum/applied_at/app_version/duration_ms（唯一事实源在本文件）
+ * - **已应用迁移文件的 checksum 与账本不一致 = 篡改 → 抛错拒绝启动**（§5.4-1）
+ * - **升级前必须产出 pg_dump -Fc 备份**（§5.4-2，由 beforeUpgrade 钩子注入，不可跳过）
+ * - **库内 schema_version 高于代码期望 = 降级安装 → 抛错拒绝启动**（§5.4-1）
  */
 'use strict';
 
 import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Pool } from 'pg';
+
+/**
+ * 当前代码期望的 schema 版本（与 0001_schema_v1 对应）。
+ * 库内 schema_meta.schema_version 高于此值 = 新版本写过库又回退旧代码 → 拒绝启动。
+ */
+export const SCHEMA_VERSION = 1;
+
+/** 迁移文件所在目录（`packages/storage/src/migrations`）。 */
+export const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'migrations');
 
 /** 账本表 DDL（与 §5.2 schema_migrations 一致）。 */
 const ENSURE_LEDGER_SQL = `
@@ -30,6 +42,8 @@ export interface MigrationFile {
   readonly id: string;
   readonly sql: string;
   readonly checksum: string;
+  /** 声明 `-- migrate:no-transaction`：该迁移不包事务（CONCURRENTLY 类）。 */
+  readonly noTransaction: boolean;
 }
 
 /** 已应用的迁移行。 */
@@ -43,6 +57,20 @@ export interface MigrateReport {
   readonly applied: readonly string[];
   readonly alreadyApplied: readonly string[];
   readonly expected: readonly string[];
+  readonly schemaVersion: number;
+  /** 升级前备份是否已产出（空库首建为 false——没有可备份的数据）。 */
+  readonly backedUp: boolean;
+}
+
+/** 运行参数。 */
+export interface MigrateOptions {
+  /**
+   * 升级前备份钩子（§5.4-2）。仅在「本次有迁移要执行 且 库内已有业务表」时调用——
+   * 空库首建没有可备份的数据，不应产生噪声备份文件。
+   */
+  readonly beforeUpgrade?: (pending: readonly string[]) => Promise<void>;
+  /** 迁移目录（默认 MIGRATIONS_DIR；测试可指向临时目录）。 */
+  readonly dir?: string;
 }
 
 /** 内容校验和（sha256 hex）。 */
@@ -55,8 +83,13 @@ export function sortMigrationIds(ids: readonly string[]): string[] {
   return [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
-/** 读取迁移目录（不存在或为空 → 空列表，骨架期合法）。 */
-export async function loadMigrationFiles(dir: string): Promise<MigrationFile[]> {
+/** 是否声明「不进事务」（§5.4-3④）。 */
+export function isNoTransaction(sql: string): boolean {
+  return /^\s*--\s*migrate:\s*no-transaction\b/m.test(sql);
+}
+
+/** 读取迁移目录（不存在或为空 → 空列表）。 */
+export async function loadMigrationFiles(dir: string = MIGRATIONS_DIR): Promise<MigrationFile[]> {
   let names: string[];
   try {
     names = await readdir(dir);
@@ -66,33 +99,129 @@ export async function loadMigrationFiles(dir: string): Promise<MigrationFile[]> 
   const files: MigrationFile[] = [];
   for (const name of sortMigrationIds(names.filter((n) => n.endsWith('.sql')))) {
     const sql = await readFile(join(dir, name), 'utf8');
-    files.push({ id: name, sql, checksum: computeChecksum(sql) });
+    files.push({
+      id: name,
+      sql,
+      checksum: computeChecksum(sql),
+      noTransaction: isNoTransaction(sql),
+    });
   }
   return files;
 }
 
 /** 篡改错误（携带期望/实际校验和，供启动失败页展示）。 */
 export class MigrationChecksumError extends Error {
-  constructor(readonly id: string, readonly expected: string, readonly actual: string) {
-    super(`迁移文件 ${id} 的 checksum 与 schema_migrations 不一致（expected ${expected}, actual ${actual}）——按 EX-14 拒绝启动`);
+  constructor(
+    readonly id: string,
+    readonly expected: string,
+    readonly actual: string,
+  ) {
+    super(
+      `迁移文件 ${id} 的 checksum 与 schema_migrations 不一致（expected ${expected}, actual ${actual}）——按 EX-14 拒绝启动`,
+    );
     this.name = 'MigrationChecksumError';
   }
 }
 
-/** 运行迁移（含校验和校验；每条一个事务）。 */
+/** 降级安装错误（库内版本比代码新）。 */
+export class SchemaVersionError extends Error {
+  constructor(
+    readonly dbVersion: number,
+    readonly codeVersion: number,
+  ) {
+    super(`库内 schema_version=${dbVersion} 高于代码期望的 ${codeVersion}——疑似降级安装，拒绝启动（§5.4-1）`);
+    this.name = 'SchemaVersionError';
+  }
+}
+
+/** 读库内 schema_version（表不存在 → 0 = 空库）。 */
+async function readDbSchemaVersion(pool: Pool): Promise<number> {
+  try {
+    const result = await pool.query<{ value: string }>(
+      "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+    );
+    const raw = result.rows[0]?.value;
+    return raw === undefined ? 0 : Number.parseInt(raw, 10);
+  } catch {
+    return 0; // schema_meta 尚未创建 = 空库
+  }
+}
+
+/** 库内是否已有业务表（决定是否需要「升级前备份」）。 */
+async function hasBusinessTables(pool: Pool): Promise<boolean> {
+  const result = await pool.query<{ count: string }>(
+    `SELECT count(*)::text AS count
+       FROM information_schema.tables
+      WHERE table_schema = current_schema()
+        AND table_name NOT IN ('schema_migrations')`,
+  );
+  return Number.parseInt(result.rows[0]?.count ?? '0', 10) > 0;
+}
+
+/** 执行单条迁移（事务档 / 非事务档）。 */
+async function applyOne(pool: Pool, file: MigrationFile, appVersion: string): Promise<void> {
+  const started = Date.now();
+  const client = await pool.connect();
+  const insertLedger = (): Promise<unknown> =>
+    client.query(
+      `INSERT INTO schema_migrations (id, checksum, app_version, duration_ms)
+       VALUES ($1, $2, $3, $4)`,
+      [file.id, file.checksum, appVersion, Date.now() - started],
+    );
+
+  if (file.noTransaction) {
+    try {
+      await client.query(file.sql);
+      await insertLedger();
+    } finally {
+      client.release();
+    }
+    return;
+  }
+
+  try {
+    await client.query('BEGIN');
+    await client.query(file.sql);
+    await insertLedger();
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/** 写回 schema_meta（schema_version / app_version）。 */
+async function writeSchemaMeta(pool: Pool, appVersion: string): Promise<void> {
+  await pool.query(
+    `INSERT INTO schema_meta (key, value, updated_at) VALUES
+       ('schema_version', $1, now()),
+       ('app_version', $2, now())
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+    [String(SCHEMA_VERSION), appVersion],
+  );
+}
+
+/** 运行迁移（校验和 → 升级前备份 → 逐条事务 → 写版本）。 */
 export async function runMigrations(
   pool: Pool,
-  migrationsDir: string,
-  appVersion: string,
+  migrationsDir: string = MIGRATIONS_DIR,
+  appVersion = '0.1.0',
+  options: MigrateOptions = {},
 ): Promise<MigrateReport> {
   await pool.query(ENSURE_LEDGER_SQL);
+
+  const dbVersion = await readDbSchemaVersion(pool);
+  if (dbVersion > SCHEMA_VERSION) throw new SchemaVersionError(dbVersion, SCHEMA_VERSION);
+
   const appliedRows = await pool.query<AppliedMigration>(
     'SELECT id, checksum FROM schema_migrations ORDER BY id',
   );
   const applied = new Map(appliedRows.rows.map((r) => [r.id, r.checksum]));
-  const files = await loadMigrationFiles(migrationsDir);
+  const files = await loadMigrationFiles(options.dir ?? migrationsDir);
 
-  // 校验和校验：已应用的文件被改动 → 篡改，拒绝继续。
+  // 校验和校验：已应用的文件被改动 → 篡改，拒绝继续（连备份都不做，直接失败）。
   for (const file of files) {
     const recorded = applied.get(file.id);
     if (recorded !== undefined && recorded !== file.checksum) {
@@ -100,36 +229,33 @@ export async function runMigrations(
     }
   }
 
-  const appliedNow: string[] = [];
-  const alreadyApplied: string[] = [];
-  for (const file of files) {
-    if (applied.has(file.id)) {
-      alreadyApplied.push(file.id);
-      continue;
-    }
-    const started = Date.now();
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(file.sql);
-      await client.query(
-        `INSERT INTO schema_migrations (id, checksum, app_version, duration_ms)
-         VALUES ($1, $2, $3, $4)`,
-        [file.id, file.checksum, appVersion, Date.now() - started],
-      );
-      await client.query('COMMIT');
-      appliedNow.push(file.id);
-    } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw error;
-    } finally {
-      client.release();
+  const pending = files.filter((file) => !applied.has(file.id));
+  const alreadyApplied = files.filter((file) => applied.has(file.id)).map((f) => f.id);
+
+  // 升级前备份（§5.4-2 不可跳过）：有待执行迁移且库内已有业务表时必须先备份。
+  let backedUp = false;
+  if (pending.length > 0 && (await hasBusinessTables(pool))) {
+    if (options.beforeUpgrade !== undefined) {
+      await options.beforeUpgrade(pending.map((f) => f.id));
+      backedUp = true;
+    } else {
+      throw new Error('升级前备份钩子缺失：库内已有 schema，禁止在未备份的情况下执行迁移（§5.4-2）');
     }
   }
+
+  const appliedNow: string[] = [];
+  for (const file of pending) {
+    await applyOne(pool, file, appVersion);
+    appliedNow.push(file.id);
+  }
+
+  if (appliedNow.length > 0) await writeSchemaMeta(pool, appVersion);
 
   return {
     applied: appliedNow,
     alreadyApplied,
     expected: files.map((f) => f.id),
+    schemaVersion: SCHEMA_VERSION,
+    backedUp,
   };
 }

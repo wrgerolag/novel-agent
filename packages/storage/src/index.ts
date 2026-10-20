@@ -25,16 +25,32 @@ export { createRedisProbe } from './redis/probe';
 // ── 迁移（EX-14 / §11 启动序） ──
 export {
   computeChecksum,
+  isNoTransaction,
   loadMigrationFiles,
   MigrationChecksumError,
+  MIGRATIONS_DIR,
   runMigrations,
+  SCHEMA_VERSION,
+  SchemaVersionError,
   sortMigrationIds,
 } from './migrator';
 export type {
   AppliedMigration,
+  MigrateOptions,
   MigrateReport,
   MigrationFile,
 } from './migrator';
+
+// ── 备份与恢复（FR-17 / §5.4-2） ──
+export {
+  assertBackupableDatabase,
+  backupFileName,
+  DEFAULT_PG_BIN_DIR,
+  dumpDatabase,
+  restoreDump,
+  sha256File,
+} from './backup';
+export type { BackupKind, DumpOptions, DumpResult, RestoreOptions } from './backup';
 
 // ── 测试注入点（§3.4；S1-QA-06 注册替身） ──
 export {

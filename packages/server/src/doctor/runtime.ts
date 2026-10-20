@@ -17,6 +17,7 @@ import {
   createPgPool,
   createPgProbe,
   createRedisProbe,
+  dumpDatabase,
   getOverride,
   loadMigrationFiles,
   realDiskProbe,
@@ -256,11 +257,40 @@ export async function ensureDataDirs(config: AppConfig): Promise<void> {
   }
 }
 
-/** 运行迁移（启动序第 3 步；篡改/执行失败直接抛错，由 main.ts 拒绝启动）。 */
-export async function applyMigrations(config: AppConfig, pool: PgPool) {
+/**
+ * 运行迁移（启动序第 3 步；篡改/执行失败直接抛错，由 main.ts 拒绝启动）。
+ *
+ * §5.4-2「升级前自动备份」不可跳过：库内已有 schema 且有待执行迁移时，
+ * 先 pg_dump -Fc 落到 data/backups/，再执行迁移（空库首建不产生噪声备份）。
+ */
+export async function applyMigrations(config: AppConfig, pool: PgPool, logger?: Logger) {
   return runMigrations(
     pool,
     join(config.repoRoot, 'packages/storage/src/migrations'),
     config.version,
+    {
+      beforeUpgrade: async (pending) => {
+        const label = pending.at(-1)?.replace(/\.sql$/, '');
+        const dump = await dumpDatabase({
+          databaseUrl: config.databaseUrl,
+          outDir: join(config.dataDir, 'backups'),
+          kind: 'pre_upgrade',
+          ...(label === undefined ? {} : { label }),
+        });
+        logger?.info('升级前备份完成（§5.4-2）', {
+          path: dump.path,
+          sizeBytes: dump.sizeBytes,
+          sha256: dump.sha256,
+        });
+        await pool
+          .query(
+            `INSERT INTO backups (path, size_bytes, kind, schema_version, encrypted, sha256)
+             VALUES ($1, $2, 'pre_upgrade', COALESCE(
+               (SELECT value::int FROM schema_meta WHERE key = 'schema_version'), 0), false, $3)`,
+            [dump.path, dump.sizeBytes, dump.sha256],
+          )
+          .catch(() => undefined); // 账本/索引表缺失不阻断（备份文件已落盘）
+      },
+    },
   );
 }

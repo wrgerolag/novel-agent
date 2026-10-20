@@ -1,7 +1,45 @@
-# migrations/ — SQL 迁移目录
+# migrations/ — SQL 迁移目录（S1-DATA-01 起）
 
-- 文件按文件名排序执行（`0000_extensions.sql` → `0001_*.sql` …），由 `src/migrator.ts`
-  逐条在**独立事务**内应用并写入 `schema_migrations` 账本（EX-14）。
-- 骨架期（S1-INF-02）为空目录；首份迁移 `0000_extensions.sql`
-  （`vector` / `pg_trgm` / `pgcrypto`，架构 §6.1）由 S1-DATA-01 落地。
-- 已应用文件的 checksum 被篡改 → 启动拒绝（§11「可维护」硬口径）。
+## 文件与执行序
+
+| 文件 | 内容 | 事务 |
+|---|---|---|
+| `0000_extensions.sql` | `vector` / `pg_trgm` / `pgcrypto`（架构 §5.4-4：扩展必须最先建） | 是 |
+| `0001_schema_v1.sql` | 47 张业务表 + 索引 + 外键 + `schema_meta` 种子（`schema_version=1`、`vector_dim=1024`） | 是 |
+
+- 由 `src/migrator.ts` 按文件名排序逐条执行，每条一个事务（PG 的 DDL 可回滚），并把
+  `id / checksum / app_version / duration_ms` 写入 `schema_migrations` 账本。
+- 表数口径：**48 = 47 张业务表 + `schema_migrations`**。`schema_migrations` 由迁移器建，
+  不写进迁移文件——账本只有一处定义，避免与迁移文件里的 DDL 漂移。
+- 断言表数时排除工具表：`WHERE table_schema = current_schema() AND table_name NOT IN ('__drizzle_migrations')`。
+
+## 三条硬口径
+
+1. **checksum 篡改 = 拒绝启动**（§5.4-1）：已应用迁移文件被改动时 `runMigrations` 抛
+   `MigrationChecksumError`，服务按 EX-14 拒绝启动。
+2. **升级前备份不可跳过**（§5.4-2）：库内已有业务表且本次有待执行迁移时，必须先
+   `pg_dump -Fc` 到 `data/backups/`（`beforeUpgrade` 钩子；`ops/db-migrate` 与启动序都注入）。
+   空库首建不产生备份。
+3. **降级安装 = 拒绝启动**（§5.4-1）：`schema_meta.schema_version` 高于代码的
+   `SCHEMA_VERSION` 时抛 `SchemaVersionError`。
+
+## 新增迁移的写法
+
+```sql
+-- 0002_xxx.sql
+-- down: 说明如何回退（即使不自动执行，§5.4-3⑤）
+ALTER TABLE ... ;
+```
+
+- 大表索引（`events` / `chunk_vec`）需要 `CONCURRENTLY` 时：**单独一条迁移**，且文件头写
+  `-- migrate:no-transaction`（`CONCURRENTLY` 不能在事务里；迁移器识别该标记后不包 BEGIN）。
+- 加列带 `NOT NULL DEFAULT`（PG 11+ 是元数据操作，不重写表）；删列直接 `DROP COLUMN`。
+
+## 与架构文档的两处口径差异（有意为之，已在交付说明登记）
+
+1. **迁移文件由手写 SQL 承担，未引入 drizzle-kit**：drizzle-kit 需要一份 48 张表的 TS schema
+   作为生成源，会与 SQL 迁移形成「双写」；而本项目 `migrator` 已自带 §5.4 要求的 checksum 账本、
+   逐条事务、升级前备份、`no-transaction` 逃生口。若后续需要 drizzle 的类型推导，可在 S2 引入并
+   让 drizzle-kit **从 TS schema 生成 SQL**，再把生成物与本目录对拍（迁移文件仍是唯一执行事实源）。
+2. **`schema_migrations` 记录数 = 迁移文件数（当前 2 条）**，不是 1 条：§5.4-4 要求扩展单独成
+   `0000_extensions.sql`，故「1 条」是单文件模型下的写法；口径实质是「每条迁移都有 checksum 账本行」。

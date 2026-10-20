@@ -19,15 +19,16 @@
     "e2e": "node scripts/stub.cjs e2e S1-QA-02",
     "eval": "node scripts/stub.cjs eval S1-QA-03",
     "db:init": "tsx ops/db-init.ts",
-    "db:migrate": "node scripts/stub.cjs db:migrate S1-INF-03",
-    "db:backup": "node scripts/stub.cjs db:backup S1-INF-03",
-    "db:restore": "node scripts/stub.cjs db:restore S1-INF-03",
+    "db:migrate": "tsx ops/db-migrate.ts",
+    "db:backup": "tsx ops/db-backup.ts",
+    "db:restore": "tsx ops/db-restore.ts",
     "db:test:init": "pnpm db:init",
     "redis:rebuild": "node scripts/stub.cjs redis:rebuild S1-INF-03",
     "healthcheck": "tsx ops/healthcheck.ts",
     "ops:aof-smoke": "tsx ops/redis-aof-smoke.ts",
     "ops:reindex-vectors": "tsx ops/reindex-vectors.ts",
-    "verify": "depcruise --config .dependency-cruiser.cjs --output-type err packages apps"
+    "verify": "depcruise --config .dependency-cruiser.cjs --output-type err packages apps",
+    "db:verify-schema": "tsx ops/verify-schema.ts"
   },
   "devDependencies": {
     "@types/node": "^22",
