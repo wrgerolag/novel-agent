@@ -13,3 +13,4 @@ export { ScriptedFetch } from './scripted-fetch';
 export { FakeSseRecorder } from './fake-sse-recorder';
 export { FakeDbProbe } from './fake-db-probe';
 export { RedisStub, REDIS_STUB_MODES, type RedisStubMode } from './redis-stub';
+export { createFakeRedisCommands, type FakeRedisCommands } from './fake-redis-commands';

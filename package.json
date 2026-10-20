@@ -23,12 +23,14 @@
     "db:backup": "tsx ops/db-backup.ts",
     "db:restore": "tsx ops/db-restore.ts",
     "db:test:init": "pnpm db:init",
-    "redis:rebuild": "node scripts/stub.cjs redis:rebuild S1-INF-03",
+    "redis:rebuild": "tsx ops/redis-rebuild.ts",
     "healthcheck": "tsx ops/healthcheck.ts",
     "ops:aof-smoke": "tsx ops/redis-aof-smoke.ts",
     "ops:reindex-vectors": "tsx ops/reindex-vectors.ts",
     "verify": "depcruise --config .dependency-cruiser.cjs --output-type err packages apps",
-    "db:verify-schema": "tsx ops/verify-schema.ts"
+    "db:verify-schema": "tsx ops/verify-schema.ts",
+    "ops:reconcile": "tsx ops/reconcile.ts",
+    "ops:queue-smoke": "tsx ops/queue-smoke.ts"
   },
   "devDependencies": {
     "@types/node": "^22",

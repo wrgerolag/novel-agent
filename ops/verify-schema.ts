@@ -45,7 +45,7 @@ async function resetDatabase(pool: PgPool): Promise<void> {
     await pool.query(`DROP EXTENSION IF EXISTS ${ext} CASCADE`);
   }
   await pool.query('DROP SCHEMA IF EXISTS public CASCADE');
-  await pool.query('CREATE SCHEMA public');
+  await pool.query('CREATE SCHEMA IF NOT EXISTS public');
 }
 
 /** 复制真实迁移文件到临时目录（用于构造坏迁移/篡改用例）。 */

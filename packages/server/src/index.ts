@@ -28,6 +28,8 @@ export type { AppConfig, LogLevel, SyncMode } from './config';
 export { createLogger, digestText, redact } from './logger';
 export type { LogFields, Logger } from './logger';
 export { dbUnavailableError } from './errors';
+export { createOpsRuntime, OpsDbUnavailableError } from './ops/runtime';
+export type { OpsRuntime, ReconcileRequest } from './ops/runtime';
 export type { ApiErrorBody } from './errors';
 
 export type { DomainId, EngineId, PromptLayer, RepoId };

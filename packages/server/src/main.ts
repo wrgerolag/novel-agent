@@ -8,8 +8,9 @@
  *   4. 迁移（PG 可达时；含 checksum 校验）
  *        - 篡改/执行失败 → **拒绝启动**（EX-14）
  *   5. 探测 Redis（不阻塞；500ms 超时；不可用只报 redis:degraded，EX-23）
- *   6. 任务引擎（骨架期占位日志；reconcile/队列重建归 S1-AI-08）
- *   7. listen 127.0.0.1:7801 → 打印 /doctor 摘要
+ *   6. **启动期对账 reconcileOnBoot**（ADR-07：listen 之前；PG 可达才做）
+ *   7. 任务引擎（骨架期占位；引擎循环归 S1-AI-08）
+ *   8. listen 127.0.0.1:7801 → 打印 /doctor 摘要
  */
 'use strict';
 
@@ -17,6 +18,7 @@ import { createApp } from './app';
 import { applyMigrations, createDoctorRuntime, ensureDataDirs } from './doctor';
 import { ConfigError, loadConfig } from './config';
 import { createLogger } from './logger';
+import { createOpsRuntime } from './ops/runtime';
 
 /** PG 探测重试参数（§11：≤10 次 × 500ms；单次 2s 超时）。 */
 const PG_PROBE_ATTEMPTS = 10;
@@ -113,11 +115,35 @@ async function main(): Promise<void> {
     });
   }
 
-  // 6) 任务引擎（骨架期占位）
-  logger.info('任务引擎：骨架期占位（reconcile + 队列重建归 S1-AI-08，ADR-07）');
+  // 6) 启动期对账（ADR-07：listen 之前，PG 为准暴力复位；Redis 降级也要跑）
+  const ops = createOpsRuntime(config, { logger, pool: doctor.pool });
+  if (dbAvailable) {
+    try {
+      const report = await ops.reconcile({ mode: 'boot' });
+      logger.info('启动期对账完成', {
+        repaired: report.repaired,
+        drifted: report.drifted,
+        queueBackend: report.queueBackend,
+        invariantsPass: report.invariants.pass,
+      });
+      if (!report.invariants.pass) {
+        logger.warn('启动期对账后不变式仍未全过（I1–I5）', {
+          failed: report.invariants.checks.filter((c) => !c.pass).map((c) => c.id),
+        });
+      }
+    } catch (error) {
+      // 对账失败不阻塞启动（PG 已可达 → 只是修复没做成），但必须留痕
+      logger.error('启动期对账失败（不阻塞启动）', { err: (error as Error).message });
+    }
+  } else {
+    logger.warn('PG 不可达：跳过启动期对账（EX-22 降级只读）');
+  }
 
-  // 7) listen + /doctor 摘要
-  const app = await createApp({ config, logger, doctor });
+  // 7) 任务引擎（骨架期占位）
+  logger.info('任务引擎：骨架期占位（引擎循环归 S1-AI-08，ADR-07）');
+
+  // 8) listen + /doctor 摘要
+  const app = await createApp({ config, logger, doctor, ops });
   try {
     await app.listen({ host: config.host, port: config.port });
   } catch (error) {
@@ -142,6 +168,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string): Promise<void> => {
     logger.info('收到退出信号，正在关闭', { signal });
     await app.close().catch(() => undefined);
+    await ops.dispose().catch(() => undefined);
     await doctor.dispose();
     process.exit(0);
   };

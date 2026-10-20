@@ -14,10 +14,14 @@ import { defineWorkspace } from 'vitest/config';
  */
 export default defineWorkspace([
   {
+    // WorkBuddy fs 垫片在 %TEMP% 下偶发 EPERM（vitest 写 SSR 缓存）→ 缓存改到仓库内
+    cacheDir: 'node_modules/.vitest-cache/packages',
     test: {
       name: 'packages',
       pool: 'forks',
       fileParallelism: false,
+      // 单 fork：WorkBuddy fs 垫片下多 fork 并发写 vitest SSR 缓存会 EPERM（2026-10-20 实测）
+      poolOptions: { forks: { singleFork: true } },
       include: [
         'packages/*/src/**/*.{test,spec}.{ts,tsx}',
         'packages/*/{test,tests}/**/*.{test,spec}.{ts,tsx}',
@@ -25,18 +29,24 @@ export default defineWorkspace([
     },
   },
   {
+    cacheDir: 'node_modules/.vitest-cache/apps',
     test: {
       name: 'apps',
       pool: 'forks',
       fileParallelism: false,
+      // 单 fork：WorkBuddy fs 垫片下多 fork 并发写 vitest SSR 缓存会 EPERM（2026-10-20 实测）
+      poolOptions: { forks: { singleFork: true } },
       include: ['apps/*/{src,test,tests}/**/*.{test,spec}.{ts,tsx}'],
     },
   },
   {
+    cacheDir: 'node_modules/.vitest-cache/ops',
     test: {
       name: 'ops',
       pool: 'forks',
       fileParallelism: false,
+      // 单 fork：WorkBuddy fs 垫片下多 fork 并发写 vitest SSR 缓存会 EPERM（2026-10-20 实测）
+      poolOptions: { forks: { singleFork: true } },
       include: ['ops/**/*.test.ts'],
     },
   },

@@ -9,13 +9,17 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { AppConfig } from './config';
 import { createLogger, type Logger } from './logger';
+import { opsRoutes } from './routes/ops.route';
 import { healthRoutes } from './routes/health.route';
+import { createOpsRuntime, type OpsRuntime } from './ops/runtime';
 import type { DoctorRuntime } from './doctor/runtime';
 
 export interface AppOptions {
   readonly config: AppConfig;
   readonly logger?: Logger;
   readonly doctor: DoctorRuntime;
+  /** 对账运行时（默认按 doctor.pool + config.redisUrl 构造；测试可注入）。 */
+  readonly ops?: OpsRuntime;
 }
 
 /** 构造应用（不 listen；listen 在 main.ts 的启动序末端）。 */
@@ -65,6 +69,9 @@ export async function createApp(options: AppOptions): Promise<FastifyInstance> {
     });
   });
 
+  const ops = options.ops ?? createOpsRuntime(options.config, { logger, pool: options.doctor.pool });
+
   await app.register(healthRoutes, { doctor: options.doctor });
+  await app.register(opsRoutes, { ops });
   return app;
 }

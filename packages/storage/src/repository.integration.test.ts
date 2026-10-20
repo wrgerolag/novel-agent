@@ -41,6 +41,8 @@ const DATA_DIR = join(tmpdir(), 'novel-uow-test');
 let pool: PgPool;
 let repos: RepositorySet;
 let dbUp = false;
+/** 跨文件引导锁：两个集成文件都会 DROP/CREATE public，必须串行（PG 会话级咨询锁）。 */
+let bootstrapLock: { query(sql: string): Promise<unknown>; release(): void } | null = null;
 
 beforeAll(async () => {
   pool = createPgPool(TEST_URL, 4);
@@ -51,12 +53,15 @@ beforeAll(async () => {
     dbUp = false;
     return;
   }
+  bootstrapLock = await pool.connect();
+  // 第二个文件若并发启动会在此阻塞，直到前一个文件跑完释放
+  await bootstrapLock.query('SELECT pg_advisory_lock(20261020)');
   // 测试库是可丢弃的：先整库置空再迁移（空库不需要升级前备份，§5.4-2）
   for (const ext of ['vector', 'pg_trgm', 'pgcrypto']) {
     await pool.query(`DROP EXTENSION IF EXISTS ${ext} CASCADE`);
   }
   await pool.query('DROP SCHEMA IF EXISTS public CASCADE');
-  await pool.query('CREATE SCHEMA public');
+  await pool.query('CREATE SCHEMA IF NOT EXISTS public');
   await runMigrations(pool, MIGRATIONS_DIR, 'test');
   repos = createRepositories(pool, { dataDir: DATA_DIR });
   // 清空业务数据（works 级联 chapters/versions/tasks/steps/generations/ledger）
@@ -64,6 +69,8 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await bootstrapLock?.query('SELECT pg_advisory_unlock(20261020)').catch(() => undefined);
+  bootstrapLock?.release();
   await pool?.end().catch(() => undefined);
 });
 

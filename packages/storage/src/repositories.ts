@@ -7,10 +7,11 @@
 'use strict';
 
 import { createPgCapabilities } from './drivers/pg/capabilities';
+import { createExecutor } from './drivers/pg/executor';
 import { createPgRepositories } from './drivers/pg/repositories';
 import { createPgUnitOfWork } from './drivers/pg/unit-of-work';
 import type { PgPool } from './drivers/pg/pool';
-import type { RepositorySet, UnitOfWork } from './repository/ports';
+import type { Executor, RepositorySet, UnitOfWork } from './repository/ports';
 
 export interface CreateRepositoriesOptions {
   /** 数据目录（磁盘闸门探测 `{dataDir}/tmp`）。 */
@@ -30,4 +31,9 @@ export function createRepositories(pool: PgPool, options: CreateRepositoriesOpti
   );
 
   return { ...repos, capabilities, uow };
+}
+
+/** 把连接池包成 Executor（供 reconcile / 只读查询等不走事务的场景使用）。 */
+export function createPoolExecutor(pool: PgPool): Executor {
+  return createExecutor(pool);
 }

@@ -53,7 +53,7 @@ export {
 export type { BackupKind, DumpOptions, DumpResult, RestoreOptions } from './backup';
 
 // ── 仓储层（S1-DATA-02；ADR-21 接口 + PG 实现） ──
-export { createRepositories } from './repositories';
+export { createPoolExecutor, createRepositories } from './repositories';
 export type { CreateRepositoriesOptions } from './repositories';
 export {
   ActiveConflictError,
@@ -81,6 +81,39 @@ export type {
   WorkRecord,
   WorksRepository,
 } from './repository/ports';
+
+// ── 队列 / 对账（S1-DATA-03；ADR-07 / ADR-20） ──
+export { createRedisQueue, queueKeys } from './redis/queue';
+export type {
+  LeaseResult,
+  LeaseSnapshot,
+  PrimitiveResult,
+  QueueCommands,
+  QueueStore,
+  RedisQueueOptions,
+} from './redis/queue';
+export { reconcileOnBoot, reconcileTick } from './reconcile/reconcile';
+export type {
+  ReconcileDetail,
+  ReconcileMode,
+  ReconcileOptions,
+  ReconcileReport,
+  ReconcileScope,
+} from './reconcile/reconcile';
+export {
+  checkInvariants,
+  diffProgress,
+  PROGRESS_ROLLBACK_ACTIONS,
+  snapshotProgress,
+} from './reconcile/invariants';
+export type {
+  InvariantCheck,
+  InvariantId,
+  InvariantReport,
+  LeaseSource,
+  MonotonicViolation,
+  ProgressSnapshot,
+} from './reconcile/invariants';
 
 // ── 测试注入点（§3.4；S1-QA-06 注册替身） ──
 export {

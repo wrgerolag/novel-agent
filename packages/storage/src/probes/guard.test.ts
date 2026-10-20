@@ -31,12 +31,39 @@ describe('故障注入护栏', () => {
   const files: string[] = [];
   for (const root of ROOTS) collectTsFiles(root, files);
 
-  it('源码中不存在 SHUTDOWN / FLUSHDB 危险指令', () => {
-    const hits = files.filter((file) => {
-      const content = readFileSync(file, 'utf8');
-      return /FLUSHDB|SHUTDOWN/.test(content);
-    });
-    expect(hits).toEqual([]);
+  it('FLUSHDB 只允许出现在队列层与它的替身里；SHUTDOWN 一律禁止', () => {
+    // 判据分两层：
+    // ① SHUTDOWN（会把 Redis 关掉）——任何源码都不许出现；
+    // ② FLUSHDB（清空键空间）——本项目**确实需要**（redis-rebuild / POC），但只能经
+    //    QueueStore.reset() 走，因此只在队列实现与其替身里允许出现命令调用。
+    // 注释里提到 FLUSHDB 不算违规（否则文案与代码不能互相解释），故先剥注释再判。
+    const stripComments = (source: string): string =>
+      source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+
+    const FLUSH_ALLOWED = new Set([
+      'packages/storage/src/redis/queue.ts',
+      'packages/storage/src/probes/fakes/fake-redis-commands.ts',
+    ]);
+
+    const shutdownHits = files.filter((file) => /\bSHUTDOWN\b/.test(stripComments(readFileSync(file, 'utf8'))));
+    expect(shutdownHits).toEqual([]);
+
+    const flushHits = files
+      .filter((file) => {
+        const code = stripComments(readFileSync(file, 'utf8'));
+        if (!/\bflushdb\s*\(/i.test(code)) return false;
+        return !FLUSH_ALLOWED.has(file.split(/[\\/]/).join('/'));
+      })
+      .map((file) => file.split(/[\\/]/).join('/'));
+    expect(flushHits).toEqual([]);
+  });
+
+  it('ops 脚本不得绕过 QueueStore 直接建 Redis 客户端', () => {
+    // redis-rebuild 必须走 queue.reset()/rebuildWake()，否则「只清一个键空间」的纪律会失守
+    const source = readFileSync('ops/redis-rebuild.ts', 'utf8');
+    expect(source).not.toMatch(/from 'ioredis'/);
+    expect(source).toMatch(/queue\.reset\(\)/);
+    expect(source).toMatch(/queue\.rebuildWake\(/);
   });
 
   it('pg_ctl 只允许出现在 PgProbe 一处（5433 语境）', () => {
