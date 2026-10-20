@@ -7,7 +7,9 @@
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./probes/fakes": "./src/probes/fakes/index.ts",
+    "./probes/pg-cluster": "./src/probes/pg-cluster-probe.ts"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json --noEmit",
