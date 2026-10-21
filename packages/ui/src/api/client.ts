@@ -80,13 +80,63 @@ export interface RefItem {
   readonly createdAt: string;
 }
 
+export interface ArchiveStyle {
+  readonly avgSentenceLen: number | null;
+  readonly sentenceCv: number | null;
+  readonly dialogueRatio: number | null;
+  readonly pov: string | null;
+  readonly paragraphRhythm: string | null;
+}
+
+export interface ArchiveCharacter {
+  readonly id?: string;
+  readonly name: string;
+  readonly role: string | null;
+  readonly identity: string | null;
+  readonly traits: string | null;
+}
+
+export interface ArchiveWorld {
+  readonly id?: string;
+  readonly name: string;
+  readonly rule: string | null;
+  readonly taboo: string | null;
+}
+
 export interface ArchiveView {
   readonly id: string;
+  readonly workId: string;
   readonly version: number;
+  readonly rowVersion: number;
   readonly sourceKind: 'reference' | 'own_manuscript';
   readonly plotSummary: string | null;
-  readonly characters: readonly { id: string; name: string; role: string | null; identity: string | null }[];
-  readonly world: readonly { id: string; name: string; rule: string | null }[];
+  readonly characters: readonly ArchiveCharacter[];
+  readonly world: readonly ArchiveWorld[];
+  readonly style: ArchiveStyle | null;
+}
+
+export interface OutlineView {
+  readonly id: string;
+  readonly workId: string;
+  readonly level: 'L0' | 'L1' | 'L2';
+  readonly version: number;
+  readonly status: 'draft' | 'confirmed' | 'superseded' | 'invalidated';
+  readonly parentId: string | null;
+  readonly payload: Record<string, unknown> | null;
+  readonly confirmedAt: string | null;
+  readonly invalidatedReason: string | null;
+}
+
+export interface OutlineChapterView {
+  readonly id: string;
+  readonly chapterNo: number;
+  readonly title: string | null;
+  readonly events: unknown;
+  readonly hook: string | null;
+}
+
+export interface OutlineDetailView extends OutlineView {
+  readonly chapters: readonly OutlineChapterView[];
 }
 
 export interface TaskView {
@@ -198,6 +248,42 @@ export const api = {
       if (error instanceof ApiError && error.status === 404) return null;
       throw error;
     }
+  },
+  saveArchive(
+    workId: string,
+    archiveId: string,
+    rowVersion: number,
+    input: {
+      plot: string;
+      characters: readonly ArchiveCharacter[];
+      world: readonly ArchiveWorld[];
+      style: ArchiveStyle | null;
+    },
+  ): Promise<ArchiveView> {
+    return request('POST', `/works/${workId}/archives/${archiveId}/versions`, {
+      row_version: rowVersion,
+      plot: input.plot,
+      characters: input.characters.map((character) => ({
+        name: character.name,
+        role: character.role,
+        identity: character.identity,
+        traits: character.traits,
+      })),
+      world: input.world.map((item) => ({ name: item.name, rule: item.rule, taboo: item.taboo })),
+      style: input.style,
+    });
+  },
+  listOutlines(workId: string, level?: 'L0' | 'L1' | 'L2'): Promise<{ items: readonly OutlineView[] }> {
+    return request('GET', `/works/${workId}/outlines${level === undefined ? '' : `?level=${level}`}`);
+  },
+  getOutline(id: string): Promise<OutlineDetailView> {
+    return request('GET', `/outlines/${id}?chapterLimit=500`);
+  },
+  updateOutline(id: string, payload: Record<string, unknown>): Promise<OutlineView> {
+    return request('PATCH', `/outlines/${id}`, { payload });
+  },
+  confirmOutline(id: string): Promise<OutlineView> {
+    return request('POST', `/outlines/${id}/confirm`);
   },
   getTask(id: string): Promise<TaskDetailView> {
     return request('GET', `/tasks/${id}`);

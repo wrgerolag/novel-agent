@@ -92,6 +92,28 @@ function archiveInputOf(body: Record<string, unknown>): ArchiveInput {
   const characters = body.characters;
   const relations = body.relations;
   const world = body.world;
+  const styleRaw = body.style;
+  const style =
+    styleRaw === undefined || styleRaw === null || typeof styleRaw !== 'object' || Array.isArray(styleRaw)
+      ? styleRaw === undefined
+        ? undefined
+        : null
+      : (() => {
+          const row = styleRaw as Record<string, unknown>;
+          const numberOrNull = (value: unknown): number | null =>
+            typeof value === 'number' && Number.isFinite(value) ? value : null;
+          return {
+            avgSentenceLen: numberOrNull(row.avgSentenceLen),
+            sentenceCv: numberOrNull(row.sentenceCv),
+            dialogueRatio: numberOrNull(row.dialogueRatio),
+            metaphorDensity: numberOrNull(row.metaphorDensity),
+            idiomDensity: numberOrNull(row.idiomDensity),
+            pov: typeof row.pov === 'string' ? row.pov : null,
+            paragraphRhythm: typeof row.paragraphRhythm === 'string' ? row.paragraphRhythm : null,
+            features: row.features ?? null,
+            samples: row.samples ?? null,
+          };
+        })();
   return {
     ...(body.source_kind === 'own_manuscript' ? { sourceKind: 'own_manuscript' as const } : {}),
     ...(body.plot === undefined ? {} : { plotSummary: typeof body.plot === 'string' ? body.plot : null }),
@@ -140,7 +162,7 @@ function archiveInputOf(body: Record<string, unknown>): ArchiveInput {
             };
           }),
         }),
-    ...(body.style === undefined ? {} : { style: null }),
+    ...(style === undefined ? {} : { style }),
   };
 }
 

@@ -96,6 +96,13 @@ export default function App(): ReactElement {
   const renderPage = (): ReactElement => {
     if (route.page === 'works' && route.segments[0] === 'new') return <NewWorkWizardPage />;
     if (route.page === 'works' && route.segments[1] === 'import') return <ImportPage />;
+    if (route.page === 'works' && route.segments[1] === 'archive') {
+      return <ArchivePage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;
+    }
+    if (route.page === 'works' && route.segments[1] === 'outline') {
+      return <OutlinePage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;
+    }
+    if (route.page === 'works' && route.segments[1] === 'workspace') return <WorkspacePage />;
     if (route.page === 'import') return <ImportPage />;
     if (route.page === 'components') {
       return route.segments[0] === undefined ? <ComponentsPage /> : <ComponentDemoPage slug={route.segments[0]} />;

@@ -175,7 +175,9 @@ export function LibraryPage(): ReactElement {
                         <Button size="sm" onClick={() => void setArchived(work, false)} disabled={busyId === work.id}>恢复</Button>
                       ) : (
                         <>
-                          <Button size="sm" variant="ghost" onClick={() => { window.location.hash = '#/workspace'; }}>打开</Button>
+                          <Button size="sm" variant="ghost" onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/archive`; }}>档案</Button>
+                          <Button size="sm" variant="ghost" onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/outline`; }}>大纲</Button>
+                          <Button size="sm" variant="ghost" onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/workspace`; }}>打开</Button>
                           <Button size="sm" variant="ghost" onClick={() => void setArchived(work, true)} disabled={busyId === work.id}>归档</Button>
                         </>
                       )}

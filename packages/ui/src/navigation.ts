@@ -44,6 +44,9 @@ export function routeFor(page: string): string {
 export function titleFor(route: AppRoute): string {
   if (route.page === 'works' && route.segments[0] === 'new') return '新建作品';
   if (route.page === 'works' && route.segments[1] === 'import') return '导入旧稿';
+  if (route.page === 'works' && route.segments[1] === 'archive') return '档案';
+  if (route.page === 'works' && route.segments[1] === 'outline') return '大纲';
+  if (route.page === 'works' && route.segments[1] === 'workspace') return '工作台';
   if (route.page === 'import') return '导入旧稿';
   if (route.page === 'components' && route.segments[0] !== undefined) {
     const name = COMPONENT_NAMES.find((item) => componentSlug(item) === route.segments[0]);

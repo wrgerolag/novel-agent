@@ -51,12 +51,24 @@ beforeEach(async () => {
   document.title = '小说创作智能体';
   document.documentElement.lang = 'zh-CN';
   window.location.hash = '#/works';
-  vi.stubGlobal('fetch', vi.fn(async () =>
-    new Response(JSON.stringify({ code: 0, data: { items: [], nextCursor: null }, message: '' }), {
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('/archives/latest')) {
+      return new Response(JSON.stringify({ code: 'E_NOT_FOUND', data: null, message: '尚无档案' }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    const data = url.includes('/refs')
+      ? { items: [], count: 0, limit: 10 }
+      : url.includes('/outlines')
+        ? { items: [] }
+        : { items: [], nextCursor: null };
+    return new Response(JSON.stringify({ code: 0, data, message: '' }), {
       status: 200,
       headers: { 'content-type': 'application/json' },
-    }),
-  ));
+    });
+  }));
 });
 
 afterEach(async () => {
@@ -69,13 +81,15 @@ afterEach(async () => {
 });
 
 describe('S1-UI-01 无障碍与键盘流程', () => {
-  it('8 个页面 + 12 组件页 + 向导/导入页 axe 0 critical', async () => {
+  it('8 个页面 + 12 组件页 + 向导/导入/档案/大纲 axe 0 critical', async () => {
     await renderApp();
     const routes = [
       ...NAV_PAGES.map((page) => `#/${page.id}`),
       ...COMPONENT_NAMES.map((name) => `#/components/${componentSlug(name)}`),
       '#/works/new',
       '#/import',
+      '#/works/w1/archive',
+      '#/works/w1/outline',
     ];
     const failures: string[] = [];
     for (const route of routes) {
@@ -90,7 +104,7 @@ describe('S1-UI-01 无障碍与键盘流程', () => {
       }
     }
     expect(failures).toEqual([]);
-    expect(routes).toHaveLength(22);
+    expect(routes).toHaveLength(24);
   });
 
   it('12 个组件各有独立示例页并逐一枚举', async () => {

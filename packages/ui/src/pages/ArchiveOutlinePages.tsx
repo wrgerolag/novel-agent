@@ -1,19 +1,211 @@
+/**
+ * 档案页 + 大纲页（S1-UI-03，接 API-01）。
+ *
+ * - 四类档案（剧情/人物/世界观/文风）编辑后保存为新版本，提示「仅对后续章节生效」；
+ * - L0 十字段必填；改 L0 会让 L1/L2 失效；L2 未确认时禁止进入创作。
+ */
 'use strict';
 
-import { useMemo, useState, type ReactElement } from 'react';
-import { Button, Chip, DiffView, Drawer, Panel, StatStrip, Tabs } from '../components';
+import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
+import {
+  api,
+  ApiError,
+  type ArchiveCharacter,
+  type ArchiveStyle,
+  type ArchiveView,
+  type OutlineDetailView,
+  type OutlineView,
+  type RefItem,
+} from '../api/client';
+import { Button, Chip, Panel, Skeleton, StatStrip, Tabs } from '../components';
 import { usePageCommands, useToast } from '../context';
 
-export function ArchivePage(): ReactElement {
+const L0_FIELDS = [
+  ['genre', '题材'],
+  ['theme', '主题'],
+  ['centralConflict', '核心冲突'],
+  ['ending', '结局方向'],
+  ['pov', '叙事视角'],
+  ['pacing', '节奏基调'],
+  ['lengthTarget', '篇幅目标'],
+  ['mainCharacters', '主要人物'],
+  ['worldHook', '世界观钩子'],
+  ['sellingPoint', '卖点'],
+] as const;
+
+function useResolvedWorkId(workId?: string): { id: string; loading: boolean } {
+  const stored = typeof localStorage === 'undefined' ? null : localStorage.getItem('novel:lastWorkId');
+  const [id, setId] = useState(workId ?? stored ?? '');
+  const [loading, setLoading] = useState(workId === undefined && stored === null);
+
+  useEffect(() => {
+    if (workId !== undefined) {
+      setId(workId);
+      setLoading(false);
+      return;
+    }
+    if (id !== '') {
+      setLoading(false);
+      return;
+    }
+    let alive = true;
+    void api.listWorks()
+      .then((result) => {
+        if (!alive) return;
+        setId(result.items[0]?.id ?? '');
+        setLoading(false);
+      })
+      .catch(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [workId, id]);
+
+  useEffect(() => {
+    if (id !== '') localStorage.setItem('novel:lastWorkId', id);
+  }, [id]);
+
+  return { id, loading };
+}
+
+function errorText(error: unknown, fallback: string): string {
+  return error instanceof ApiError ? error.message : fallback;
+}
+
+function WorkMissing({ loading }: { readonly loading: boolean }): ReactElement {
+  if (loading) return <Panel title="加载作品"><Skeleton lines={3} label="正在加载作品" /></Panel>;
+  return (
+    <div className="empty-state">
+      <p>还没有作品。先新建作品或导入旧稿，再回到这里。</p>
+      <div className="row" style={{ justifyContent: 'center', marginTop: 12 }}>
+        <Button variant="primary" onClick={() => { window.location.hash = '#/works/new'; }}>新建作品</Button>
+        <Button onClick={() => { window.location.hash = '#/works'; }}>返回作品库</Button>
+      </div>
+    </div>
+  );
+}
+
+// ── 档案页 ────────────────────────────────────────────────────────────────
+export function ArchivePage({ workId }: { readonly workId?: string }): ReactElement {
   const { notify } = useToast();
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [name, setName] = useState('林晚');
-  const [identity, setIdentity] = useState('记忆档案馆员');
+  const resolved = useResolvedWorkId(workId);
+  const [archive, setArchive] = useState<ArchiveView | null>(null);
+  const [refs, setRefs] = useState<readonly RefItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [plot, setPlot] = useState('');
+  const [characters, setCharacters] = useState<readonly ArchiveCharacter[]>([]);
+  const [world, setWorld] = useState<readonly ArchiveView['world'][number][]>([]);
+  const [style, setStyle] = useState({
+    pov: '',
+    paragraphRhythm: '',
+    avgSentenceLen: '',
+    dialogueRatio: '',
+  });
+
+  const applyArchive = useCallback((value: ArchiveView | null): void => {
+    setArchive(value);
+    setPlot(value?.plotSummary ?? '');
+    setCharacters(value?.characters.map((item) => ({ ...item })) ?? []);
+    setWorld(value?.world.map((item) => ({ ...item })) ?? []);
+    setStyle({
+      pov: value?.style?.pov ?? '',
+      paragraphRhythm: value?.style?.paragraphRhythm ?? '',
+      avgSentenceLen: value?.style?.avgSentenceLen === null || value?.style?.avgSentenceLen === undefined ? '' : String(value.style.avgSentenceLen),
+      dialogueRatio: value?.style?.dialogueRatio === null || value?.style?.dialogueRatio === undefined ? '' : String(value.style.dialogueRatio),
+    });
+  }, []);
+
+  const load = useCallback(async (): Promise<void> => {
+    if (resolved.id === '') return;
+    setLoading(true);
+    setError('');
+    try {
+      const [latest, refsResult] = await Promise.all([
+        api.getLatestArchive(resolved.id),
+        api.listRefs(resolved.id),
+      ]);
+      applyArchive(latest);
+      setRefs(refsResult.items);
+    } catch (catchError) {
+      setError(errorText(catchError, '档案加载失败'));
+    } finally {
+      setLoading(false);
+    }
+  }, [resolved.id, applyArchive]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const extract = async (): Promise<void> => {
+    if (resolved.id === '') return;
+    setSaving(true);
+    setError('');
+    try {
+      const { taskId } = await api.startArchive(resolved.id);
+      const task = await api.waitForTask(taskId, { intervalMs: 400, timeoutMs: 30_000 });
+      if (task.status !== 'completed') throw new Error(task.errorCode ?? `档案抽取未完成（${task.status}）`);
+      await load();
+      notify('档案已抽取', '可继续编辑人物、世界观与文风');
+    } catch (catchError) {
+      setError(errorText(catchError, '档案抽取失败'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const save = useCallback(async (): Promise<void> => {
+    if (archive === null) {
+      notify('无法保存', '当前作品尚无档案', 'error');
+      return;
+    }
+    const styleValue: ArchiveStyle = {
+      avgSentenceLen: style.avgSentenceLen === '' ? null : Number(style.avgSentenceLen),
+      sentenceCv: archive.style?.sentenceCv ?? null,
+      dialogueRatio: style.dialogueRatio === '' ? null : Number(style.dialogueRatio),
+      pov: style.pov.trim() === '' ? null : style.pov.trim(),
+      paragraphRhythm: style.paragraphRhythm.trim() === '' ? null : style.paragraphRhythm.trim(),
+    };
+    setSaving(true);
+    setError('');
+    try {
+      const saved = await api.saveArchive(resolved.id, archive.id, archive.rowVersion, {
+        plot,
+        characters,
+        world,
+        style: styleValue,
+      });
+      applyArchive(saved);
+      notify('档案已保存', `版本 v${String(saved.version)} 已生效，仅对后续章节生效`);
+    } catch (catchError) {
+      setError(errorText(catchError, '档案保存失败'));
+    } finally {
+      setSaving(false);
+    }
+  }, [archive, resolved.id, plot, characters, world, style, applyArchive, notify]);
+
   const commands = useMemo(
-    () => [{ id: 'archive.edit', label: '编辑人物设定', hint: '打开人物编辑抽屉', run: () => setDrawerOpen(true) }],
-    [],
+    () => [{ id: 'archive.save', label: '保存档案新版本', hint: '仅对后续章节生效', run: () => void save() }],
+    [save],
   );
   usePageCommands(commands);
+
+  if (resolved.id === '') return <WorkMissing loading={resolved.loading} />;
+
+  const updateCharacter = (index: number, field: keyof ArchiveCharacter, value: string): void => {
+    setCharacters((current) =>
+      current.map((item, itemIndex) => (itemIndex === index ? { ...item, [field]: value } : item)),
+    );
+  };
+  const updateWorld = (index: number, field: 'name' | 'rule' | 'taboo', value: string): void => {
+    setWorld((current) =>
+      current.map((item, itemIndex) => (itemIndex === index ? { ...item, [field]: value } : item)),
+    );
+  };
 
   return (
     <div className="page" data-testid="page-archive">
@@ -21,139 +213,260 @@ export function ArchivePage(): ReactElement {
         <div>
           <div className="kicker">ARCHIVE</div>
           <h1>档案</h1>
-          <p>四类档案与参考书分开存放；保存新版本只对后续章节生效。</p>
+          <p>四类档案编辑后保存为新版本，仅对后续章节生效；参考书档案与自有稿件分开。</p>
         </div>
-        <Button variant="primary" onClick={() => setDrawerOpen(true)}>编辑人物</Button>
+        <div className="row">
+          {archive === null ? (
+            <Button variant="primary" onClick={() => void extract()} disabled={saving}>抽取档案</Button>
+          ) : (
+            <Button variant="primary" onClick={() => void save()} disabled={saving}>{saving ? '保存中…' : '保存新版本'}</Button>
+          )}
+        </div>
       </header>
 
-      <StatStrip
-        items={[
-          { label: '主要人物', value: 8, hint: '抽样 30 人待补' },
-          { label: '关系', value: 17, hint: '准确率观察中' },
-          { label: '世界观规则', value: 5, hint: '2 条禁忌' },
-          { label: '档案版本', value: 'v3', hint: '最近更新 10:12' },
-        ]}
-      />
+      {error !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p> : null}
+      {loading ? <Panel title="档案"><Skeleton lines={4} height={22} label="正在加载档案" /></Panel> : null}
 
-      <Panel title="档案分栏">
-        <Tabs
-          label="档案分类"
-          items={[
-            {
-              id: 'plot',
-              label: '剧情',
-              content: (
-                <div className="stack">
-                  <p>档案员林晚收到一封没有署名的旧信，信上的字迹属于十年前的自己。</p>
-                  <ul className="list-plain">
-                    <li><span>主线：追查记忆档案馆的存档篡改</span><span className="muted">第 1 卷</span></li>
-                    <li><span>暗线：周沉的身份与失踪档案</span><span className="muted">第 1–2 卷</span></li>
-                  </ul>
-                </div>
-              ),
-            },
-            {
-              id: 'characters',
-              label: '人物',
-              content: (
-                <div className="grid grid--2">
-                  {[
-                    { name: '林晚', role: '主角', identity: '记忆档案馆员', trait: '冷静、执拗' },
-                    { name: '周沉', role: '关键配角', identity: '修复师', trait: '寡言、手上有旧疤' },
-                    { name: '许棠', role: '对手', identity: '档案局调查员', trait: '礼貌而危险' },
-                    { name: '老钟', role: '线人', identity: '钟楼守夜人', trait: '只在下雨时出现' },
-                  ].map((person) => (
-                    <article className="person-card" key={person.name}>
-                      <h3>{person.name}</h3>
-                      <div className="row" style={{ margin: '6px 0' }}>
-                        <Chip selected>{person.role}</Chip>
-                        <span className="muted">{person.identity}</span>
-                      </div>
-                      <p>{person.trait}</p>
-                    </article>
-                  ))}
-                </div>
-              ),
-            },
-            {
-              id: 'world',
-              label: '世界观',
-              content: (
-                <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                  <caption className="visually-hidden">世界观规则与禁忌</caption>
-                  <thead>
-                    <tr><th scope="col" style={{ textAlign: 'left' }}>规则</th><th scope="col" style={{ textAlign: 'left' }}>禁忌</th></tr>
-                  </thead>
-                  <tbody>
-                    <tr><td>记忆可以实体化存档</td><td>不可读取未授权档案</td></tr>
-                    <tr><td>档案篡改会留下双重影子</td><td>不可在钟楼内说谎</td></tr>
-                  </tbody>
-                </table>
-              ),
-            },
-            {
-              id: 'style',
-              label: '文风',
-              content: (
-                <ul className="list-plain">
-                  <li><span>句长 CV</span><span className="mono">0.5684</span></li>
-                  <li><span>对话占比</span><span className="mono">0.0827</span></li>
-                  <li><span>4-gram 重复率</span><span className="mono">0.0059</span></li>
-                </ul>
-              ),
-            },
-            {
-              id: 'refs',
-              label: '参考书',
-              content: <p>已导入 3 本参考书，解析完成 3/3；检索索引 HNSW 可用。</p>,
-            },
-          ]}
-        />
-      </Panel>
-
-      <Drawer open={drawerOpen} title="编辑人物设定" onClose={() => setDrawerOpen(false)}>
-        <div className="stack">
-          <div className="field">
-            <label htmlFor="character-name">姓名</label>
-            <input id="character-name" value={name} onChange={(event) => setName(event.target.value)} />
-          </div>
-          <div className="field">
-            <label htmlFor="character-identity">身份</label>
-            <input id="character-identity" value={identity} onChange={(event) => setIdentity(event.target.value)} />
-          </div>
-          <p className="muted">保存后生成档案新版本，只对后续章节生效。</p>
-          <div className="row">
-            <Button variant="primary" onClick={() => { setDrawerOpen(false); notify('档案已保存', `${name}（${identity}）已生成新版本`); }}>
-              保存新版本
-            </Button>
-            <Button variant="ghost" onClick={() => setDrawerOpen(false)}>取消</Button>
-          </div>
+      {!loading && archive === null ? (
+        <div className="empty-state">
+          <p>当前作品还没有档案。可先抽取参考书档案，或在新建向导中完成档案确认。</p>
+          <Button variant="primary" onClick={() => void extract()} disabled={saving}>抽取档案</Button>
         </div>
-      </Drawer>
+      ) : null}
+
+      {!loading && archive !== null ? (
+        <>
+          <StatStrip
+            items={[
+              { label: '档案版本', value: `v${String(archive.version)}`, hint: archive.sourceKind === 'own_manuscript' ? '自有稿件' : '参考书' },
+              { label: '人物', value: archive.characters.length, hint: '主要人物优先' },
+              { label: '世界观', value: archive.world.length, hint: '规则与禁忌' },
+              { label: '参考书', value: refs.length, hint: '当前作品' },
+            ]}
+          />
+          <Panel title="档案编辑">
+            <Tabs
+              label="档案分类"
+              items={[
+                {
+                  id: 'plot',
+                  label: '剧情',
+                  content: (
+                    <div className="field">
+                      <label htmlFor="archive-plot">剧情梗概</label>
+                      <textarea id="archive-plot" rows={6} value={plot} onChange={(event) => setPlot(event.target.value)} />
+                    </div>
+                  ),
+                },
+                {
+                  id: 'characters',
+                  label: '人物',
+                  content: (
+                    <div className="stack">
+                      {characters.map((character, index) => (
+                        <div className="person-card" key={`${character.id ?? 'new'}-${String(index)}`}>
+                          <div className="form-grid">
+                            <div className="field">
+                              <label htmlFor={`char-name-${String(index)}`}>姓名</label>
+                              <input id={`char-name-${String(index)}`} value={character.name} onChange={(event) => updateCharacter(index, 'name', event.target.value)} />
+                            </div>
+                            <div className="field">
+                              <label htmlFor={`char-role-${String(index)}`}>角色</label>
+                              <input id={`char-role-${String(index)}`} value={character.role ?? ''} onChange={(event) => updateCharacter(index, 'role', event.target.value)} />
+                            </div>
+                            <div className="field">
+                              <label htmlFor={`char-identity-${String(index)}`}>身份</label>
+                              <input id={`char-identity-${String(index)}`} value={character.identity ?? ''} onChange={(event) => updateCharacter(index, 'identity', event.target.value)} />
+                            </div>
+                            <div className="field">
+                              <label htmlFor={`char-traits-${String(index)}`}>特征</label>
+                              <input id={`char-traits-${String(index)}`} value={character.traits ?? ''} onChange={(event) => updateCharacter(index, 'traits', event.target.value)} />
+                            </div>
+                          </div>
+                          <div className="row" style={{ marginTop: 8 }}>
+                            <Button size="sm" variant="ghost" onClick={() => setCharacters((current) => current.filter((_, itemIndex) => itemIndex !== index))}>移除</Button>
+                          </div>
+                        </div>
+                      ))}
+                      <Button onClick={() => setCharacters((current) => [...current, { name: '', role: null, identity: null, traits: null }])}>添加人物</Button>
+                    </div>
+                  ),
+                },
+                {
+                  id: 'world',
+                  label: '世界观',
+                  content: (
+                    <div className="stack">
+                      {world.map((item, index) => (
+                        <div className="person-card" key={`${item.id ?? 'new'}-${String(index)}`}>
+                          <div className="form-grid">
+                            <div className="field">
+                              <label htmlFor={`world-name-${String(index)}`}>名称</label>
+                              <input id={`world-name-${String(index)}`} value={item.name} onChange={(event) => updateWorld(index, 'name', event.target.value)} />
+                            </div>
+                            <div className="field">
+                              <label htmlFor={`world-rule-${String(index)}`}>规则</label>
+                              <input id={`world-rule-${String(index)}`} value={item.rule ?? ''} onChange={(event) => updateWorld(index, 'rule', event.target.value)} />
+                            </div>
+                            <div className="field">
+                              <label htmlFor={`world-taboo-${String(index)}`}>禁忌</label>
+                              <input id={`world-taboo-${String(index)}`} value={item.taboo ?? ''} onChange={(event) => updateWorld(index, 'taboo', event.target.value)} />
+                            </div>
+                          </div>
+                          <Button size="sm" variant="ghost" style={{ marginTop: 8 }} onClick={() => setWorld((current) => current.filter((_, itemIndex) => itemIndex !== index))}>移除</Button>
+                        </div>
+                      ))}
+                      <Button onClick={() => setWorld((current) => [...current, { name: '', rule: null, taboo: null }])}>添加世界观规则</Button>
+                    </div>
+                  ),
+                },
+                {
+                  id: 'style',
+                  label: '文风',
+                  content: (
+                    <div className="form-grid">
+                      <div className="field">
+                        <label htmlFor="style-pov">叙事视角</label>
+                        <input id="style-pov" value={style.pov} onChange={(event) => setStyle((current) => ({ ...current, pov: event.target.value }))} />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="style-rhythm">段落节奏</label>
+                        <input id="style-rhythm" value={style.paragraphRhythm} onChange={(event) => setStyle((current) => ({ ...current, paragraphRhythm: event.target.value }))} />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="style-sentence">平均句长</label>
+                        <input id="style-sentence" inputMode="decimal" value={style.avgSentenceLen} onChange={(event) => setStyle((current) => ({ ...current, avgSentenceLen: event.target.value }))} />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="style-dialogue">对话占比</label>
+                        <input id="style-dialogue" inputMode="decimal" value={style.dialogueRatio} onChange={(event) => setStyle((current) => ({ ...current, dialogueRatio: event.target.value }))} />
+                      </div>
+                    </div>
+                  ),
+                },
+                {
+                  id: 'refs',
+                  label: '参考书',
+                  content: refs.length === 0 ? <p>当前作品没有参考书。</p> : (
+                    <ul className="list-plain">
+                      {refs.map((ref) => (
+                        <li key={ref.id}><span>{ref.title}</span><span className="muted">{ref.status === 'ready' ? '已解析' : ref.status} · {ref.chapterCount} 章</span></li>
+                      ))}
+                    </ul>
+                  ),
+                },
+              ]}
+            />
+            <p className="muted" style={{ marginTop: 12 }}>保存后生成新档案版本，后续生成使用新档案；已完成章节不会自动改写。</p>
+          </Panel>
+        </>
+      ) : null}
     </div>
   );
 }
 
-const L0_FIELDS = [
-  ['题材', '悬疑'],
-  ['主题', '记忆与身份'],
-  ['核心冲突', '追查被机构篡改的记忆'],
-  ['结局方向', '保留残缺的真实'],
-  ['叙事视角', '第三人称限知'],
-  ['节奏基调', '冷静克制，慢热'],
-  ['篇幅目标', '80 万字'],
-  ['主要人物', '林晚、周沉、许棠'],
-  ['世界观钩子', '记忆可以实体化存档'],
-  ['卖点', '档案员视角的悬疑'],
-] as const;
+// ── 大纲页 ────────────────────────────────────────────────────────────────
+function latestOf(items: readonly OutlineView[], level: 'L0' | 'L1' | 'L2'): OutlineView | null {
+  return items.filter((item) => item.level === level).sort((a, b) => b.version - a.version)[0] ?? null;
+}
 
-export function OutlinePage(): ReactElement {
+export function OutlinePage({ workId }: { readonly workId?: string }): ReactElement {
   const { notify } = useToast();
+  const resolved = useResolvedWorkId(workId);
+  const [outlines, setOutlines] = useState<readonly OutlineView[]>([]);
+  const [l2Detail, setL2Detail] = useState<OutlineDetailView | null>(null);
+  const [form, setForm] = useState<Record<string, string>>({});
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  const load = useCallback(async (): Promise<void> => {
+    if (resolved.id === '') return;
+    setLoading(true);
+    setError('');
+    try {
+      const result = await api.listOutlines(resolved.id);
+      setOutlines(result.items);
+      const l0 = latestOf(result.items, 'L0');
+      if (l0 !== null) {
+        const payload = l0.payload ?? {};
+        setForm(Object.fromEntries(L0_FIELDS.map(([key]) => [key, String(payload[key] ?? '')])));
+      }
+      const l2 = latestOf(result.items, 'L2');
+      setL2Detail(l2 === null ? null : await api.getOutline(l2.id));
+    } catch (catchError) {
+      setError(errorText(catchError, '大纲加载失败'));
+    } finally {
+      setLoading(false);
+    }
+  }, [resolved.id]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const l0 = latestOf(outlines, 'L0');
+  const l1 = latestOf(outlines, 'L1');
+  const l2 = latestOf(outlines, 'L2');
+  const canCreate = l2?.status === 'confirmed';
+  const descendantsInvalidated = l1?.status === 'invalidated' || l2?.status === 'invalidated';
+
+  const saveL0 = useCallback(async (): Promise<void> => {
+    if (l0 === null) {
+      notify('无法保存', '当前作品还没有 L0 总纲', 'error');
+      return;
+    }
+    const missing = L0_FIELDS.filter(([key]) => form[key]?.trim() === '');
+    if (missing.length > 0) {
+      setError(`L0 十字段不完整：缺少 ${missing.map(([, label]) => label).join('、')}`);
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      const payload: Record<string, unknown> = { ...form };
+      payload.mainCharacters = (form.mainCharacters ?? '')
+        .split(/[、,，]/u)
+        .map((item) => item.trim())
+        .filter((item) => item !== '');
+      await api.updateOutline(l0.id, payload);
+      await load();
+      setNotice('上级大纲已更新：L1/L2 已失效，请重新确认 L2 后才能进入创作。');
+      notify('L0 已保存', '下级 L1/L2 已失效，需重新确认');
+    } catch (catchError) {
+      setError(errorText(catchError, '大纲保存失败'));
+    } finally {
+      setSaving(false);
+    }
+  }, [l0, form, load, notify]);
+
+  const confirmL2 = async (): Promise<void> => {
+    if (l2 === null) return;
+    setSaving(true);
+    setError('');
+    try {
+      await api.confirmOutline(l2.id);
+      await load();
+      setNotice('');
+      notify('L2 已确认', '现在可以进入工作台创作');
+    } catch (catchError) {
+      setError(errorText(catchError, 'L2 确认失败（请先确认上级大纲）'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const commands = useMemo(
-    () => [{ id: 'outline.confirm', label: '确认当前大纲', hint: 'L2 确认后才可进入创作', run: () => notify('大纲已确认', 'L2 章纲已确认，可进入工作台') }],
-    [notify],
+    () => [
+      { id: 'outline.save-l0', label: '保存 L0 总纲', hint: '十字段必填', run: () => void saveL0() },
+      { id: 'outline.confirm-l2', label: '确认 L2 章纲', hint: canCreate ? '已确认' : '需先修复失效链', run: () => void confirmL2() },
+    ],
+    [saveL0, l2, canCreate],
   );
   usePageCommands(commands);
+
+  if (resolved.id === '') return <WorkMissing loading={resolved.loading} />;
 
   return (
     <div className="page" data-testid="page-outline">
@@ -161,55 +474,99 @@ export function OutlinePage(): ReactElement {
         <div>
           <div className="kicker">OUTLINE</div>
           <h1>大纲</h1>
-          <p>L0 总纲 → L1 卷纲 → L2 章纲；改上级会使下级失效，确认前不能进入创作。</p>
+          <p>L0 十字段 → L1 卷纲 → L2 章纲；改上级使下级失效，L2 确认前不能进入创作。</p>
         </div>
         <div className="row">
-          <Button variant="ghost">重生成</Button>
-          <Button variant="primary" onClick={() => notify('大纲已确认', 'L2 章纲已确认，可进入工作台')}>确认 L2</Button>
+          <Button variant="ghost" onClick={() => { window.location.hash = `#/works/${resolved.id}/archive`; }}>查看档案</Button>
+          <Button variant="primary" onClick={() => void saveL0()} disabled={saving || l0 === null}>{saving ? '保存中…' : '保存 L0'}</Button>
         </div>
       </header>
 
-      <Panel title="L0 总纲 · 十字段">
-        <div className="form-grid">
-          {L0_FIELDS.map(([label, value]) => (
-            <div className="field" key={label}>
-              <label htmlFor={`l0-${label}`}>{label}</label>
-              <input id={`l0-${label}`} defaultValue={value} />
-            </div>
-          ))}
+      {error !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p> : null}
+      {notice !== '' ? <p role="status" style={{ color: 'var(--amber)' }}>{notice}</p> : null}
+      {loading ? <Panel title="大纲"><Skeleton lines={4} height={22} label="正在加载大纲" /></Panel> : null}
+
+      {!loading && l0 === null ? (
+        <div className="empty-state">
+          <p>当前作品还没有 L0 总纲。可先在向导中生成大纲，或稍后通过智能体生成。</p>
+          <Button onClick={() => { window.location.hash = '#/works'; }}>返回作品库</Button>
         </div>
-      </Panel>
+      ) : null}
 
-      <div className="grid grid--2">
-        <Panel title="卷纲 L1" actions={<Chip selected>已确认</Chip>}>
-          <ul className="list-plain">
-            <li><span>第一卷 · 雨停之后</span><span className="muted">3–6 事件</span></li>
-            <li><span>第二卷 · 双重影子</span><span className="muted">待确认</span></li>
-          </ul>
-        </Panel>
-        <Panel title="章纲 L2" actions={<Chip selected tone="amber">待确认</Chip>}>
-          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-            <caption className="visually-hidden">章纲列表</caption>
-            <thead><tr><th scope="col" style={{ textAlign: 'left' }}>章</th><th scope="col" style={{ textAlign: 'left' }}>事件</th><th scope="col" style={{ textAlign: 'left' }}>钩子</th></tr></thead>
-            <tbody>
-              <tr><td>1</td><td>匿名档案出现</td><td>档案上是她自己的名字</td></tr>
-              <tr><td>2</td><td>周沉拒绝解释旧疤</td><td>钟楼在雨里多亮了一层</td></tr>
-            </tbody>
-          </table>
-        </Panel>
-      </div>
+      {!loading && l0 !== null ? (
+        <>
+          <StatStrip
+            items={[
+              { label: 'L0 版本', value: `v${String(l0.version)}`, hint: l0.status === 'confirmed' ? '已确认' : '草稿' },
+              { label: 'L1 卷纲', value: l1 === null ? '—' : `v${String(l1.version)}`, hint: l1 === null ? '未生成' : l1.status },
+              { label: 'L2 章纲', value: l2 === null ? '—' : `v${String(l2.version)}`, hint: l2 === null ? '未生成' : l2.status },
+              { label: '进入创作', value: canCreate ? '可进入' : '已锁定', hint: canCreate ? 'L2 已确认' : 'L2 未确认' },
+            ]}
+          />
 
-      <Panel title="改纲差异">
-        <DiffView
-          leftTitle="当前 L2"
-          rightTitle="提案 L2"
-          rows={[
-            { left: '第 2 章：周沉拒绝解释旧疤', right: '第 2 章：周沉承认旧疤来自档案馆', type: 'changed' },
-            { left: '', right: '第 3 章：钟楼停电，档案室出现第二道影子', type: 'added' },
-            { left: '第 4 章：林晚独自调查', right: '第 4 章：林晚独自调查', type: 'same' },
-          ]}
-        />
-      </Panel>
+          <Panel title="L0 总纲 · 十字段">
+            <div className="form-grid">
+              {L0_FIELDS.map(([key, label]) => (
+                <div className="field" key={key}>
+                  <label htmlFor={`l0-${key}`}>{label}</label>
+                  <input
+                    id={`l0-${key}`}
+                    value={form[key] ?? ''}
+                    onChange={(event) => setForm((current) => ({ ...current, [key]: event.target.value }))}
+                  />
+                </div>
+              ))}
+            </div>
+          </Panel>
+
+          {descendantsInvalidated ? (
+            <p role="alert" style={{ color: 'var(--amber)' }}>
+              上级大纲已更新，L1/L2 已被标记为失效；请重新确认 L1 与 L2 后才能进入创作。
+            </p>
+          ) : null}
+
+          <div className="grid grid--2">
+            <Panel title="L1 卷纲" actions={<Chip selected tone={l1?.status === 'confirmed' ? 'green' : 'amber'}>{l1?.status ?? '未生成'}</Chip>}>
+              <p>版本 {l1?.version ?? '—'}；L1 由 AI 生成或后续任务补全。</p>
+            </Panel>
+            <Panel
+              title="L2 章纲"
+              actions={<Chip selected tone={l2?.status === 'confirmed' ? 'green' : 'amber'}>{l2?.status ?? '未生成'}</Chip>}
+            >
+              {l2Detail === null ? <p>尚未生成 L2。</p> : (
+                <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                  <caption className="visually-hidden">L2 章纲列表</caption>
+                  <thead><tr><th scope="col" style={{ textAlign: 'left' }}>章</th><th scope="col" style={{ textAlign: 'left' }}>标题</th><th scope="col" style={{ textAlign: 'left' }}>钩子</th></tr></thead>
+                  <tbody>
+                    {l2Detail.chapters.slice(0, 8).map((chapter) => (
+                      <tr key={chapter.id}>
+                        <td>{chapter.chapterNo}</td>
+                        <td>{chapter.title ?? '—'}</td>
+                        <td>{chapter.hook ?? '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </Panel>
+          </div>
+
+          <Panel title="创作门禁">
+            <div className="row">
+              <Button variant="primary" onClick={confirmL2} disabled={saving || l2 === null || canCreate}>
+                {canCreate ? 'L2 已确认' : '确认 L2'}
+              </Button>
+              <Button
+                onClick={() => { window.location.hash = `#/works/${resolved.id}/workspace`; }}
+                disabled={!canCreate}
+              >
+                进入工作台
+              </Button>
+              <span className="muted">{canCreate ? '门禁已解除' : 'L2 确认前不可进入创作'}</span>
+            </div>
+          </Panel>
+        </>
+      ) : null}
     </div>
   );
 }

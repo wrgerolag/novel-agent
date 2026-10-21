@@ -1,0 +1,273 @@
+// @vitest-environment jsdom
+/**
+ * S1-UI-03：档案四类编辑保存新版本；L0 十字段校验；改上级失效与 L2 创作门禁。
+ */
+'use strict';
+
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import App from '../App';
+import type { ArchiveView, OutlineDetailView, OutlineView } from '../api/client';
+
+let archive: ArchiveView;
+let outlines: OutlineView[];
+let l2Detail: OutlineDetailView;
+let root: Root | null = null;
+let container: HTMLElement;
+
+const now = new Date().toISOString();
+
+function baseOutline(partial: Partial<OutlineView> & Pick<OutlineView, 'id' | 'level' | 'version' | 'status'>): OutlineView {
+  return {
+    workId: 'w1',
+    parentId: null,
+    payload: null,
+    confirmedAt: null,
+    invalidatedReason: null,
+    ...partial,
+  };
+}
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify({ code: 0, data, message: '' }), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function failure(code: string, message: string, status = 400): Response {
+  return new Response(JSON.stringify({ code, data: null, message }), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  const url = new URL(String(input), 'http://localhost');
+  const path = url.pathname.replace(/^\/api\/v1/u, '');
+  const method = init?.method ?? 'GET';
+  const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+
+  if (method === 'GET' && path === '/works/w1/archives/latest') return json(archive);
+  if (method === 'GET' && path === '/works/w1/refs') return json({ items: [], count: 0, limit: 10 });
+  if (method === 'POST' && path === '/works/w1/archives/a1/versions') {
+    archive = {
+      ...archive,
+      version: archive.version + 1,
+      rowVersion: archive.rowVersion + 1,
+      plotSummary: typeof body?.plot === 'string' ? body.plot : archive.plotSummary,
+      characters: Array.isArray(body?.characters)
+        ? (body.characters as Record<string, unknown>[]).map((item) => ({
+            name: String(item.name ?? ''),
+            role: typeof item.role === 'string' ? item.role : null,
+            identity: typeof item.identity === 'string' ? item.identity : null,
+            traits: typeof item.traits === 'string' ? item.traits : null,
+          }))
+        : archive.characters,
+      world: Array.isArray(body?.world)
+        ? (body.world as Record<string, unknown>[]).map((item) => ({
+            name: String(item.name ?? ''),
+            rule: typeof item.rule === 'string' ? item.rule : null,
+            taboo: typeof item.taboo === 'string' ? item.taboo : null,
+          }))
+        : archive.world,
+      style:
+        typeof body?.style === 'object' && body.style !== null
+          ? (body.style as ArchiveView['style'])
+          : archive.style,
+    };
+    return json(archive);
+  }
+
+  if (method === 'GET' && path === '/works/w1/outlines') return json({ items: outlines });
+  if (method === 'GET' && path === '/outlines/o2') {
+    const l2 = outlines.find((item) => item.id === 'o2') as OutlineView;
+    return json({ ...l2Detail, status: l2.status, version: l2.version });
+  }
+  if (method === 'PATCH' && path === '/outlines/o0') {
+    const current = outlines.find((item) => item.id === 'o0') as OutlineView;
+    const updated: OutlineView = {
+      ...current,
+      version: current.version + 1,
+      status: 'draft',
+      payload: (body?.payload as Record<string, unknown> | undefined) ?? current.payload,
+    };
+    outlines = outlines
+      .map((item) => (item.id === 'o0' ? updated : item))
+      .map((item) =>
+        item.level === 'L1' || item.level === 'L2'
+          ? { ...item, status: 'invalidated' as const, invalidatedReason: '上级大纲已更新' }
+          : item,
+      );
+    return json(updated);
+  }
+  if (method === 'POST' && path === '/outlines/o2/confirm') {
+    const l2 = outlines.find((item) => item.id === 'o2') as OutlineView;
+    if (l2.status === 'invalidated') return failure('E_STATE_CONFLICT', 'L2 已失效', 409);
+    const updated: OutlineView = { ...l2, status: 'confirmed', confirmedAt: now };
+    outlines = outlines.map((item) => (item.id === 'o2' ? updated : item));
+    return json(updated);
+  }
+  return failure('E_NOT_FOUND', `未覆盖的 mock 路由：${method} ${path}`, 404);
+});
+
+async function flush(ms = 10): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  });
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('waitFor 超时');
+    await flush(20);
+  }
+}
+
+function buttonByText(text: string): HTMLButtonElement {
+  const button = [...document.querySelectorAll<HTMLButtonElement>('button')].find((item) =>
+    (item.textContent ?? '').trim() === text,
+  );
+  if (button === undefined) throw new Error(`找不到按钮：${text}`);
+  return button;
+}
+
+async function click(element: HTMLElement): Promise<void> {
+  await act(async () => {
+    element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    await Promise.resolve();
+  });
+  await flush();
+}
+
+async function fill(input: HTMLInputElement | HTMLTextAreaElement, value: string): Promise<void> {
+  const setter = Object.getOwnPropertyDescriptor(
+    input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype,
+    'value',
+  )?.set;
+  setter?.call(input, value);
+  await act(async () => {
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await Promise.resolve();
+  });
+  await flush();
+}
+
+async function renderApp(hash: string): Promise<void> {
+  container = document.getElementById('root') as HTMLElement;
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(<App />);
+  });
+  await act(async () => {
+    window.location.hash = hash;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await flush();
+}
+
+beforeEach(() => {
+  document.body.innerHTML = '<div id="root"></div>';
+  document.title = '小说创作智能体';
+  document.documentElement.lang = 'zh-CN';
+  localStorage.clear();
+  archive = {
+    id: 'a1',
+    workId: 'w1',
+    version: 1,
+    rowVersion: 0,
+    sourceKind: 'reference',
+    plotSummary: '初始梗概',
+    characters: [{ id: 'c1', name: '林晚', role: '主角', identity: '档案员', traits: '冷静' }],
+    world: [{ id: 'w1', name: '记忆档案馆', rule: '记忆可存档', taboo: null }],
+    style: { avgSentenceLen: 18.5, sentenceCv: 0.5, dialogueRatio: 0.3, pov: '第三人称', paragraphRhythm: '短句' },
+  };
+  const payload = {
+    genre: '悬疑',
+    theme: '记忆与身份',
+    centralConflict: '追查被篡改的记忆',
+    ending: '保留残缺的真实',
+    pov: '第三人称限知',
+    pacing: '冷静克制，慢热',
+    lengthTarget: '80 万字',
+    mainCharacters: ['林晚', '周沉'],
+    worldHook: '记忆可以实体化存档',
+    sellingPoint: '档案员视角的悬疑',
+  };
+  outlines = [
+    baseOutline({ id: 'o0', level: 'L0', version: 1, status: 'confirmed', payload, confirmedAt: now }),
+    baseOutline({ id: 'o1', level: 'L1', version: 1, status: 'confirmed', parentId: 'o0', payload: { volumes: [] }, confirmedAt: now }),
+    baseOutline({ id: 'o2', level: 'L2', version: 1, status: 'draft', parentId: 'o1', payload: {} }),
+  ];
+  l2Detail = {
+    ...(outlines[2] as OutlineView),
+    chapters: [
+      { id: 'oc1', chapterNo: 1, title: '雨停之后', events: [], hook: '档案上是她自己的名字' },
+      { id: 'oc2', chapterNo: 2, title: '匿名档案', events: [], hook: null },
+    ],
+  };
+  vi.stubGlobal('fetch', fetchMock);
+  fetchMock.mockClear();
+});
+
+afterEach(async () => {
+  await act(async () => {
+    root?.unmount();
+  });
+  root = null;
+  vi.unstubAllGlobals();
+  document.body.innerHTML = '';
+});
+
+describe('S1-UI-03 档案页 / 大纲页', () => {
+  it('四类档案编辑并保存新版本，提示仅对后续章节生效', async () => {
+    await renderApp('#/works/w1/archive');
+    await waitFor(() => (document.querySelector<HTMLTextAreaElement>('#archive-plot')?.value ?? '') === '初始梗概');
+
+    await fill(document.querySelector<HTMLTextAreaElement>('#archive-plot') as HTMLTextAreaElement, '修订后的剧情梗概');
+    await click(buttonByText('人物'));
+    await fill(document.querySelector<HTMLInputElement>('#char-identity-0') as HTMLInputElement, '记忆档案员');
+    await click(buttonByText('文风'));
+    await fill(document.querySelector<HTMLInputElement>('#style-pov') as HTMLInputElement, '第一人称');
+    const before = fetchMock.mock.calls.length;
+    await click(buttonByText('保存新版本'));
+    await waitFor(() => document.body.textContent?.includes('仅对后续章节生效') === true);
+    const saveCall = fetchMock.mock.calls.slice(before).find((call) => String(call[0]).includes('/versions'));
+    expect(saveCall).toBeDefined();
+    const body = JSON.parse(String(saveCall?.[1]?.body)) as {
+      plot: string;
+      characters: { identity: string }[];
+      style: { pov: string };
+    };
+    expect(body.plot).toBe('修订后的剧情梗概');
+    expect(body.characters[0]?.identity).toBe('记忆档案员');
+    expect(body.style.pov).toBe('第一人称');
+    expect(archive.version).toBe(2);
+  });
+
+  it('L0 十字段必填；改上级使 L2 失效；L2 确认前不可进入创作', async () => {
+    await renderApp('#/works/w1/outline');
+    await waitFor(() => document.querySelector<HTMLInputElement>('#l0-theme') !== null);
+    const enter = buttonByText('进入工作台');
+    expect(enter.disabled).toBe(true);
+
+    await fill(document.querySelector<HTMLInputElement>('#l0-theme') as HTMLInputElement, '');
+    const patchBefore = fetchMock.mock.calls.filter((call) => call[1]?.method === 'PATCH').length;
+    await click(buttonByText('保存 L0'));
+    await waitFor(() => document.body.textContent?.includes('L0 十字段不完整') === true);
+    expect(fetchMock.mock.calls.filter((call) => call[1]?.method === 'PATCH').length).toBe(patchBefore);
+
+    await fill(document.querySelector<HTMLInputElement>('#l0-theme') as HTMLInputElement, '记忆与身份（修订）');
+    await click(buttonByText('确认 L2'));
+    await waitFor(() => buttonByText('进入工作台').disabled === false);
+    expect(buttonByText('进入工作台').disabled).toBe(false);
+
+    await fill(document.querySelector<HTMLInputElement>('#l0-theme') as HTMLInputElement, '记忆与身份（二次修订）');
+    await click(buttonByText('保存 L0'));
+    await waitFor(() => document.body.textContent?.includes('L1/L2 已失效') === true);
+    expect(buttonByText('进入工作台').disabled).toBe(true);
+    expect(outlines.find((item) => item.level === 'L2')?.status).toBe('invalidated');
+  });
+});

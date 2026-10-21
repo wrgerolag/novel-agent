@@ -506,12 +506,18 @@ describe('S1-API-01 /api/v1（真库）', () => {
         plot: '人工修订后的剧情梗概',
         characters: [{ name: '林晚', role: '主角', identity: '记忆档案员' }],
         world: [{ name: '记忆档案馆', rule: '记忆可被读取' }],
+        style: { pov: '第一人称', paragraphRhythm: '短句为主', avgSentenceLen: 18.5, dialogueRatio: 0.3 },
       },
     });
     expect(saved.statusCode).toBe(201);
-    const savedData = dataOf(saved) as { version: number; plotSummary: string };
+    const savedData = dataOf(saved) as {
+      version: number;
+      plotSummary: string;
+      style: { pov: string; paragraphRhythm: string; avgSentenceLen: number; dialogueRatio: number } | null;
+    };
     expect(savedData.version).toBe(2);
     expect(savedData.plotSummary).toBe('人工修订后的剧情梗概');
+    expect(savedData.style).toMatchObject({ pov: '第一人称', paragraphRhythm: '短句为主', avgSentenceLen: 18.5, dialogueRatio: 0.3 });
 
     const stale = await app.inject({
       method: 'POST',
