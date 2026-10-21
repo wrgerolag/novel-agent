@@ -1,0 +1,56 @@
+/**
+ * /api/v1 三个插件同前缀组合冒烟。
+ *
+ * 回归：api-01/02/03 分别各自注册 notFoundHandler 会在 Fastify 启动时报
+ * `Method 'ACL' already declared for route '/api/v1/*'`；该错误只在 main
+ * 同时挂载三组路由时出现，单插件测试覆盖不到。
+ */
+'use strict';
+
+import Fastify from 'fastify';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { apiRoutes } from './api.route';
+import { chapterRoutes } from './chapter.route';
+import { transferRoutes } from './transfer.route';
+import type { AuthoringRuntime } from '../authoring/runtime';
+import type { ChapterRuntime } from '../chapter/runtime';
+import type { TransferRuntime } from '../transfer/runtime';
+import { createLogger } from '../logger';
+
+const logger = createLogger('api-composition-test', 'error');
+
+describe('API 插件组合', () => {
+  let app: ReturnType<typeof Fastify>;
+
+  beforeAll(async () => {
+    app = Fastify({ logger: false });
+    await app.register(apiRoutes, {
+      prefix: '/api/v1',
+      runtime: {} as AuthoringRuntime,
+      logger,
+    });
+    await app.register(chapterRoutes, {
+      prefix: '/api/v1',
+      runtime: {} as ChapterRuntime,
+      logger,
+    });
+    await app.register(transferRoutes, {
+      prefix: '/api/v1',
+      runtime: {} as TransferRuntime,
+      logger,
+    });
+    await app.ready();
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  it('三组路由同前缀可同时启动，未知路径返回统一 404 封套', async () => {
+    const response = await app.inject({ method: 'GET', url: '/api/v1/not-a-route' });
+    expect(response.statusCode).toBe(404);
+    const body = JSON.parse(response.body) as { code: string; requestId: string };
+    expect(body.code).toBe('E_NOT_FOUND');
+    expect(typeof body.requestId).toBe('string');
+  });
+});

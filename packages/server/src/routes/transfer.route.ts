@@ -12,7 +12,7 @@ import { extname, join } from 'node:path';
 import multipart from '@fastify/multipart';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
-import { limitError, notFoundError, success, toApiError, validationError } from '../api/errors';
+import { limitError, success, toApiError, validationError } from '../api/errors';
 import type { Logger } from '../logger';
 import type { TransferRuntime } from '../transfer/runtime';
 
@@ -159,7 +159,4 @@ export async function transferRoutes(app: FastifyInstance, options: TransferRout
     return send(reply, request, await runtime.listIssues(params(request).id ?? ''));
   });
 
-  app.setNotFoundHandler((request) => {
-    throw notFoundError(`路由不存在：${request.method} ${request.url}`);
-  });
 }

@@ -8,7 +8,7 @@
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
-import { notFoundError, success, toApiError, validationError } from '../api/errors';
+import { success, toApiError, validationError } from '../api/errors';
 import type { ChapterRuntime } from '../chapter/runtime';
 import type { SseFrame } from '@novel/storage';
 import type { Logger } from '../logger';
@@ -285,7 +285,4 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     });
   }
 
-  app.setNotFoundHandler((request) => {
-    throw notFoundError(`路由不存在：${request.method} ${request.url}`);
-  });
 }
