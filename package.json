@@ -16,7 +16,7 @@
     "dev-down": "tsx ops/dev-down.ts",
     "build": "pnpm -r build && tsc -p ops/tsconfig.json --noEmit",
     "test": "vitest run --passWithNoTests",
-    "e2e": "node scripts/stub.cjs e2e S1-QA-02",
+    "e2e": "vitest run packages/e2e/src/main-flow.e2e.test.ts",
     "eval": "node scripts/stub.cjs eval S1-QA-03",
     "db:init": "tsx ops/db-init.ts",
     "db:migrate": "tsx ops/db-migrate.ts",
@@ -47,10 +47,12 @@
     "ops:ui-perf": "tsx ops/ui-workspace-perf.ts",
     "verify:tokens": "tsx ops/verify-ui-tokens.ts",
     "ai08:crash": "tsx ops/ai08-crash.ts --mode=app",
-    "ai08:crash:db": "tsx ops/ai08-crash.ts --mode=db"
+    "ai08:crash:db": "tsx ops/ai08-crash.ts --mode=db",
+    "test:coverage": "vitest run packages/core-domain/src packages/ai-engine/src packages/prompt-kit/src --exclude=\"**/*.integration.test.ts\" --coverage --coverage.provider=v8 --coverage.include=\"packages/core-domain/src/**\" --coverage.include=\"packages/ai-engine/src/**\" --coverage.include=\"packages/prompt-kit/src/**\" --coverage.exclude=\"**/*.test.ts\" --coverage.reportsDirectory=coverage --coverage.reporter=json-summary && tsx ops/coverage-check.ts"
   },
   "devDependencies": {
     "@types/node": "^22",
+    "@vitest/coverage-v8": "2.1.9",
     "dependency-cruiser": "^16",
     "epubcheck-assets": "5.1.0",
     "playwright-core": "^1.64.1",

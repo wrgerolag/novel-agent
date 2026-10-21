@@ -13,6 +13,12 @@
     "build": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run --passWithNoTests"
   },
+  "dependencies": {
+    "@novel/ai-engine": "workspace:*",
+    "@novel/server": "workspace:*",
+    "@novel/storage": "workspace:*",
+    "fastify": "^5.2.1"
+  },
   "devDependencies": {
     "@types/node": "^22",
     "typescript": "~5.6",
