@@ -68,4 +68,60 @@ describe('withTestDb 隔离', () => {
     }
     expect(Date.now() - startedAt).toBeLessThan(10_000);
   });
+
+  it('reset 自动纳入新增表（不手写表名）', async () => {
+    await testDb.pool.query(`CREATE TABLE ${testDb.schema}.qa01_extra (id integer PRIMARY KEY)`);
+    await testDb.pool.query(`INSERT INTO ${testDb.schema}.qa01_extra (id) VALUES (1)`);
+    await testDb.reset();
+    const rows = await testDb.pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM ${testDb.schema}.qa01_extra`,
+    );
+    expect(rows.rows[0]?.n).toBe(0);
+    await testDb.pool.query(`DROP TABLE ${testDb.schema}.qa01_extra`);
+  });
+
+  it('reset 只清 current_schema()，不碰其他 schema', async () => {
+    await testDb.pool.query('CREATE SCHEMA IF NOT EXISTS qa01_peer');
+    await testDb.pool.query('CREATE TABLE IF NOT EXISTS qa01_peer.keep (id integer PRIMARY KEY)');
+    await testDb.pool.query('TRUNCATE qa01_peer.keep');
+    await testDb.pool.query('INSERT INTO qa01_peer.keep (id) VALUES (1)');
+    await testDb.reset();
+    const kept = await testDb.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM qa01_peer.keep');
+    expect(kept.rows[0]?.n).toBe(1);
+    await testDb.pool.query('DROP SCHEMA qa01_peer CASCADE');
+  });
+
+  it('kind=e2e 走 novel_agent_e2e，与集成测试物理隔离', async () => {
+    const e2e = await withTestDb({ kind: 'e2e', workerId: '903' });
+    try {
+      const proof = await e2e.pool.query<{ db: string; schema: string }>(
+        'SELECT current_database() AS db, current_schema() AS schema',
+      );
+      expect(proof.rows[0]?.db).toBe('novel_agent_e2e');
+      expect(proof.rows[0]?.schema).toBe('t903');
+    } finally {
+      await e2e.close();
+    }
+  });
+
+  it('kind=e2e 拒绝 test_ 库（防两套测试互相清库）', async () => {
+    const testUrl =
+      process.env.DATABASE_URL_TEST ??
+      'postgres://postgres:1234@127.0.0.1:5433/novel_agent_test_main';
+    await expect(
+      withTestDb({ kind: 'e2e', url: testUrl, workerId: '903' }),
+    ).rejects.toThrow(/e2e 测试库名非法/);
+  });
+
+  it('5432 用户端口在连接前被守卫拒绝', async () => {
+    await expect(
+      withTestDb({ url: 'postgres://postgres:1234@127.0.0.1:5432/novel_agent_test_main' }),
+    ).rejects.toThrow(/5433/);
+  });
+
+  it('用户库 novel_agent 在连接前被守卫拒绝', async () => {
+    await expect(
+      withTestDb({ url: 'postgres://postgres:1234@127.0.0.1:5433/novel_agent' }),
+    ).rejects.toThrow(/novel_agent_/);
+  });
 });

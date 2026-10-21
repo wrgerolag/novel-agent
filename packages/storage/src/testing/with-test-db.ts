@@ -237,7 +237,7 @@ export async function withTestDb(options: WithTestDbOptions = {}): Promise<TestD
           .filter((name) => !LEDGER_TABLES.has(name));
         if (names.length === 0) return;
         await testPool.query(
-          `TRUNCATE TABLE ${names.map((name) => `${quoteIdent(schema)}.${quoteIdent(name)}`).join(', ')} CASCADE`,
+          `TRUNCATE TABLE ${names.map((name) => `${quoteIdent(schema)}.${quoteIdent(name)}`).join(', ')} RESTART IDENTITY CASCADE`,
         );
       },
       async close(): Promise<void> {
