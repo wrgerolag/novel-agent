@@ -18,7 +18,8 @@
     "@novel/prompt-kit": "workspace:*",
     "@novel/shared-types": "workspace:*",
     "@novel/storage": "workspace:*",
-    "jszip": "^3.10.2"
+    "jszip": "^3.10.2",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22",

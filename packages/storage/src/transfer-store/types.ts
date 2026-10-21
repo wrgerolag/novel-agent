@@ -125,5 +125,8 @@ export interface TransferStore {
   getExportChapters(workId: string, scope: ExportScope): Promise<readonly ExportChapterRecord[]>;
 
   insertConsistencyIssues(workId: string, issues: readonly ConsistencyIssueInput[]): Promise<number>;
-  listConsistencyIssues(workId: string): Promise<readonly ConsistencyIssueRecord[]>;
+  listConsistencyIssues(
+    workId: string,
+    input?: { detector?: string; status?: string; limit?: number },
+  ): Promise<readonly ConsistencyIssueRecord[]>;
 }

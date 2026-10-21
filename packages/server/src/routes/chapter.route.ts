@@ -344,6 +344,25 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     );
   });
 
+  // ── 多模型流水线（S2-AI-06；FR-22） ──────────────────────────────────
+  app.get('/works/:id/pipeline', async (request, reply) => {
+    return send(reply, request, await runtime.getPipeline(params(request).id ?? ''));
+  });
+
+  app.put('/works/:id/pipeline', async (request, reply) => {
+    return send(reply, request, await runtime.putPipeline(params(request).id ?? '', bodyOf(request)));
+  });
+
+  // 架构 §6 接口 58（GET 部分）：记忆文件登记
+  app.get('/works/:id/memory', async (request, reply) => {
+    return send(reply, request, await runtime.getMemoryFile(params(request).id ?? ''));
+  });
+
+  // 架构 §6 接口 59（POST 部分）：同步巡检（force=true 忽略频率）
+  app.post('/works/:id/audits', async (request, reply) => {
+    return send(reply, request, await runtime.runAudit(params(request).id ?? '', bodyOf(request)));
+  });
+
   app.get('/tasks', async (request, reply) => {
     const query = queryOf(request);
     const workId =

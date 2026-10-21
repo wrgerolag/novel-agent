@@ -36,7 +36,7 @@ describe('迁移目录清单', () => {
   });
 
   it('代码期望版本 = 1（与 0001_schema_v1 对应）', () => {
-    expect(SCHEMA_VERSION).toBe(1);
+    expect(SCHEMA_VERSION).toBe(2);
   });
 });
 

@@ -9,6 +9,8 @@
 | `0002_align_status_enums.sql` | `works.status` / `chapters.status` 的 CHECK 取值对齐 PRD §9.2–9.3（删 `paused`/`revised`/`archived`，补 `review`/`failed`） | 是 |
 | `0007_exports_imports.sql` | 导出任务表 `exports` + 导入状态列（接口 #49/#50） | 是 |
 | `0008_confirm_layer.sql` | PRD v1.3 确认层：`chapter_versions.state/word_count_unit`、`generations.base_version_id/result_version_id/stale_reason`、`review_snapshots`（禁 UPDATE 触发器）、`recovery_candidates` | 是 |
+| `0009_archive_extraction.sql` | S1-AI-04 档案抽取：`archive_extraction_runs`、`archive_extraction_steps`、`entity_proposals` | 是 |
+| `0010_schema_v2.sql` | S2-AI-06 流水线：`works.memory_file_json` / `work_settings.pipeline_json` 的 JSON 结构约束 + `chapter_meta.constraint_bundle_hash` 索引；**表数不变**，`schema_version` 升 2 | 是 |
 | `0009_archive_extraction.sql` | S1-AI-04：`archive_extraction_runs` / `archive_extraction_steps`（逐章收据）/ `entity_proposals`（待确认→审批入圣经） | 是 |
 
 - 由 `src/migrator.ts` 按文件名排序逐条执行，每条一个事务（PG 的 DDL 可回滚），并把

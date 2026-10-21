@@ -120,6 +120,8 @@ export function WorkspacePage({
   const [tasks, setTasks] = useState<readonly TaskView[]>([]);
   const [staleNotice, setStaleNotice] = useState('');
   const [warningNotice, setWarningNotice] = useState('');
+  /** S2-AI-06：记忆官/巡检官阶段与巡检结果提示。 */
+  const [pipelineNotice, setPipelineNotice] = useState('');
 
   const [issueDecisions, setIssueDecisions] = useState<Record<string, 'apply' | 'ignore' | 'waive'>>({});
   const [authorItems, setAuthorItems] = useState<readonly { id: string; text: string }[]>([]);
@@ -208,6 +210,7 @@ export function WorkspacePage({
       setAuthorDraft('');
       setGuidance('');
       setStaleNotice('');
+      setPipelineNotice('');
       dirty.current = false;
       setSaveState('');
     } catch (catchError) {
@@ -316,7 +319,28 @@ export function WorkspacePage({
         if (epoch !== epochRef.current) return;
         if (data.code === 'E_MODEL_SWITCHED') {
           setWarningNotice(String(data.message ?? '主模型失败，已切换备用模型，本章仍会继续。'));
+        } else if (data.code === 'E_MEMORY_DEGRADED') {
+          setWarningNotice(
+            `记忆官降级（${String(data.reason ?? 'unknown')}）：本章改用本地上下文写作，不影响成稿。`,
+          );
         }
+      },
+      onPhase: (data) => {
+        if (epoch !== epochRef.current) return;
+        const role = String(data.role ?? '');
+        if (role !== 'memory' && role !== 'auditor') return;
+        const label = role === 'memory' ? '记忆官' : '巡检官';
+        const status = String(data.status ?? '');
+        if (status === 'degraded' || status === 'skipped') return; // 降级另有 warning 帧
+        setPipelineNotice(`${label}：${status === 'completed' ? '完成' : status}`);
+      },
+      onAudit: (data) => {
+        if (epoch !== epochRef.current) return;
+        setPipelineNotice(
+          `全书巡检（第 ${String(data.fromChapter ?? '?')}–${String(data.toChapter ?? '?')} 章）：${String(
+            data.count ?? 0,
+          )} 处跨章问题${data.summary === undefined || data.summary === null ? '' : ` — ${String(data.summary)}`}`,
+        );
       },
       onBudget: (data) => {
         if (epoch !== epochRef.current) return;
@@ -708,6 +732,9 @@ export function WorkspacePage({
               ) : null}
               {warningNotice !== '' ? (
                 <p role="status" data-testid="warning-notice" className="muted">{warningNotice}</p>
+              ) : null}
+              {pipelineNotice !== '' ? (
+                <p role="status" data-testid="pipeline-notice" className="muted">{pipelineNotice}</p>
               ) : null}
               {generating ? (
                 <div className="editor-sheet" aria-live="polite" data-testid="streaming-text">{streamedText}</div>

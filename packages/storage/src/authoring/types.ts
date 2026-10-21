@@ -400,6 +400,9 @@ export interface AuthoringStore {
   softDeleteWork(id: string, expectedRowVersion: number): Promise<{ refFiles: readonly string[] }>;
 
   getWorkSettings(workId: string): Promise<WorkSettingsRecord | null>;
+  /** 流水线配置（S2-AI-06）：原样存取 JSON，结构校验在 ai-engine。 */
+  getPipeline(workId: string): Promise<Record<string, unknown> | null>;
+  putPipeline(workId: string, config: Record<string, unknown> | null): Promise<void>;
   updateWorkSettings(workId: string, patch: UpdateWorkSettingsPatch): Promise<WorkSettingsRecord>;
 
   listRefs(workId: string): Promise<readonly RefListRecord[]>;

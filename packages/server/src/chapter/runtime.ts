@@ -36,6 +36,11 @@ import { budgetView, createBudgetGuard, type BudgetGuard } from '../budget/guard
 import type { AppConfig } from '../config';
 import type { Logger } from '../logger';
 import { resolveChatCandidates } from '../models/resolver';
+import {
+  createPipelineRuntime,
+  type MemoryFileAdapter,
+  type PipelineRuntime,
+} from './pipeline';
 import { createGenerationHub, type GenerationHub } from './sse-hub';
 
 const MODEL_WINDOW = 128_000;
@@ -62,6 +67,12 @@ export interface ChapterRuntimeOptions {
   readonly candidateFactory?: () => readonly FailoverCandidate[] | null;
   /** 故障切换重试间隔（测试设 0 免等待）。 */
   readonly failoverRetryDelayMs?: number;
+  /** 测试注入：记忆官网关（S2-AI-06）。 */
+  readonly memoryGatewayFactory?: () => ChatGateway | null;
+  /** 测试注入：巡检官网关。 */
+  readonly auditorGatewayFactory?: () => ChatGateway | null;
+  /** 记忆文件适配器（厂商 file-id 上传/删除）。 */
+  readonly fileAdapter?: MemoryFileAdapter;
 }
 
 export interface StartGenerationResult {
@@ -114,6 +125,16 @@ export interface ChapterRuntime {
   putBudget(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
   /** 用量聚合（成本看板数据源；按角色/模型拆分，与预算同一算法）。 */
   getUsage(workId: string, range?: { from?: Date; to?: Date }): Promise<Record<string, unknown>>;
+
+  /** 多模型流水线（S2-AI-06；FR-22）：三角色绑定、记忆频率、巡检开关。 */
+  getPipeline(workId: string): Promise<Record<string, unknown>>;
+  putPipeline(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** 记忆文件登记（file-id / hash / orphan）。 */
+  getMemoryFile(workId: string): Promise<Record<string, unknown>>;
+  /** 手动触发全书巡检（force=true 忽略频率）。 */
+  runAudit(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** 一致性问题（可按 detector 过滤，`fullbook_llm` = 巡检产出）。 */
+  listConsistencyIssues(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
 
   drain(): Promise<void>;
 }
@@ -192,6 +213,28 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       }, 2);
     }
     return repos;
+  }
+
+  let pipelineCache: PipelineRuntime | null = null;
+
+  function requirePipeline(): PipelineRuntime {
+    if (pipelineCache !== null) return pipelineCache;
+    pipelineCache = createPipelineRuntime({
+      config,
+      logger,
+      pool,
+      ...(store === null ? {} : { store }),
+      ...(authoring === null ? {} : { authoringStore: authoring }),
+      ...(options.vault === undefined ? {} : { vault: options.vault }),
+      ...(options.memoryGatewayFactory === undefined
+        ? {}
+        : { memoryGatewayFactory: options.memoryGatewayFactory }),
+      ...(options.auditorGatewayFactory === undefined
+        ? {}
+        : { auditorGatewayFactory: options.auditorGatewayFactory }),
+      ...(options.fileAdapter === undefined ? {} : { fileAdapter: options.fileAdapter }),
+    });
+    return pipelineCache;
   }
 
   let guardCache: BudgetGuard | null = null;
@@ -552,6 +595,54 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       await chapterStore.markGenerationRunning(params.generationId);
 
       const prepared = await buildGenerationInput(params.chapterId);
+
+      // ── 记忆官（S2-AI-06）：任何失败都降级，不让本章失败 ──
+      const pipelineView = await requirePipeline().getPipeline(params.workId).catch(() => null);
+      const memory = await requirePipeline()
+        .runMemory({
+          workId: params.workId,
+          chapterId: params.chapterId,
+          chapterNo: prepared.chapterNo,
+          generationId: params.generationId,
+          taskId: params.taskId,
+          wordCount: Number((prepared.chapter as { word_count?: number }).word_count ?? 0),
+        })
+        .catch((error: unknown) => {
+          logger.warn('记忆官阶段异常，主笔用本地上下文继续', { err: errorMessageOf(error) });
+          return null;
+        });
+      if (memory !== null && memory.enabled) {
+        hub.publish(params.generationId, 'phase', {
+          role: 'memory',
+          status: memory.degraded ? 'degraded' : memory.called ? 'completed' : 'skipped',
+          model: memory.modelName,
+          ...(memory.hash === null ? {} : { constraintBundleHash: memory.hash }),
+          interval: memory.interval,
+          durationMs: memory.durationMs,
+        });
+        if (memory.degraded) {
+          hub.publish(params.generationId, 'warning', {
+            code: 'E_MEMORY_DEGRADED',
+            message: `记忆官降级（${memory.reason ?? 'unknown'}），本章改用本地上下文写作`,
+            reason: memory.reason ?? null,
+            detail: memory.detail ?? null,
+          });
+        }
+      }
+      // 约束包注入主笔任务层（降级时为空，主笔沿用本地上下文）。
+      if (memory !== null && memory.rendered !== '') {
+        const layer = prepared.prompt.layers.L4;
+        const bundleText = `\n\n【交接约束包（记忆官产出，必须遵守；违反即视为一致性错误）】\n${memory.rendered}`;
+        prepared.prompt.layers.L4 =
+          layer === undefined
+            ? { versionId: `constraint-${params.generationId}`, content: bundleText }
+            : {
+                versionId: layer.versionId,
+                content: `${layer.content}${bundleText}`,
+                ...(layer.cacheable === undefined ? {} : { cacheable: layer.cacheable }),
+              };
+      }
+
       const result = await generateChapter(repository, {
         workId: params.workId,
         chapterId: params.chapterId,
@@ -594,11 +685,14 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
             mode: params.primaryMode,
             promptBundleHash: info.promptBundle.bundleHash,
             pipeline: {
-              memoryModel: null,
+              memoryModel: memory?.modelName ?? null,
               writerModel: params.primaryModelName ?? failover.model,
-              auditorModel: null,
-              memoryMode: 'off',
-              constraintBundleHash: null,
+              auditorModel: pipelineView?.roles.auditor.modelName ?? null,
+              memoryMode:
+                memory === null || !memory.enabled
+                  ? 'off'
+                  : pipelineView?.config.mode ?? 'checkpoint',
+              constraintBundleHash: memory?.hash ?? null,
               cachePrefixHash: info.promptBundle.cachePrefixHash,
             },
             budget: {
@@ -657,6 +751,39 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         hits: result.style.hits.length,
         revision: { available: true, autoReviseOn: false },
       });
+
+      // ── 巡检官（S2-AI-06）：低频全书巡检，只报不改 ──
+      const audit = await requirePipeline()
+        .runAudit({
+          workId: params.workId,
+          chapterId: params.chapterId,
+          chapterNo: prepared.chapterNo,
+          versionId: result.versionId,
+          wordCount: Number((prepared.chapter as { word_count?: number }).word_count ?? 0),
+        })
+        .catch((error: unknown) => {
+          logger.warn('全书巡检异常（不影响本章结果）', { err: errorMessageOf(error) });
+          return null;
+        });
+      if (audit !== null && audit.ran) {
+        hub.publish(params.generationId, 'phase', {
+          role: 'auditor',
+          status: audit.status,
+          model: audit.modelName,
+          fromChapter: audit.fromChapter,
+          toChapter: audit.toChapter,
+          durationMs: audit.durationMs,
+        });
+        if (audit.issueCount > 0) {
+          hub.publish(params.generationId, 'audit', {
+            detector: 'fullbook_llm',
+            count: audit.issueCount,
+            summary: audit.summary,
+            fromChapter: audit.fromChapter,
+            toChapter: audit.toChapter,
+          });
+        }
+      }
       const usage = await chapterStore.getGeneration(params.generationId);
       const byRole = await repository.usage
         .aggregateByRole(params.workId)
@@ -1103,6 +1230,61 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           ...view(item),
         })),
         budget: budgetView(budget),
+      };
+    },
+
+    async getPipeline(workId) {
+      return requirePipeline().getPipeline(workId) as unknown as Record<string, unknown>;
+    },
+
+    async putPipeline(workId, input) {
+      return requirePipeline().putPipeline(workId, input) as unknown as Record<string, unknown>;
+    },
+
+    async getMemoryFile(workId) {
+      const file = await requirePipeline().getMemoryFile(workId);
+      return { file };
+    },
+
+    async runAudit(workId, input) {
+      const chapterNo = Number(input.chapterNo ?? 0);
+      if (!Number.isInteger(chapterNo) || chapterNo < 1) {
+        throw validationError('chapterNo 必传且必须是正整数');
+      }
+      const outcome = await requirePipeline().runAudit({
+        workId,
+        ...(typeof input.chapterId === 'string' ? { chapterId: input.chapterId } : {}),
+        chapterNo,
+        ...(typeof input.versionId === 'string' ? { versionId: input.versionId } : {}),
+        wordCount: Number(input.wordCount ?? 0),
+        force: input.force === true,
+      });
+      return {
+        ...outcome,
+        costMicro: outcome.costMicro.toString(),
+      };
+    },
+
+    async listConsistencyIssues(workId, input) {
+      const items = await requirePipeline().listIssues(workId, {
+        ...(typeof input.detector === 'string' ? { detector: input.detector } : {}),
+        ...(typeof input.status === 'string' ? { status: input.status } : {}),
+        limit: Number(input.limit ?? 50),
+      });
+      return {
+        items: items.map((issue) => ({
+          id: issue.id,
+          chapterId: issue.chapterId,
+          versionId: issue.versionId,
+          dimension: issue.dimension,
+          severity: issue.severity,
+          quote: issue.quote,
+          evidence: issue.evidence,
+          status: issue.status,
+          detector: issue.detector,
+          detectorVersion: issue.detectorVersion,
+          createdAt: issue.createdAt.toISOString(),
+        })),
       };
     },
 

@@ -131,6 +131,8 @@ export interface GenerationSummaryRecord {
 }
 
 export interface GenerationDetailRecord extends GenerationSummaryRecord {
+  /** S2-AI-06：本次生成实际使用的约束包哈希（记忆官产出）。 */
+  readonly constraintBundleHash: string | null;
   readonly usage: {
     readonly tokensIn: number;
     readonly tokensOut: number;
@@ -144,6 +146,41 @@ export interface GenerationDetailRecord extends GenerationSummaryRecord {
     readonly versionNo: number;
     readonly wordCount: number;
   } | null;
+}
+
+/** 约束包落库（S2-AI-06；chapter_meta + generations.context_manifest 同源）。 */
+export interface SaveConstraintBundleInput {
+  readonly chapterId: string;
+  readonly bundle: Record<string, unknown>;
+  readonly hash: string;
+  readonly generationId?: string | null;
+  readonly tokens?: number;
+  readonly trimmed?: boolean;
+}
+
+export interface ConstraintBundleRecord {
+  readonly bundle: Record<string, unknown>;
+  readonly hash: string;
+  readonly updatedAt: Date;
+}
+
+/** 全书巡检产出的问题（detector='fullbook_llm'；chapter_id 可为空）。 */
+export interface NewConsistencyIssueInput {
+  readonly workId: string;
+  readonly chapterId?: string | null;
+  readonly versionId?: string | null;
+  readonly dimension: 'char' | 'timeline' | 'foreshadow' | 'outline';
+  readonly severity: 'hint' | 'warn';
+  readonly quote?: string | null;
+  readonly evidence: Record<string, unknown>;
+  readonly detector?: 'rule' | 'llm' | 'fullbook_llm';
+  readonly detectorVersion?: string | null;
+}
+
+export interface ConsistencyIssueRecord extends NewConsistencyIssueInput {
+  readonly id: string;
+  readonly status: 'open' | 'ignored' | 'resolved';
+  readonly createdAt: Date;
 }
 
 export interface CreateChapterGenerationInput {
@@ -311,6 +348,28 @@ export interface ChapterStore {
   finishGeneration(id: string, status: 'completed' | 'failed' | 'aborted', errorCode?: string | null): Promise<void>;
   /** 回写生成结果版本与 stale 原因（PRD FR-09）。 */
   setGenerationResult(id: string, input: { resultVersionId?: string | null; staleReason?: string | null }): Promise<void>;
+  /**
+   * 全书正文（S2-AI-06 记忆官上传用）：按章号升序拼接「已采纳或当前版本」正文，
+   * 上限 `uptoChapterNo`（含）；返回文本与参与拼接的章号。
+   */
+  getBookText(
+    workId: string,
+    input?: { readonly uptoChapterNo?: number; readonly maxChars?: number },
+  ): Promise<{ readonly text: string; readonly chapterNos: readonly number[]; readonly chars: number }>;
+  /** 最近一次成功产出约束包的章号（S2-AI-06 频率判定；无则 null）。 */
+  getLastMemoryChapterNo(workId: string): Promise<number | null>;
+
+  /** 约束包（S2-AI-06）：写 chapter_meta；若给 generationId 同时写 generations.constraint_bundle_hash。 */
+  saveConstraintBundle(input: SaveConstraintBundleInput): Promise<void>;
+  getConstraintBundle(chapterId: string): Promise<ConstraintBundleRecord | null>;
+  /** 全书巡检问题（只追加；巡检不改变章节状态）。 */
+  createConsistencyIssues(inputs: readonly NewConsistencyIssueInput[]): Promise<number>;
+  listConsistencyIssues(input: {
+    workId: string;
+    detector?: string;
+    status?: string;
+    limit?: number;
+  }): Promise<readonly ConsistencyIssueRecord[]>;
   /** 记录实际使用的模型（EX-04：切换后与发起时不同）。 */
   updateGenerationModel(id: string, input: { modelId: string | null; mode?: 'byok' | 'platform' | null }): Promise<void>;
   getGeneration(id: string): Promise<GenerationDetailRecord | null>;

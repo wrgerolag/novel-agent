@@ -33,6 +33,9 @@ interface CheckResult {
   readonly detail: string;
 }
 
+/** 表数口径：54 张业务表 + `schema_migrations` 账本（v1 基线 47 + exports/review_snapshots/recovery_candidates + 3 张档案抽取表）。 */
+const EXPECTED_TABLES = 55;
+
 const results: CheckResult[] = [];
 function record(id: string, name: string, pass: boolean, detail: string): void {
   results.push({ id, name, pass, detail });
@@ -116,16 +119,16 @@ async function main(): Promise<void> {
       report.applied.length === files.length;
     record(
       '①',
-      '空库迁移成功 + schema_version=1 + 账本含 checksum',
+      `空库迁移成功 + schema_version=${SCHEMA_VERSION} + 账本含 checksum`,
       pass1,
       `applied=${report.applied.join(',')}；schema_version=${metaMap.get('schema_version')}；` +
         `vector_dim=${metaMap.get('vector_dim')}；账本 ${ledger.rows.length}/${files.length} 行，checksum 格式 ${checksumOk ? '全部合法' : '存在非法'}` +
         `（口径：§5.4-3 一条文件一件事 → 账本行数 = 迁移文件数；变更边界最小、定位最快）`,
     );
 
-    // ── ② 48 张表 ──
+    // ── ② 表数（54 业务表 + schema_migrations 账本）──
     const tables = await countTables(pool);
-    record('②', '48 张表全部创建', tables === 48, `information_schema 计数=${tables}（已排除 __drizzle_migrations）`);
+    record('②', `表数 = ${EXPECTED_TABLES}（54 业务表 + schema_migrations）`, tables === EXPECTED_TABLES, `information_schema 计数=${tables}（已排除 __drizzle_migrations）`);
 
     // ── ③ 索引逐条比对 ──
     const hnsw = await indexDef(pool, 'chunk_vec_hnsw');

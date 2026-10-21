@@ -26,6 +26,12 @@ export interface ChatRequest {
    * 协议侧对应 `cache_prefix` / `prompt_cache_key` 之类的厂商扩展。
    */
   readonly cachePrefix?: string;
+  /**
+   * file-id 引用（S2-AI-06 记忆官/巡检）。
+   * OpenAI 兼容协议下转成首条消息的 `[{type:'file', file_id}, {type:'text', text}]` 内容数组；
+   * **具体厂商字段差异需在 POC-07 真机核对**（当前至少保证请求可表达、FakeProvider 可断言）。
+   */
+  readonly fileIds?: readonly string[];
 }
 
 /** token 计量（缺失时由 meter 估算，见 meter/usage.ts）。 */

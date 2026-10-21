@@ -96,7 +96,10 @@ export interface TransferRuntime {
     taskId: string;
     consistency: { issues: number; detected: number; taskStatus: string };
   }>;
-  listIssues(workId: string): Promise<{ items: readonly Record<string, unknown>[] }>;
+  listIssues(
+    workId: string,
+    input?: { detector?: string; status?: string; limit?: number },
+  ): Promise<{ items: readonly Record<string, unknown>[] }>;
 
   drain(): Promise<void>;
 }
@@ -612,8 +615,8 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
       };
     },
 
-    async listIssues(workId) {
-      const items = await requireTransfers().listConsistencyIssues(workId);
+    async listIssues(workId, input) {
+      const items = await requireTransfers().listConsistencyIssues(workId, input);
       return { items: items as unknown as Record<string, unknown>[] };
     },
 

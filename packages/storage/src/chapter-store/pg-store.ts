@@ -19,13 +19,17 @@ import type {
   ChapterStore,
   ChapterSummaryRecord,
   ChapterVersionBodyRecord,
+  ConsistencyIssueRecord,
+  ConstraintBundleRecord,
   CreateChapterGenerationResult,
   CreateChapterInput,
   GenerationDetailRecord,
   ListChaptersInput,
+  NewConsistencyIssueInput,
   RecoveryCandidateRecord,
   ReviewSnapshotItem,
   ReviewSnapshotRecord,
+  SaveConstraintBundleInput,
   SaveVersionInput,
   TaskDetailRecord,
   TaskSummaryRecord,
@@ -236,6 +240,8 @@ interface GenerationRow extends Record<string, unknown> {
   mode: string | null;
   prompt_bundle_hash: string | null;
   cache_prefix_hash: string | null;
+  /** S2-AI-06；部分查询不带此列（列表接口为 undefined → 归一成 null）。 */
+  constraint_bundle_hash?: string | null;
   context_manifest_json: Record<string, unknown> | null;
   tokens_in: number;
   tokens_out: number;
@@ -259,6 +265,7 @@ const toGeneration = (row: GenerationRow): Omit<GenerationDetailRecord, 'usage' 
   mode: row.mode,
   promptBundleHash: row.prompt_bundle_hash,
   cachePrefixHash: row.cache_prefix_hash,
+  constraintBundleHash: row.constraint_bundle_hash ?? null,
   contextManifest: row.context_manifest_json,
   tokensIn: row.tokens_in,
   tokensOut: row.tokens_out,
@@ -679,6 +686,150 @@ export function createChapterStore(pool: Pool): ChapterStore {
       return result.rows.map((row) => toSnapshot(row));
     },
 
+    async getBookText(workId, input): Promise<{ text: string; chapterNos: readonly number[]; chars: number }> {
+      const result = await pool.query<{ chapter_no: number; body: string }>(
+        `SELECT c.chapter_no, v.body
+           FROM chapters c
+           JOIN chapter_versions v
+             ON v.id = COALESCE(c.adopted_version_id, c.current_version_id)
+          WHERE c.work_id = $1
+            AND c.deleted_at IS NULL
+            AND ($2::int IS NULL OR c.chapter_no <= $2)
+          ORDER BY c.chapter_no ASC`,
+        [workId, input?.uptoChapterNo ?? null],
+      );
+      const maxChars = input?.maxChars ?? Number.MAX_SAFE_INTEGER;
+      const parts: string[] = [];
+      const chapterNos: number[] = [];
+      let chars = 0;
+      for (const row of result.rows) {
+        if (chars >= maxChars) break;
+        const head = `\n\n=== 第 ${String(row.chapter_no)} 章 ===\n`;
+        const take = Math.max(0, maxChars - chars - head.length);
+        const piece = row.body.slice(0, take);
+        parts.push(head + piece);
+        chapterNos.push(row.chapter_no);
+        chars += head.length + piece.length;
+      }
+      return { text: parts.join(''), chapterNos, chars };
+    },
+
+    async getLastMemoryChapterNo(workId): Promise<number | null> {
+      const result = await pool.query<{ n: number | null }>(
+        `SELECT max(c.chapter_no)::int AS n
+           FROM chapter_meta m
+           JOIN chapters c ON c.id = m.chapter_id
+          WHERE c.work_id = $1
+            AND c.deleted_at IS NULL
+            AND m.constraint_bundle_hash IS NOT NULL`,
+        [workId],
+      );
+      const value = result.rows[0]?.n ?? null;
+      return typeof value === 'number' ? value : null;
+    },
+
+    async saveConstraintBundle(input: SaveConstraintBundleInput) {
+      await pool.query(
+        `INSERT INTO chapter_meta (chapter_id, constraint_bundle_json, constraint_bundle_hash)
+         VALUES ($1, $2::jsonb, $3)
+         ON CONFLICT (chapter_id) DO UPDATE SET
+           constraint_bundle_json = EXCLUDED.constraint_bundle_json,
+           constraint_bundle_hash = EXCLUDED.constraint_bundle_hash,
+           updated_at = now()`,
+        [input.chapterId, JSON.stringify(input.bundle), input.hash],
+      );
+      if (input.generationId !== undefined && input.generationId !== null) {
+        await pool.query(
+          'UPDATE generations SET constraint_bundle_hash = $2, updated_at = now() WHERE id = $1',
+          [input.generationId, input.hash],
+        );
+      }
+    },
+
+    async getConstraintBundle(chapterId): Promise<ConstraintBundleRecord | null> {
+      const result = await pool.query<{
+        constraint_bundle_json: Record<string, unknown> | null;
+        constraint_bundle_hash: string | null;
+        updated_at: Date;
+      }>(
+        'SELECT constraint_bundle_json, constraint_bundle_hash, updated_at FROM chapter_meta WHERE chapter_id = $1',
+        [chapterId],
+      );
+      const row = result.rows[0];
+      if (row === undefined || row.constraint_bundle_json === null || row.constraint_bundle_hash === null) {
+        return null;
+      }
+      return { bundle: row.constraint_bundle_json, hash: row.constraint_bundle_hash, updatedAt: row.updated_at };
+    },
+
+    async createConsistencyIssues(inputs: readonly NewConsistencyIssueInput[]): Promise<number> {
+      if (inputs.length === 0) return 0;
+      const params: unknown[] = [];
+      const tuples = inputs.map((issue, index) => {
+        const base = index * 9;
+        params.push(
+          issue.workId,
+          issue.chapterId ?? null,
+          issue.versionId ?? null,
+          issue.dimension,
+          issue.severity,
+          issue.quote ?? null,
+          JSON.stringify(issue.evidence),
+          issue.detector ?? 'fullbook_llm',
+          issue.detectorVersion ?? null,
+        );
+        return `($${String(base + 1)}, $${String(base + 2)}, $${String(base + 3)}, $${String(base + 4)}, $${String(base + 5)}, $${String(base + 6)}, $${String(base + 7)}::jsonb, $${String(base + 8)}, $${String(base + 9)})`;
+      });
+      const result = await pool.query(
+        `INSERT INTO consistency_issues
+           (work_id, chapter_id, version_id, dimension, severity, quote, evidence_json, detector, detector_version)
+         VALUES ${tuples.join(', ')}`,
+        params,
+      );
+      return result.rowCount ?? 0;
+    },
+
+    async listConsistencyIssues(input): Promise<readonly ConsistencyIssueRecord[]> {
+      const result = await pool.query<{
+        id: string;
+        work_id: string;
+        chapter_id: string | null;
+        version_id: string | null;
+        dimension: 'char' | 'timeline' | 'foreshadow' | 'outline';
+        severity: 'hint' | 'warn';
+        quote: string | null;
+        evidence_json: Record<string, unknown> | null;
+        status: 'open' | 'ignored' | 'resolved';
+        detector: 'rule' | 'llm' | 'fullbook_llm';
+        detector_version: string | null;
+        created_at: Date;
+      }>(
+        `SELECT id, work_id, chapter_id, version_id, dimension, severity, quote, evidence_json,
+                status, detector, detector_version, created_at
+           FROM consistency_issues
+          WHERE work_id = $1
+            AND ($2::text IS NULL OR detector = $2)
+            AND ($3::text IS NULL OR status = $3)
+          ORDER BY created_at DESC
+          LIMIT $4`,
+        [input.workId, input.detector ?? null, input.status ?? null, input.limit ?? 50],
+      );
+      return result.rows.map((row) => ({
+        id: row.id,
+        workId: row.work_id,
+        chapterId: row.chapter_id,
+        versionId: row.version_id,
+        dimension: row.dimension,
+        severity: row.severity,
+        quote: row.quote,
+        evidence: row.evidence_json ?? {},
+        status: row.status,
+        detector: row.detector,
+        detectorVersion: row.detector_version,
+        createdAt: row.created_at,
+      }));
+    },
+
     async createRecoveryCandidate(input) {
       const result = await pool.query<RecoveryRow>(
         `INSERT INTO recovery_candidates
@@ -921,7 +1072,7 @@ export function createChapterStore(pool: Pool): ChapterStore {
     async getGeneration(id) {
       const result = await pool.query<GenerationRow>(
         `SELECT id, work_id, chapter_id, task_id, kind, role, status, model_id, mode,
-                prompt_bundle_hash, cache_prefix_hash, context_manifest_json,
+                prompt_bundle_hash, cache_prefix_hash, constraint_bundle_hash, context_manifest_json,
                 tokens_in, tokens_out, cost_micro::text AS cost_micro, duration_ms, ttft_ms,
                 error_code, created_at, updated_at
            FROM generations WHERE id = $1`,

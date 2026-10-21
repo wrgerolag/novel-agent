@@ -955,6 +955,22 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
       return row === undefined ? null : toSettings(row);
     },
 
+    async getPipeline(workId) {
+      const result = await pool.query<{ pipeline_json: Record<string, unknown> | null }>(
+        'SELECT pipeline_json FROM work_settings WHERE work_id = $1',
+        [workId],
+      );
+      return result.rows[0]?.pipeline_json ?? null;
+    },
+
+    async putPipeline(workId, config) {
+      await pool.query(
+        `INSERT INTO work_settings (work_id, pipeline_json) VALUES ($1, $2::jsonb)
+         ON CONFLICT (work_id) DO UPDATE SET pipeline_json = EXCLUDED.pipeline_json, updated_at = now()`,
+        [workId, config === null ? null : JSON.stringify(config)],
+      );
+    },
+
     async updateWorkSettings(workId, patch: UpdateWorkSettingsPatch) {
       const result = await pool.query<SettingsRow>(
         `INSERT INTO work_settings

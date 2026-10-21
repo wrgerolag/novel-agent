@@ -31,6 +31,7 @@ import type {
   CommitChapterResult,
   GenerationRecord,
   GenerationsRepository,
+  MemoryFileState,
   ModelConfigRecord,
   ModelConfigsRepository,
   ModelRouteRecord,
@@ -467,6 +468,21 @@ export function createPgRepositories(pool: Pool): {
         [id, expectedRowVersion],
       );
       if ((result.rowCount ?? 0) === 0) throw new RowVersionConflictError('works', id, expectedRowVersion);
+    },
+
+    async getMemoryFile(workId) {
+      const result = await db.query<{ memory_file_json: MemoryFileState | null }>(
+        'SELECT memory_file_json FROM works WHERE id = $1 AND deleted_at IS NULL',
+        [workId],
+      );
+      return result.rows[0]?.memory_file_json ?? null;
+    },
+
+    async updateMemoryFile(workId, state) {
+      await db.query('UPDATE works SET memory_file_json = $2::jsonb, updated_at = now() WHERE id = $1', [
+        workId,
+        state === null ? null : JSON.stringify(state),
+      ]);
     },
   };
 

@@ -182,13 +182,76 @@ export interface GenerationStreamHandlers {
   readonly onConsistency?: (data: { open: number; issues: readonly Record<string, unknown>[] }) => void;
   readonly onStyle?: (data: Record<string, unknown>) => void;
   readonly onCost?: (data: Record<string, unknown>) => void;
-  /** SSE warning（降级提示：模型切换、预算软限、上下文裁剪…）。 */
+  /** SSE warning（降级提示：模型切换、记忆官降级、预算软限、上下文裁剪…）。 */
   readonly onWarning?: (data: Record<string, unknown>) => void;
+  /** SSE phase（S2-AI-06：记忆官/巡检官阶段状态）。 */
+  readonly onPhase?: (data: Record<string, unknown>) => void;
+  /** SSE audit（S2-AI-06：全书巡检结果摘要；只报不改）。 */
+  readonly onAudit?: (data: Record<string, unknown>) => void;
   /** 预算告警帧（80%/100% 首次触发）。 */
   readonly onBudget?: (data: Record<string, unknown>) => void;
   readonly onDone?: (data: Record<string, unknown>) => void;
   readonly onError?: (data: { code: string; message: string; retryable: boolean; taskId?: string }) => void;
   readonly onResync?: (data: Record<string, unknown>) => void;
+}
+
+export interface PipelineRoleView {
+  readonly modelId: string | null;
+  readonly modelName: string | null;
+  readonly ready: boolean;
+  readonly missingCapabilities: readonly string[];
+}
+
+/** 多模型流水线配置（S2-AI-06；FR-22）。 */
+export interface PipelineView {
+  readonly config: {
+    readonly roles: Record<'memory' | 'writer' | 'auditor', string | null>;
+    readonly mode: 'per_chapter' | 'checkpoint';
+    readonly checkpointEvery: number;
+    readonly auditEvery: number;
+    readonly postAudit: boolean;
+    readonly memoryCostCapMicro: string;
+  };
+  readonly roles: Record<'memory' | 'writer' | 'auditor', PipelineRoleView>;
+  readonly warnings: readonly string[];
+  readonly memoryInterval: number;
+  readonly auditInterval: number;
+}
+
+export interface MemoryFileView {
+  readonly fileId: string;
+  readonly contentHash: string;
+  readonly uploadedAt: string;
+  readonly status: 'active' | 'stale';
+  readonly lastError?: string | null;
+  readonly orphanFileIds?: readonly string[];
+}
+
+export interface AuditRunView {
+  readonly ran: boolean;
+  readonly status: 'completed' | 'skipped';
+  readonly skippedReason?: string;
+  readonly issueCount: number;
+  readonly summary: string | null;
+  readonly modelName: string | null;
+  readonly costMicro: string;
+  readonly durationMs: number;
+  readonly fromChapter: number;
+  readonly toChapter: number;
+}
+
+export interface ConsistencyIssueView {
+  readonly id: string;
+  readonly chapterId: string | null;
+  readonly versionId: string | null;
+  readonly dimension: string;
+  readonly severity: string;
+  readonly quote: string | null;
+  readonly evidence: Record<string, unknown>;
+  readonly status: string;
+  readonly detector: string;
+  readonly detectorVersion: string | null;
+  readonly createdAt: string;
 }
 
 export interface ExportScopeView {
@@ -599,6 +662,34 @@ export const api = {
   }): Promise<ModelRouteView> {
     return request('PUT', '/models/routes', input);
   },
+  getPipeline(workId: string): Promise<PipelineView> {
+    return request('GET', `/works/${workId}/pipeline`);
+  },
+  putPipeline(
+    workId: string,
+    input: {
+      roles?: { memory?: string | null; writer?: string | null; auditor?: string | null };
+      mode?: 'per_chapter' | 'checkpoint';
+      checkpointEvery?: number;
+      auditEvery?: number;
+      postAudit?: boolean;
+      memoryCostCapYuan?: number;
+    },
+  ): Promise<PipelineView> {
+    return request('PUT', `/works/${workId}/pipeline`, input);
+  },
+  getMemoryFile(workId: string): Promise<{ file: MemoryFileView | null }> {
+    return request('GET', `/works/${workId}/memory`);
+  },
+  runAudit(workId: string, input: { chapterNo: number; chapterId?: string; force?: boolean }): Promise<AuditRunView> {
+    return request('POST', `/works/${workId}/audits`, input);
+  },
+  listConsistencyIssues(
+    workId: string,
+    params: { detector?: string; status?: string; limit?: number } = {},
+  ): Promise<{ items: readonly ConsistencyIssueView[] }> {
+    return request('GET', `/works/${workId}/consistency-issues${query(params)}`);
+  },
   listPrices(): Promise<{ items: readonly PriceView[] }> {
     return request('GET', '/models/prices');
   },
@@ -837,6 +928,8 @@ export async function streamGeneration(
           } else if (event === 'style') handlers.onStyle?.(data);
           else if (event === 'cost') handlers.onCost?.(data);
           else if (event === 'warning') handlers.onWarning?.(data);
+          else if (event === 'phase') handlers.onPhase?.(data);
+          else if (event === 'audit') handlers.onAudit?.(data);
           else if (event === 'budget') handlers.onBudget?.(data);
           else if (event === 'done') {
             handlers.onDone?.(data);

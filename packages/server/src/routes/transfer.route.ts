@@ -159,8 +159,18 @@ export async function transferRoutes(app: FastifyInstance, options: TransferRout
     return send(reply, request, await runtime.commitImport(params(request).id ?? ''), 201);
   });
 
+  // S2-AI-06：`detector=fullbook_llm` 只筛巡检官产出（与规则检测 rule/llm 分开看）。
   app.get('/works/:id/consistency-issues', async (request, reply) => {
-    return send(reply, request, await runtime.listIssues(params(request).id ?? ''));
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    return send(
+      reply,
+      request,
+      await runtime.listIssues(params(request).id ?? '', {
+        ...(typeof query.detector === 'string' ? { detector: query.detector } : {}),
+        ...(typeof query.status === 'string' ? { status: query.status } : {}),
+        limit: Number(query.limit ?? 50),
+      }),
+    );
   });
 
 }

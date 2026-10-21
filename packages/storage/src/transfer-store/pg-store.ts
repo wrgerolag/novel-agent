@@ -318,7 +318,7 @@ export function createTransferStore(pool: Pool): TransferStore {
       return inserted;
     },
 
-    async listConsistencyIssues(workId) {
+    async listConsistencyIssues(workId, input) {
       const result = await pool.query<{
         id: string;
         chapter_id: string;
@@ -335,8 +335,13 @@ export function createTransferStore(pool: Pool): TransferStore {
       }>(
         `SELECT id, chapter_id, version_id, dimension, severity, span_start, span_end,
                 quote, evidence_json, status, detector, created_at
-           FROM consistency_issues WHERE work_id = $1 ORDER BY created_at, id`,
-        [workId],
+           FROM consistency_issues
+          WHERE work_id = $1
+            AND ($2::text IS NULL OR detector = $2)
+            AND ($3::text IS NULL OR status = $3)
+          ORDER BY created_at DESC, id
+          LIMIT $4`,
+        [workId, input?.detector ?? null, input?.status ?? null, input?.limit ?? 50],
       );
       return result.rows.map(
         (row): ConsistencyIssueRecord => ({

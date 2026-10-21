@@ -22,7 +22,7 @@ import type { Pool } from 'pg';
  * 当前代码期望的 schema 版本（与 0001_schema_v1 对应）。
  * 库内 schema_meta.schema_version 高于此值 = 新版本写过库又回退旧代码 → 拒绝启动。
  */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 /** 迁移文件所在目录（`packages/storage/src/migrations`）。 */
 export const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'migrations');

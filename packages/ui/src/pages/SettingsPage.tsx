@@ -2,6 +2,7 @@
  * 设置页（S1-UI-05）：模型 / 创作参数 / 提示词 / 数据。
  *
  * - 模型：chat/embedding 分别配置与连通性测试；Key 只在内存中用于测试，落库仅 last4；
+ * - 流水线（S2-AI-06）：记忆官/主笔/巡检官三角色绑定、记忆频率与巡检开关；
  * - 参数：参考书 11 本拦截、6–10 本质量提示；保存走工作设置 API；
  * - 提示词：保存前调用服务端 PromptPurityGuard，命中片段按 span 高亮；
  * - 数据：出域确认 + 会发送内容清单（与 shared-types 的 manifest 段白名单同源）。
@@ -14,6 +15,7 @@ import {
   api,
   ApiError,
   type ModelConfigView,
+  type PipelineView,
   type WorkSettingsView,
 } from '../api/client';
 import { Button, Chip, Panel, Skeleton, Tabs } from '../components';
@@ -92,6 +94,37 @@ function HighlightedContent({
   return <pre className="mono" aria-label="提示词命中高亮" style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{parts}</pre>;
 }
 
+
+const EMPTY_PIPELINE_ROLE = {
+  modelId: null,
+  modelName: null,
+  ready: false,
+  missingCapabilities: [] as readonly string[],
+};
+
+/** 后端字段缺失或形状意外时兜底（设置页不能因配置接口异常白屏）。 */
+function normalizePipelineView(raw: PipelineView): PipelineView {
+  const cfg = raw.config ?? ({} as PipelineView['config']);
+  return {
+    config: {
+      roles: cfg.roles ?? { memory: null, writer: null, auditor: null },
+      mode: cfg.mode === 'per_chapter' ? 'per_chapter' : 'checkpoint',
+      checkpointEvery: Number(cfg.checkpointEvery ?? 5),
+      auditEvery: Number(cfg.auditEvery ?? 10),
+      postAudit: cfg.postAudit === true,
+      memoryCostCapMicro: String(cfg.memoryCostCapMicro ?? '300000'),
+    },
+    roles: {
+      memory: raw.roles?.memory ?? EMPTY_PIPELINE_ROLE,
+      writer: raw.roles?.writer ?? EMPTY_PIPELINE_ROLE,
+      auditor: raw.roles?.auditor ?? EMPTY_PIPELINE_ROLE,
+    },
+    warnings: raw.warnings ?? [],
+    memoryInterval: Number(raw.memoryInterval ?? 5),
+    auditInterval: Number(raw.auditInterval ?? 10),
+  };
+}
+
 export function SettingsPage(): ReactElement {
   const { notify } = useToast();
   const work = useResolvedWorkId();
@@ -116,6 +149,42 @@ export function SettingsPage(): ReactElement {
   const [promptError, setPromptError] = useState('');
   const [promptDrafts, setPromptDrafts] = useState<readonly Record<string, unknown>[]>([]);
 
+  // ── 多模型流水线（S2-AI-06；FR-22） ──
+  const [pipeline, setPipeline] = useState<PipelineView | null>(null);
+  const [pipelineError, setPipelineError] = useState('');
+  const [chatModels, setChatModels] = useState<readonly ModelConfigView[]>([]);
+
+  const loadPipeline = useCallback(async (workId: string): Promise<void> => {
+    setPipelineError('');
+    try {
+      setPipeline(normalizePipelineView(await api.getPipeline(workId)));
+    } catch {
+      setPipeline(null);
+    }
+  }, []);
+
+  const savePipeline = useCallback(async (): Promise<void> => {
+    if (work.id === '' || pipeline === null) return;
+    setPipelineError('');
+    try {
+      setPipeline(
+        normalizePipelineView(
+          await api.putPipeline(work.id, {
+          roles: pipeline.config.roles,
+          mode: pipeline.config.mode,
+          checkpointEvery: pipeline.config.checkpointEvery,
+          auditEvery: pipeline.config.auditEvery,
+          postAudit: pipeline.config.postAudit,
+              memoryCostCapYuan: Number(pipeline.config.memoryCostCapMicro) / 1e6,
+            }),
+        ),
+      );
+      notify('流水线已保存', '后续章节按新配置调用记忆官与巡检官', 'success');
+    } catch (catchError) {
+      setPipelineError(catchError instanceof ApiError ? catchError.message : '保存失败，请稍后重试');
+    }
+  }, [notify, pipeline, work.id]);
+
   const load = useCallback(async (): Promise<void> => {
     setLoading(true);
     setError('');
@@ -129,6 +198,7 @@ export function SettingsPage(): ReactElement {
       const savedModels = await api
         .listModels()
         .catch(() => ({ items: [] as readonly ModelConfigView[] }));
+      setChatModels(savedModels.items.filter((item) => item.kind === 'chat'));
       const pick = (kind: 'chat' | 'embedding'): ModelConfigView | undefined =>
         savedModels.items.find((item) => item.mode === 'byok' && item.kind === kind);
       const chatSaved = pick('chat');
@@ -174,6 +244,11 @@ export function SettingsPage(): ReactElement {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (work.id === '') return;
+    void loadPipeline(work.id);
+  }, [loadPipeline, work.id]);
 
   const testModel = async (kind: 'chat' | 'embedding'): Promise<void> => {
     const draft = kind === 'chat' ? chat : embedding;
@@ -337,15 +412,25 @@ export function SettingsPage(): ReactElement {
       {
         id: 'settings.save',
         label: '保存当前设置',
-        hint: tab === 'models' ? '模型（Key 只留后 4 位）' : tab === 'params' ? '创作参数' : tab === 'prompt' ? '提示词纯净检查' : '数据设置即时保存',
+        hint:
+          tab === 'models'
+            ? '模型（Key 只留后 4 位）'
+            : tab === 'pipeline'
+              ? '多模型流水线（记忆官/主笔/巡检官）'
+              : tab === 'params'
+                ? '创作参数'
+                : tab === 'prompt'
+                  ? '提示词纯净检查'
+                  : '数据设置即时保存',
         run: () => {
           if (tab === 'models') void saveModels();
+          else if (tab === 'pipeline') void savePipeline();
           else if (tab === 'params') void saveParams();
           else if (tab === 'prompt') void savePrompt();
         },
       },
     ],
-    [tab, saveParams, savePrompt, saveModels],
+    [tab, saveParams, savePipeline, savePrompt, saveModels],
   );
   usePageCommands(commands);
 
@@ -365,6 +450,7 @@ export function SettingsPage(): ReactElement {
           {tab === 'models' ? <Button variant="primary" onClick={() => void saveModels()}>保存模型设置</Button> : null}
           {tab === 'params' ? <Button variant="primary" onClick={() => void saveParams()}>保存参数</Button> : null}
           {tab === 'prompt' ? <Button variant="primary" onClick={() => void savePrompt()}>保存模板</Button> : null}
+          {tab === 'pipeline' ? <Button variant="primary" onClick={() => void savePipeline()}>保存流水线</Button> : null}
         </div>
       </header>
 
@@ -431,6 +517,148 @@ export function SettingsPage(): ReactElement {
                         </section>
                       );
                     })}
+                  </div>
+                ),
+              },
+              {
+                id: 'pipeline',
+                label: '流水线',
+                content: work.id === '' ? (
+                  <p>请先在作品库选择或创建作品，再配置流水线。</p>
+                ) : pipeline === null ? (
+                  <Skeleton lines={3} height={20} label="正在加载流水线配置" />
+                ) : (
+                  <div className="stack">
+                    <div className="form-grid">
+                      {(['memory', 'writer', 'auditor'] as const).map((role) => {
+                        const label = role === 'memory' ? '记忆官（长上下文 + 文件引用）' : role === 'writer' ? '主笔（流式写作）' : '巡检官（全书语义巡检）';
+                        const view = pipeline.roles[role];
+                        return (
+                          <div className="field" key={role}>
+                            <label htmlFor={`pipeline-${role}`}>{label}</label>
+                            <select
+                              id={`pipeline-${role}`}
+                              value={pipeline.config.roles[role] ?? ''}
+                              onChange={(event) =>
+                                setPipeline({
+                                  ...pipeline,
+                                  config: {
+                                    ...pipeline.config,
+                                    roles: { ...pipeline.config.roles, [role]: event.target.value === '' ? null : event.target.value },
+                                  },
+                                })
+                              }
+                            >
+                              <option value="">未绑定（只用主笔）</option>
+                              {chatModels.map((item) => (
+                                <option key={item.id} value={item.id}>{item.modelName}（{item.provider}）</option>
+                              ))}
+                            </select>
+                            <span className="muted">
+                              {view.modelId === null
+                                ? '未绑定'
+                                : view.ready
+                                  ? `已就绪：${view.modelName ?? ''}`
+                                  : `${view.modelName ?? '模型'} 缺少能力：${view.missingCapabilities.join('、')}`}
+                            </span>
+                          </div>
+                        );
+                      })}
+                      <div className="field">
+                        <label htmlFor="pipeline-mode">记忆频率</label>
+                        <select
+                          id="pipeline-mode"
+                          value={pipeline.config.mode}
+                          onChange={(event) =>
+                            setPipeline({
+                              ...pipeline,
+                              config: { ...pipeline.config, mode: event.target.value === 'per_chapter' ? 'per_chapter' : 'checkpoint' },
+                            })
+                          }
+                        >
+                          <option value="per_chapter">逐章调用</option>
+                          <option value="checkpoint">按 checkpoint 间隔</option>
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="pipeline-checkpoint">checkpoint 间隔（章）</label>
+                        <input
+                          id="pipeline-checkpoint"
+                          type="number"
+                          min={2}
+                          max={50}
+                          value={pipeline.config.checkpointEvery}
+                          onChange={(event) =>
+                            setPipeline({
+                              ...pipeline,
+                              config: { ...pipeline.config, checkpointEvery: Number(event.target.value) },
+                            })
+                          }
+                        />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="pipeline-audit">巡检间隔（章）</label>
+                        <input
+                          id="pipeline-audit"
+                          type="number"
+                          min={1}
+                          max={50}
+                          value={pipeline.config.auditEvery}
+                          onChange={(event) =>
+                            setPipeline({
+                              ...pipeline,
+                              config: { ...pipeline.config, auditEvery: Number(event.target.value) },
+                            })
+                          }
+                        />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="pipeline-post-audit">采纳后自动巡检</label>
+                        <select
+                          id="pipeline-post-audit"
+                          value={pipeline.config.postAudit ? 'on' : 'off'}
+                          onChange={(event) =>
+                            setPipeline({
+                              ...pipeline,
+                              config: { ...pipeline.config, postAudit: event.target.value === 'on' },
+                            })
+                          }
+                        >
+                          <option value="on">开</option>
+                          <option value="off">关（仅手动巡检）</option>
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="pipeline-cap">记忆官单次成本上限（元）</label>
+                        <input
+                          id="pipeline-cap"
+                          type="number"
+                          min={0}
+                          step={0.01}
+                          value={Number(pipeline.config.memoryCostCapMicro) / 1e6}
+                          onChange={(event) =>
+                            setPipeline({
+                              ...pipeline,
+                              config: {
+                                ...pipeline.config,
+                                memoryCostCapMicro: String(Math.round(Number(event.target.value) * 1e6)),
+                              },
+                            })
+                          }
+                        />
+                      </div>
+                    </div>
+                    {pipelineError === '' ? null : <p role="alert" style={{ color: 'var(--accent-ink)' }}>{pipelineError}</p>}
+                    {pipeline.warnings.length === 0 ? null : (
+                      <ul className="list-plain" aria-label="流水线告警">
+                        {pipeline.warnings.map((warning) => (
+                          <li key={warning}><span style={{ color: 'var(--amber)' }}>{warning}</span></li>
+                        ))}
+                      </ul>
+                    )}
+                    <p className="muted">
+                      记忆官与巡检官失败只会降级为提示（主笔用本地上下文继续），不会让章节失败；用量按角色分别记账，可在成本看板查看。
+                    </p>
                   </div>
                 ),
               },

@@ -76,6 +76,7 @@ export type {
   GenerationAttemptsRepository,
   GenerationRecord,
   GenerationsRepository,
+  MemoryFileState,
   ModelConfigRecord,
   ModelConfigsRepository,
   ModelRouteRecord,

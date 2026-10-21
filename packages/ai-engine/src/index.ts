@@ -241,6 +241,50 @@ export type {
 } from './task/types';
 
 // ── 计量（S1-AI-01） ──
+// ── 多模型流水线（S2-AI-06；FR-22） ──
+export {
+  CONSTRAINT_BUNDLE_VERSION,
+  ConstraintBundleError,
+  canonicalJson,
+  constraintBundleHash,
+  constraintBundleSchema,
+  constraintBundleTokens,
+  extractJsonObject,
+  parseConstraintBundle,
+  parseConstraintBundleText,
+  renderConstraintBundle,
+  trimConstraintBundle,
+} from './pipeline/constraint-bundle';
+export type { ConstraintBundle, ConstraintEvidence, ParseBundleOptions } from './pipeline/constraint-bundle';
+export { auditInterval, memoryInterval, shouldAudit, shouldCallMemory } from './pipeline/frequency';
+export { capabilityEnabled, checkRoleCapabilities, validatePipelineRoles } from './pipeline/roles';
+export type { PipelineRolesInput, PipelineRolesValidation, RoleCapabilityInput } from './pipeline/roles';
+export { estimateMemoryTokens, runMemoryStage } from './pipeline/memory';
+export type {
+  MemoryDegradeReason,
+  MemoryFileAdapter,
+  MemoryFileRef,
+  MemoryStageInput,
+  MemoryStageResult,
+} from './pipeline/memory';
+export {
+  AUDIT_DETECTOR_VERSION,
+  DEFAULT_AUDIT_TIMEOUT_MS,
+  auditIssueSchema,
+  auditResultSchema,
+  runFullbookAudit,
+} from './pipeline/audit';
+export type { AuditIssue, FullbookAuditInput, FullbookAuditResult } from './pipeline/audit';
+export {
+  PIPELINE_ROLES,
+  PIPELINE_ROLE_LABELS,
+  REQUIRED_CAPABILITIES,
+  defaultPipelineConfig,
+  normalizePipelineConfig,
+  pipelineConfigSchema,
+} from './pipeline/types';
+export type { MemoryMode, PipelineConfig, PipelineRole } from './pipeline/types';
+
 // ── 故障切换（S2-AI-01；EX-04） ──
 export {
   createFailoverGateway,

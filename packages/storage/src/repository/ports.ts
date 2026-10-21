@@ -129,6 +129,21 @@ export interface GenerationRecord {
 
 // ─────────────────────────── 仓储接口 ───────────────────────────
 
+/**
+ * 记忆文件登记（S2-AI-06；`works.memory_file_json`）。
+ * 同一作品只允许 1 个 `active`；删除失败的文件进 `orphanFileIds` 等重试。
+ */
+export interface MemoryFileState {
+  readonly fileId: string;
+  readonly contentHash: string;
+  /** ISO 时间串（JSON 内保存，避免时区歧义）。 */
+  readonly uploadedAt: string;
+  readonly sizeBytes?: number;
+  readonly status: 'active' | 'stale';
+  readonly lastError?: string | null;
+  readonly orphanFileIds?: readonly string[];
+}
+
 export interface WorksRepository {
   create(input: { title: string; genre?: string; status?: string }): Promise<WorkRecord>;
   getById(id: string): Promise<WorkRecord | null>;
@@ -136,6 +151,9 @@ export interface WorksRepository {
   /** 乐观锁更新：影响 0 行 → RowVersionConflictError（409）。 */
   updateStatus(id: string, expectedRowVersion: number, status: string): Promise<WorkRecord>;
   softDelete(id: string, expectedRowVersion: number): Promise<void>;
+  /** 记忆文件登记（null = 清空）。 */
+  getMemoryFile(workId: string): Promise<MemoryFileState | null>;
+  updateMemoryFile(workId: string, state: MemoryFileState | null): Promise<void>;
 }
 
 /** 章边界提交入参（对应 §9.3 的 5 条语句）。 */

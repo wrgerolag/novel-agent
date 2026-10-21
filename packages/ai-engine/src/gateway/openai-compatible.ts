@@ -41,6 +41,18 @@ interface OpenAiChunk {
 }
 
 /** 构造 OpenAI 兼容网关。 */
+/** 把 fileIds 合进首条消息（OpenAI 兼容 content parts；无 fileIds 时原样返回）。 */
+function toApiMessages(request: ChatRequest): unknown {
+  const fileIds = request.fileIds ?? [];
+  if (fileIds.length === 0) return request.messages;
+  const fileParts = fileIds.map((fileId) => ({ type: 'file', file_id: fileId }));
+  return request.messages.map((message, index) =>
+    index === 0
+      ? { role: message.role, content: [...fileParts, { type: 'text', text: message.content }] }
+      : message,
+  );
+}
+
 export function createOpenAiCompatibleGateway(options: OpenAiCompatibleOptions): ChatGateway {
   const base = options.baseUrl.replace(/\/+$/, '');
   const url = `${base}/chat/completions`;
@@ -72,7 +84,7 @@ export function createOpenAiCompatibleGateway(options: OpenAiCompatibleOptions):
           },
           body: JSON.stringify({
             model: options.model,
-            messages: request.messages,
+            messages: toApiMessages(request),
             stream: true,
             stream_options: { include_usage: true },
             ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
