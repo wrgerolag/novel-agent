@@ -1,0 +1,1531 @@
+/**
+ * 创作域 PG 实现（S1-API-01）。
+ *
+ * 设计约束：
+ * - 所有 SQL 参数化；动态列只来自本文件的白名单（不拼用户输入）；
+ * - 大纲/档案的「保存新版本」一律插入新行，旧行保留（FR-04/FR-09 的回退依赖）；
+ * - 分页 keyset（时间 + id / idx），不 OFFSET（2000 章时 OFFSET 会线性变慢）。
+ */
+'use strict';
+
+import type { Pool, PoolClient } from 'pg';
+import { RowVersionConflictError, StateConflictError } from '../repository/errors';
+import type {
+  ArchiveCharacterRecord,
+  ArchiveInput,
+  ArchiveRecord,
+  ArchiveRelationRecord,
+  ArchiveStyleRecord,
+  ArchiveWorldRecord,
+  AuthoringStore,
+  BibleCharacterRecord,
+  BibleEntity,
+  BibleForeshadowRecord,
+  BibleRecord,
+  BibleTimelineRecord,
+  BibleWorldRecord,
+  CreateMaterialInput,
+  CreateOutlineInput,
+  KnowledgeHit,
+  ListMaterialsInput,
+  ListWorksInput,
+  MaterialRecord,
+  OutlineChapterInput,
+  OutlineChapterRecord,
+  OutlineDetailRecord,
+  OutlineRecord,
+  Page,
+  RefChapterRecord,
+  RefListRecord,
+  UpdateMaterialInput,
+  UpdateOutlineInput,
+  UpdateWorkPatch,
+  UpdateWorkSettingsPatch,
+  WorkDetailRecord,
+  WorkListRecord,
+  WorkSettingsRecord,
+} from './types';
+
+interface Queryable {
+  query<R extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<{ rows: R[]; rowCount: number | null }>;
+}
+
+function encodeCursor(parts: readonly (string | number)[]): string {
+  return Buffer.from(JSON.stringify(parts), 'utf8').toString('base64url');
+}
+
+function decodeCursor(cursor: string | undefined): readonly string[] | null {
+  if (cursor === undefined || cursor === '') return null;
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+    if (!Array.isArray(parsed)) return null;
+    return parsed.map((item: unknown) => String(item));
+  } catch {
+    return null;
+  }
+}
+
+function numOrNull(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+async function inTransaction<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+// ── 行映射 ────────────────────────────────────────────────────────────────
+
+interface WorkRow extends Record<string, unknown> {
+  id: string;
+  title: string;
+  genre: string | null;
+  status: string;
+  pov: string | null;
+  target_length: number | null;
+  row_version: number;
+  word_count_cached: number;
+  chapter_count_cached: number;
+  cover_json: unknown;
+  created_at: Date;
+  updated_at: Date;
+  deleted_at: Date | null;
+}
+
+const toWorkDetail = (row: WorkRow): WorkDetailRecord => ({
+  id: row.id,
+  title: row.title,
+  genre: row.genre,
+  status: row.status,
+  pov: row.pov,
+  targetLength: row.target_length,
+  rowVersion: row.row_version,
+  wordCountCached: row.word_count_cached,
+  chapterCountCached: row.chapter_count_cached,
+  cover: row.cover_json,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+  deletedAt: row.deleted_at,
+});
+
+const toWorkList = (row: WorkRow): WorkListRecord => ({
+  id: row.id,
+  title: row.title,
+  genre: row.genre,
+  status: row.status,
+  targetLength: row.target_length,
+  wordCountCached: row.word_count_cached,
+  chapterCountCached: row.chapter_count_cached,
+  rowVersion: row.row_version,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+interface SettingsRow extends Record<string, unknown> {
+  work_id: string;
+  ref_count: number;
+  imitation_strength: WorkSettingsRecord['imitationStrength'];
+  autonomy_mode: WorkSettingsRecord['autonomyMode'];
+  auto_revise: boolean;
+  embedding_mode: WorkSettingsRecord['embeddingMode'];
+  updated_at: Date;
+}
+
+const toSettings = (row: SettingsRow): WorkSettingsRecord => ({
+  workId: row.work_id,
+  refCount: row.ref_count,
+  imitationStrength: row.imitation_strength,
+  autonomyMode: row.autonomy_mode,
+  autoRevise: row.auto_revise,
+  embeddingMode: row.embedding_mode,
+  updatedAt: row.updated_at,
+});
+
+interface RefRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  title: string;
+  format: string;
+  file_path: string;
+  size_bytes: string;
+  word_count: number;
+  chapter_count: number;
+  status: string;
+  error_code: string | null;
+  created_at: Date;
+}
+
+const toRef = (row: RefRow): RefListRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  title: row.title,
+  format: row.format,
+  filePath: row.file_path,
+  sizeBytes: Number(row.size_bytes),
+  wordCount: row.word_count,
+  chapterCount: row.chapter_count,
+  status: row.status,
+  errorCode: row.error_code,
+  createdAt: row.created_at,
+});
+
+interface ArchiveRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  version: number;
+  source_kind: ArchiveRecord['sourceKind'];
+  status: ArchiveRecord['status'];
+  plot_summary: string | null;
+  row_version: number;
+  created_at: Date;
+  updated_at: Date;
+}
+
+interface ArchiveCharacterRow extends Record<string, unknown> {
+  id: string;
+  name: string;
+  aliases_json: unknown;
+  role: string | null;
+  identity: string | null;
+  traits: string | null;
+  speech: string | null;
+  first_chapter_no: number | null;
+  confidence: string | null;
+  evidence_json: unknown;
+}
+interface ArchiveRelationRow extends Record<string, unknown> {
+  id: string;
+  from_name: string;
+  relation: string;
+  to_name: string;
+  confidence: string | null;
+  evidence_json: unknown;
+}
+interface ArchiveWorldRow extends Record<string, unknown> {
+  id: string;
+  name: string;
+  rule: string | null;
+  taboo: string | null;
+  evidence_json: unknown;
+}
+interface ArchiveStyleRow extends Record<string, unknown> {
+  avg_sentence_len: string | null;
+  sentence_cv: string | null;
+  dialogue_ratio: string | null;
+  metaphor_density: string | null;
+  idiom_density: string | null;
+  pov: string | null;
+  paragraph_rhythm: string | null;
+  features_json: unknown;
+  samples_json: unknown;
+}
+
+const toArchiveCharacter = (row: ArchiveCharacterRow): ArchiveCharacterRecord => ({
+  id: row.id,
+  name: row.name,
+  aliases: row.aliases_json,
+  role: row.role,
+  identity: row.identity,
+  traits: row.traits,
+  speech: row.speech,
+  firstChapterNo: row.first_chapter_no,
+  confidence: numOrNull(row.confidence),
+  evidence: row.evidence_json,
+});
+const toArchiveRelation = (row: ArchiveRelationRow): ArchiveRelationRecord => ({
+  id: row.id,
+  fromName: row.from_name,
+  relation: row.relation,
+  toName: row.to_name,
+  confidence: numOrNull(row.confidence),
+  evidence: row.evidence_json,
+});
+const toArchiveWorld = (row: ArchiveWorldRow): ArchiveWorldRecord => ({
+  id: row.id,
+  name: row.name,
+  rule: row.rule,
+  taboo: row.taboo,
+  evidence: row.evidence_json,
+});
+const toArchiveStyle = (row: ArchiveStyleRow | undefined): ArchiveStyleRecord | null =>
+  row === undefined
+    ? null
+    : {
+        avgSentenceLen: numOrNull(row.avg_sentence_len),
+        sentenceCv: numOrNull(row.sentence_cv),
+        dialogueRatio: numOrNull(row.dialogue_ratio),
+        metaphorDensity: numOrNull(row.metaphor_density),
+        idiomDensity: numOrNull(row.idiom_density),
+        pov: row.pov,
+        paragraphRhythm: row.paragraph_rhythm,
+        features: row.features_json,
+        samples: row.samples_json,
+      };
+
+async function readArchive(q: Queryable, id: string): Promise<ArchiveRecord | null> {
+  const base = await q.query<ArchiveRow>('SELECT * FROM archives WHERE id = $1', [id]);
+  const row = base.rows[0];
+  if (row === undefined) return null;
+  const [characters, relations, world, style] = await Promise.all([
+    q.query<ArchiveCharacterRow>(
+      'SELECT * FROM archive_characters WHERE archive_id = $1 ORDER BY created_at, id',
+      [id],
+    ),
+    q.query<ArchiveRelationRow>(
+      'SELECT * FROM archive_relations WHERE archive_id = $1 ORDER BY created_at, id',
+      [id],
+    ),
+    q.query<ArchiveWorldRow>(
+      'SELECT * FROM archive_world WHERE archive_id = $1 ORDER BY created_at, id',
+      [id],
+    ),
+    q.query<ArchiveStyleRow>('SELECT * FROM archive_style WHERE archive_id = $1 LIMIT 1', [id]),
+  ]);
+  return {
+    id: row.id,
+    workId: row.work_id,
+    version: row.version,
+    sourceKind: row.source_kind,
+    status: row.status,
+    plotSummary: row.plot_summary,
+    rowVersion: row.row_version,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    characters: characters.rows.map(toArchiveCharacter),
+    relations: relations.rows.map(toArchiveRelation),
+    world: world.rows.map(toArchiveWorld),
+    style: toArchiveStyle(style.rows[0]),
+  };
+}
+
+async function insertArchiveChildren(
+  q: Queryable,
+  archiveId: string,
+  input: ArchiveInput,
+): Promise<void> {
+  for (const character of input.characters ?? []) {
+    await q.query(
+      `INSERT INTO archive_characters
+         (archive_id, name, aliases_json, role, identity, traits, speech, first_chapter_no, confidence, evidence_json)
+       VALUES ($1,$2,$3::jsonb,$4,$5,$6,$7,$8,$9,$10::jsonb)`,
+      [
+        archiveId,
+        character.name,
+        character.aliases === undefined || character.aliases === null
+          ? null
+          : JSON.stringify(character.aliases),
+        character.role ?? null,
+        character.identity ?? null,
+        character.traits ?? null,
+        character.speech ?? null,
+        character.firstChapterNo ?? null,
+        character.confidence ?? null,
+        character.evidence === undefined || character.evidence === null
+          ? null
+          : JSON.stringify(character.evidence),
+      ],
+    );
+  }
+  for (const relation of input.relations ?? []) {
+    await q.query(
+      `INSERT INTO archive_relations (archive_id, from_name, relation, to_name, confidence, evidence_json)
+       VALUES ($1,$2,$3,$4,$5,$6::jsonb)`,
+      [
+        archiveId,
+        relation.fromName,
+        relation.relation,
+        relation.toName,
+        relation.confidence ?? null,
+        relation.evidence === undefined || relation.evidence === null
+          ? null
+          : JSON.stringify(relation.evidence),
+      ],
+    );
+  }
+  for (const item of input.world ?? []) {
+    await q.query(
+      `INSERT INTO archive_world (archive_id, name, rule, taboo, evidence_json)
+       VALUES ($1,$2,$3,$4,$5::jsonb)`,
+      [
+        archiveId,
+        item.name,
+        item.rule ?? null,
+        item.taboo ?? null,
+        item.evidence === undefined || item.evidence === null
+          ? null
+          : JSON.stringify(item.evidence),
+      ],
+    );
+  }
+  if (input.style !== undefined && input.style !== null) {
+    const style = input.style;
+    await q.query(
+      `INSERT INTO archive_style
+         (archive_id, avg_sentence_len, sentence_cv, dialogue_ratio, metaphor_density, idiom_density,
+          pov, paragraph_rhythm, features_json, samples_json)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb)`,
+      [
+        archiveId,
+        style.avgSentenceLen ?? null,
+        style.sentenceCv ?? null,
+        style.dialogueRatio ?? null,
+        style.metaphorDensity ?? null,
+        style.idiomDensity ?? null,
+        style.pov ?? null,
+        style.paragraphRhythm ?? null,
+        style.features === undefined || style.features === null ? null : JSON.stringify(style.features),
+        style.samples === undefined || style.samples === null ? null : JSON.stringify(style.samples),
+      ],
+    );
+  }
+}
+
+async function copyArchiveChildren(
+  q: Queryable,
+  fromArchiveId: string,
+  toArchiveId: string,
+): Promise<void> {
+  await q.query(
+    `INSERT INTO archive_characters
+       (archive_id, name, aliases_json, role, identity, traits, speech, first_chapter_no, confidence, evidence_json)
+     SELECT $2, name, aliases_json, role, identity, traits, speech, first_chapter_no, confidence, evidence_json
+       FROM archive_characters WHERE archive_id = $1`,
+    [fromArchiveId, toArchiveId],
+  );
+  await q.query(
+    `INSERT INTO archive_relations (archive_id, from_name, relation, to_name, confidence, evidence_json)
+     SELECT $2, from_name, relation, to_name, confidence, evidence_json
+       FROM archive_relations WHERE archive_id = $1`,
+    [fromArchiveId, toArchiveId],
+  );
+  await q.query(
+    `INSERT INTO archive_world (archive_id, name, rule, taboo, evidence_json)
+     SELECT $2, name, rule, taboo, evidence_json
+       FROM archive_world WHERE archive_id = $1`,
+    [fromArchiveId, toArchiveId],
+  );
+  await q.query(
+    `INSERT INTO archive_style
+       (archive_id, avg_sentence_len, sentence_cv, dialogue_ratio, metaphor_density, idiom_density,
+        pov, paragraph_rhythm, features_json, samples_json)
+     SELECT $2, avg_sentence_len, sentence_cv, dialogue_ratio, metaphor_density, idiom_density,
+            pov, paragraph_rhythm, features_json, samples_json
+       FROM archive_style WHERE archive_id = $1`,
+    [fromArchiveId, toArchiveId],
+  );
+}
+
+interface BibleRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  version: number;
+  created_at: Date;
+}
+
+async function readBible(q: Queryable, id: string): Promise<BibleRecord> {
+  const base = await q.query<BibleRow>('SELECT * FROM story_bible WHERE id = $1', [id]);
+  const row = base.rows[0];
+  if (row === undefined) throw new StateConflictError('story_bible', `设定圣经 ${id} 不存在`);
+  const [characters, world, timeline, foreshadows] = await Promise.all([
+    q.query<Record<string, unknown>>(
+      'SELECT * FROM bible_characters WHERE bible_id = $1 ORDER BY created_at, id',
+      [id],
+    ),
+    q.query<Record<string, unknown>>(
+      'SELECT * FROM bible_world_rules WHERE bible_id = $1 ORDER BY created_at, id',
+      [id],
+    ),
+    q.query<Record<string, unknown>>(
+      'SELECT * FROM bible_timeline WHERE bible_id = $1 ORDER BY chapter_no NULLS LAST, created_at, id',
+      [id],
+    ),
+    q.query<Record<string, unknown>>(
+      'SELECT * FROM bible_foreshadows WHERE bible_id = $1 ORDER BY created_at, id',
+      [id],
+    ),
+  ]);
+  return {
+    id: row.id,
+    workId: row.work_id,
+    version: row.version,
+    createdAt: row.created_at,
+    characters: characters.rows.map(
+      (r): BibleCharacterRecord => ({
+        id: String(r.id),
+        name: String(r.name),
+        role: (r.role as string | null) ?? null,
+        appearance: (r.appearance as string | null) ?? null,
+        identity: (r.identity as string | null) ?? null,
+        ability: (r.ability as string | null) ?? null,
+        traits: (r.traits as string | null) ?? null,
+        speech: (r.speech as string | null) ?? null,
+        firstChapterNo: numOrNull(r.first_chapter_no),
+        status: r.status === 'dead' ? 'dead' : 'active',
+        notes: (r.notes as string | null) ?? null,
+      }),
+    ),
+    world: world.rows.map(
+      (r): BibleWorldRecord => ({
+        id: String(r.id),
+        name: String(r.name),
+        rule: (r.rule as string | null) ?? null,
+        taboo: (r.taboo as string | null) ?? null,
+      }),
+    ),
+    timeline: timeline.rows.map(
+      (r): BibleTimelineRecord => ({
+        id: String(r.id),
+        label: String(r.label),
+        storyTime: (r.story_time as string | null) ?? null,
+        chapterNo: numOrNull(r.chapter_no),
+        event: (r.event as string | null) ?? null,
+        characters: r.characters_json,
+      }),
+    ),
+    foreshadows: foreshadows.rows.map(
+      (r): BibleForeshadowRecord => ({
+        id: String(r.id),
+        label: String(r.label),
+        setChapterNo: numOrNull(r.set_chapter_no),
+        plannedPayoffChapterNo: numOrNull(r.planned_payoff_chapter_no),
+        status:
+          r.status === 'settled' || r.status === 'abandoned'
+            ? r.status
+            : 'open',
+        notes: (r.notes as string | null) ?? null,
+      }),
+    ),
+  };
+}
+
+interface OutlineRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  level: OutlineRecord['level'];
+  version: number;
+  status: OutlineRecord['status'];
+  parent_id: string | null;
+  payload_json: Record<string, unknown> | null;
+  confirmed_at: Date | null;
+  invalidated_reason: string | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+const toOutline = (row: OutlineRow): OutlineRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  level: row.level,
+  version: row.version,
+  status: row.status,
+  parentId: row.parent_id,
+  payload: row.payload_json,
+  confirmedAt: row.confirmed_at,
+  invalidatedReason: row.invalidated_reason,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+interface OutlineChapterRow extends Record<string, unknown> {
+  id: string;
+  chapter_no: number;
+  title: string | null;
+  events_json: unknown;
+  characters_json: unknown;
+  info_gain: string | null;
+  hook: string | null;
+  word_target: number | null;
+  status: string;
+}
+
+const toOutlineChapter = (row: OutlineChapterRow): OutlineChapterRecord => ({
+  id: row.id,
+  chapterNo: row.chapter_no,
+  title: row.title,
+  events: row.events_json,
+  characters: row.characters_json,
+  infoGain: row.info_gain,
+  hook: row.hook,
+  wordTarget: row.word_target,
+  status: row.status,
+});
+
+interface MaterialRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  kind: MaterialRecord['kind'];
+  title: string | null;
+  content: string;
+  tags_json: unknown;
+  source_json: unknown;
+  created_at: Date;
+  updated_at: Date;
+}
+
+function tagsOf(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+}
+
+const toMaterial = (row: MaterialRow): MaterialRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  kind: row.kind,
+  title: row.title,
+  content: row.content,
+  tags: tagsOf(row.tags_json),
+  source: row.source_json,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+async function insertOutlineChapters(
+  q: Queryable,
+  outlineId: string,
+  chapters: readonly OutlineChapterInput[],
+  status: 'draft' | 'confirmed',
+): Promise<void> {
+  for (const chapter of chapters) {
+    await q.query(
+      `INSERT INTO outline_chapters
+         (outline_id, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, status)
+       VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9)`,
+      [
+        outlineId,
+        chapter.chapterNo,
+        chapter.title ?? null,
+        chapter.events === undefined || chapter.events === null ? null : JSON.stringify(chapter.events),
+        chapter.characters === undefined || chapter.characters === null
+          ? null
+          : JSON.stringify(chapter.characters),
+        chapter.infoGain ?? null,
+        chapter.hook ?? null,
+        chapter.wordTarget ?? null,
+        status,
+      ],
+    );
+  }
+}
+
+const BIBLE_ENTITY_COLUMNS: Readonly<Record<Exclude<BibleEntity, 'characters'>, readonly string[]>> = {
+  world: ['rule', 'taboo', 'name'],
+  timeline: ['story_time', 'chapter_no', 'event', 'label', 'characters_json'],
+  foreshadows: [
+    'planned_payoff_chapter_no',
+    'set_chapter_no',
+    'status',
+    'label',
+    'notes',
+  ],
+};
+
+const BIBLE_CHARACTER_COLUMNS = [
+  'name',
+  'role',
+  'appearance',
+  'identity',
+  'ability',
+  'traits',
+  'speech',
+  'first_chapter_no',
+  'status',
+  'notes',
+] as const;
+
+const BIBLE_CAMEL: Readonly<Record<string, string>> = {
+  name: 'name',
+  role: 'role',
+  appearance: 'appearance',
+  identity: 'identity',
+  ability: 'ability',
+  traits: 'traits',
+  speech: 'speech',
+  first_chapter_no: 'firstChapterNo',
+  firstChapterNo: 'firstChapterNo',
+  status: 'status',
+  notes: 'notes',
+  rule: 'rule',
+  taboo: 'taboo',
+  story_time: 'storyTime',
+  storyTime: 'storyTime',
+  chapter_no: 'chapterNo',
+  chapterNo: 'chapterNo',
+  event: 'event',
+  label: 'label',
+  characters_json: 'characters',
+  characters: 'characters',
+  set_chapter_no: 'setChapterNo',
+  setChapterNo: 'setChapterNo',
+  planned_payoff_chapter_no: 'plannedPayoffChapterNo',
+  plannedPayoffChapterNo: 'plannedPayoffChapterNo',
+};
+
+function biblePatchPairs(
+  entity: BibleEntity,
+  patch: Record<string, unknown>,
+): { columns: string[]; values: unknown[] } {
+  const allowed = entity === 'characters' ? BIBLE_CHARACTER_COLUMNS : BIBLE_ENTITY_COLUMNS[entity];
+  const columns: string[] = [];
+  const values: unknown[] = [];
+  for (const column of allowed) {
+    const camel = BIBLE_CAMEL[column] ?? column;
+    if (camel in patch) {
+      columns.push(column);
+      values.push(patch[camel]);
+    }
+  }
+  return { columns, values };
+}
+
+/** 构造存储实现。 */
+export function createAuthoringStore(pool: Pool): AuthoringStore {
+  return {
+    async listWorks(input: ListWorksInput = {}) {
+      const limit = Math.min(Math.max(input.limit ?? 20, 1), 100);
+      const cursor = decodeCursor(input.cursor);
+      const result = await pool.query<WorkRow>(
+        `SELECT id, title, genre, status, pov, target_length, row_version,
+                word_count_cached, chapter_count_cached, cover_json, created_at, updated_at, deleted_at
+           FROM works
+          WHERE deleted_at IS NULL
+            AND ($1::text IS NULL OR status = $1)
+            AND ($2::boolean OR status <> 'archived' OR $1 = 'archived')
+            AND ($3::text IS NULL OR title ILIKE '%' || $3 || '%')
+            AND ($4::timestamptz IS NULL OR (updated_at, id) < ($4, $5::uuid))
+          ORDER BY updated_at DESC, id DESC
+          LIMIT $6`,
+        [
+          input.status ?? null,
+          input.includeArchived === true,
+          input.q ?? null,
+          cursor?.[0] ?? null,
+          cursor?.[1] ?? '00000000-0000-0000-0000-000000000000',
+          limit,
+        ],
+      );
+      const items = result.rows.map(toWorkList);
+      const last = result.rows[result.rows.length - 1];
+      return {
+        items,
+        nextCursor:
+          result.rows.length === limit && last !== undefined
+            ? encodeCursor([last.updated_at.toISOString(), last.id])
+            : null,
+      } satisfies Page<WorkListRecord>;
+    },
+
+    async createWork(input) {
+      return inTransaction(pool, async (client) => {
+        const workResult = await client.query<WorkRow>(
+          `INSERT INTO works (title, genre, target_length)
+           VALUES ($1, $2, $3)
+           RETURNING id, title, genre, status, pov, target_length, row_version,
+                     word_count_cached, chapter_count_cached, cover_json, created_at, updated_at, deleted_at`,
+          [input.title, input.genre ?? null, input.targetLength ?? null],
+        );
+        const work = toWorkDetail(workResult.rows[0] as WorkRow);
+        const settingsResult = await client.query<SettingsRow>(
+          `INSERT INTO work_settings (work_id) VALUES ($1) RETURNING *`,
+          [work.id],
+        );
+        return { work, settings: toSettings(settingsResult.rows[0] as SettingsRow) };
+      });
+    },
+
+    async getWork(id) {
+      const result = await pool.query<WorkRow>(
+        `SELECT id, title, genre, status, pov, target_length, row_version,
+                word_count_cached, chapter_count_cached, cover_json, created_at, updated_at, deleted_at
+           FROM works WHERE id = $1 AND deleted_at IS NULL`,
+        [id],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toWorkDetail(row);
+    },
+
+    async updateWork(id, expectedRowVersion, patch: UpdateWorkPatch) {
+      const hasGenre = Object.prototype.hasOwnProperty.call(patch, 'genre');
+      const hasTarget = Object.prototype.hasOwnProperty.call(patch, 'targetLength');
+      const hasPov = Object.prototype.hasOwnProperty.call(patch, 'pov');
+      const result = await pool.query<WorkRow>(
+        `UPDATE works
+            SET title = COALESCE($3::text, title),
+                genre = CASE WHEN $4::boolean THEN $5::text ELSE genre END,
+                target_length = CASE WHEN $6::boolean THEN $7::int ELSE target_length END,
+                pov = CASE WHEN $8::boolean THEN $9::text ELSE pov END,
+                status = COALESCE($10::text, status),
+                row_version = row_version + 1,
+                updated_at = now()
+          WHERE id = $1 AND row_version = $2 AND deleted_at IS NULL
+          RETURNING id, title, genre, status, pov, target_length, row_version,
+                    word_count_cached, chapter_count_cached, cover_json, created_at, updated_at, deleted_at`,
+        [
+          id,
+          expectedRowVersion,
+          patch.title ?? null,
+          hasGenre,
+          patch.genre ?? null,
+          hasTarget,
+          patch.targetLength ?? null,
+          hasPov,
+          patch.pov ?? null,
+          patch.status ?? null,
+        ],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new RowVersionConflictError('works', id, expectedRowVersion);
+      return toWorkDetail(row);
+    },
+
+    async setWorkArchived(id, archived) {
+      const result = await pool.query<WorkRow>(
+        `UPDATE works
+            SET status = CASE WHEN $2::boolean THEN 'archived' ELSE 'draft' END,
+                row_version = row_version + 1, updated_at = now()
+          WHERE id = $1 AND deleted_at IS NULL
+          RETURNING id, title, genre, status, pov, target_length, row_version,
+                    word_count_cached, chapter_count_cached, cover_json, created_at, updated_at, deleted_at`,
+        [id, archived],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('works', `作品 ${id} 不存在或已删除`);
+      return toWorkDetail(row);
+    },
+
+    async softDeleteWork(id, expectedRowVersion) {
+      return inTransaction(pool, async (client) => {
+        const refs = await client.query<{ file_path: string }>(
+          'SELECT file_path FROM refs WHERE work_id = $1',
+          [id],
+        );
+        const result = await client.query<{ id: string }>(
+          `UPDATE works SET deleted_at = now(), row_version = row_version + 1, updated_at = now()
+            WHERE id = $1 AND row_version = $2 AND deleted_at IS NULL RETURNING id`,
+          [id, expectedRowVersion],
+        );
+        if ((result.rowCount ?? 0) === 0) {
+          throw new RowVersionConflictError('works', id, expectedRowVersion);
+        }
+        return { refFiles: refs.rows.map((row) => row.file_path) };
+      });
+    },
+
+    async getWorkSettings(workId) {
+      const result = await pool.query<SettingsRow>(
+        'SELECT * FROM work_settings WHERE work_id = $1',
+        [workId],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toSettings(row);
+    },
+
+    async updateWorkSettings(workId, patch: UpdateWorkSettingsPatch) {
+      const result = await pool.query<SettingsRow>(
+        `INSERT INTO work_settings
+           (work_id, ref_count, imitation_strength, autonomy_mode, auto_revise, embedding_mode)
+         VALUES ($1, COALESCE($2, 3), COALESCE($3, 'medium'), COALESCE($4, 'auto_after_outline'),
+                 COALESCE($5, true), COALESCE($6, 'remote'))
+         ON CONFLICT (work_id) DO UPDATE
+           SET ref_count = COALESCE($2, work_settings.ref_count),
+               imitation_strength = COALESCE($3, work_settings.imitation_strength),
+               autonomy_mode = COALESCE($4, work_settings.autonomy_mode),
+               auto_revise = COALESCE($5, work_settings.auto_revise),
+               embedding_mode = COALESCE($6, work_settings.embedding_mode),
+               updated_at = now()
+         RETURNING *`,
+        [
+          workId,
+          patch.refCount ?? null,
+          patch.imitationStrength ?? null,
+          patch.autonomyMode ?? null,
+          patch.autoRevise ?? null,
+          patch.embeddingMode ?? null,
+        ],
+      );
+      return toSettings(result.rows[0] as SettingsRow);
+    },
+
+    async listRefs(workId) {
+      const result = await pool.query<RefRow>(
+        `SELECT id, work_id, title, format, file_path, size_bytes, word_count, chapter_count,
+                status, error_code, created_at
+           FROM refs WHERE work_id = $1 ORDER BY created_at, id`,
+        [workId],
+      );
+      return result.rows.map(toRef);
+    },
+
+    async countRefs(workId) {
+      const result = await pool.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM refs WHERE work_id = $1',
+        [workId],
+      );
+      return result.rows[0]?.n ?? 0;
+    },
+
+    async getRef(id) {
+      const result = await pool.query<RefRow>(
+        `SELECT id, work_id, title, format, file_path, size_bytes, word_count, chapter_count,
+                status, error_code, created_at
+           FROM refs WHERE id = $1`,
+        [id],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toRef(row);
+    },
+
+    async setRefParsing(id) {
+      await pool.query(
+        `UPDATE refs SET status = 'parsing', error_code = NULL, updated_at = now() WHERE id = $1`,
+        [id],
+      );
+    },
+
+    async listRefChapters(refId, input = {}) {
+      const limit = Math.min(Math.max(input.limit ?? 50, 1), 200);
+      const cursor = decodeCursor(input.cursor);
+      const after = cursor === null ? -1 : Number(cursor[0]);
+      const result = await pool.query<{ id: string; idx: number; title: string | null; word_count: number }>(
+        `SELECT id, idx, title, word_count FROM ref_chapters
+          WHERE ref_id = $1 AND idx > $2
+          ORDER BY idx LIMIT $3`,
+        [refId, Number.isFinite(after) ? after : -1, limit],
+      );
+      const last = result.rows[result.rows.length - 1];
+      return {
+        items: result.rows.map(
+          (row): RefChapterRecord => ({
+            id: row.id,
+            idx: row.idx,
+            title: row.title,
+            wordCount: row.word_count,
+          }),
+        ),
+        nextCursor:
+          result.rows.length === limit && last !== undefined
+            ? encodeCursor([last.idx])
+            : null,
+      };
+    },
+
+    async deleteRef(id) {
+      return inTransaction(pool, async (client) => {
+        // chunk_vec 是多态主键（无外键），必须先按 scope 与 chunk_id 两个方向清，
+        // 否则删书后向量会变成孤儿，检索仍能命中已删除的内容。
+        await client.query(
+          `DELETE FROM chunk_vec
+            WHERE (scope = 'ref' AND scope_id = $1)
+               OR chunk_id IN (SELECT id FROM ref_chunks WHERE ref_id = $1)`,
+          [id],
+        );
+        const result = await client.query<{ file_path: string }>(
+          'DELETE FROM refs WHERE id = $1 RETURNING file_path',
+          [id],
+        );
+        return result.rows[0]?.file_path ?? null;
+      });
+    },
+
+    async getLatestArchive(workId) {
+      const result = await pool.query<{ id: string }>(
+        'SELECT id FROM archives WHERE work_id = $1 ORDER BY version DESC LIMIT 1',
+        [workId],
+      );
+      const id = result.rows[0]?.id;
+      return id === undefined ? null : readArchive(pool, id);
+    },
+
+    async getArchive(id) {
+      return readArchive(pool, id);
+    },
+
+    async createArchive(workId, input: ArchiveInput) {
+      return inTransaction(pool, async (client) => {
+        const versionResult = await client.query<{ version: number }>(
+          'SELECT COALESCE(MAX(version), 0) + 1 AS version FROM archives WHERE work_id = $1',
+          [workId],
+        );
+        const version = versionResult.rows[0]?.version ?? 1;
+        const inserted = await client.query<{ id: string }>(
+          `INSERT INTO archives (work_id, version, source_kind, status, plot_summary)
+           VALUES ($1, $2, $3, 'draft', $4) RETURNING id`,
+          [workId, version, input.sourceKind ?? 'reference', input.plotSummary ?? null],
+        );
+        const id = inserted.rows[0]?.id;
+        if (id === undefined) throw new StateConflictError('archives', '档案插入未返回 id');
+        await insertArchiveChildren(client, id, input);
+        const archive = await readArchive(client, id);
+        if (archive === null) throw new StateConflictError('archives', `档案 ${id} 读取失败`);
+        return archive;
+      });
+    },
+
+    async saveArchiveVersion(archiveId, expectedRowVersion, input) {
+      return inTransaction(pool, async (client) => {
+        const baseResult = await client.query<ArchiveRow>(
+          'SELECT * FROM archives WHERE id = $1 FOR UPDATE',
+          [archiveId],
+        );
+        const base = baseResult.rows[0];
+        if (base === undefined) throw new StateConflictError('archives', `档案 ${archiveId} 不存在`);
+        if (base.row_version !== expectedRowVersion) {
+          throw new RowVersionConflictError('archives', archiveId, expectedRowVersion);
+        }
+        const versionResult = await client.query<{ version: number }>(
+          'SELECT COALESCE(MAX(version), 0) + 1 AS version FROM archives WHERE work_id = $1',
+          [base.work_id],
+        );
+        const version = versionResult.rows[0]?.version ?? base.version + 1;
+        const inserted = await client.query<{ id: string }>(
+          `INSERT INTO archives (work_id, version, source_kind, status, plot_summary)
+           VALUES ($1, $2, $3, 'draft', $4) RETURNING id`,
+          [
+            base.work_id,
+            version,
+            input.sourceKind ?? base.source_kind,
+            input.plotSummary === undefined ? base.plot_summary : input.plotSummary,
+          ],
+        );
+        const newId = inserted.rows[0]?.id;
+        if (newId === undefined) throw new StateConflictError('archives', '档案版本插入未返回 id');
+        await copyArchiveChildren(client, archiveId, newId);
+        // 覆盖式更新：显式给出的子表整体替换（人工编辑页提交的是完整四类）
+        if (input.characters !== undefined) {
+          await client.query('DELETE FROM archive_characters WHERE archive_id = $1', [newId]);
+        }
+        if (input.relations !== undefined) {
+          await client.query('DELETE FROM archive_relations WHERE archive_id = $1', [newId]);
+        }
+        if (input.world !== undefined) {
+          await client.query('DELETE FROM archive_world WHERE archive_id = $1', [newId]);
+        }
+        if (input.style !== undefined) {
+          await client.query('DELETE FROM archive_style WHERE archive_id = $1', [newId]);
+        }
+        await insertArchiveChildren(client, newId, input);
+        const archive = await readArchive(client, newId);
+        if (archive === null) throw new StateConflictError('archives', `档案版本 ${newId} 读取失败`);
+        return archive;
+      });
+    },
+
+    async getLatestBible(workId) {
+      const result = await pool.query<{ id: string }>(
+        'SELECT id FROM story_bible WHERE work_id = $1 ORDER BY version DESC LIMIT 1',
+        [workId],
+      );
+      const id = result.rows[0]?.id;
+      return id === undefined ? null : readBible(pool, id);
+    },
+
+    async updateBibleEntity(workId, entity, entityId, patch) {
+      return inTransaction(pool, async (client) => {
+        const latest = await client.query<BibleRow>(
+          'SELECT * FROM story_bible WHERE work_id = $1 ORDER BY version DESC LIMIT 1',
+          [workId],
+        );
+        const oldBible = latest.rows[0];
+        if (oldBible === undefined) {
+          throw new StateConflictError('story_bible', `作品 ${workId} 尚无设定圣经`);
+        }
+        const table =
+          entity === 'characters'
+            ? 'bible_characters'
+            : entity === 'world'
+              ? 'bible_world_rules'
+              : entity === 'timeline'
+                ? 'bible_timeline'
+                : 'bible_foreshadows';
+        const unique = entity === 'characters' || entity === 'world' ? 'name' : 'label';
+        const oldEntity = await client.query<Record<string, unknown>>(
+          `SELECT * FROM ${table} WHERE id = $1 AND bible_id = $2`,
+          [entityId, oldBible.id],
+        );
+        const source = oldEntity.rows[0];
+        if (source === undefined) {
+          throw new StateConflictError('story_bible', `${entity}(${entityId}) 不在最新圣经版本中`);
+        }
+        const pairs = biblePatchPairs(entity, patch);
+        if (pairs.columns.length === 0) {
+          throw new StateConflictError('story_bible', `没有可更新的字段：${Object.keys(patch).join(',')}`);
+        }
+        const version = oldBible.version + 1;
+        const inserted = await client.query<BibleRow>(
+          `INSERT INTO story_bible (work_id, version) VALUES ($1, $2) RETURNING *`,
+          [workId, version],
+        );
+        const newBible = inserted.rows[0];
+        if (newBible === undefined) throw new StateConflictError('story_bible', '圣经版本插入失败');
+        const newId = newBible.id;
+        await client.query(
+          `INSERT INTO bible_characters
+             (bible_id, name, role, appearance, identity, ability, traits, speech, first_chapter_no, status, notes)
+           SELECT $2, name, role, appearance, identity, ability, traits, speech, first_chapter_no, status, notes
+             FROM bible_characters WHERE bible_id = $1`,
+          [oldBible.id, newId],
+        );
+        await client.query(
+          `INSERT INTO bible_world_rules (bible_id, name, rule, taboo)
+           SELECT $2, name, rule, taboo FROM bible_world_rules WHERE bible_id = $1`,
+          [oldBible.id, newId],
+        );
+        await client.query(
+          `INSERT INTO bible_timeline (bible_id, label, story_time, chapter_no, event, characters_json)
+           SELECT $2, label, story_time, chapter_no, event, characters_json
+             FROM bible_timeline WHERE bible_id = $1`,
+          [oldBible.id, newId],
+        );
+        await client.query(
+          `INSERT INTO bible_foreshadows
+             (bible_id, label, set_chapter_no, planned_payoff_chapter_no, status, notes)
+           SELECT $2, label, set_chapter_no, planned_payoff_chapter_no, status, notes
+             FROM bible_foreshadows WHERE bible_id = $1`,
+          [oldBible.id, newId],
+        );
+        const setSql = pairs.columns.map((column, index) => `${column} = $${index + 3}`);
+        const update = await client.query<Record<string, unknown>>(
+          `UPDATE ${table} SET ${setSql.join(', ')}, updated_at = now()
+            WHERE bible_id = $1 AND ${unique} = $2
+          RETURNING *`,
+          [newId, source[unique], ...pairs.values],
+        );
+        const entityRow = update.rows[0];
+        if (entityRow === undefined) throw new StateConflictError('story_bible', '实体复制失败');
+        const bible = await readBible(client, newId);
+        const mapped: Record<string, unknown> = {};
+        for (const column of Object.keys(entityRow)) {
+          const camel = BIBLE_CAMEL[column] ?? column;
+          mapped[camel] = entityRow[column];
+        }
+        return { bible, entity: mapped };
+      });
+    },
+
+    async listOutlines(workId, level) {
+      const result = await pool.query<OutlineRow>(
+        `SELECT * FROM outlines
+          WHERE work_id = $1 AND ($2::text IS NULL OR level = $2)
+          ORDER BY level, version DESC`,
+        [workId, level ?? null],
+      );
+      return result.rows.map(toOutline);
+    },
+
+    async getOutline(id, input = {}) {
+      const result = await pool.query<OutlineRow>('SELECT * FROM outlines WHERE id = $1', [id]);
+      const row = result.rows[0];
+      if (row === undefined) return null;
+      const limit = Math.min(Math.max(input.chapterLimit ?? 200, 1), 500);
+      const cursor = decodeCursor(input.chapterCursor);
+      const after = cursor === null ? 0 : Number(cursor[0]);
+      const chapters = await pool.query<OutlineChapterRow>(
+        `SELECT * FROM outline_chapters
+          WHERE outline_id = $1 AND chapter_no > $2
+          ORDER BY chapter_no LIMIT $3`,
+        [id, Number.isFinite(after) ? after : 0, limit],
+      );
+      const last = chapters.rows[chapters.rows.length - 1];
+      return {
+        ...toOutline(row),
+        chapters: chapters.rows.map(toOutlineChapter),
+        nextChapterCursor:
+          chapters.rows.length === limit && last !== undefined
+            ? encodeCursor([last.chapter_no])
+            : null,
+      } satisfies OutlineDetailRecord;
+    },
+
+    async createOutline(input: CreateOutlineInput) {
+      return inTransaction(pool, async (client) => {
+        let parentId = input.parentId ?? null;
+        if (input.level !== 'L0' && parentId === null) {
+          const parentLevel = input.level === 'L1' ? 'L0' : 'L1';
+          const parent = await client.query<{ id: string }>(
+            `SELECT id FROM outlines
+              WHERE work_id = $1 AND level = $2 AND status = 'confirmed'
+              ORDER BY version DESC LIMIT 1`,
+            [input.workId, parentLevel],
+          );
+          parentId = parent.rows[0]?.id ?? null;
+        }
+        await client.query(
+          `UPDATE outlines SET status = 'superseded', updated_at = now()
+            WHERE work_id = $1 AND level = $2 AND status = 'draft'`,
+          [input.workId, input.level],
+        );
+        const versionResult = await client.query<{ version: number }>(
+          'SELECT COALESCE(MAX(version), 0) + 1 AS version FROM outlines WHERE work_id = $1 AND level = $2',
+          [input.workId, input.level],
+        );
+        const version = versionResult.rows[0]?.version ?? 1;
+        const inserted = await client.query<OutlineRow>(
+          `INSERT INTO outlines (work_id, level, version, status, parent_id, payload_json, outline_version_tag)
+           VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
+           RETURNING *`,
+          [
+            input.workId,
+            input.level,
+            version,
+            input.status ?? 'draft',
+            parentId,
+            input.payload === undefined || input.payload === null
+              ? null
+              : JSON.stringify(input.payload),
+            `${input.level}-v${String(version)}`,
+          ],
+        );
+        const row = inserted.rows[0];
+        if (row === undefined) throw new StateConflictError('outlines', '大纲插入失败');
+        await insertOutlineChapters(client, row.id, input.chapters ?? [], input.status ?? 'draft');
+        return toOutline(row);
+      });
+    },
+
+    async updateOutline(id, input: UpdateOutlineInput) {
+      return inTransaction(pool, async (client) => {
+        const existing = await client.query<OutlineRow>(
+          'SELECT * FROM outlines WHERE id = $1 FOR UPDATE',
+          [id],
+        );
+        const old = existing.rows[0];
+        if (old === undefined) throw new StateConflictError('outlines', `大纲 ${id} 不存在`);
+        const versionResult = await client.query<{ version: number }>(
+          'SELECT COALESCE(MAX(version), 0) + 1 AS version FROM outlines WHERE work_id = $1 AND level = $2',
+          [old.work_id, old.level],
+        );
+        const version = versionResult.rows[0]?.version ?? old.version + 1;
+        const payload = input.payload ?? old.payload_json;
+        const inserted = await client.query<OutlineRow>(
+          `INSERT INTO outlines (work_id, level, version, status, parent_id, payload_json, outline_version_tag)
+           VALUES ($1,$2,$3,'draft',$4,$5::jsonb,$6) RETURNING *`,
+          [
+            old.work_id,
+            old.level,
+            version,
+            old.parent_id,
+            payload === null ? null : JSON.stringify(payload),
+            `${old.level}-v${String(version)}`,
+          ],
+        );
+        const row = inserted.rows[0];
+        if (row === undefined) throw new StateConflictError('outlines', '大纲版本插入失败');
+        if (input.chapters === undefined) {
+          await client.query(
+            `INSERT INTO outline_chapters
+               (outline_id, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, status)
+             SELECT $2, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, 'draft'
+               FROM outline_chapters WHERE outline_id = $1`,
+            [id, row.id],
+          );
+        } else {
+          await insertOutlineChapters(client, row.id, input.chapters, 'draft');
+        }
+        await client.query(
+          `UPDATE outlines SET status = 'superseded', updated_at = now() WHERE id = $1`,
+          [id],
+        );
+        const descendantLevels =
+          old.level === 'L0' ? (['L1', 'L2'] as const) : old.level === 'L1' ? (['L2'] as const) : [];
+        for (const level of descendantLevels) {
+          await client.query(
+            `UPDATE outlines SET status = 'invalidated', invalidated_reason = '上级大纲已更新', updated_at = now()
+              WHERE work_id = $1 AND level = $2 AND status IN ('draft', 'confirmed')`,
+            [old.work_id, level],
+          );
+          await client.query(
+            `UPDATE outline_chapters oc SET status = 'invalidated', updated_at = now()
+               FROM outlines o
+              WHERE oc.outline_id = o.id AND o.work_id = $1 AND o.level = $2 AND o.status = 'invalidated'`,
+            [old.work_id, level],
+          );
+        }
+        return toOutline(row);
+      });
+    },
+
+    async confirmOutline(id) {
+      return inTransaction(pool, async (client) => {
+        const existing = await client.query<OutlineRow>(
+          'SELECT * FROM outlines WHERE id = $1 FOR UPDATE',
+          [id],
+        );
+        const row = existing.rows[0];
+        if (row === undefined) throw new StateConflictError('outlines', `大纲 ${id} 不存在`);
+        if (row.status === 'confirmed') return toOutline(row);
+        if (row.status === 'invalidated' || row.status === 'superseded') {
+          throw new StateConflictError('outlines', `大纲 ${id} 已失效（${row.status}），不能确认`);
+        }
+        if (row.level !== 'L0') {
+          const expectedParent = row.level === 'L1' ? 'L0' : 'L1';
+          if (row.parent_id === null) {
+            throw new StateConflictError('outlines', `${row.level} 缺少上级 ${expectedParent}，不能确认`);
+          }
+          const parent = await client.query<{ status: string; level: string }>(
+            'SELECT status, level FROM outlines WHERE id = $1',
+            [row.parent_id],
+          );
+          const parentRow = parent.rows[0];
+          if (parentRow === undefined || parentRow.status !== 'confirmed') {
+            throw new StateConflictError(
+              'outlines',
+              `${row.level} 的上级 ${expectedParent} 尚未确认，不能确认本级`,
+            );
+          }
+        }
+        await client.query(
+          `UPDATE outlines SET status = 'superseded', updated_at = now()
+            WHERE work_id = $1 AND level = $2 AND status = 'confirmed' AND id <> $3`,
+          [row.work_id, row.level, id],
+        );
+        const updated = await client.query<OutlineRow>(
+          `UPDATE outlines SET status = 'confirmed', confirmed_at = now(), updated_at = now()
+            WHERE id = $1 RETURNING *`,
+          [id],
+        );
+        if (row.level === 'L2') {
+          await client.query(
+            `UPDATE outline_chapters SET status = 'confirmed', updated_at = now() WHERE outline_id = $1`,
+            [id],
+          );
+        }
+        return toOutline(updated.rows[0] as OutlineRow);
+      });
+    },
+
+    async regenerateOutline(id) {
+      return inTransaction(pool, async (client) => {
+        const existing = await client.query<OutlineRow>(
+          'SELECT * FROM outlines WHERE id = $1 FOR UPDATE',
+          [id],
+        );
+        const old = existing.rows[0];
+        if (old === undefined) throw new StateConflictError('outlines', `大纲 ${id} 不存在`);
+        const versionResult = await client.query<{ version: number }>(
+          'SELECT COALESCE(MAX(version), 0) + 1 AS version FROM outlines WHERE work_id = $1 AND level = $2',
+          [old.work_id, old.level],
+        );
+        const version = versionResult.rows[0]?.version ?? old.version + 1;
+        const inserted = await client.query<OutlineRow>(
+          `INSERT INTO outlines (work_id, level, version, status, parent_id, payload_json, outline_version_tag)
+           VALUES ($1,$2,$3,'draft',$4,$5::jsonb,$6) RETURNING *`,
+          [
+            old.work_id,
+            old.level,
+            version,
+            old.parent_id,
+            old.payload_json === null ? null : JSON.stringify(old.payload_json),
+            `${old.level}-v${String(version)}`,
+          ],
+        );
+        const row = inserted.rows[0];
+        if (row === undefined) throw new StateConflictError('outlines', '大纲重生成失败');
+        await client.query(
+          `INSERT INTO outline_chapters
+             (outline_id, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, status)
+           SELECT $2, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, 'draft'
+             FROM outline_chapters WHERE outline_id = $1`,
+          [id, row.id],
+        );
+        await client.query(
+          `UPDATE outlines SET status = 'superseded', updated_at = now() WHERE id = $1`,
+          [id],
+        );
+        return toOutline(row);
+      });
+    },
+
+    async getLatestConfirmedOutline(workId, level) {
+      const result = await pool.query<OutlineRow>(
+        `SELECT * FROM outlines
+          WHERE work_id = $1 AND level = $2 AND status = 'confirmed'
+          ORDER BY version DESC LIMIT 1`,
+        [workId, level],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toOutline(row);
+    },
+
+    async listMaterials(input: ListMaterialsInput) {
+      const limit = Math.min(Math.max(input.limit ?? 20, 1), 100);
+      const cursor = decodeCursor(input.cursor);
+      const result = await pool.query<MaterialRow>(
+        `SELECT * FROM materials
+          WHERE work_id = $1 AND deleted_at IS NULL
+            AND ($2::text IS NULL OR kind = $2)
+            AND ($3::text[] IS NULL OR tags_json ?| $3::text[])
+            AND ($4::timestamptz IS NULL OR (created_at, id) < ($4, $5::uuid))
+          ORDER BY created_at DESC, id DESC LIMIT $6`,
+        [
+          input.workId,
+          input.kind ?? null,
+          input.tags === undefined || input.tags.length === 0 ? null : [...input.tags],
+          cursor?.[0] ?? null,
+          cursor?.[1] ?? '00000000-0000-0000-0000-000000000000',
+          limit,
+        ],
+      );
+      const last = result.rows[result.rows.length - 1];
+      return {
+        items: result.rows.map(toMaterial),
+        nextCursor:
+          result.rows.length === limit && last !== undefined
+            ? encodeCursor([last.created_at.toISOString(), last.id])
+            : null,
+      } satisfies Page<MaterialRecord>;
+    },
+
+    async getMaterial(id) {
+      const result = await pool.query<MaterialRow>(
+        'SELECT * FROM materials WHERE id = $1 AND deleted_at IS NULL',
+        [id],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toMaterial(row);
+    },
+
+    async createMaterial(input: CreateMaterialInput) {
+      const result = await pool.query<MaterialRow>(
+        `INSERT INTO materials (work_id, kind, title, content, tags_json, source_json)
+         VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb) RETURNING *`,
+        [
+          input.workId,
+          input.kind,
+          input.title ?? null,
+          input.content,
+          JSON.stringify(input.tags ?? []),
+          input.source === undefined || input.source === null ? null : JSON.stringify(input.source),
+        ],
+      );
+      return toMaterial(result.rows[0] as MaterialRow);
+    },
+
+    async updateMaterial(id, patch: UpdateMaterialInput) {
+      const hasTitle = Object.prototype.hasOwnProperty.call(patch, 'title');
+      const hasTags = Object.prototype.hasOwnProperty.call(patch, 'tags');
+      const hasSource = Object.prototype.hasOwnProperty.call(patch, 'source');
+      const result = await pool.query<MaterialRow>(
+        `UPDATE materials
+            SET kind = COALESCE($2::text, kind),
+                title = CASE WHEN $3::boolean THEN $4::text ELSE title END,
+                content = COALESCE($5::text, content),
+                tags_json = CASE WHEN $6::boolean THEN $7::jsonb ELSE tags_json END,
+                source_json = CASE WHEN $8::boolean THEN $9::jsonb ELSE source_json END,
+                updated_at = now()
+          WHERE id = $1 AND deleted_at IS NULL RETURNING *`,
+        [
+          id,
+          patch.kind ?? null,
+          hasTitle,
+          patch.title ?? null,
+          patch.content ?? null,
+          hasTags,
+          JSON.stringify(patch.tags ?? []),
+          hasSource,
+          patch.source === undefined || patch.source === null ? null : JSON.stringify(patch.source),
+        ],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('materials', `素材 ${id} 不存在`);
+      return toMaterial(row);
+    },
+
+    async deleteMaterial(id) {
+      const result = await pool.query(
+        'UPDATE materials SET deleted_at = now(), updated_at = now() WHERE id = $1 AND deleted_at IS NULL',
+        [id],
+      );
+      if ((result.rowCount ?? 0) === 0) {
+        throw new StateConflictError('materials', `素材 ${id} 不存在`);
+      }
+    },
+
+    async getAppSettings() {
+      const result = await pool.query<{ key: string; value_json: unknown }>(
+        'SELECT key, value_json FROM app_settings ORDER BY key',
+      );
+      const settings: Record<string, unknown> = {};
+      for (const row of result.rows) settings[row.key] = row.value_json;
+      return settings;
+    },
+
+    async putAppSettings(patch) {
+      return inTransaction(pool, async (client) => {
+        for (const [key, value] of Object.entries(patch)) {
+          await client.query(
+            `INSERT INTO app_settings (key, value_json, updated_at) VALUES ($1, $2::jsonb, now())
+             ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = now()`,
+            [key, JSON.stringify(value)],
+          );
+        }
+        const result = await client.query<{ key: string; value_json: unknown }>(
+          'SELECT key, value_json FROM app_settings ORDER BY key',
+        );
+        const settings: Record<string, unknown> = {};
+        for (const row of result.rows) settings[row.key] = row.value_json;
+        return settings;
+      });
+    },
+
+    async searchKnowledge(workId, query, limit) {
+      const pattern = `%${query}%`;
+      const result = await pool.query<{
+        id: string;
+        kind: KnowledgeHit['kind'];
+        title: string;
+        snippet: string;
+        updated_at: Date;
+      }>(
+        `WITH latest_bible AS (
+           SELECT id FROM story_bible WHERE work_id = $1 ORDER BY version DESC LIMIT 1
+         )
+         SELECT id, kind, title, snippet, updated_at FROM (
+           SELECT bc.id, 'bible_character'::text AS kind, bc.name AS title,
+                  COALESCE(bc.identity, '') || ' ' || COALESCE(bc.traits, '') AS snippet, bc.updated_at
+             FROM bible_characters bc JOIN latest_bible lb ON lb.id = bc.bible_id
+            WHERE bc.name ILIKE $2 OR bc.identity ILIKE $2 OR bc.traits ILIKE $2
+           UNION ALL
+           SELECT bw.id, 'bible_world', bw.name,
+                  COALESCE(bw.rule, '') || ' ' || COALESCE(bw.taboo, ''), bw.updated_at
+             FROM bible_world_rules bw JOIN latest_bible lb ON lb.id = bw.bible_id
+            WHERE bw.name ILIKE $2 OR bw.rule ILIKE $2 OR bw.taboo ILIKE $2
+           UNION ALL
+           SELECT bt.id, 'bible_timeline', bt.label,
+                  COALESCE(bt.event, ''), bt.updated_at
+             FROM bible_timeline bt JOIN latest_bible lb ON lb.id = bt.bible_id
+            WHERE bt.label ILIKE $2 OR bt.event ILIKE $2
+           UNION ALL
+           SELECT m.id, 'material', COALESCE(m.title, left(m.content, 24)),
+                  left(m.content, 120), m.updated_at
+             FROM materials m
+            WHERE m.work_id = $1 AND m.deleted_at IS NULL
+              AND (m.title ILIKE $2 OR m.content ILIKE $2)
+         ) hits
+         ORDER BY updated_at DESC LIMIT $3`,
+        [workId, pattern, limit],
+      );
+      return result.rows.map(
+        (row): KnowledgeHit => ({
+          id: row.id,
+          kind: row.kind,
+          title: row.title,
+          snippet: row.snippet,
+          updatedAt: row.updated_at,
+        }),
+      );
+    },
+  };
+}

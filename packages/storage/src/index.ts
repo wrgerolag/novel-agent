@@ -90,6 +90,44 @@ export type {
   WorksRepository,
 } from './repository/ports';
 
+// ── 创作域存储面（S1-API-01：作品/设置/参考书/档案/大纲/素材/全局设置） ──
+export { createAuthoringStore } from './authoring';
+export type {
+  ArchiveCharacterRecord,
+  ArchiveInput,
+  ArchiveRecord,
+  ArchiveRelationRecord,
+  ArchiveStyleRecord,
+  ArchiveWorldRecord,
+  AuthoringStore,
+  BibleCharacterRecord,
+  BibleEntity,
+  BibleForeshadowRecord,
+  BibleRecord,
+  BibleTimelineRecord,
+  BibleWorldRecord,
+  CreateMaterialInput,
+  CreateOutlineInput,
+  KnowledgeHit,
+  ListMaterialsInput,
+  ListWorksInput,
+  MaterialRecord,
+  OutlineChapterInput,
+  OutlineChapterRecord,
+  OutlineDetailRecord,
+  OutlineRecord,
+  Page,
+  RefChapterRecord,
+  RefListRecord,
+  UpdateMaterialInput,
+  UpdateOutlineInput,
+  UpdateWorkPatch,
+  UpdateWorkSettingsPatch,
+  WorkDetailRecord,
+  WorkListRecord,
+  WorkSettingsRecord,
+} from './authoring';
+
 // ── 队列 / 对账（S1-DATA-03；ADR-07 / ADR-20） ──
 export { createRedisQueue, queueKeys } from './redis/queue';
 export type {

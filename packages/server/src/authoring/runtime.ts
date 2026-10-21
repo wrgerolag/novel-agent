@@ -1,0 +1,1122 @@
+/**
+ * 创作域 API 运行时（S1-API-01）。
+ *
+ * 分层：
+ * - 存储：`AuthoringStore`（作品/设置/参考书/档案/大纲/素材/全局设置）；
+ * - 后台任务：解析/档案抽取/大纲生成统一落 tasks + task_steps，失败写四要素并暂停；
+ * - 模型：仅在此层调用 ChatGateway（clarify/大纲/档案抽取），测试注入 FakeGateway；
+ * - 嵌入：`NOVEL_FAKE_MODEL=1` 用确定性 hash；未配置时检索显式 degraded。
+ */
+'use strict';
+
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { copyFile, mkdir, unlink } from 'node:fs/promises';
+import { basename, extname, join } from 'node:path';
+
+import {
+  asSqlDb,
+  createFakeGateway,
+  createHashEmbeddingProvider,
+  embedQuery,
+  embedRefChunks,
+  hybridSearch,
+  importReferenceBook,
+  type ChatGateway,
+  type EmbeddingProvider,
+} from '@novel/ai-engine';
+import {
+  createAuthoringStore,
+  createPoolExecutor,
+  createRepositories,
+  dumpDatabase,
+  type ArchiveInput,
+  type ArchiveRecord,
+  type AuthoringStore,
+  type BibleEntity,
+  type BibleRecord,
+  type MaterialRecord,
+  type OutlineChapterInput,
+  type OutlineDetailRecord,
+  type OutlineRecord,
+  type Page,
+  type PgPool,
+  type RefChapterRecord,
+  type RepositorySet,
+  type WorkDetailRecord,
+  type WorkListRecord,
+  type WorkSettingsRecord,
+} from '@novel/storage';
+import type { AppConfig } from '../config';
+import type { Logger } from '../logger';
+import { ApiError, limitError, notFoundError, validationError } from '../api/errors';
+
+export const MAX_REF_WORDS = 1_000_000;
+export const MAX_REFS_PER_WORK = 10;
+
+export const L0_REQUIRED_FIELDS = [
+  'genre',
+  'theme',
+  'centralConflict',
+  'ending',
+  'pov',
+  'pacing',
+  'lengthTarget',
+  'mainCharacters',
+  'worldHook',
+  'sellingPoint',
+] as const;
+
+export type GatewayKind = 'clarify' | 'outline' | 'archive';
+
+export interface AuthoringRuntimeOptions {
+  readonly config: AppConfig;
+  readonly logger: Logger;
+  readonly pool: PgPool | null;
+  /** 按用途取网关；返回 null = 未配置（调用方返回 E_KEY_MISSING）。 */
+  readonly gatewayFactory?: (kind: GatewayKind) => ChatGateway | null;
+  readonly embedding?: EmbeddingProvider;
+  /** 删除作品前的自动备份（默认 pg_dump -Fc）；测试可注入。 */
+  readonly backup?: (workId: string) => Promise<void>;
+  readonly store?: AuthoringStore;
+}
+
+export interface ClarifyMessage {
+  readonly role: 'user' | 'assistant';
+  readonly content: string;
+}
+
+export interface SearchResultItem {
+  readonly kind: 'ref' | 'bible' | 'material';
+  readonly id: string;
+  readonly title: string;
+  readonly snippet: string;
+  readonly score: number | null;
+  readonly source: Record<string, unknown>;
+}
+
+export interface AuthoringRuntime {
+  readonly store: AuthoringStore | null;
+
+  listWorks(input: {
+    status?: string;
+    q?: string;
+    includeArchived?: boolean;
+    cursor?: string;
+    limit?: number;
+  }): Promise<Page<WorkListRecord>>;
+  createWork(input: { title: string; genre?: string | null; targetLength?: number | null }): Promise<{
+    work: WorkDetailRecord & { progress: Record<string, unknown> };
+    settings: WorkSettingsRecord;
+  }>;
+  getWork(id: string): Promise<Record<string, unknown>>;
+  updateWork(id: string, rowVersion: number, patch: Record<string, unknown>): Promise<WorkDetailRecord>;
+  archiveWork(id: string, archived: boolean): Promise<WorkDetailRecord>;
+  deleteWork(id: string, confirm: unknown, rowVersion: number): Promise<{ deleted: true }>;
+
+  getWorkSettings(workId: string): Promise<WorkSettingsRecord>;
+  updateWorkSettings(workId: string, patch: Record<string, unknown>): Promise<Record<string, unknown>>;
+
+  listRefs(workId: string): Promise<Record<string, unknown>>;
+  createRef(input: {
+    workId: string;
+    filePath: string;
+    fileName: string;
+    sizeBytes: number;
+    title?: string;
+  }): Promise<Record<string, unknown>>;
+  startRefParse(refId: string): Promise<{ taskId: string }>;
+  listRefChapters(refId: string, input: { cursor?: string; limit?: number }): Promise<Page<RefChapterRecord>>;
+  deleteRef(refId: string): Promise<{ deleted: true }>;
+
+  startArchiveExtraction(workId: string): Promise<{ taskId: string }>;
+  getLatestArchive(workId: string): Promise<ArchiveRecord>;
+  saveArchiveVersion(
+    workId: string,
+    archiveId: string,
+    rowVersion: number,
+    input: ArchiveInput,
+  ): Promise<ArchiveRecord>;
+
+  getBible(workId: string): Promise<BibleRecord>;
+  updateBibleEntity(
+    workId: string,
+    entity: BibleEntity,
+    entityId: string,
+    patch: Record<string, unknown>,
+  ): Promise<Record<string, unknown>>;
+
+  listOutlines(workId: string, level?: 'L0' | 'L1' | 'L2'): Promise<Record<string, unknown>>;
+  createOutline(
+    workId: string,
+    input: {
+      level: 'L0' | 'L1' | 'L2';
+      baseOn?: string;
+      payload?: Record<string, unknown>;
+      chapters?: readonly OutlineChapterInput[];
+    },
+  ): Promise<{ outlineId: string | null; taskId: string | null }>;
+  getOutline(id: string, input: { chapterCursor?: string; chapterLimit?: number }): Promise<OutlineDetailRecord>;
+  updateOutline(id: string, input: { payload?: Record<string, unknown>; chapters?: readonly OutlineChapterInput[] }): Promise<OutlineRecord>;
+  confirmOutline(id: string): Promise<OutlineRecord>;
+  regenerateOutline(id: string): Promise<{ outlineId: string; version: number }>;
+
+  clarify(workId: string, messages: readonly ClarifyMessage[]): Promise<Record<string, unknown>>;
+
+  listMaterials(input: {
+    workId: string;
+    kind?: string;
+    tags?: readonly string[];
+    cursor?: string;
+    limit?: number;
+  }): Promise<Page<MaterialRecord>>;
+  createMaterial(input: Record<string, unknown>): Promise<MaterialRecord>;
+  getMaterial(id: string): Promise<MaterialRecord>;
+  updateMaterial(id: string, patch: Record<string, unknown>): Promise<MaterialRecord>;
+  deleteMaterial(id: string): Promise<{ deleted: true }>;
+
+  search(input: {
+    workId: string;
+    q: string;
+    kinds?: readonly string[];
+    k?: number;
+  }): Promise<{ items: readonly SearchResultItem[]; degraded: boolean; routes: Record<string, unknown> }>;
+
+  getAppSettings(): Promise<Record<string, unknown>>;
+  putAppSettings(patch: Record<string, unknown>): Promise<Record<string, unknown>>;
+
+  /** 等待所有后台任务结束（测试/优雅退出用）。 */
+  drain(): Promise<void>;
+}
+
+function errorCodeOf(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && code !== '' ? code : 'E_TASK_UNIT_FAILED';
+}
+
+function errorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function parseJsonObject(text: string): Record<string, unknown> {
+  let candidate = text.trim();
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/u.exec(candidate);
+  if (fenced?.[1] !== undefined) candidate = fenced[1].trim();
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start >= 0 && end > start) candidate = candidate.slice(start, end + 1);
+  const parsed: unknown = JSON.parse(candidate);
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error('模型输出不是 JSON 对象');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function asStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string')
+    : [];
+}
+
+async function hashFile(path: string): Promise<string> {
+  const hash = createHash('sha256');
+  await new Promise<void>((resolve, reject) => {
+    const stream = createReadStream(path);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve());
+  });
+  return hash.digest('hex');
+}
+
+function validateRefCount(value: unknown): number {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > MAX_REFS_PER_WORK) {
+    throw limitError(`参考书数量必须在 1–${String(MAX_REFS_PER_WORK)} 之间（当前 ${String(value)}）`);
+  }
+  return parsed;
+}
+
+export function createAuthoringRuntime(options: AuthoringRuntimeOptions): AuthoringRuntime {
+  const { config, logger, pool } = options;
+  const store = options.store ?? (pool === null ? null : createAuthoringStore(pool));
+  const repos: RepositorySet | null = pool === null ? null : createRepositories(pool, { dataDir: config.dataDir });
+  const executor = pool === null ? null : createPoolExecutor(pool);
+  const embedding =
+    options.embedding ??
+    (config.fakeModel ? createHashEmbeddingProvider() : undefined);
+
+  const fakeTurnsByKind: Record<GatewayKind, string> = {
+    clarify: JSON.stringify({
+      questions: ['本作的核心冲突是什么？', '主角最害怕失去什么？', '你希望读者读完后记住什么？'],
+    }),
+    outline: JSON.stringify({
+      payload: {
+        genre: '悬疑',
+        theme: '记忆与身份',
+        centralConflict: '主角追查被篡改的记忆',
+        ending: '主角选择保留残缺的真实',
+        pov: '第三人称限知',
+        pacing: '冷静克制，慢热',
+        lengthTarget: '80 万字',
+        mainCharacters: ['林晚', '周沉'],
+        worldHook: '记忆可以被机构存档',
+        sellingPoint: '档案员视角的悬疑',
+      },
+      chapters: [
+        { chapterNo: 1, title: '雨停之后', events: ['林晚收到一份匿名档案'], hook: '档案上是她自己的名字' },
+      ],
+    }),
+    archive: JSON.stringify({
+      plotSummary: '一名档案员追查被机构篡改的记忆。',
+      characters: [{ name: '林晚', role: '主角', identity: '档案员', firstChapterNo: 1 }],
+      relations: [{ fromName: '林晚', relation: '追查', toName: '周沉' }],
+      world: [{ name: '记忆档案馆', rule: '记忆可以实体化存档' }],
+      style: null,
+    }),
+  };
+
+  function gatewayFor(kind: GatewayKind): ChatGateway | null {
+    if (options.gatewayFactory !== undefined) return options.gatewayFactory(kind);
+    if (config.fakeModel) {
+      return createFakeGateway([{ text: fakeTurnsByKind[kind], tokensIn: 40, tokensOut: 80 }]);
+    }
+    return null;
+  }
+
+  function requireStore(): AuthoringStore {
+    if (store === null) {
+      throw new ApiError(503, 'E_DB_UNAVAILABLE', '数据库未连接：写操作暂不可用（EX-22）', {
+        cause: 'connect_failed',
+      }, 2);
+    }
+    return store;
+  }
+
+  function requireRepos(): RepositorySet {
+    if (repos === null) {
+      throw new ApiError(503, 'E_DB_UNAVAILABLE', '数据库未连接：写操作暂不可用（EX-22）', {
+        cause: 'connect_failed',
+      }, 2);
+    }
+    return repos;
+  }
+
+  function requireExecutor(): NonNullable<typeof executor> {
+    if (executor === null) {
+      throw new ApiError(503, 'E_DB_UNAVAILABLE', '数据库未连接：写操作暂不可用（EX-22）', {
+        cause: 'connect_failed',
+      }, 2);
+    }
+    return executor;
+  }
+
+  /**
+   * ux_active_task 只允许一个 queued/running/paused 任务（同作品同类型）。
+   * 重新解析/重试时先取消上一个 paused 任务；running 时明确拒绝，避免两个执行者写同一资源。
+   */
+  async function prepareTask(workId: string, type: string): Promise<void> {
+    const active = await requireExecutor().query<{ id: string; status: string }>(
+      `SELECT id, status FROM tasks
+        WHERE work_id = $1 AND type = $2 AND status IN ('queued', 'running', 'paused')`,
+      [workId, type],
+    );
+    if (active.rows.some((row) => row.status === 'running')) {
+      throw new ApiError(409, 'E_ACTIVE_TASK_EXISTS', `已有进行中的 ${type} 任务，请等待完成或先暂停`);
+    }
+    if (active.rows.length > 0) {
+      await requireExecutor().query(
+        `UPDATE tasks SET status = 'cancelled', pause_requested = false,
+                finished_at = now(), updated_at = now()
+          WHERE work_id = $1 AND type = $2 AND status IN ('queued', 'paused')`,
+        [workId, type],
+      );
+    }
+  }
+
+  const jobs = new Set<Promise<void>>();
+  function track(job: Promise<void>): void {
+    const guarded = job.catch((error: unknown) => {
+      logger.error('后台任务异常', { err: errorMessageOf(error) });
+    });
+    jobs.add(guarded);
+    void guarded.finally(() => jobs.delete(guarded));
+  }
+
+  async function failTask(taskId: string, unitKey: string | null, error: unknown): Promise<void> {
+    const code = errorCodeOf(error);
+    const message = errorMessageOf(error);
+    if (unitKey !== null) {
+      await requireExecutor()
+        .query(
+          `UPDATE task_steps SET status = 'failed', checkpoint_json = $3::jsonb,
+                  finished_at = now(), updated_at = now()
+            WHERE task_id = $1 AND unit_key = $2`,
+          [
+            taskId,
+            unitKey,
+            JSON.stringify({ errorCode: code, message, resumeFrom: unitKey }),
+          ],
+        )
+        .catch(() => undefined);
+    }
+    await requireRepos()
+      .tasks.pause(taskId, {
+        errorCode: code,
+        errorMessageJson: {
+          inputSummary: `任务 ${taskId} · 单元 ${unitKey ?? '(单步任务)'}`,
+          actionsTaken: '当前单元未提交，前序数据保留',
+          failureReason: `${code}: ${message}`,
+          resumeFrom: unitKey ?? '重新发起任务',
+          attempt: 1,
+          errorCode: code,
+        },
+      })
+      .catch(() => undefined);
+  }
+
+  /**
+   * 单步任务（解析/档案抽取/大纲生成）**不写 task_steps**：
+   * 该表的 done 约束要求 result_version_id（= chapter_versions.id），
+   * 这些任务没有章节版本；强行造版本会污染章节表。章级任务仍由 TaskRunner 写 step。
+   */
+  async function executeTask(
+    taskId: string,
+    unitKey: string | null,
+    run: () => Promise<void>,
+  ): Promise<void> {
+    const tasks = requireRepos().tasks;
+    await tasks.start(taskId);
+    if (unitKey !== null) {
+      if ((await tasks.getStep(taskId, unitKey)) === null) {
+        await tasks.addStep({ taskId, unitKey });
+      }
+      await tasks.startStep(taskId, unitKey);
+    }
+    try {
+      await run();
+      if (unitKey !== null) {
+        await requireExecutor().query(
+          `UPDATE task_steps SET status = 'done', finished_at = now(), updated_at = now()
+            WHERE task_id = $1 AND unit_key = $2`,
+          [taskId, unitKey],
+        );
+      }
+      await tasks.complete(taskId);
+    } catch (error) {
+      await failTask(taskId, unitKey, error);
+    }
+  }
+
+  /** FR-17/EX-21：首次把原文发送给模型前必须确认出域（默认 false）。 */
+  async function requireExfiltrationAck(): Promise<void> {
+    const stored = await requireStore().getAppSettings();
+    if (stored.exfiltrationAck !== true) {
+      throw new ApiError(
+        409,
+        'E_EXFIL_UNACKED',
+        '尚未确认「原文将发送至模型服务商」，请先在设置-数据页确认出域范围',
+        { actionUrl: '/settings/data' },
+      );
+    }
+  }
+
+  function workSummary(work: {
+    wordCountCached: number;
+    chapterCountCached: number;
+    targetLength: number | null;
+  }): Record<string, unknown> {
+    const percent =
+      work.targetLength === null || work.targetLength <= 0
+        ? null
+        : Math.min(100, Math.round((work.wordCountCached / work.targetLength) * 1000) / 10);
+    return {
+      wordCount: work.wordCountCached,
+      chapterCount: work.chapterCountCached,
+      targetLength: work.targetLength,
+      percent,
+    };
+  }
+
+  return {
+    store,
+
+    async listWorks(input) {
+      return requireStore().listWorks(input);
+    },
+
+    async createWork(input) {
+      const title = input.title.trim();
+      if (title === '') throw validationError('title 不能为空');
+      const created = await requireStore().createWork({
+        title,
+        ...(input.genre === undefined ? {} : { genre: input.genre }),
+        ...(input.targetLength === undefined ? {} : { targetLength: input.targetLength }),
+      });
+      return {
+        work: { ...created.work, progress: workSummary(created.work) },
+        settings: created.settings,
+      };
+    },
+
+    async getWork(id) {
+      const store = requireStore();
+      const work = await store.getWork(id);
+      if (work === null) throw notFoundError(`作品 ${id} 不存在`);
+      const settings = await store.getWorkSettings(id);
+      return { ...work, settings, progress: workSummary(work) };
+    },
+
+    async updateWork(id, rowVersion, patch) {
+      if (!Number.isInteger(rowVersion) || rowVersion < 0) {
+        throw validationError('row_version 必传且必须是非负整数');
+      }
+      const allowed = new Set(['title', 'genre', 'targetLength', 'pov', 'status']);
+      const clean: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(patch)) {
+        if (!allowed.has(key)) throw validationError(`不支持的字段：${key}`);
+        clean[key] = value;
+      }
+      if (clean.title !== undefined && (typeof clean.title !== 'string' || clean.title.trim() === '')) {
+        throw validationError('title 必须是非空字符串');
+      }
+      return requireStore().updateWork(id, rowVersion, clean as never);
+    },
+
+    async archiveWork(id, archived) {
+      const store = requireStore();
+      const work = await store.getWork(id);
+      if (work === null) throw notFoundError(`作品 ${id} 不存在`);
+      return store.setWorkArchived(id, archived);
+    },
+
+    async deleteWork(id, confirm, rowVersion) {
+      if (confirm !== '删除') throw validationError('删除作品需要 body.confirm = "删除"');
+      if (!Number.isInteger(rowVersion) || rowVersion < 0) {
+        throw validationError('row_version 必传且必须是非负整数');
+      }
+      const store = requireStore();
+      const work = await store.getWork(id);
+      if (work === null) throw notFoundError(`作品 ${id} 不存在`);
+      const backup =
+        options.backup ??
+        (async (workId: string): Promise<void> => {
+          await dumpDatabase({
+            databaseUrl: config.databaseUrl,
+            outDir: join(config.dataDir, 'backups'),
+            kind: 'pre_delete',
+            label: `work-${workId}`,
+          });
+        });
+      try {
+        await backup(id);
+      } catch (error) {
+        logger.error('删除前备份失败，已中止删除', { workId: id, err: errorMessageOf(error) });
+        throw new ApiError(500, 'E_INTERNAL', '删除前自动备份失败，已中止删除（作品未删除）');
+      }
+      const result = await store.softDeleteWork(id, rowVersion);
+      for (const file of result.refFiles) {
+        await unlink(file).catch(() => undefined);
+      }
+      return { deleted: true };
+    },
+
+    async getWorkSettings(workId) {
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const settings = await store.getWorkSettings(workId);
+      if (settings === null) throw notFoundError(`作品 ${workId} 尚无设置`);
+      return settings;
+    },
+
+    async updateWorkSettings(workId, patch) {
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const clean: Record<string, unknown> = {};
+      if (patch.refCount !== undefined) clean.refCount = validateRefCount(patch.refCount);
+      if (patch.imitationStrength !== undefined) {
+        if (!['light', 'medium', 'heavy'].includes(String(patch.imitationStrength))) {
+          throw validationError('imitationStrength 必须是 light/medium/heavy');
+        }
+        clean.imitationStrength = patch.imitationStrength;
+      }
+      if (patch.autonomyMode !== undefined) {
+        if (!['step', 'auto_after_outline', 'checkpoint'].includes(String(patch.autonomyMode))) {
+          throw validationError('autonomyMode 必须是 step/auto_after_outline/checkpoint');
+        }
+        clean.autonomyMode = patch.autonomyMode;
+      }
+      if (patch.autoRevise !== undefined) {
+        if (typeof patch.autoRevise !== 'boolean') throw validationError('autoRevise 必须是布尔值');
+        clean.autoRevise = patch.autoRevise;
+      }
+      if (patch.embeddingMode !== undefined) {
+        if (!['local', 'remote'].includes(String(patch.embeddingMode))) {
+          throw validationError('embeddingMode 必须是 local/remote');
+        }
+        clean.embeddingMode = patch.embeddingMode;
+      }
+      if (Object.keys(clean).length === 0) throw validationError('没有可更新的设置字段');
+      const settings = await store.updateWorkSettings(workId, clean as never);
+      return { settings, effectiveFrom: '后续章节' };
+    },
+
+    async listRefs(workId) {
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const items = await store.listRefs(workId);
+      return {
+        items: items.map((item) => ({
+          id: item.id,
+          title: item.title,
+          format: item.format,
+          sizeBytes: item.sizeBytes,
+          wordCount: item.wordCount,
+          chapterCount: item.chapterCount,
+          status: item.status,
+          errorCode: item.errorCode,
+          createdAt: item.createdAt,
+        })),
+        count: items.length,
+        limit: MAX_REFS_PER_WORK,
+      };
+    },
+
+    async createRef(input) {
+      const store = requireStore();
+      const repos = requireRepos();
+      const work = await store.getWork(input.workId);
+      if (work === null) throw notFoundError(`作品 ${input.workId} 不存在`);
+      const count = await store.countRefs(input.workId);
+      if (count >= MAX_REFS_PER_WORK) {
+        throw limitError(`每部作品最多 ${String(MAX_REFS_PER_WORK)} 本参考书（当前 ${String(count)} 本）`);
+      }
+      const ext = extname(input.fileName).toLowerCase();
+      const format = ext === '.txt' || ext === '.text' ? 'txt' : ext === '.docx' ? 'docx' : ext === '.epub' ? 'epub' : null;
+      if (format === null) {
+        throw new ApiError(415, 'E_UNSUPPORTED_FORMAT', `不支持的格式：${ext || '(无扩展名)'}（仅 txt/docx/epub）`);
+      }
+      const targetDir = join(config.dataDir, 'refs', input.workId);
+      await mkdir(targetDir, { recursive: true });
+      const targetPath = join(targetDir, `${randomUUID()}${format === 'txt' ? '.txt' : `.${format}`}`);
+      await copyFile(input.filePath, targetPath);
+      const fileHash = await hashFile(targetPath);
+      const created = await repos.refs.create({
+        workId: input.workId,
+        title: input.title ?? basename(input.fileName) ?? basename(targetPath),
+        format,
+        filePath: targetPath,
+        fileHash,
+        sizeBytes: input.sizeBytes,
+      });
+      return { refId: created.id, status: created.status };
+    },
+
+    async startRefParse(refId) {
+      const store = requireStore();
+      const repos = requireRepos();
+      const ref = await store.getRef(refId);
+      if (ref === null) throw notFoundError(`参考书 ${refId} 不存在`);
+      await prepareTask(ref.workId, 'ref_parse');
+      await store.setRefParsing(refId);
+      const task = await repos.tasks.create({
+        workId: ref.workId,
+        type: 'ref_parse',
+        totalUnits: 1,
+        payload: { refId },
+      });
+      track(
+        executeTask(task.id, null, async () => {
+          const outcome = await importReferenceBook(
+            { refs: repos.refs, uow: repos.uow },
+            {
+              workId: ref.workId,
+              filePath: ref.filePath,
+              refId,
+              ...(ref.title === '' ? {} : { title: ref.title }),
+            },
+          );
+          if (!outcome.ok) {
+            await repos.refs.markFailed(refId, outcome.code, outcome.message);
+            throw new Error(`${outcome.code}: ${outcome.message}`);
+          }
+          if (outcome.wordCount > MAX_REF_WORDS) {
+            await repos.refs.markFailed(
+              refId,
+              'E_REF_TOO_LARGE',
+              `单本超过 ${String(MAX_REF_WORDS)} 字（当前 ${String(outcome.wordCount)} 字）`,
+            );
+            throw new Error(`E_LIMIT_EXCEEDED: 单本超过 ${String(MAX_REF_WORDS)} 字`);
+          }
+          if (embedding !== undefined && pool !== null) {
+            await embedRefChunks(asSqlDb(pool), {
+              refId,
+              provider: embedding,
+              batchSize: 64,
+              concurrency: 4,
+            });
+          }
+        }),
+      );
+      return { taskId: task.id };
+    },
+
+    async listRefChapters(refId, input) {
+      const store = requireStore();
+      const ref = await store.getRef(refId);
+      if (ref === null) throw notFoundError(`参考书 ${refId} 不存在`);
+      return store.listRefChapters(refId, input);
+    },
+
+    async deleteRef(refId) {
+      const store = requireStore();
+      const filePath = await store.deleteRef(refId);
+      if (filePath === null) throw notFoundError(`参考书 ${refId} 不存在`);
+      await unlink(filePath).catch(() => undefined);
+      return { deleted: true };
+    },
+
+    async startArchiveExtraction(workId) {
+      const store = requireStore();
+      const repos = requireRepos();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const gateway = gatewayFor('archive');
+      if (gateway === null) {
+        throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法抽取档案', {
+          actionUrl: '/settings/models',
+        });
+      }
+      await requireExfiltrationAck();
+      const readyRefs = await requireExecutor().query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM refs WHERE work_id = $1 AND status = 'ready'`,
+        [workId],
+      );
+      if ((readyRefs.rows[0]?.n ?? 0) === 0) {
+        throw new ApiError(409, 'E_STATE_CONFLICT', '没有已解析的参考书，无法抽取档案');
+      }
+      await prepareTask(workId, 'archive_extract');
+      const task = await repos.tasks.create({
+        workId,
+        type: 'archive_extract',
+        totalUnits: 1,
+        payload: { workId },
+      });
+      track(
+        executeTask(task.id, null, async () => {
+          const excerpt = await requireExecutor().query<{ body: string }>(
+            `SELECT rc.body
+               FROM ref_chunks rc JOIN refs r ON r.id = rc.ref_id
+              WHERE r.work_id = $1 AND r.status = 'ready'
+              ORDER BY rc.ref_id, rc.idx LIMIT 40`,
+            [workId],
+          );
+          const source = excerpt.rows.map((row) => row.body).join('\n').slice(0, 30_000);
+          const result = await gateway.streamChat({
+            messages: [
+              {
+                role: 'system',
+                content:
+                  '你是小说档案抽取器。只输出 JSON：{"plotSummary":string,"characters":[{"name","role","identity","traits","firstChapterNo"}],"relations":[{"fromName","relation","toName"}],"world":[{"name","rule","taboo"}],"style":null}',
+              },
+              { role: 'user', content: `参考书片段：\n${source}` },
+            ],
+            temperature: 0.2,
+          });
+          const parsed = parseJsonObject(result.text);
+          const characters = Array.isArray(parsed.characters)
+            ? parsed.characters.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+            : [];
+          const relations = Array.isArray(parsed.relations)
+            ? parsed.relations.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+            : [];
+          const world = Array.isArray(parsed.world)
+            ? parsed.world.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+            : [];
+          await store.createArchive(workId, {
+            sourceKind: 'reference',
+            plotSummary: typeof parsed.plotSummary === 'string' ? parsed.plotSummary : null,
+            characters: characters.map((item) => ({
+              name: String(item.name ?? ''),
+              aliases: null,
+              role: typeof item.role === 'string' ? item.role : null,
+              identity: typeof item.identity === 'string' ? item.identity : null,
+              traits: typeof item.traits === 'string' ? item.traits : null,
+              speech: null,
+              firstChapterNo: typeof item.firstChapterNo === 'number' ? item.firstChapterNo : null,
+              confidence: null,
+              evidence: null,
+            })),
+            relations: relations.map((item) => ({
+              fromName: String(item.fromName ?? ''),
+              relation: String(item.relation ?? ''),
+              toName: String(item.toName ?? ''),
+              confidence: null,
+              evidence: null,
+            })),
+            world: world.map((item) => ({
+              name: String(item.name ?? ''),
+              rule: typeof item.rule === 'string' ? item.rule : null,
+              taboo: typeof item.taboo === 'string' ? item.taboo : null,
+              evidence: null,
+            })),
+            style: null,
+          });
+        }),
+      );
+      return { taskId: task.id };
+    },
+
+    async getLatestArchive(workId) {
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const archive = await store.getLatestArchive(workId);
+      if (archive === null) throw notFoundError(`作品 ${workId} 尚无档案`);
+      return archive;
+    },
+
+    async saveArchiveVersion(workId, archiveId, rowVersion, input) {
+      const store = requireStore();
+      if (!Number.isInteger(rowVersion) || rowVersion < 0) {
+        throw validationError('row_version 必传且必须是非负整数');
+      }
+      const archive = await store.getArchive(archiveId);
+      if (archive === null || archive.workId !== workId) {
+        throw notFoundError(`档案 ${archiveId} 不属于作品 ${workId}`);
+      }
+      return store.saveArchiveVersion(archiveId, rowVersion, input);
+    },
+
+    async getBible(workId) {
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const bible = await store.getLatestBible(workId);
+      if (bible === null) throw notFoundError(`作品 ${workId} 尚无设定圣经`);
+      return bible;
+    },
+
+    async updateBibleEntity(workId, entity, entityId, patch) {
+      if (!['characters', 'world', 'timeline', 'foreshadows'].includes(entity)) {
+        throw validationError('entity 必须是 characters/world/timeline/foreshadows');
+      }
+      if (Object.keys(patch).length === 0) throw validationError('patch 不能为空');
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      return store.updateBibleEntity(workId, entity, entityId, patch);
+    },
+
+    async listOutlines(workId, level) {
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const items = await store.listOutlines(workId, level);
+      return { items };
+    },
+
+    async createOutline(workId, input) {
+      const store = requireStore();
+      const repos = requireRepos();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      if (!['L0', 'L1', 'L2'].includes(input.level)) {
+        throw validationError('level 必须是 L0/L1/L2');
+      }
+      if (input.payload !== undefined || input.chapters !== undefined) {
+        const outline = await store.createOutline({
+          workId,
+          level: input.level,
+          ...(input.baseOn === undefined ? {} : { parentId: input.baseOn }),
+          payload: input.payload ?? null,
+          ...(input.chapters === undefined ? {} : { chapters: input.chapters }),
+        });
+        return { outlineId: outline.id, taskId: null };
+      }
+      const gateway = gatewayFor('outline');
+      if (gateway === null) {
+        throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法生成大纲', {
+          actionUrl: '/settings/models',
+        });
+      }
+      await prepareTask(workId, 'outline_generate');
+      const task = await repos.tasks.create({
+        workId,
+        type: 'outline_generate',
+        totalUnits: 1,
+        payload: { level: input.level, baseOn: input.baseOn ?? null },
+      });
+      track(
+        executeTask(task.id, null, async () => {
+          const result = await gateway.streamChat({
+            messages: [
+              {
+                role: 'system',
+                content:
+                  '你是小说大纲规划器。只输出 JSON：{"payload":{...},"chapters":[{"chapterNo","title","events","hook"}]}。L0 的 payload 必须含 genre/theme/centralConflict/ending/pov/pacing/lengthTarget/mainCharacters/worldHook/sellingPoint。',
+              },
+              {
+                role: 'user',
+                content: `作品：${work.title}；层级：${input.level}；父大纲：${input.baseOn ?? '自动取已确认上级'}`,
+              },
+            ],
+            temperature: 0.4,
+          });
+          const parsed = parseJsonObject(result.text);
+          const payload =
+            typeof parsed.payload === 'object' && parsed.payload !== null && !Array.isArray(parsed.payload)
+              ? (parsed.payload as Record<string, unknown>)
+              : null;
+          const chapters = Array.isArray(parsed.chapters)
+            ? parsed.chapters
+                .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+                .map((item): OutlineChapterInput => ({
+                  chapterNo: Number(item.chapterNo),
+                  ...(typeof item.title === 'string' ? { title: item.title } : {}),
+                  ...(item.events === undefined ? {} : { events: item.events }),
+                  ...(typeof item.hook === 'string' ? { hook: item.hook } : {}),
+                }))
+            : [];
+          await store.createOutline({
+            workId,
+            level: input.level,
+            ...(input.baseOn === undefined ? {} : { parentId: input.baseOn }),
+            payload,
+            chapters,
+          });
+        }),
+      );
+      return { outlineId: null, taskId: task.id };
+    },
+
+    async getOutline(id, input) {
+      const store = requireStore();
+      const outline = await store.getOutline(id, input);
+      if (outline === null) throw notFoundError(`大纲 ${id} 不存在`);
+      return outline;
+    },
+
+    async updateOutline(id, input) {
+      const store = requireStore();
+      const outline = await store.getOutline(id);
+      if (outline === null) throw notFoundError(`大纲 ${id} 不存在`);
+      if (input.payload === undefined && input.chapters === undefined) {
+        throw validationError('payload 与 chapters 至少提供一个');
+      }
+      return store.updateOutline(id, input);
+    },
+
+    async confirmOutline(id) {
+      const store = requireStore();
+      const outline = await store.getOutline(id);
+      if (outline === null) throw notFoundError(`大纲 ${id} 不存在`);
+      if (outline.level === 'L0') {
+        const missing = L0_REQUIRED_FIELDS.filter((key) => {
+          const value = outline.payload?.[key];
+          return value === undefined || value === null || value === '' || (Array.isArray(value) && value.length === 0);
+        });
+        if (missing.length > 0) {
+          throw validationError(`L0 十字段不完整，缺少：${missing.join(', ')}`, { missing });
+        }
+      }
+      return store.confirmOutline(id);
+    },
+
+    async regenerateOutline(id) {
+      const store = requireStore();
+      const outline = await store.getOutline(id);
+      if (outline === null) throw notFoundError(`大纲 ${id} 不存在`);
+      const regenerated = await store.regenerateOutline(id);
+      return { outlineId: regenerated.id, version: regenerated.version };
+    },
+
+    async clarify(workId, messages) {
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      if (messages.length === 0) throw validationError('messages 不能为空');
+      if (messages.length > 30) throw limitError('单轮澄清最多 30 条消息');
+      const gateway = gatewayFor('clarify');
+      if (gateway === null) {
+        throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法进行需求澄清', {
+          actionUrl: '/settings/models',
+        });
+      }
+      await requireExfiltrationAck();
+      const result = await gateway.streamChat({
+        messages: [
+          {
+            role: 'system',
+            content:
+              '你是小说创作需求澄清助手。只输出 JSON：{"questions":[最多3条]} 或 {"proposal":{"logline","coreConflict","protagonist","pacing","lengthTarget","referenceStrategy"}}。单轮问题不超过 3 条。',
+          },
+          ...messages.map((message) => ({ role: message.role, content: message.content })),
+        ],
+        temperature: 0.5,
+      });
+      const parsed = parseJsonObject(result.text);
+      if (Array.isArray(parsed.questions)) {
+        return { questions: asStringArray(parsed.questions).slice(0, 3) };
+      }
+      if (typeof parsed.proposal === 'object' && parsed.proposal !== null) {
+        return { proposal: parsed.proposal };
+      }
+      throw new ApiError(502, 'E_MODEL_5XX', '模型未返回 questions 或 proposal');
+    },
+
+    async listMaterials(input) {
+      const store = requireStore();
+      const work = await store.getWork(input.workId);
+      if (work === null) throw notFoundError(`作品 ${input.workId} 不存在`);
+      return store.listMaterials(input);
+    },
+
+    async createMaterial(input) {
+      const store = requireStore();
+      const workId = String(input.workId ?? '');
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const kind = String(input.kind ?? '');
+      if (!['snippet', 'synopsis', 'idea', 'excerpt'].includes(kind)) {
+        throw validationError('kind 必须是 snippet/synopsis/idea/excerpt');
+      }
+      const content = typeof input.content === 'string' ? input.content.trim() : '';
+      if (content === '') throw validationError('content 不能为空');
+      return store.createMaterial({
+        workId,
+        kind: kind as 'snippet' | 'synopsis' | 'idea' | 'excerpt',
+        title: typeof input.title === 'string' ? input.title : null,
+        content,
+        tags: asStringArray(input.tags),
+        ...(input.source === undefined ? {} : { source: input.source }),
+      });
+    },
+
+    async getMaterial(id) {
+      const material = await requireStore().getMaterial(id);
+      if (material === null) throw notFoundError(`素材 ${id} 不存在`);
+      return material;
+    },
+
+    async updateMaterial(id, patch) {
+      const store = requireStore();
+      const material = await store.getMaterial(id);
+      if (material === null) throw notFoundError(`素材 ${id} 不存在`);
+      if (patch.kind !== undefined && !['snippet', 'synopsis', 'idea', 'excerpt'].includes(String(patch.kind))) {
+        throw validationError('kind 必须是 snippet/synopsis/idea/excerpt');
+      }
+      if (patch.content !== undefined && (typeof patch.content !== 'string' || patch.content.trim() === '')) {
+        throw validationError('content 不能为空');
+      }
+      const clean = { ...patch };
+      if (patch.tags !== undefined) clean.tags = asStringArray(patch.tags);
+      return store.updateMaterial(id, clean as never);
+    },
+
+    async deleteMaterial(id) {
+      const store = requireStore();
+      const material = await store.getMaterial(id);
+      if (material === null) throw notFoundError(`素材 ${id} 不存在`);
+      await store.deleteMaterial(id);
+      return { deleted: true };
+    },
+
+    async search(input) {
+      const q = input.q.trim();
+      if (q === '') throw validationError('q 不能为空');
+      const store = requireStore();
+      const work = await store.getWork(input.workId);
+      if (work === null) throw notFoundError(`作品 ${input.workId} 不存在`);
+      const kinds = input.kinds === undefined ? ['ref', 'bible', 'material'] : [...input.kinds];
+      const k = Math.min(Math.max(input.k ?? 10, 1), 50);
+      const items: SearchResultItem[] = [];
+      let degraded = embedding === undefined;
+      const routes: Record<string, unknown> = {};
+
+      if (kinds.includes('ref')) {
+        if (pool !== null) {
+          const queryEmbedding =
+            embedding === undefined ? null : await embedQuery(embedding, q);
+          const result = await hybridSearch(asSqlDb(pool), {
+            workId: input.workId,
+            query: q,
+            ...(queryEmbedding === null ? {} : { queryEmbedding }),
+            k,
+          });
+          degraded = degraded || result.degraded;
+          routes.refs = result.routes;
+          for (const hit of result.hits) {
+            items.push({
+              kind: 'ref',
+              id: hit.chunkId,
+              title: hit.chapterTitle ?? '参考书片段',
+              snippet: hit.body.slice(0, 200),
+              score: hit.score,
+              source: {
+                refId: hit.refId,
+                chapterId: hit.chapterId,
+                chunkIdx: hit.chunkIdx,
+                chapterIdx: hit.chapterIdx,
+                routes: hit.routes,
+              },
+            });
+          }
+        } else {
+          degraded = true;
+        }
+      }
+
+      if (kinds.includes('bible') || kinds.includes('material')) {
+        const hits = await store.searchKnowledge(input.workId, q, k);
+        for (const hit of hits) {
+          if (hit.kind === 'material' && !kinds.includes('material')) continue;
+          if (hit.kind !== 'material' && !kinds.includes('bible')) continue;
+          items.push({
+            kind: hit.kind === 'material' ? 'material' : 'bible',
+            id: hit.id,
+            title: hit.title,
+            snippet: hit.snippet.slice(0, 200),
+            score: null,
+            source: { knowledgeKind: hit.kind },
+          });
+        }
+      }
+
+      return { items, degraded, routes };
+    },
+
+    async getAppSettings() {
+      const store = requireStore();
+      const stored = await store.getAppSettings();
+      return {
+        exfiltrationAck: false,
+        'backup.encrypt': false,
+        ...stored,
+      };
+    },
+
+    async putAppSettings(patch) {
+      if (Object.keys(patch).length === 0) throw validationError('settings 不能为空');
+      if (patch.exfiltrationAck !== undefined && typeof patch.exfiltrationAck !== 'boolean') {
+        throw validationError('exfiltrationAck 必须是布尔值');
+      }
+      const store = requireStore();
+      const stored = await store.putAppSettings(patch);
+      return {
+        exfiltrationAck: false,
+        'backup.encrypt': false,
+        ...stored,
+      };
+    },
+
+    async drain() {
+      while (jobs.size > 0) {
+        await Promise.allSettled([...jobs]);
+      }
+    },
+  };
+}

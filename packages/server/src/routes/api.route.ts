@@ -1,0 +1,524 @@
+/**
+ * /api/v1 路由（S1-API-01：接口组 1–24、48、51、52）。
+ *
+ * 本文件只做 HTTP 形状：解析/校验入参 → 调运行时 → 统一封套。
+ * 业务规则（数量上限、状态机、后台任务）在 authoring/runtime.ts。
+ */
+'use strict';
+
+import { randomUUID } from 'node:crypto';
+import { unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { extname, join } from 'node:path';
+
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import multipart from '@fastify/multipart';
+
+import type { ArchiveInput, BibleEntity, OutlineChapterInput } from '@novel/storage';
+import type { AuthoringRuntime } from '../authoring/runtime';
+import {
+  limitError,
+  notFoundError,
+  success,
+  toApiError,
+  validationError,
+} from '../api/errors';
+import type { Logger } from '../logger';
+
+export interface ApiRoutesOptions {
+  readonly runtime: AuthoringRuntime;
+  readonly logger: Logger;
+}
+
+function params(request: FastifyRequest): Record<string, string> {
+  return request.params as Record<string, string>;
+}
+
+function bodyOf(request: FastifyRequest): Record<string, unknown> {
+  const body: unknown = request.body;
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    throw validationError('请求体必须是 JSON 对象');
+  }
+  return body as Record<string, unknown>;
+}
+
+function queryOf(request: FastifyRequest): Record<string, unknown> {
+  return (request.query ?? {}) as Record<string, unknown>;
+}
+
+function intQuery(value: unknown, field: string, fallback?: number): number | undefined {
+  if (value === undefined || value === '') return fallback;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) throw validationError(`${field} 必须是正整数`);
+  return parsed;
+}
+
+function rowVersionOf(body: Record<string, unknown>): number {
+  const value = body.row_version ?? body.rowVersion;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw validationError('row_version 必传且必须是非负整数');
+  }
+  return parsed;
+}
+
+function levelOf(value: unknown): 'L0' | 'L1' | 'L2' {
+  if (value === 'L0' || value === 'L1' || value === 'L2') return value;
+  throw validationError('level 必须是 L0/L1/L2');
+}
+
+function chapterInputs(value: unknown): readonly OutlineChapterInput[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw validationError('chapters 必须是数组');
+  return value.map((item, index) => {
+    if (typeof item !== 'object' || item === null) {
+      throw validationError(`chapters[${String(index)}] 必须是对象`);
+    }
+    const chapter = item as Record<string, unknown>;
+    const chapterNo = Number(chapter.chapterNo);
+    if (!Number.isInteger(chapterNo) || chapterNo < 1) {
+      throw validationError(`chapters[${String(index)}].chapterNo 必须是正整数`);
+    }
+    return {
+      chapterNo,
+      ...(typeof chapter.title === 'string' ? { title: chapter.title } : {}),
+      ...(chapter.events === undefined ? {} : { events: chapter.events }),
+      ...(typeof chapter.hook === 'string' ? { hook: chapter.hook } : {}),
+    };
+  });
+}
+
+function archiveInputOf(body: Record<string, unknown>): ArchiveInput {
+  const characters = body.characters;
+  const relations = body.relations;
+  const world = body.world;
+  return {
+    ...(body.source_kind === 'own_manuscript' ? { sourceKind: 'own_manuscript' as const } : {}),
+    ...(body.plot === undefined ? {} : { plotSummary: typeof body.plot === 'string' ? body.plot : null }),
+    ...(characters === undefined
+      ? {}
+      : {
+          characters: (Array.isArray(characters) ? characters : []).map((item) => {
+            const row = (item ?? {}) as Record<string, unknown>;
+            return {
+              name: String(row.name ?? ''),
+              aliases: row.aliases ?? null,
+              role: typeof row.role === 'string' ? row.role : null,
+              identity: typeof row.identity === 'string' ? row.identity : null,
+              traits: typeof row.traits === 'string' ? row.traits : null,
+              speech: typeof row.speech === 'string' ? row.speech : null,
+              firstChapterNo: typeof row.firstChapterNo === 'number' ? row.firstChapterNo : null,
+              confidence: typeof row.confidence === 'number' ? row.confidence : null,
+              evidence: row.evidence ?? null,
+            };
+          }),
+        }),
+    ...(relations === undefined
+      ? {}
+      : {
+          relations: (Array.isArray(relations) ? relations : []).map((item) => {
+            const row = (item ?? {}) as Record<string, unknown>;
+            return {
+              fromName: String(row.fromName ?? ''),
+              relation: String(row.relation ?? ''),
+              toName: String(row.toName ?? ''),
+              confidence: typeof row.confidence === 'number' ? row.confidence : null,
+              evidence: row.evidence ?? null,
+            };
+          }),
+        }),
+    ...(world === undefined
+      ? {}
+      : {
+          world: (Array.isArray(world) ? world : []).map((item) => {
+            const row = (item ?? {}) as Record<string, unknown>;
+            return {
+              name: String(row.name ?? ''),
+              rule: typeof row.rule === 'string' ? row.rule : null,
+              taboo: typeof row.taboo === 'string' ? row.taboo : null,
+              evidence: row.evidence ?? null,
+            };
+          }),
+        }),
+    ...(body.style === undefined ? {} : { style: null }),
+  };
+}
+
+function send<T>(reply: FastifyReply, request: FastifyRequest, data: T, status = 200): FastifyReply {
+  return reply.status(status).send(success(data, request.id));
+}
+
+/** 注册 /api/v1（由 app.ts 以 prefix 注册）。 */
+export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions): Promise<void> {
+  const { runtime, logger } = options;
+
+  app.setErrorHandler((error: unknown, request, reply) => {
+    const mapped = toApiError(error);
+    if (mapped.status >= 500) {
+      logger.error('API 请求失败', {
+        reqId: request.id,
+        method: request.method,
+        url: request.url,
+        code: mapped.body.code,
+        err: (error as Error)?.message,
+      });
+    }
+    return reply.status(mapped.status).send({ ...mapped.body, requestId: request.id });
+  });
+
+  await app.register(multipart, {
+    limits: { fileSize: 200 * 1024 * 1024, files: 1, fields: 8 },
+  });
+
+  // ── 作品（#1–#6） ──────────────────────────────────────────────────────
+  app.get('/works', async (request, reply) => {
+    const query = queryOf(request);
+    const result = await runtime.listWorks({
+      ...(typeof query.status === 'string' ? { status: query.status } : {}),
+      ...(typeof query.q === 'string' ? { q: query.q } : {}),
+      includeArchived: query.includeArchived === 'true' || query.includeArchived === '1',
+      ...(typeof query.cursor === 'string' ? { cursor: query.cursor } : {}),
+      ...(intQuery(query.limit, 'limit') === undefined ? {} : { limit: Number(query.limit) }),
+    });
+    return send(reply, request, result);
+  });
+
+  app.post('/works', async (request, reply) => {
+    const body = bodyOf(request);
+    const title = typeof body.title === 'string' ? body.title : '';
+    const targetLength =
+      body.target_length === undefined && body.targetLength === undefined
+        ? undefined
+        : Number(body.target_length ?? body.targetLength);
+    if (targetLength !== undefined && (!Number.isInteger(targetLength) || targetLength <= 0)) {
+      throw validationError('target_length 必须是正整数');
+    }
+    const created = await runtime.createWork({
+      title,
+      ...(typeof body.genre === 'string' ? { genre: body.genre } : {}),
+      ...(targetLength === undefined ? {} : { targetLength }),
+    });
+    return send(reply, request, created, 201);
+  });
+
+  app.get('/works/:id', async (request, reply) => {
+    return send(reply, request, await runtime.getWork(params(request).id ?? ''));
+  });
+
+  app.patch('/works/:id', async (request, reply) => {
+    const body = bodyOf(request);
+    const rowVersion = rowVersionOf(body);
+    const patch: Record<string, unknown> = {};
+    for (const key of ['title', 'genre', 'targetLength', 'pov', 'status'] as const) {
+      const snake = key === 'targetLength' ? 'target_length' : key;
+      if (body[key] !== undefined) patch[key] = body[key];
+      else if (body[snake] !== undefined) patch[key] = body[snake];
+    }
+    return send(reply, request, await runtime.updateWork(params(request).id ?? '', rowVersion, patch));
+  });
+
+  for (const [action, archived] of [['archive', true], ['restore', false]] as const) {
+    app.post(`/works/:id/${action}`, async (request, reply) => {
+      return send(reply, request, await runtime.archiveWork(params(request).id ?? '', archived));
+    });
+  }
+
+  app.delete('/works/:id', async (request, reply) => {
+    const body = bodyOf(request);
+    const rowVersion = rowVersionOf(body);
+    return send(reply, request, await runtime.deleteWork(params(request).id ?? '', body.confirm, rowVersion));
+  });
+
+  app.get('/works/:id/settings', async (request, reply) => {
+    return send(reply, request, await runtime.getWorkSettings(params(request).id ?? ''));
+  });
+
+  app.patch('/works/:id/settings', async (request, reply) => {
+    const body = bodyOf(request);
+    const mapped: Record<string, unknown> = {};
+    const keys = {
+      refCount: 'ref_count',
+      imitationStrength: 'imitation_strength',
+      autonomyMode: 'autonomy_mode',
+      autoRevise: 'auto_revise',
+      embeddingMode: 'embedding_mode',
+    } as const;
+    for (const [camel, snake] of Object.entries(keys)) {
+      const value = body[camel] ?? body[snake];
+      if (value !== undefined) mapped[camel] = value;
+    }
+    return send(reply, request, await runtime.updateWorkSettings(params(request).id ?? '', mapped));
+  });
+
+  app.post('/works/:id/clarify', async (request, reply) => {
+    const body = bodyOf(request);
+    if (!Array.isArray(body.messages)) throw validationError('messages 必须是数组');
+    const messages = body.messages.map((item, index) => {
+      if (typeof item !== 'object' || item === null) {
+        throw validationError(`messages[${String(index)}] 必须是对象`);
+      }
+      const row = item as Record<string, unknown>;
+      if (row.role !== 'user' && row.role !== 'assistant') {
+        throw validationError(`messages[${String(index)}].role 必须是 user/assistant`);
+      }
+      if (typeof row.content !== 'string' || row.content.trim() === '') {
+        throw validationError(`messages[${String(index)}].content 不能为空`);
+      }
+      return { role: row.role as 'user' | 'assistant', content: row.content };
+    });
+    return send(reply, request, await runtime.clarify(params(request).id ?? '', messages));
+  });
+
+  // ── 参考书（#9–#13） ───────────────────────────────────────────────────
+  app.get('/works/:id/refs', async (request, reply) => {
+    return send(reply, request, await runtime.listRefs(params(request).id ?? ''));
+  });
+
+  app.post('/works/:id/refs', async (request, reply) => {
+    const workId = params(request).id ?? '';
+    const query = queryOf(request);
+    let file;
+    try {
+      file = await request.file();
+    } catch (error) {
+      const err = error as { code?: string; message?: string };
+      if (err.code === 'FST_REQ_FILE_TOO_LARGE') {
+        throw limitError('单本文件上限 200MB');
+      }
+      throw error;
+    }
+    if (file === undefined) throw validationError('缺少 multipart 文件字段');
+    if (file.fieldname !== 'file') throw validationError('文件字段名必须是 file');
+    const tempPath = join(tmpdir(), `novel-upload-${randomUUID()}${extname(file.filename)}`);
+    try {
+      const buffer = await file.toBuffer();
+      await writeFile(tempPath, buffer);
+      const titleField = file.fields.title;
+      const title =
+        typeof titleField === 'object' && titleField !== null && 'value' in titleField
+          ? String((titleField as { value: unknown }).value)
+          : typeof query.title === 'string'
+            ? query.title
+            : undefined;
+      const created = await runtime.createRef({
+        workId,
+        filePath: tempPath,
+        fileName: file.filename,
+        sizeBytes: buffer.byteLength,
+        ...(title === undefined || title === '' ? {} : { title }),
+      });
+      return send(reply, request, created, 201);
+    } finally {
+      await unlink(tempPath).catch(() => undefined);
+    }
+  });
+
+  app.post('/refs/:id/parse', async (request, reply) => {
+    return send(reply, request, await runtime.startRefParse(params(request).id ?? ''), 202);
+  });
+
+  app.get('/refs/:id/chapters', async (request, reply) => {
+    const query = queryOf(request);
+    return send(
+      reply,
+      request,
+      await runtime.listRefChapters(params(request).id ?? '', {
+        ...(typeof query.cursor === 'string' ? { cursor: query.cursor } : {}),
+        ...(intQuery(query.limit, 'limit') === undefined ? {} : { limit: Number(query.limit) }),
+      }),
+    );
+  });
+
+  app.delete('/refs/:id', async (request, reply) => {
+    return send(reply, request, await runtime.deleteRef(params(request).id ?? ''));
+  });
+
+  // ── 档案（#14–#16） ────────────────────────────────────────────────────
+  app.post('/works/:id/archives', async (request, reply) => {
+    return send(reply, request, await runtime.startArchiveExtraction(params(request).id ?? ''), 202);
+  });
+
+  app.get('/works/:id/archives/latest', async (request, reply) => {
+    return send(reply, request, await runtime.getLatestArchive(params(request).id ?? ''));
+  });
+
+  app.post('/works/:id/archives/:archiveId/versions', async (request, reply) => {
+    const body = bodyOf(request);
+    const rowVersion = rowVersionOf(body);
+    const archiveInput = archiveInputOf(body);
+    return send(
+      reply,
+      request,
+      await runtime.saveArchiveVersion(
+        params(request).id ?? '',
+        params(request).archiveId ?? '',
+        rowVersion,
+        archiveInput,
+      ),
+      201,
+    );
+  });
+
+  // ── 设定圣经（#17–#18） ────────────────────────────────────────────────
+  app.get('/works/:id/bible', async (request, reply) => {
+    return send(reply, request, await runtime.getBible(params(request).id ?? ''));
+  });
+
+  app.patch('/works/:id/bible/:entity/:entityId', async (request, reply) => {
+    const entity = params(request).entity as BibleEntity;
+    const body = bodyOf(request);
+    const patch: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(body)) {
+      if (key !== 'row_version' && key !== 'rowVersion') patch[key] = value;
+    }
+    return send(
+      reply,
+      request,
+      await runtime.updateBibleEntity(
+        params(request).id ?? '',
+        entity,
+        params(request).entityId ?? '',
+        patch,
+      ),
+    );
+  });
+
+  // ── 大纲（#20–#24） ────────────────────────────────────────────────────
+  app.get('/works/:id/outlines', async (request, reply) => {
+    const query = queryOf(request);
+    const level =
+      query.level === undefined || query.level === ''
+        ? undefined
+        : levelOf(query.level);
+    return send(reply, request, await runtime.listOutlines(params(request).id ?? '', level));
+  });
+
+  app.post('/works/:id/outlines', async (request, reply) => {
+    const body = bodyOf(request);
+    const level = levelOf(body.level);
+    const payload =
+      typeof body.payload === 'object' && body.payload !== null && !Array.isArray(body.payload)
+        ? (body.payload as Record<string, unknown>)
+        : undefined;
+    const chapters = chapterInputs(body.chapters);
+    const result = await runtime.createOutline(params(request).id ?? '', {
+      level,
+      ...(typeof body.baseOn === 'string' ? { baseOn: body.baseOn } : {}),
+      ...(payload === undefined ? {} : { payload }),
+      ...(chapters === undefined ? {} : { chapters }),
+    });
+    return send(reply, request, result, result.taskId === null ? 201 : 202);
+  });
+
+  app.get('/outlines/:id', async (request, reply) => {
+    const query = queryOf(request);
+    return send(
+      reply,
+      request,
+      await runtime.getOutline(params(request).id ?? '', {
+        ...(typeof query.chapterCursor === 'string' ? { chapterCursor: query.chapterCursor } : {}),
+        ...(intQuery(query.chapterLimit, 'chapterLimit') === undefined
+          ? {}
+          : { chapterLimit: Number(query.chapterLimit) }),
+      }),
+    );
+  });
+
+  app.patch('/outlines/:id', async (request, reply) => {
+    const body = bodyOf(request);
+    const payload =
+      typeof body.payload === 'object' && body.payload !== null && !Array.isArray(body.payload)
+        ? (body.payload as Record<string, unknown>)
+        : undefined;
+    const chapters = chapterInputs(body.chapters);
+    return send(
+      reply,
+      request,
+      await runtime.updateOutline(params(request).id ?? '', {
+        ...(payload === undefined ? {} : { payload }),
+        ...(chapters === undefined ? {} : { chapters }),
+      }),
+    );
+  });
+
+  app.post('/outlines/:id/confirm', async (request, reply) => {
+    return send(reply, request, await runtime.confirmOutline(params(request).id ?? ''));
+  });
+
+  app.post('/outlines/:id/regenerate', async (request, reply) => {
+    return send(reply, request, await runtime.regenerateOutline(params(request).id ?? ''), 202);
+  });
+
+  // ── 素材（#48） ────────────────────────────────────────────────────────
+  app.get('/works/:id/materials', async (request, reply) => {
+    const query = queryOf(request);
+    const tags =
+      typeof query.tags === 'string' && query.tags !== ''
+        ? query.tags.split(',').map((tag) => tag.trim()).filter((tag) => tag !== '')
+        : undefined;
+    return send(
+      reply,
+      request,
+      await runtime.listMaterials({
+        workId: params(request).id ?? '',
+        ...(typeof query.kind === 'string' ? { kind: query.kind } : {}),
+        ...(tags === undefined ? {} : { tags }),
+        ...(typeof query.cursor === 'string' ? { cursor: query.cursor } : {}),
+        ...(intQuery(query.limit, 'limit') === undefined ? {} : { limit: Number(query.limit) }),
+      }),
+    );
+  });
+
+  app.post('/works/:id/materials', async (request, reply) => {
+    const body = bodyOf(request);
+    return send(
+      reply,
+      request,
+      await runtime.createMaterial({ ...body, workId: params(request).id ?? '' }),
+      201,
+    );
+  });
+
+  app.patch('/materials/:id', async (request, reply) => {
+    return send(reply, request, await runtime.updateMaterial(params(request).id ?? '', bodyOf(request)));
+  });
+
+  app.delete('/materials/:id', async (request, reply) => {
+    return send(reply, request, await runtime.deleteMaterial(params(request).id ?? ''));
+  });
+
+  // ── 混合检索（#51） ────────────────────────────────────────────────────
+  app.get('/search', async (request, reply) => {
+    const query = queryOf(request);
+    const workId = typeof query.work_id === 'string' ? query.work_id : typeof query.workId === 'string' ? query.workId : '';
+    if (workId === '') throw validationError('work_id 必传');
+    if (typeof query.q !== 'string' || query.q.trim() === '') throw validationError('q 必传');
+    const kinds =
+      typeof query.kinds === 'string' && query.kinds !== ''
+        ? query.kinds.split(',').map((kind) => kind.trim())
+        : undefined;
+    return send(
+      reply,
+      request,
+      await runtime.search({
+        workId,
+        q: query.q,
+        ...(kinds === undefined ? {} : { kinds }),
+        ...(intQuery(query.k, 'k') === undefined ? {} : { k: Number(query.k) }),
+      }),
+    );
+  });
+
+  // ── 全局设置（#52） ────────────────────────────────────────────────────
+  app.get('/settings', async (request, reply) => {
+    return send(reply, request, await runtime.getAppSettings());
+  });
+
+  app.put('/settings', async (request, reply) => {
+    return send(reply, request, await runtime.putAppSettings(bodyOf(request)));
+  });
+
+  app.setNotFoundHandler((request, _reply) => {
+    throw notFoundError(`路由不存在：${request.method} ${request.url}`);
+  });
+}

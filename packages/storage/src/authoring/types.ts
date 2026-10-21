@@ -1,0 +1,381 @@
+/**
+ * 创作域查询/写入面（S1-API-01 的存储侧）。
+ *
+ * 与 `RepositorySet` 的分工：
+ * - RepositorySet 只覆盖章边界事务与任务/计量等内核；
+ * - 这里覆盖作品、设置、参考书、档案、圣经、大纲、素材与全局设置（接口组 1–24、48、52）。
+ *
+ * 所有方法仍是手写 SQL（迁移唯一事实源），分页统一 keyset，时间统一 Date（API 层转 ISO）。
+ */
+'use strict';
+
+export interface WorkDetailRecord {
+  readonly id: string;
+  readonly title: string;
+  readonly genre: string | null;
+  readonly status: string;
+  readonly pov: string | null;
+  readonly targetLength: number | null;
+  readonly rowVersion: number;
+  readonly wordCountCached: number;
+  readonly chapterCountCached: number;
+  readonly cover: unknown;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+  readonly deletedAt: Date | null;
+}
+
+export interface WorkSettingsRecord {
+  readonly workId: string;
+  readonly refCount: number;
+  readonly imitationStrength: 'light' | 'medium' | 'heavy';
+  readonly autonomyMode: 'step' | 'auto_after_outline' | 'checkpoint';
+  readonly autoRevise: boolean;
+  readonly embeddingMode: 'local' | 'remote';
+  readonly updatedAt: Date;
+}
+
+export interface ListWorksInput {
+  readonly status?: string;
+  readonly q?: string;
+  readonly includeArchived?: boolean;
+  readonly cursor?: string;
+  readonly limit?: number;
+}
+
+export interface Page<T> {
+  readonly items: readonly T[];
+  readonly nextCursor: string | null;
+}
+
+export interface WorkListRecord {
+  readonly id: string;
+  readonly title: string;
+  readonly genre: string | null;
+  readonly status: string;
+  readonly targetLength: number | null;
+  readonly wordCountCached: number;
+  readonly chapterCountCached: number;
+  readonly rowVersion: number;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+export interface UpdateWorkPatch {
+  readonly title?: string;
+  readonly genre?: string | null;
+  readonly targetLength?: number | null;
+  readonly pov?: string | null;
+  readonly status?: string;
+}
+
+export interface UpdateWorkSettingsPatch {
+  readonly refCount?: number;
+  readonly imitationStrength?: 'light' | 'medium' | 'heavy';
+  readonly autonomyMode?: 'step' | 'auto_after_outline' | 'checkpoint';
+  readonly autoRevise?: boolean;
+  readonly embeddingMode?: 'local' | 'remote';
+}
+
+export interface RefListRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly title: string;
+  readonly format: string;
+  readonly filePath: string;
+  readonly sizeBytes: number;
+  readonly wordCount: number;
+  readonly chapterCount: number;
+  readonly status: string;
+  readonly errorCode: string | null;
+  readonly createdAt: Date;
+}
+
+export interface RefChapterRecord {
+  readonly id: string;
+  readonly idx: number;
+  readonly title: string | null;
+  readonly wordCount: number;
+}
+
+export interface ArchiveCharacterRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly aliases: unknown;
+  readonly role: string | null;
+  readonly identity: string | null;
+  readonly traits: string | null;
+  readonly speech: string | null;
+  readonly firstChapterNo: number | null;
+  readonly confidence: number | null;
+  readonly evidence: unknown;
+}
+
+export interface ArchiveRelationRecord {
+  readonly id: string;
+  readonly fromName: string;
+  readonly relation: string;
+  readonly toName: string;
+  readonly confidence: number | null;
+  readonly evidence: unknown;
+}
+
+export interface ArchiveWorldRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly rule: string | null;
+  readonly taboo: string | null;
+  readonly evidence: unknown;
+}
+
+export interface ArchiveStyleRecord {
+  readonly avgSentenceLen: number | null;
+  readonly sentenceCv: number | null;
+  readonly dialogueRatio: number | null;
+  readonly metaphorDensity: number | null;
+  readonly idiomDensity: number | null;
+  readonly pov: string | null;
+  readonly paragraphRhythm: string | null;
+  readonly features: unknown;
+  readonly samples: unknown;
+}
+
+export interface ArchiveRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly version: number;
+  readonly sourceKind: 'reference' | 'own_manuscript';
+  readonly status: 'draft' | 'confirmed';
+  readonly plotSummary: string | null;
+  readonly rowVersion: number;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+  readonly characters: readonly ArchiveCharacterRecord[];
+  readonly relations: readonly ArchiveRelationRecord[];
+  readonly world: readonly ArchiveWorldRecord[];
+  readonly style: ArchiveStyleRecord | null;
+}
+
+export interface ArchiveInput {
+  readonly sourceKind?: 'reference' | 'own_manuscript';
+  readonly plotSummary?: string | null;
+  readonly characters?: readonly Omit<ArchiveCharacterRecord, 'id'>[];
+  readonly relations?: readonly Omit<ArchiveRelationRecord, 'id'>[];
+  readonly world?: readonly Omit<ArchiveWorldRecord, 'id'>[];
+  readonly style?: ArchiveStyleRecord | null;
+}
+
+export interface BibleCharacterRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly role: string | null;
+  readonly appearance: string | null;
+  readonly identity: string | null;
+  readonly ability: string | null;
+  readonly traits: string | null;
+  readonly speech: string | null;
+  readonly firstChapterNo: number | null;
+  readonly status: 'active' | 'dead';
+  readonly notes: string | null;
+}
+
+export interface BibleWorldRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly rule: string | null;
+  readonly taboo: string | null;
+}
+
+export interface BibleTimelineRecord {
+  readonly id: string;
+  readonly label: string;
+  readonly storyTime: string | null;
+  readonly chapterNo: number | null;
+  readonly event: string | null;
+  readonly characters: unknown;
+}
+
+export interface BibleForeshadowRecord {
+  readonly id: string;
+  readonly label: string;
+  readonly setChapterNo: number | null;
+  readonly plannedPayoffChapterNo: number | null;
+  readonly status: 'open' | 'settled' | 'abandoned';
+  readonly notes: string | null;
+}
+
+export interface BibleRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly version: number;
+  readonly createdAt: Date;
+  readonly characters: readonly BibleCharacterRecord[];
+  readonly world: readonly BibleWorldRecord[];
+  readonly timeline: readonly BibleTimelineRecord[];
+  readonly foreshadows: readonly BibleForeshadowRecord[];
+}
+
+export type BibleEntity = 'characters' | 'world' | 'timeline' | 'foreshadows';
+
+export interface OutlineChapterRecord {
+  readonly id: string;
+  readonly chapterNo: number;
+  readonly title: string | null;
+  readonly events: unknown;
+  readonly characters: unknown;
+  readonly infoGain: string | null;
+  readonly hook: string | null;
+  readonly wordTarget: number | null;
+  readonly status: string;
+}
+
+export interface OutlineRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly level: 'L0' | 'L1' | 'L2';
+  readonly version: number;
+  readonly status: 'draft' | 'confirmed' | 'superseded' | 'invalidated';
+  readonly parentId: string | null;
+  readonly payload: Record<string, unknown> | null;
+  readonly confirmedAt: Date | null;
+  readonly invalidatedReason: string | null;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+export interface OutlineDetailRecord extends OutlineRecord {
+  readonly chapters: readonly OutlineChapterRecord[];
+  readonly nextChapterCursor: string | null;
+}
+
+export interface OutlineChapterInput {
+  readonly chapterNo: number;
+  readonly title?: string | null;
+  readonly events?: unknown;
+  readonly characters?: unknown;
+  readonly infoGain?: string | null;
+  readonly hook?: string | null;
+  readonly wordTarget?: number | null;
+}
+
+export interface CreateOutlineInput {
+  readonly workId: string;
+  readonly level: 'L0' | 'L1' | 'L2';
+  readonly parentId?: string | null;
+  readonly payload?: Record<string, unknown> | null;
+  readonly chapters?: readonly OutlineChapterInput[];
+  readonly status?: 'draft' | 'confirmed';
+}
+
+export interface UpdateOutlineInput {
+  readonly payload?: Record<string, unknown>;
+  readonly chapters?: readonly OutlineChapterInput[];
+}
+
+export interface MaterialRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly kind: 'snippet' | 'synopsis' | 'idea' | 'excerpt';
+  readonly title: string | null;
+  readonly content: string;
+  readonly tags: readonly string[];
+  readonly source: unknown;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+export interface ListMaterialsInput {
+  readonly workId: string;
+  readonly kind?: string;
+  readonly tags?: readonly string[];
+  readonly cursor?: string;
+  readonly limit?: number;
+}
+
+export interface CreateMaterialInput {
+  readonly workId: string;
+  readonly kind: 'snippet' | 'synopsis' | 'idea' | 'excerpt';
+  readonly title?: string | null;
+  readonly content: string;
+  readonly tags?: readonly string[];
+  readonly source?: unknown;
+}
+
+export interface UpdateMaterialInput {
+  readonly kind?: 'snippet' | 'synopsis' | 'idea' | 'excerpt';
+  readonly title?: string | null;
+  readonly content?: string;
+  readonly tags?: readonly string[];
+  readonly source?: unknown;
+}
+
+export interface KnowledgeHit {
+  readonly id: string;
+  readonly kind: 'bible_character' | 'bible_world' | 'bible_timeline' | 'material';
+  readonly title: string;
+  readonly snippet: string;
+  readonly updatedAt: Date;
+}
+
+/** 存储面（server 只依赖该接口）。 */
+export interface AuthoringStore {
+  listWorks(input?: ListWorksInput): Promise<Page<WorkListRecord>>;
+  createWork(input: {
+    title: string;
+    genre?: string | null;
+    targetLength?: number | null;
+  }): Promise<{ work: WorkDetailRecord; settings: WorkSettingsRecord }>;
+  getWork(id: string): Promise<WorkDetailRecord | null>;
+  updateWork(id: string, expectedRowVersion: number, patch: UpdateWorkPatch): Promise<WorkDetailRecord>;
+  setWorkArchived(id: string, archived: boolean): Promise<WorkDetailRecord>;
+  softDeleteWork(id: string, expectedRowVersion: number): Promise<{ refFiles: readonly string[] }>;
+
+  getWorkSettings(workId: string): Promise<WorkSettingsRecord | null>;
+  updateWorkSettings(workId: string, patch: UpdateWorkSettingsPatch): Promise<WorkSettingsRecord>;
+
+  listRefs(workId: string): Promise<readonly RefListRecord[]>;
+  countRefs(workId: string): Promise<number>;
+  getRef(id: string): Promise<RefListRecord | null>;
+  setRefParsing(id: string): Promise<void>;
+  listRefChapters(refId: string, input?: { cursor?: string; limit?: number }): Promise<Page<RefChapterRecord>>;
+  deleteRef(id: string): Promise<string | null>;
+
+  getLatestArchive(workId: string): Promise<ArchiveRecord | null>;
+  getArchive(id: string): Promise<ArchiveRecord | null>;
+  createArchive(workId: string, input: ArchiveInput): Promise<ArchiveRecord>;
+  saveArchiveVersion(
+    archiveId: string,
+    expectedRowVersion: number,
+    input: ArchiveInput,
+  ): Promise<ArchiveRecord>;
+
+  getLatestBible(workId: string): Promise<BibleRecord | null>;
+  updateBibleEntity(
+    workId: string,
+    entity: BibleEntity,
+    entityId: string,
+    patch: Record<string, unknown>,
+  ): Promise<{ bible: BibleRecord; entity: Record<string, unknown> }>;
+
+  listOutlines(workId: string, level?: 'L0' | 'L1' | 'L2'): Promise<readonly OutlineRecord[]>;
+  getOutline(
+    id: string,
+    input?: { chapterCursor?: string; chapterLimit?: number },
+  ): Promise<OutlineDetailRecord | null>;
+  createOutline(input: CreateOutlineInput): Promise<OutlineRecord>;
+  updateOutline(id: string, input: UpdateOutlineInput): Promise<OutlineRecord>;
+  confirmOutline(id: string): Promise<OutlineRecord>;
+  regenerateOutline(id: string): Promise<OutlineRecord>;
+  getLatestConfirmedOutline(workId: string, level: 'L0' | 'L1' | 'L2'): Promise<OutlineRecord | null>;
+
+  listMaterials(input: ListMaterialsInput): Promise<Page<MaterialRecord>>;
+  getMaterial(id: string): Promise<MaterialRecord | null>;
+  createMaterial(input: CreateMaterialInput): Promise<MaterialRecord>;
+  updateMaterial(id: string, patch: UpdateMaterialInput): Promise<MaterialRecord>;
+  deleteMaterial(id: string): Promise<void>;
+
+  getAppSettings(): Promise<Record<string, unknown>>;
+  putAppSettings(patch: Record<string, unknown>): Promise<Record<string, unknown>>;
+
+  searchKnowledge(workId: string, query: string, limit: number): Promise<readonly KnowledgeHit[]>;
+}
