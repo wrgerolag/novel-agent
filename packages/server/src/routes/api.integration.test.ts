@@ -794,6 +794,16 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(missingChapters.statusCode).toBe(404);
     const missingArchive = await app.inject({ method: 'POST', url: `/api/v1/works/${noWorkId}/archives` });
     expect(missingArchive.statusCode).toBe(404);
+    const missingArchiveAction = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${noWorkId}/archive`,
+    });
+    expect(missingArchiveAction.statusCode).toBe(404);
+    const missingRestoreAction = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${noWorkId}/restore`,
+    });
+    expect(missingRestoreAction.statusCode).toBe(404);
 
     const emptyWork = await app.inject({
       method: 'POST',
