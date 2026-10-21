@@ -36,3 +36,6 @@ fixtures/imports/*.txt
 
 # 2000 章作品由 ops/fixtures-2000.ts 写入测试库（manifest 含随机 workId）
 fixtures/large-work/
+
+# 参考项目：外部开源代码（fork/clone 自 EthanYoQ/AI-Novel-Writer），仅作设计借鉴，不入库
+参考项目/
