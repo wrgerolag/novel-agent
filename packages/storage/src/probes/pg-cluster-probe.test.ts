@@ -41,18 +41,27 @@ describe('PgProbe 护栏（只允许 5433）', () => {
 });
 
 describe('PgProbe 命令构造', () => {
-  it('成功：start 带 -D/-l/-w，stop 为 fast，stopImmediate 为 immediate', () => {
+  it('成功：start 带 -D/-l（不等待就绪），stop 为 fast，stopImmediate 为 immediate', () => {
     const { calls, runner } = recorder();
     const probe = new PgProbe(BASE, runner);
     probe.start();
     probe.stop();
     probe.stopImmediate();
     expect(calls.map((c) => c.args.join(' '))).toEqual([
-      `-D ${BASE.dataDir} -l ${BASE.dataDir}/test-cluster.log -w start`,
+      `-D ${BASE.dataDir} -l ${BASE.dataDir}.log start`,
       `-D ${BASE.dataDir} stop -m fast`,
       `-D ${BASE.dataDir} stop -m immediate`,
     ]);
     expect(calls.every((c) => c.exe.endsWith('pg_ctl.exe'))).toBe(true);
+  });
+
+  it('成功：waitReady 只轮询 5433 的 pg_isready', () => {
+    const { calls, runner } = recorder();
+    const probe = new PgProbe(BASE, runner);
+    probe.waitReady(500);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.exe.endsWith('pg_isready.exe')).toBe(true);
+    expect(calls[0]?.args).toContain('5433');
   });
 
   it('成功：terminateBackends 只连 5433 且条件用 current_database()', () => {

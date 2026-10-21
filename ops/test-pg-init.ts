@@ -19,7 +19,7 @@ const PG_BIN = 'C:/Program Files/PostgreSQL/16/bin';
 const INITDB = `${PG_BIN}/initdb.exe`;
 const PSQL = `${PG_BIN}/psql.exe`;
 const DATA_DIR = join(tmpdir(), 'novel-agent-pg-test');
-const LOG_FILE = join(DATA_DIR, 'test-cluster.log');
+const LOG_FILE = `${DATA_DIR}.log`;
 const DB_NAMES = ['novel_agent_test_main', 'novel_agent_e2e'] as const;
 
 function psql(database: string, sql: string): string {
@@ -55,29 +55,12 @@ function ensureInitdb(): void {
   if (lines.length > 0) appendFileSync(confPath, `\n# novel-agent QA-01 test cluster\n${lines.join('\n')}\n`, 'utf8');
 }
 
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
 function ensureRunning(): void {
   const probe = new PgProbe({ dataDir: DATA_DIR, port: TEST_CLUSTER_PORT, logFile: LOG_FILE });
   if (!probe.status()) probe.start();
-  // PgProbe.status 只表示进程在；崩溃恢复期间仍会拒绝连接。用 pg_isready 静默轮询，
-  // 首次恢复可能超过 30s（实测 32s），给 60s 窗口。
-  const deadline = Date.now() + 60_000;
-  while (Date.now() < deadline) {
-    try {
-      execFileSync(
-        `${PG_BIN}/pg_isready.exe`,
-        ['-h', '127.0.0.1', '-p', String(TEST_CLUSTER_PORT), '-U', 'postgres'],
-        { stdio: 'ignore' },
-      );
-      return;
-    } catch {
-      sleepSync(200);
-    }
-  }
-  throw new Error('5433 测试集群启动后 60s 内未接受连接');
+  // PgProbe.start 不等待（控制进程的 stdout 管道问题）；这里用 waitReady 轮询，
+  // 崩溃恢复首次可能超过 30s，给 60s 窗口。
+  probe.waitReady(60_000);
 }
 
 function ensureDatabases(): void {

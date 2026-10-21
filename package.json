@@ -40,7 +40,9 @@
     "test:redis-init": "tsx ops/test-redis-init.ts",
     "test:env-up": "tsx ops/test-pg-init.ts && tsx ops/test-redis-init.ts",
     "refs:verify": "tsx ops/refs-acceptance.ts",
-    "bench:retrieval": "tsx ops/bench-retrieval.ts"
+    "bench:retrieval": "tsx ops/bench-retrieval.ts",
+    "ai08:crash": "tsx ops/ai08-crash.ts --mode=app",
+    "ai08:crash:db": "tsx ops/ai08-crash.ts --mode=db"
   },
   "devDependencies": {
     "@types/node": "^22",

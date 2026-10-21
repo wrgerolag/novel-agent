@@ -28,15 +28,21 @@ const FORBIDDEN_DATA_DIRS = [
 /** 命令执行器（默认 execFileSync；单测注入假实现）。 */
 export type ClusterRunner = (exe: string, args: readonly string[]) => { readonly stdout: string };
 
-export const defaultClusterRunner: ClusterRunner = (exe, args) => ({
-  // pg_ctl -w 的就绪探测走 libpq：默认会用 OS 用户 ASUS 连接（角色不存在）而一直等待。
-  // 显式 PGUSER=postgres 让「启动完成」判定与测试集群的 superuser 一致。
-  stdout: execFileSync(exe, [...args], {
+export const defaultClusterRunner: ClusterRunner = (exe, args) => {
+  // `pg_ctl start` 启动的 postmaster 会继承 stdout/stderr；若用 pipe，execFileSync
+  // 会等管道 EOF（postmaster 不退出）→ 60s 超时并杀掉 pg_ctl。start 的日志由
+  // `-l` 写文件，因此这里用 ignore；调用方用 pg_isready 轮询就绪。
+  const isStart = args.includes('start');
+  const stdout = execFileSync(exe, [...args], {
     encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: isStart ? 'ignore' : ['ignore', 'pipe', 'pipe'],
+    timeout: 60_000,
+    // pg_ctl -w 的就绪探测走 libpq：默认会用 OS 用户 ASUS 连接（角色不存在）而一直等待。
+    // 显式 PGUSER=postgres 让「启动完成」判定与测试集群的 superuser 一致。
     env: { ...process.env, PGUSER: 'postgres', PGPASSWORD: '' },
-  }),
-});
+  });
+  return { stdout: typeof stdout === 'string' ? stdout : '' };
+};
 
 export interface PgClusterConfig {
   /** 测试集群数据目录（initdb -D 的产物；项目外临时目录）。 */
@@ -74,7 +80,9 @@ export class PgProbe {
       dataDir: config.dataDir,
       port: config.port,
       binDir: config.binDir ?? 'C:/Program Files/PostgreSQL/16/bin',
-      logFile: config.logFile ?? `${config.dataDir}/test-cluster.log`,
+      // 日志必须放在数据目录**外**：Windows 崩溃恢复会 fsync 数据目录，
+      // 数据目录内的日志文件被 pg_ctl 持有 → sharing violation → 恢复卡 30s+。
+      logFile: config.logFile ?? `${config.dataDir}.log`,
     };
     this.run = runner;
   }
@@ -89,16 +97,42 @@ export class PgProbe {
     }
   }
 
-  /** 启动测试集群（等待就绪）。 */
+  /**
+   * 启动测试集群（不等待就绪）。
+   *
+   * Windows 上 `pg_ctl -w start` 可能永久等待（就绪探测走 libpq，与 cygwin
+   * postmaster 的 ready 信号不同步）；调用方必须用 pg_isready 轮询
+   * （test-pg-init / ai08-crash 已做）。
+   */
   start(): void {
     this.run(`${this.config.binDir}/pg_ctl.exe`, [
       '-D',
       this.config.dataDir,
       '-l',
       this.config.logFile,
-      '-w',
       'start',
     ]);
+  }
+
+  /** 轮询 pg_isready 直到 5433 接受连接（start 不等待就绪，调用方用本方法）。 */
+  waitReady(timeoutMs = 60_000): void {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        this.run(`${this.config.binDir}/pg_isready.exe`, [
+          '-h',
+          '127.0.0.1',
+          '-p',
+          String(this.config.port),
+          '-U',
+          'postgres',
+        ]);
+        return;
+      } catch {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+      }
+    }
+    throw new Error(`5433 测试集群 ${String(timeoutMs)}ms 内未就绪`);
   }
 
   /** 正常停止（fast）。 */
