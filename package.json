@@ -48,7 +48,10 @@
     "verify:tokens": "tsx ops/verify-ui-tokens.ts",
     "ai08:crash": "tsx ops/ai08-crash.ts --mode=app",
     "ai08:crash:db": "tsx ops/ai08-crash.ts --mode=db",
-    "test:coverage": "vitest run packages/core-domain/src packages/ai-engine/src packages/prompt-kit/src --exclude=\"**/*.integration.test.ts\" --coverage --coverage.provider=v8 --coverage.include=\"packages/core-domain/src/**\" --coverage.include=\"packages/ai-engine/src/**\" --coverage.include=\"packages/prompt-kit/src/**\" --coverage.exclude=\"**/*.test.ts\" --coverage.reportsDirectory=coverage --coverage.reporter=json-summary && tsx ops/coverage-check.ts"
+    "test:coverage": "vitest run packages/core-domain/src packages/ai-engine/src packages/prompt-kit/src --exclude=\"**/*.integration.test.ts\" --coverage --coverage.provider=v8 --coverage.include=\"packages/core-domain/src/**\" --coverage.include=\"packages/ai-engine/src/**\" --coverage.include=\"packages/prompt-kit/src/**\" --coverage.exclude=\"**/*.test.ts\" --coverage.reportsDirectory=coverage --coverage.reporter=json-summary && tsx ops/coverage-check.ts",
+    "bench": "tsx ops/bench.ts",
+    "bench:ingest": "tsx ops/bench-ingest.ts",
+    "bench:chapter": "tsx ops/bench-chapter.ts"
   },
   "devDependencies": {
     "@types/node": "^22",

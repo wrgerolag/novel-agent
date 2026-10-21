@@ -10,13 +10,15 @@
  */
 'use strict';
 
-import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
 import JSZip from 'jszip';
 
 const CHROME = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const BASE = 'http://127.0.0.1:5173';
+const jsonOutArg = process.argv.find((item) => item.startsWith('--json-out='));
+const jsonOut = jsonOutArg === undefined ? null : resolve(jsonOutArg.slice('--json-out='.length));
 
 async function main(): Promise<void> {
   const manifest = JSON.parse(await readFile(resolve('fixtures/large-work/manifest.json'), 'utf8')) as {
@@ -103,13 +105,41 @@ async function main(): Promise<void> {
     const zip = await JSZip.loadAsync(buffer);
     const chapterFiles = Object.keys(zip.files).filter((name) => /^OEBPS\/chapter-\d+\.xhtml$/u.test(name));
 
-    console.log(JSON.stringify({ load, scroll, longTasks, costVisible, exportedChapters: chapterFiles.length, consoleErrors }, null, 2));
+    const memory = await page.evaluate(`(() => {
+      const value = performance.memory === undefined ? 0 : performance.memory.usedJSHeapSize;
+      return Math.round(value / (1024 * 1024));
+    })()`) as number;
+
+    console.log(JSON.stringify({ load, scroll, longTasks, memoryMb: memory, costVisible, exportedChapters: chapterFiles.length, consoleErrors }, null, 2));
     const failures: string[] = [];
     if (load.markMs < 0 || load.markMs > 3000) failures.push(`2000 章打开 ${String(load.markMs)}ms > 3000ms`);
     if (scroll.fps < 50) failures.push(`滚动 ${String(scroll.fps)}fps < 50fps`);
     if (longTasks.some((duration) => duration > 100)) failures.push(`长任务 >100ms：${longTasks.join(',')}`);
     if (chapterFiles.length !== 5) failures.push(`导出章数 ${String(chapterFiles.length)} ≠ 5`);
     if (consoleErrors.length > 0) failures.push(`控制台错误：${consoleErrors.join(' | ')}`);
+    if (jsonOut !== null) {
+      await mkdir(dirname(jsonOut), { recursive: true });
+      await writeFile(
+        jsonOut,
+        `${JSON.stringify(
+          {
+            status: failures.length === 0 ? 'pass' : 'fail',
+            loadMs: load.markMs,
+            navMs: load.navMs,
+            fps: scroll.fps,
+            maxGapMs: scroll.maxGap,
+            memoryMb: memory,
+            exportedChapters: chapterFiles.length,
+            longTasks,
+            consoleErrors,
+            failures,
+          },
+          null,
+          2,
+        )}\n`,
+        'utf8',
+      );
+    }
     if (failures.length > 0) {
       console.error(`FAIL\n${failures.join('\n')}`);
       process.exitCode = 1;

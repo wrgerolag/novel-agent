@@ -334,6 +334,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     const repository = requireRepos();
     let metaPublished = false;
     let partial = '';
+    let firstTokenAt: number | null = null;
+    const startedAt = Date.now();
     try {
       await repository.tasks.start(params.taskId);
       await repository.tasks.startStep(params.taskId, params.unitKey);
@@ -356,6 +358,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         costMicro: 0n,
         baseVersionId: params.baseVersionId,
         onToken: (delta, meta) => {
+          if (firstTokenAt === null) firstTokenAt = Date.now();
           partial += delta;
           hub.publish(params.generationId, 'token', { i: meta.index, text: delta });
         },
@@ -395,7 +398,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
 
       await chapterStore.updateGenerationUsage(params.generationId, {
         durationMs: result.durationMs,
-        ttftMs: null,
+        ttftMs: firstTokenAt === null ? null : firstTokenAt - startedAt,
         usage: { tokensIn: 0, tokensOut: 0, costMicro: 0n },
       });
       await chapterStore
@@ -443,7 +446,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         versionNo: result.versionNo,
         words: result.chapter.wordCount,
         durationMs: result.durationMs,
-        ttftMs: null,
+        ttftMs: firstTokenAt === null ? null : firstTokenAt - startedAt,
         pending: result.stale,
         staleReason: result.staleReason,
       });

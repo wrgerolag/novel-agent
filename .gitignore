@@ -42,3 +42,6 @@ fixtures/large-work/
 
 # 覆盖率产物（S1-QA-02）
 coverage/
+
+# 基准中间结果（报告才是产物）
+bench/reports/.bench-*.json
