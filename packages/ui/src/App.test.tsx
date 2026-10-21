@@ -8,7 +8,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import axe from 'axe-core';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { COMPONENT_NAMES, componentSlug } from './components';
 import { NAV_PAGES } from './navigation';
@@ -51,6 +51,12 @@ beforeEach(async () => {
   document.title = '小说创作智能体';
   document.documentElement.lang = 'zh-CN';
   window.location.hash = '#/works';
+  vi.stubGlobal('fetch', vi.fn(async () =>
+    new Response(JSON.stringify({ code: 0, data: { items: [], nextCursor: null }, message: '' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  ));
 });
 
 afterEach(async () => {
@@ -58,15 +64,18 @@ afterEach(async () => {
     root?.unmount();
   });
   root = null;
+  vi.unstubAllGlobals();
   document.body.innerHTML = '';
 });
 
 describe('S1-UI-01 无障碍与键盘流程', () => {
-  it('8 个页面 + 12 个组件示例页 axe 0 critical', async () => {
+  it('8 个页面 + 12 组件页 + 向导/导入页 axe 0 critical', async () => {
     await renderApp();
     const routes = [
       ...NAV_PAGES.map((page) => `#/${page.id}`),
       ...COMPONENT_NAMES.map((name) => `#/components/${componentSlug(name)}`),
+      '#/works/new',
+      '#/import',
     ];
     const failures: string[] = [];
     for (const route of routes) {
@@ -81,7 +90,7 @@ describe('S1-UI-01 无障碍与键盘流程', () => {
       }
     }
     expect(failures).toEqual([]);
-    expect(routes).toHaveLength(20);
+    expect(routes).toHaveLength(22);
   });
 
   it('12 个组件各有独立示例页并逐一枚举', async () => {

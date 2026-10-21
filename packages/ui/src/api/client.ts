@@ -1,0 +1,253 @@
+/**
+ * /api/v1 客户端（S1-UI-02）。
+ *
+ * UI 不 import 任何后端包（架构 §3.2 规则①），只经 HTTP + 本地类型描述消费。
+ * dev 由 Vite proxy 转发到 127.0.0.1:7801；生产由 Electron/静态服务同源提供。
+ */
+'use strict';
+
+const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? '/api/v1';
+
+export class ApiError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly status: number,
+    readonly detail?: unknown,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+interface Envelope<T> {
+  readonly code: number | string;
+  readonly data: T;
+  readonly message: string;
+  readonly detail?: unknown;
+}
+
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const isForm = typeof FormData !== 'undefined' && body instanceof FormData;
+  const response = await fetch(`${API_BASE}${path}`, {
+    method,
+    headers: isForm ? {} : body === undefined ? {} : { 'content-type': 'application/json' },
+    ...(body === undefined ? {} : { body: isForm ? body : JSON.stringify(body) }),
+  });
+  const envelope = (await response.json().catch(() => ({}))) as Partial<Envelope<T>>;
+  if (!response.ok || envelope.code !== 0) {
+    throw new ApiError(
+      typeof envelope.code === 'string' ? envelope.code : 'E_INTERNAL',
+      typeof envelope.message === 'string' && envelope.message !== '' ? envelope.message : `HTTP ${String(response.status)}`,
+      response.status,
+      envelope.detail,
+    );
+  }
+  return envelope.data as T;
+}
+
+export interface WorkItem {
+  readonly id: string;
+  readonly title: string;
+  readonly genre: string | null;
+  readonly status: string;
+  readonly targetLength: number | null;
+  readonly wordCountCached: number;
+  readonly chapterCountCached: number;
+  readonly rowVersion: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface WorkList {
+  readonly items: readonly WorkItem[];
+  readonly nextCursor: string | null;
+}
+
+export interface RefItem {
+  readonly id: string;
+  readonly title: string;
+  readonly format: string;
+  readonly sizeBytes: number;
+  readonly wordCount: number;
+  readonly chapterCount: number;
+  readonly status: 'pending' | 'parsing' | 'ready' | 'failed';
+  readonly errorCode: string | null;
+  readonly createdAt: string;
+}
+
+export interface ArchiveView {
+  readonly id: string;
+  readonly version: number;
+  readonly sourceKind: 'reference' | 'own_manuscript';
+  readonly plotSummary: string | null;
+  readonly characters: readonly { id: string; name: string; role: string | null; identity: string | null }[];
+  readonly world: readonly { id: string; name: string; rule: string | null }[];
+}
+
+export interface TaskView {
+  readonly id: string;
+  readonly type: string;
+  readonly status: string;
+  readonly doneUnits: number;
+  readonly totalUnits: number;
+  readonly errorCode: string | null;
+  readonly errorMessageJson: Record<string, unknown> | null;
+}
+
+export interface TaskDetailView {
+  readonly task: TaskView;
+  readonly steps: readonly unknown[];
+}
+
+export interface ImportView {
+  readonly id: string;
+  readonly workId: string;
+  readonly fileName: string;
+  readonly status: 'pending' | 'parsing' | 'ready' | 'failed';
+  readonly detectedChapters: number;
+  readonly wordCount: number;
+  readonly strategy: string | null;
+  readonly chapters: readonly ImportChapter[];
+  readonly errorCode: string | null;
+  readonly committedAt: string | null;
+}
+
+export interface ImportChapter {
+  readonly no: number;
+  readonly title: string;
+  readonly charStart: number;
+  readonly charEnd: number;
+  readonly wordCount: number;
+}
+
+export interface ConsistencyIssue {
+  readonly id: string;
+  readonly chapterId: string;
+  readonly dimension: string;
+  readonly severity: string;
+  readonly quote: string;
+  readonly evidence: Record<string, unknown>;
+}
+
+export interface ClarifyResult {
+  readonly questions?: readonly string[];
+  readonly proposal?: Record<string, unknown>;
+}
+
+function query(params: Record<string, string | number | boolean | undefined>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== '') search.set(key, String(value));
+  }
+  const text = search.toString();
+  return text === '' ? '' : `?${text}`;
+}
+
+export const api = {
+  listWorks(params: { status?: string; q?: string; includeArchived?: boolean; limit?: number } = {}): Promise<WorkList> {
+    return request('GET', `/works${query(params)}`);
+  },
+  createWork(input: { title: string; genre?: string; targetLength?: number }): Promise<{ work: WorkItem; settings: unknown }> {
+    return request('POST', '/works', {
+      title: input.title,
+      ...(input.genre === undefined ? {} : { genre: input.genre }),
+      ...(input.targetLength === undefined ? {} : { target_length: input.targetLength }),
+    });
+  },
+  getWork(id: string): Promise<WorkItem> {
+    return request('GET', `/works/${id}`);
+  },
+  setArchived(id: string, archived: boolean): Promise<WorkItem> {
+    return request('POST', `/works/${id}/${archived ? 'archive' : 'restore'}`);
+  },
+
+  listRefs(workId: string): Promise<{ items: readonly RefItem[]; count: number; limit: number }> {
+    return request('GET', `/works/${workId}/refs`);
+  },
+  uploadRef(workId: string, file: File): Promise<{ refId: string; status: string }> {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    return request('POST', `/works/${workId}/refs`, form);
+  },
+  parseRef(refId: string): Promise<{ taskId: string }> {
+    return request('POST', `/refs/${refId}/parse`);
+  },
+  async waitForRefs(workId: string, options: { intervalMs?: number; timeoutMs?: number } = {}): Promise<readonly RefItem[]> {
+    const interval = options.intervalMs ?? 700;
+    const deadline = Date.now() + (options.timeoutMs ?? 60_000);
+    while (true) {
+      const refs = await api.listRefs(workId);
+      const pending = refs.items.some((ref) => ref.status === 'pending' || ref.status === 'parsing');
+      if (!pending || Date.now() >= deadline) return refs.items;
+      await new Promise((resolve) => setTimeout(resolve, interval));
+    }
+  },
+
+  startArchive(workId: string): Promise<{ taskId: string }> {
+    return request('POST', `/works/${workId}/archives`);
+  },
+  async getLatestArchive(workId: string): Promise<ArchiveView | null> {
+    try {
+      return await request<ArchiveView>('GET', `/works/${workId}/archives/latest`);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+  },
+  getTask(id: string): Promise<TaskDetailView> {
+    return request('GET', `/tasks/${id}`);
+  },
+  async waitForTask(id: string, options: { intervalMs?: number; timeoutMs?: number } = {}): Promise<TaskView> {
+    const interval = options.intervalMs ?? 500;
+    const deadline = Date.now() + (options.timeoutMs ?? 60_000);
+    while (true) {
+      const detail = await api.getTask(id);
+      if (!['queued', 'running', 'paused'].includes(detail.task.status) || Date.now() >= deadline) {
+        return detail.task;
+      }
+      await new Promise((resolve) => setTimeout(resolve, interval));
+    }
+  },
+  clarify(workId: string, messages: readonly { role: 'user' | 'assistant'; content: string }[]): Promise<ClarifyResult> {
+    return request('POST', `/works/${workId}/clarify`, { messages });
+  },
+  getSettings(): Promise<Record<string, unknown>> {
+    return request('GET', '/settings');
+  },
+  updateSettings(patch: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return request('PUT', '/settings', patch);
+  },
+
+  createImport(file: File, title?: string): Promise<{ importId: string; workId: string; status: string }> {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    if (title !== undefined && title !== '') form.append('title', title);
+    return request('POST', '/imports', form);
+  },
+  getImport(id: string): Promise<ImportView> {
+    return request('GET', `/imports/${id}`);
+  },
+  parseImport(id: string): Promise<{ importId: string; detectedChapters: number; wordCount: number; strategy: string }> {
+    return request('POST', `/imports/${id}/parse`);
+  },
+  updateImportChapters(id: string, chapters: readonly ImportChapter[]): Promise<ImportView> {
+    return request('PATCH', `/imports/${id}/chapters`, { chapters });
+  },
+  commitImport(id: string): Promise<{
+    importId: string;
+    workId: string;
+    chapterCount: number;
+    taskId: string;
+    consistency: { issues: number; detected: number; taskStatus: string };
+  }> {
+    return request('POST', `/imports/${id}/commit`);
+  },
+  listIssues(workId: string): Promise<{ items: readonly ConsistencyIssue[] }> {
+    return request('GET', `/works/${workId}/consistency-issues`);
+  },
+};

@@ -14,11 +14,14 @@ import { CommandPalette, type PaletteCommand } from './features/CommandPalette';
 import { NAV_PAGES, parseRoute, routeFor, titleFor } from './navigation';
 import { ArchivePage, OutlinePage } from './pages/ArchiveOutlinePages';
 import { ComponentsPage, ComponentDemoPage } from './pages/ComponentsPages';
+import { ImportPage } from './pages/ImportPage';
 import { LibraryPage } from './pages/LibraryPage';
+import { NewWorkWizardPage } from './pages/NewWorkWizardPage';
 import { SettingsPage, TransferPage } from './pages/SettingsTransferPages';
 import { StatsPage, WorkspacePage } from './pages/WorkspaceStatsPages';
+import type { AppRoute } from './navigation';
 
-function currentRoute(): { page: string; component?: string } {
+function currentRoute(): AppRoute {
   return parseRoute(window.location.hash);
 }
 
@@ -91,8 +94,11 @@ export default function App(): ReactElement {
   }, [openPalette, paletteOpen]);
 
   const renderPage = (): ReactElement => {
+    if (route.page === 'works' && route.segments[0] === 'new') return <NewWorkWizardPage />;
+    if (route.page === 'works' && route.segments[1] === 'import') return <ImportPage />;
+    if (route.page === 'import') return <ImportPage />;
     if (route.page === 'components') {
-      return route.component === undefined ? <ComponentsPage /> : <ComponentDemoPage slug={route.component} />;
+      return route.segments[0] === undefined ? <ComponentsPage /> : <ComponentDemoPage slug={route.segments[0]} />;
     }
     switch (route.page) {
       case 'archive':

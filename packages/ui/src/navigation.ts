@@ -1,6 +1,8 @@
 /**
- * UI-01 的页内路由（hash 路由，不引第三方 router）。
- * 8 个演示页面对应架构 §13.1 的前端路由；组件示例页为 `components/<slug>`。
+ * UI 的页内路由（hash 路由，不引第三方 router）。
+ *
+ * 8 个演示页 + `works/new`（4 步向导）+ `works/:id/import` + `import`（旧稿导入）
+ * + `components/<slug>`（12 个组件示例）。
  */
 'use strict';
 
@@ -23,23 +25,28 @@ export const NAV_PAGES: readonly NavPage[] = [
   { id: 'components', label: '组件库', icon: '件' },
 ];
 
-export function parseRoute(hash: string): { page: string; component?: string } {
+export interface AppRoute {
+  readonly page: string;
+  readonly segments: readonly string[];
+}
+
+export function parseRoute(hash: string): AppRoute {
   const raw = hash.replace(/^#\/?/u, '').replace(/\/+$/u, '');
-  if (raw === '') return { page: 'works' };
-  const [page, component] = raw.split('/');
-  if (page === 'components' && component !== undefined) {
-    return { page: 'components', component: component.toLowerCase() };
-  }
-  return { page: page ?? 'works' };
+  if (raw === '') return { page: 'works', segments: [] };
+  const parts = raw.split('/').filter((part) => part !== '');
+  return { page: parts[0] ?? 'works', segments: parts.slice(1) };
 }
 
 export function routeFor(page: string): string {
   return `#/${page}`;
 }
 
-export function titleFor(route: { page: string; component?: string }): string {
-  if (route.page === 'components' && route.component !== undefined) {
-    const name = COMPONENT_NAMES.find((item) => componentSlug(item) === route.component);
+export function titleFor(route: AppRoute): string {
+  if (route.page === 'works' && route.segments[0] === 'new') return '新建作品';
+  if (route.page === 'works' && route.segments[1] === 'import') return '导入旧稿';
+  if (route.page === 'import') return '导入旧稿';
+  if (route.page === 'components' && route.segments[0] !== undefined) {
+    const name = COMPONENT_NAMES.find((item) => componentSlug(item) === route.segments[0]);
     return name === undefined ? '组件库' : `${name} 示例`;
   }
   return NAV_PAGES.find((item) => item.id === route.page)?.label ?? '作品库';

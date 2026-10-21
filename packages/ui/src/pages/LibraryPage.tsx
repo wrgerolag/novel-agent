@@ -1,40 +1,85 @@
 'use strict';
 
-import { useMemo, useState, type ReactElement } from 'react';
-import { Button, Chip, Dialog, Panel, StatStrip } from '../components';
+import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
+import { api, ApiError, type WorkItem } from '../api/client';
+import { Button, Chip, Panel, Skeleton, StatStrip } from '../components';
 import { usePageCommands, useToast } from '../context';
 
-const BOOKS = [
-  { title: '记忆档案馆', genre: '悬疑', words: '12.4 万', progress: 62, status: 'writing', tone: 'accent' },
-  { title: '北川来信', genre: '都市', words: '8.1 万', progress: 41, status: 'writing', tone: 'green' },
-  { title: '雾中列车', genre: '科幻', words: '20.0 万', progress: 100, status: 'completed', tone: 'amber' },
-] as const;
+function formatWan(value: number): string {
+  return `${(value / 10000).toFixed(1)} 万`;
+}
+
+function statusLabel(status: string): string {
+  if (status === 'archived') return '已归档';
+  if (status === 'completed') return '已完结';
+  if (status === 'draft') return '草稿';
+  return '连载中';
+}
 
 export function LibraryPage(): ReactElement {
   const { notify } = useToast();
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const [title, setTitle] = useState('');
-  const [genre, setGenre] = useState('悬疑');
-  const [filter, setFilter] = useState<'all' | 'writing' | 'completed'>('all');
+  const [works, setWorks] = useState<readonly WorkItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [includeArchived, setIncludeArchived] = useState(false);
+  const [status, setStatus] = useState('');
+  const [busyId, setBusyId] = useState('');
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedQuery(query.trim()), 250);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  const load = useCallback(async (): Promise<void> => {
+    setLoading(true);
+    setError('');
+    try {
+      const result = await api.listWorks({
+        ...(debouncedQuery === '' ? {} : { q: debouncedQuery }),
+        ...(status === '' ? {} : { status }),
+        includeArchived,
+      });
+      setWorks(result.items);
+    } catch (catchError) {
+      setError(catchError instanceof ApiError ? catchError.message : '作品列表加载失败');
+    } finally {
+      setLoading(false);
+    }
+  }, [debouncedQuery, includeArchived, status]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   const commands = useMemo(
     () => [
-      { id: 'library.new', label: '新建作品', hint: '打开新建作品对话框', run: () => setDialogOpen(true) },
+      { id: 'library.new', label: '新建作品', hint: '打开 4 步新建向导', run: () => { window.location.hash = '#/works/new'; } },
+      { id: 'library.import', label: '导入旧稿', hint: '半成品导入', run: () => { window.location.hash = '#/import'; } },
     ],
     [],
   );
   usePageCommands(commands);
-  const visible = BOOKS.filter((book) => filter === 'all' || book.status === filter);
 
-  const create = (): void => {
-    const name = title.trim();
-    if (name === '') {
-      notify('无法创建', '作品标题不能为空', 'error');
-      return;
+  const stats = useMemo(() => {
+    const words = works.reduce((sum, work) => sum + work.wordCountCached, 0);
+    const writing = works.filter((work) => work.status === 'writing' || work.status === 'draft' || work.status === 'planning').length;
+    const archived = works.filter((work) => work.status === 'archived').length;
+    return { words, writing, archived };
+  }, [works]);
+
+  const setArchived = async (work: WorkItem, archived: boolean): Promise<void> => {
+    setBusyId(work.id);
+    try {
+      await api.setArchived(work.id, archived);
+      notify(archived ? '作品已归档' : '作品已恢复', `《${work.title}》${archived ? '已从列表隐藏' : '已回到作品库'}`);
+      await load();
+    } catch (catchError) {
+      notify('操作失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
+    } finally {
+      setBusyId('');
     }
-    setDialogOpen(false);
-    setTitle('');
-    notify('作品已创建', `《${name}》已加入作品库（${genre}）`);
   };
 
   return (
@@ -43,93 +88,105 @@ export function LibraryPage(): ReactElement {
         <div>
           <div className="kicker">LIBRARY</div>
           <h1>作品库</h1>
-          <p>所有作品、进度与最近活动。归档作品默认隐藏，可通过筛选恢复。</p>
+          <p>所有作品、进度与最近活动。归档作品默认隐藏，可搜索后恢复。</p>
         </div>
         <div className="row">
-          <Button variant="ghost" onClick={() => notify('提示', '归档作品可在筛选器中恢复')}>归档说明</Button>
-          <Button variant="primary" onClick={() => setDialogOpen(true)}>新建作品</Button>
+          <Button variant="ghost" onClick={() => { window.location.hash = '#/import'; }}>导入旧稿</Button>
+          <Button variant="primary" onClick={() => { window.location.hash = '#/works/new'; }}>新建作品</Button>
         </div>
       </header>
 
       <StatStrip
         items={[
-          { label: '进行中', value: 2, hint: '本周更新 3 章' },
-          { label: '累计字数', value: '40.5 万', hint: '全部作品' },
-          { label: '本月成本', value: '¥ 18.60', hint: '预算 ¥ 80.00' },
-          { label: '待处理', value: 4, hint: '检查点 2 / 校验 2' },
+          { label: '进行中', value: stats.writing, hint: '含草稿与规划中' },
+          { label: '累计字数', value: formatWan(stats.words), hint: '全部筛选结果' },
+          { label: '已归档', value: stats.archived, hint: includeArchived ? '当前可见' : '默认隐藏' },
         ]}
       />
 
-      <div className="row" role="group" aria-label="作品筛选">
-        <Chip selected={filter === 'all'} onClick={() => setFilter('all')}>全部</Chip>
-        <Chip selected={filter === 'writing'} onClick={() => setFilter('writing')}>连载中</Chip>
-        <Chip selected={filter === 'completed'} tone="green" onClick={() => setFilter('completed')}>已完结</Chip>
-        <span className="muted">共 {visible.length} 部</span>
-      </div>
-
-      <div className="library-grid">
-        {visible.map((book) => (
-          <article className="book-card" key={book.title}>
-            <div className={`book-spine${book.tone === 'accent' ? '' : ` book-spine--${book.tone}`}`} />
-            <div style={{ flex: 1 }}>
-              <div className="spread">
-                <h2 className="book-title">{book.title}</h2>
-                <Chip selected tone={book.status === 'completed' ? 'green' : 'accent'}>
-                  {book.status === 'completed' ? '已完结' : '连载中'}
-                </Chip>
-              </div>
-              <div className="book-meta">{book.genre} · {book.words}字</div>
-              <div className="progress" aria-label={`进度 ${String(book.progress)}%`}>
-                <div className="progress__bar" style={{ width: `${String(book.progress)}%` }} />
-              </div>
-              <div className="book-meta" style={{ marginTop: 4 }}>{book.progress}% · 上次编辑 2 小时前</div>
-            </div>
-          </article>
-        ))}
-      </div>
-
-      <Panel title="最近活动" actions={<Button size="sm" variant="ghost">查看全部</Button>}>
-        <ul className="list-plain">
-          <li><span>《记忆档案馆》第 12 章生成完成</span><span className="muted">10:42</span></li>
-          <li><span>《北川来信》大纲 L2 已确认</span><span className="muted">昨天</span></li>
-          <li><span>《雾中列车》已导出 EPUB</span><span className="muted">昨天</span></li>
-        </ul>
-      </Panel>
-
-      <Dialog
-        open={dialogOpen}
-        title="新建作品"
-        onClose={() => setDialogOpen(false)}
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setDialogOpen(false)}>取消</Button>
-            <Button variant="primary" onClick={create}>创建作品</Button>
-          </>
+      <Panel
+        title="筛选"
+        actions={
+          <Chip selected={includeArchived} tone="amber" onClick={() => setIncludeArchived((value) => !value)}>
+            显示归档
+          </Chip>
         }
       >
-        <div className="stack">
-          <div className="field">
-            <label htmlFor="new-work-title">作品标题</label>
+        <div className="row">
+          <div className="field" style={{ flex: '1 1 260px' }}>
+            <label htmlFor="work-search">搜索标题</label>
             <input
-              id="new-work-title"
-              value={title}
-              onChange={(event) => setTitle(event.target.value)}
-              placeholder="例如：记忆档案馆"
-              autoFocus
+              id="work-search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="输入作品标题…"
             />
           </div>
-          <div className="field">
-            <label htmlFor="new-work-genre">类型</label>
-            <select id="new-work-genre" value={genre} onChange={(event) => setGenre(event.target.value)}>
-              <option>悬疑</option>
-              <option>都市</option>
-              <option>科幻</option>
-              <option>历史</option>
-            </select>
+          <div className="row" role="group" aria-label="状态筛选" style={{ alignSelf: 'flex-end' }}>
+            <Chip selected={status === ''} onClick={() => setStatus('')}>全部状态</Chip>
+            <Chip selected={status === 'writing'} onClick={() => setStatus('writing')}>连载中</Chip>
+            <Chip selected={status === 'completed'} tone="green" onClick={() => setStatus('completed')}>已完结</Chip>
+            <Chip selected={status === 'archived'} tone="amber" onClick={() => setStatus('archived')}>已归档</Chip>
           </div>
-          <p className="muted">创建后可继续上传参考书、抽取档案与生成大纲。</p>
         </div>
-      </Dialog>
+      </Panel>
+
+      {error !== '' ? (
+        <Panel title="加载失败" actions={<Button size="sm" onClick={() => void load()}>重试</Button>}>
+          <p role="alert">{error}</p>
+        </Panel>
+      ) : loading ? (
+        <Panel title="作品"><Skeleton lines={3} height={26} label="正在加载作品" /></Panel>
+      ) : works.length === 0 ? (
+        <div className="empty-state">
+          <p>还没有作品。创建第一部作品，或导入旧稿继续写。</p>
+          <div className="row" style={{ justifyContent: 'center', marginTop: 12 }}>
+            <Button variant="primary" onClick={() => { window.location.hash = '#/works/new'; }}>新建作品</Button>
+            <Button onClick={() => { window.location.hash = '#/import'; }}>导入旧稿</Button>
+          </div>
+        </div>
+      ) : (
+        <div className="library-grid">
+          {works.map((work) => {
+            const percent =
+              work.targetLength === null || work.targetLength <= 0
+                ? 0
+                : Math.min(100, Math.round((work.wordCountCached / work.targetLength) * 100));
+            return (
+              <article className="book-card" key={work.id}>
+                <div className={`book-spine${work.status === 'completed' ? ' book-spine--green' : work.status === 'archived' ? ' book-spine--amber' : ''}`} />
+                <div style={{ flex: 1 }}>
+                  <div className="spread">
+                    <h2 className="book-title">{work.title}</h2>
+                    <Chip selected tone={work.status === 'completed' ? 'green' : work.status === 'archived' ? 'amber' : 'accent'}>
+                      {statusLabel(work.status)}
+                    </Chip>
+                  </div>
+                  <div className="book-meta">
+                    {work.genre ?? '未设定类型'} · {formatWan(work.wordCountCached)}字 · {work.chapterCountCached} 章
+                  </div>
+                  <div className="progress" aria-label={`进度 ${String(percent)}%`}>
+                    <div className="progress__bar" style={{ width: `${String(percent)}%` }} />
+                  </div>
+                  <div className="spread" style={{ marginTop: 8 }}>
+                    <span className="book-meta">{percent}% · 更新于 {new Date(work.updatedAt).toLocaleDateString('zh-CN')}</span>
+                    <div className="row">
+                      {work.status === 'archived' ? (
+                        <Button size="sm" onClick={() => void setArchived(work, false)} disabled={busyId === work.id}>恢复</Button>
+                      ) : (
+                        <>
+                          <Button size="sm" variant="ghost" onClick={() => { window.location.hash = '#/workspace'; }}>打开</Button>
+                          <Button size="sm" variant="ghost" onClick={() => void setArchived(work, true)} disabled={busyId === work.id}>归档</Button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

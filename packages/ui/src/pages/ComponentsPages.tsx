@@ -178,7 +178,7 @@ export function ComponentDemoPage({ slug }: { readonly slug: string }): ReactEle
       <header className="page-header">
         <div>
           <div className="kicker">COMPONENT</div>
-          <h1>{titleFor({ page: 'components', component: slug })}</h1>
+          <h1>{titleFor({ page: 'components', segments: [slug] })}</h1>
           <p>{DESCRIPTIONS[name] ?? ''}</p>
         </div>
         <a href="#/components">← 返回组件库</a>

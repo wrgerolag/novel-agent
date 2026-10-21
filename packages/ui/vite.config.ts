@@ -11,6 +11,10 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5173,
     strictPort: true,
+    proxy: {
+      // UI-02 起接真实 API；开发期同源 /api/v1 → 本机服务 7801
+      '/api': { target: 'http://127.0.0.1:7801', changeOrigin: true },
+    },
   },
   build: {
     outDir: 'dist',
