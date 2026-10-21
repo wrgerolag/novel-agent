@@ -32,7 +32,12 @@
     "ops:reconcile": "tsx ops/reconcile.ts",
     "ops:queue-smoke": "tsx ops/queue-smoke.ts",
     "fixtures:refs": "tsx ops/fixtures-refs.ts",
-    "refs:verify": "tsx ops/refs-acceptance.ts"
+    "fixtures:load": "tsx ops/fixtures-load.ts",
+    "fixtures:bench": "tsx ops/fixtures-bench.ts",
+    "fixtures:style": "tsx ops/fixtures-style.ts",
+    "fixtures:snapshots": "tsx ops/fixtures-snapshots.ts",
+    "refs:verify": "tsx ops/refs-acceptance.ts",
+    "bench:retrieval": "tsx ops/bench-retrieval.ts"
   },
   "devDependencies": {
     "@types/node": "^22",

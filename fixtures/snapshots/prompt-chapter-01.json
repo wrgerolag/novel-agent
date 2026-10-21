@@ -1,0 +1,70 @@
+{
+  "id": "prompt-chapter-01",
+  "bundle": {
+    "taskKind": "chapter_draft",
+    "segments": [
+      {
+        "key": "L1",
+        "versionId": "builtin-l1-v1",
+        "contentHash": "00c98d0304a5a09c2bc71c3e157b4620f8e8301b5f11c8a9656259b9c73562c7",
+        "tokens": 24,
+        "cacheable": true,
+        "stable": true,
+        "textStart": 0,
+        "textEnd": 14
+      },
+      {
+        "key": "L2",
+        "versionId": "builtin-l2-v1",
+        "contentHash": "1b971b3b0e77d660f0bc50faa745e0bc3d55edd93dd89796a497fd3e981cdb8c",
+        "tokens": 24,
+        "cacheable": true,
+        "stable": true,
+        "textStart": 16,
+        "textEnd": 30
+      },
+      {
+        "key": "L5",
+        "versionId": "builtin-l5-v1",
+        "contentHash": "cfa9c41ef2d1a400dec83a703b4f132c89e92a5bf80d747387defa7d9dceefff",
+        "tokens": 33,
+        "cacheable": true,
+        "stable": true,
+        "textStart": 32,
+        "textEnd": 51
+      },
+      {
+        "key": "L3",
+        "versionId": "sample-v1",
+        "contentHash": "7472f996de6f1e2a33778b9559016f253bcc7e0d60cbf41c440952f74f704cfd",
+        "tokens": 29,
+        "cacheable": false,
+        "stable": false,
+        "textStart": 53,
+        "textEnd": 70
+      },
+      {
+        "key": "L4",
+        "versionId": "builtin-l4-chapter-v1",
+        "contentHash": "306008b713f47e601b35e6cf3a23228c5b3f40114c511f22290535f202a80666",
+        "tokens": 34,
+        "cacheable": false,
+        "stable": false,
+        "textStart": 72,
+        "textEnd": 92
+      }
+    ],
+    "text": "你是小说主笔，只写当前章节。\n\n风格：短句为主，少用抽象词。\n\n负面清单：避免套话、总结句与模板比喻。\n\n样本：雨落在瓦上，他把信收进袖中。\n\n任务：写第 1 章，目标 3000 字。",
+    "tokens": 157,
+    "budgetReport": {
+      "window": 128000,
+      "reservedTokens": 10000,
+      "usableTokens": 92400,
+      "usedTokens": 157,
+      "ratio": 0.0012265625,
+      "fits": true
+    },
+    "bundleHash": "cf0317a42dc54cd090cb223d61928406d53e9b8223cc002245d0e2b5d45b0597",
+    "cachePrefixHash": "35a730187655161e953812bda0c58da77284cbaa1ee5f6d27a5d4ddc3f40d23d"
+  }
+}

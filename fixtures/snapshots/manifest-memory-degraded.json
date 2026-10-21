@@ -1,0 +1,218 @@
+{
+  "id": "manifest-memory-degraded",
+  "manifest": {
+    "version": 1,
+    "segments": [
+      {
+        "kind": "bible",
+        "sourceId": "bible-v1",
+        "tokens": 20000,
+        "originalTokens": 20000,
+        "count": 4,
+        "originalCount": 4,
+        "trimmed": false,
+        "priority": 1,
+        "cacheable": true
+      },
+      {
+        "kind": "outline",
+        "sourceId": "outline-v1",
+        "tokens": 8000,
+        "originalTokens": 8000,
+        "count": 2,
+        "originalCount": 2,
+        "trimmed": false,
+        "priority": 2,
+        "cacheable": false
+      },
+      {
+        "kind": "summary",
+        "sourceId": "summary-v1",
+        "tokens": 20000,
+        "originalTokens": 20000,
+        "count": 6,
+        "originalCount": 6,
+        "trimmed": false,
+        "priority": 4,
+        "cacheable": false
+      },
+      {
+        "kind": "recall",
+        "sourceId": "recall-0",
+        "tokens": 12000,
+        "originalTokens": 12000,
+        "count": 8,
+        "originalCount": 8,
+        "trimmed": false,
+        "priority": 5,
+        "cacheable": false
+      },
+      {
+        "kind": "reference",
+        "sourceId": "ref-v1",
+        "tokens": 9600,
+        "originalTokens": 9600,
+        "count": 12,
+        "originalCount": 12,
+        "trimmed": false,
+        "priority": 6,
+        "cacheable": false
+      },
+      {
+        "kind": "prompt",
+        "sourceId": "prompt-v1",
+        "tokens": 4000,
+        "originalTokens": 4000,
+        "count": 2,
+        "originalCount": 2,
+        "trimmed": false,
+        "priority": 7,
+        "cacheable": true
+      },
+      {
+        "kind": "sample",
+        "sourceId": "sample-v1",
+        "tokens": 4500,
+        "originalTokens": 4500,
+        "count": 3,
+        "originalCount": 3,
+        "trimmed": false,
+        "priority": 8,
+        "cacheable": false
+      },
+      {
+        "kind": "output_reserve",
+        "sourceId": null,
+        "tokens": 9216,
+        "originalTokens": 9216,
+        "count": 0,
+        "originalCount": 0,
+        "trimmed": false,
+        "priority": 9,
+        "cacheable": false
+      }
+    ],
+    "totalTokens": 87316,
+    "inputTokens": 78100,
+    "usableTokens": 102400,
+    "reservedOutputTokens": 9216,
+    "ratio": 0.68215625,
+    "modelWindow": 128000,
+    "calibratedK": 1.7,
+    "memoryDegraded": true,
+    "trimmed": false,
+    "budget": {
+      "modelWindow": 128000,
+      "usableTokens": 102400,
+      "reservedOutputTokens": 9216,
+      "inputBudget": 93184,
+      "inputTokens": 78100,
+      "totalTokens": 87316,
+      "ratio": 0.68215625,
+      "lines": [
+        {
+          "kind": "bible",
+          "priority": 1,
+          "targetTokens": 22528,
+          "minTokens": 4000,
+          "actualTokens": 20000,
+          "ratio": 0.15625,
+          "count": 4,
+          "maxCount": null,
+          "trimmed": false
+        },
+        {
+          "kind": "outline",
+          "priority": 2,
+          "targetTokens": 8192,
+          "minTokens": 1500,
+          "actualTokens": 8000,
+          "ratio": 0.0625,
+          "count": 2,
+          "maxCount": null,
+          "trimmed": false
+        },
+        {
+          "kind": "constraint",
+          "priority": 3,
+          "targetTokens": 3072,
+          "minTokens": 2500,
+          "actualTokens": 0,
+          "ratio": 0,
+          "count": 0,
+          "maxCount": null,
+          "trimmed": false
+        },
+        {
+          "kind": "summary",
+          "priority": 4,
+          "targetTokens": 19456,
+          "minTokens": 3000,
+          "actualTokens": 20000,
+          "ratio": 0.15625,
+          "count": 6,
+          "maxCount": 5,
+          "trimmed": false
+        },
+        {
+          "kind": "recall",
+          "priority": 5,
+          "targetTokens": 15360,
+          "minTokens": 2000,
+          "actualTokens": 12000,
+          "ratio": 0.09375,
+          "count": 8,
+          "maxCount": 8,
+          "trimmed": false
+        },
+        {
+          "kind": "reference",
+          "priority": 6,
+          "targetTokens": 12288,
+          "minTokens": 1000,
+          "actualTokens": 9600,
+          "ratio": 0.075,
+          "count": 12,
+          "maxCount": 12,
+          "trimmed": false
+        },
+        {
+          "kind": "prompt",
+          "priority": 7,
+          "targetTokens": 8192,
+          "minTokens": 3000,
+          "actualTokens": 4000,
+          "ratio": 0.03125,
+          "count": 2,
+          "maxCount": null,
+          "trimmed": false
+        },
+        {
+          "kind": "sample",
+          "priority": 8,
+          "targetTokens": 4096,
+          "minTokens": 0,
+          "actualTokens": 4500,
+          "ratio": 0.03515625,
+          "count": 3,
+          "maxCount": 3,
+          "trimmed": false
+        },
+        {
+          "kind": "output_reserve",
+          "priority": 9,
+          "targetTokens": 9216,
+          "minTokens": 5000,
+          "actualTokens": 9216,
+          "ratio": 0.072,
+          "count": 0,
+          "maxCount": null,
+          "trimmed": false
+        }
+      ]
+    },
+    "trimLog": [],
+    "memoryModel": "qwen-long"
+  },
+  "warnings": []
+}

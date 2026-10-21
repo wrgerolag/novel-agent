@@ -1,0 +1,159 @@
+/**
+ * 上下文预算表（架构 §8.1，128k 窗口口径）。
+ *
+ * `usable = window × 0.8`；目标占比与最小保护值都按 usable 缩放（128k 为基准）。
+ * **目标占比不是硬上限**：受保护段（圣经/章纲/约束包/提示词核心/输出预留）
+ * 按实际内容占用，剩余预算才由可裁段按阶梯让出——这是「宁可少给参考书，
+ * 也不裁设定」的落地。
+ *
+ * L1–L5 的 12% 在本实现拆成：
+ * - `prompt`（L1/L2/L4/L5，8%，受保护，min 3k）
+ * - `sample`（L3 样本，4%，可裁 3→2→1）
+ * 这样裁剪阶梯的「样本」才是独立可观测、可发 `E_STYLE_SAMPLES_TRIMMED` 的段。
+ */
+'use strict';
+
+import type { ContextSegmentKind } from './types';
+
+export interface BudgetSpec {
+  readonly kind: ContextSegmentKind;
+  readonly priority: number;
+  readonly ratio: number;
+  readonly minTokens: number;
+  readonly cacheable: boolean;
+  /** 段内最大条数（null = 不限）。 */
+  readonly maxCount: number | null;
+  /** 裁剪阶梯的候选条数（summary 用 0 表示「只留卷级」）。 */
+  readonly trimCounts: readonly number[];
+}
+
+/** 128k 采用十进制口径（128,000 → usable 102,400），与架构 §8.1 表的 22.5k 对齐。 */
+export const REFERENCE_BASE_WINDOW = 128_000;
+
+export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
+  bible: {
+    kind: 'bible',
+    priority: 1,
+    ratio: 0.22,
+    minTokens: 4_000,
+    cacheable: true,
+    maxCount: null,
+    trimCounts: [],
+  },
+  outline: {
+    kind: 'outline',
+    priority: 2,
+    ratio: 0.08,
+    minTokens: 1_500,
+    cacheable: false,
+    maxCount: null,
+    trimCounts: [],
+  },
+  constraint: {
+    kind: 'constraint',
+    priority: 3,
+    ratio: 0.03,
+    minTokens: 2_500,
+    cacheable: false,
+    maxCount: null,
+    trimCounts: [],
+  },
+  summary: {
+    kind: 'summary',
+    priority: 4,
+    ratio: 0.19,
+    minTokens: 3_000,
+    cacheable: false,
+    maxCount: 5,
+    trimCounts: [0],
+  },
+  recall: {
+    kind: 'recall',
+    priority: 5,
+    ratio: 0.15,
+    minTokens: 2_000,
+    cacheable: false,
+    maxCount: 8,
+    trimCounts: [8, 5],
+  },
+  reference: {
+    kind: 'reference',
+    priority: 6,
+    ratio: 0.12,
+    minTokens: 1_000,
+    cacheable: false,
+    maxCount: 12,
+    trimCounts: [12, 6, 3],
+  },
+  prompt: {
+    kind: 'prompt',
+    priority: 7,
+    ratio: 0.08,
+    minTokens: 3_000,
+    cacheable: true,
+    maxCount: null,
+    trimCounts: [],
+  },
+  sample: {
+    kind: 'sample',
+    priority: 8,
+    ratio: 0.04,
+    minTokens: 0,
+    cacheable: false,
+    maxCount: 3,
+    trimCounts: [3, 2, 1],
+  },
+  output_reserve: {
+    kind: 'output_reserve',
+    priority: 9,
+    ratio: 0.09,
+    minTokens: 5_000,
+    cacheable: false,
+    maxCount: null,
+    trimCounts: [],
+  },
+};
+
+/** manifest/parts 的稳定顺序（优先级顺序，输出预留最后）。 */
+export const SEGMENT_ORDER: readonly ContextSegmentKind[] = [
+  'bible',
+  'outline',
+  'constraint',
+  'summary',
+  'recall',
+  'reference',
+  'prompt',
+  'sample',
+  'output_reserve',
+];
+
+/** 裁剪顺序（严格）：参考书 → 样本 → 召回 → 摘要。 */
+export const TRIM_ORDER: readonly ContextSegmentKind[] = [
+  'reference',
+  'sample',
+  'recall',
+  'summary',
+];
+
+export interface ScaledBudgetLine {
+  readonly spec: BudgetSpec;
+  readonly targetTokens: number;
+  readonly minTokens: number;
+}
+
+/** 按窗口缩放到目标/最小保护值（128k 为基准）。 */
+export function scaleBudget(modelWindow: number): readonly ScaledBudgetLine[] {
+  if (!Number.isFinite(modelWindow) || modelWindow <= 0) {
+    throw new Error(`模型窗口非法：${String(modelWindow)}`);
+  }
+  const usable = Math.floor(modelWindow * 0.8);
+  const scale = usable / (REFERENCE_BASE_WINDOW * 0.8);
+  return SEGMENT_ORDER.map((kind) => {
+    const spec = BUDGET_SPECS[kind];
+    return {
+      spec,
+      targetTokens: Math.floor(usable * spec.ratio),
+      minTokens: Math.ceil(spec.minTokens * scale),
+    };
+  });
+}

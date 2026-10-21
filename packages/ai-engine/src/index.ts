@@ -45,6 +45,164 @@ export type { RefErrorCode } from './refs/errors';
 export { MAX_REF_BYTES, detectFormat, parseBook } from './refs/parse-ref';
 export type { ParsedBook, ParseBookInput, RefFormat } from './refs/parse-ref';
 export { countWords, normalizeText, xmlToText } from './refs/text';
+
+// ── 嵌入（S1-AI-03；ADR-06） ──
+export { createEmbeddingProviderFromConfig } from './embedding/from-config';
+export type { FromEmbeddingConfigOptions } from './embedding/from-config';
+export { EmbeddingError } from './embedding/errors';
+export type { EmbeddingErrorCode } from './embedding/errors';
+export {
+  createHashEmbeddingProvider,
+  HASH_EMBEDDING_DIM,
+  hashEmbedding,
+  hashSimilarity,
+} from './embedding/hash';
+export type { HashEmbeddingOptions } from './embedding/hash';
+export { createOpenAiCompatibleEmbeddingProvider } from './embedding/openai-compatible';
+export type { OpenAiEmbeddingOptions } from './embedding/openai-compatible';
+export type { EmbeddingProvider, EmbeddingResult } from './embedding/types';
+export { embedQuery, embedRefChunks } from './embedding/embed-refs';
+export type { EmbedRefsOptions, EmbedRefsResult } from './embedding/embed-refs';
+
+// ── 检索 / 向量索引（S1-AI-03；ADR-05） ──
+export {
+  DEFAULT_ROUTE_LIMIT,
+  deleteStaleRefVectors,
+  dropVectorIndex,
+  ensureVectorIndex,
+  explainVectorPlan,
+  HNSW_INDEX_DEFINITION,
+  HNSW_INDEX_NAME,
+  rebuildVectorIndex,
+  upsertChunkVectors,
+  vectorIndexInfo,
+  vectorSearch,
+} from './vector/chunk-vec';
+export type {
+  ChunkHit,
+  ChunkVectorRow,
+  IndexInfo,
+  PlanReport,
+  RebuildIndexResult,
+  VectorSearchMode,
+  VectorSearchOptions,
+  VectorSearchResult,
+} from './vector/chunk-vec';
+export { assertVectorDim, readVectorDim } from './vector/dim';
+export type { VectorDimInfo } from './vector/dim';
+export { RetrievalError } from './vector/errors';
+export type { RetrievalErrorCode, RetrievalErrorDetail } from './vector/errors';
+export { entitySearch } from './vector/entity';
+export type { EntitySearchOptions, EntitySearchResult } from './vector/entity';
+export { coarseChapterSearch } from './vector/coarse';
+export type { CoarseChapterOptions } from './vector/coarse';
+export { hybridSearch } from './vector/hybrid';
+export type {
+  HybridHit,
+  HybridSearchOptions,
+  HybridSearchResult,
+  HybridTimings,
+  RetrievalRoute,
+  RouteStat,
+} from './vector/hybrid';
+export { reciprocalRankFusion, RRF_K } from './vector/rrf';
+export type { FusedItem, FusionOptions, RankedItem, RankedList } from './vector/rrf';
+export {
+  DEFAULT_EF_SEARCH,
+  DEFAULT_ITERATIVE_SCAN,
+  withVectorSession,
+} from './vector/session';
+export type {
+  IterativeScanMode,
+  VectorSessionInfo,
+  VectorSessionOptions,
+} from './vector/session';
+export { trigramSearch } from './vector/trigram';
+export type { TrigramSearchOptions } from './vector/trigram';
+export { asSqlDb } from './sql/db';
+export type { SqlDb, SqlSession } from './sql/db';
+export { escapeLike, normalizeQuery } from './sql/like';
+export { cosineSimilarity, l2Normalize, toVectorLiteral } from './sql/vector';
+
+// ── 上下文组装（S1-AI-05；架构 §8.1） ──
+export {
+  buildContext,
+  ContextAssembler,
+  ContextAssemblerError,
+  toSseWarningFrames,
+} from './context/assembler';
+export type { ContextAssemblerOptions, ContextOverflowDetail } from './context/assembler';
+export {
+  BUDGET_SPECS,
+  REFERENCE_BASE_WINDOW,
+  scaleBudget,
+  SEGMENT_ORDER,
+  TRIM_ORDER,
+} from './context/budget';
+export type { BudgetSpec, ScaledBudgetLine } from './context/budget';
+export {
+  calibrateTokenRatio,
+  countChars,
+  DEFAULT_TOKEN_RATIO,
+  estimateTokens as estimateContextTokens,
+  MAX_TOKEN_RATIO,
+  MIN_TOKEN_RATIO,
+} from './context/token-estimator';
+export type {
+  BudgetLine,
+  ConstraintSource,
+  ContextBuildResult,
+  ContextBudgetReport,
+  ContextItem,
+  ContextManifest,
+  ContextPart,
+  ContextSegment,
+  ContextSegmentKind,
+  ContextSources,
+  ContextWarning,
+  ContextWarningCode,
+  ContextWarningDetails,
+  SseWarningFrame,
+  TrimEvent,
+  TrimReason,
+} from './context/types';
+
+// ── 文风检测（S1-AI-07；QA-04 ⑥ 黄金值对拍） ──
+export {
+  computeStyleMetrics,
+  countCjk,
+  findNegativeHits,
+  round4,
+  splitSentences,
+  StyleChecker,
+} from './style/metrics';
+export type {
+  NegativeHit,
+  StyleCheckOptions,
+  StyleMetrics,
+  StyleReport,
+} from './style/metrics';
+
+// ── 单章规则层（S1-AI-07；四维确定性规则） ──
+export { checkChapterRules, RuleChecker } from './check/rule-checker';
+export type {
+  ChapterRuleContext,
+  CharacterFactRule,
+  ForeshadowRule,
+  OutlineEvent,
+  RuleDimension,
+  RuleIssue,
+  RuleIssueCode,
+  RuleReport,
+  TimelineConstraint,
+} from './check/types';
+
+// ── 单章生成链路（S1-AI-07） ──
+export { ChapterGenerator, generateChapter } from './chapter/generate';
+export type {
+  ChapterGenerationInput,
+  ChapterGenerationResult,
+} from './chapter/generate';
 export { hashBytes, importReferenceBook } from './refs/import-ref';
 export type { ImportOutcome, ImportRefInput, ImportStorage } from './refs/import-ref';
 export { decodePlainText, gbkAvailable } from './refs/formats/txt';

@@ -1,25 +1,84 @@
+/**
+ * 提示词资产与装配（S1-AI-06；架构 §8.2）。
+ *
+ * 纯函数包：不 import storage、不读库、不调模型。
+ * - 层定义与顺序：L1–L7 + worldview，稳定前缀在前；
+ * - PromptAssembler：bundleHash / cachePrefixHash / budgetReport；
+ * - PurityGuard：模板保存前的审核指令闸门（ADR-19）；
+ * - L1–L5 内置模板、仿写强度映射、模板渲染。
+ */
+'use strict';
+
 import type { NovelId } from '@novel/shared-types';
 
-/**
- * L1–L7 提示词模板资产（架构 §3.2；保持纯粹，模板内容由 server 传入，
- * 不得 import storage）。
- *
- * 骨架期占位：layers.ts / assembler.ts / purity/* / templates/* / calibration.ts
- * 在提示词体系相关任务展开。
- */
+export {
+  DEFAULT_PROMPT_ORDER,
+  DYNAMIC_PROMPT_LAYERS,
+  isDynamicSegment,
+  isPromptSegmentKey,
+  isStableSegment,
+  PROMPT_LAYERS,
+  STABLE_PROMPT_LAYERS,
+} from './layers';
+export type { PromptLayer, PromptSegmentKey } from './layers';
 
-/** 提示词层编号（L1 系统层 … L7 评测层）。 */
-export type PromptLayer = 'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'L6' | 'L7';
+export {
+  assemblePrompt,
+  canonicalJson,
+  estimatePromptTokens,
+  PromptAssembler,
+  PromptAssemblyError,
+  PROMPT_TOKEN_RATIO,
+  sha256Hex,
+} from './assembler/assembler';
+export type {
+  PromptAssembleInput,
+  PromptAssemblyErrorCode,
+  PromptBudget,
+  PromptBudgetReport,
+  PromptBundle,
+  PromptLayerInput,
+  PromptLayerInputs,
+  PromptSegment,
+  PromptVar,
+  PromptVars,
+} from './assembler/assembler';
 
-/** 层顺序常量（装配顺序自上而下）。 */
-export const PROMPT_LAYERS: readonly PromptLayer[] = [
-  'L1',
-  'L2',
-  'L3',
-  'L4',
-  'L5',
-  'L6',
-  'L7',
-];
+export {
+  assertPromptPure,
+  checkPurity,
+  PromptPurityError,
+} from './purity/guard';
+export type { PurityResult, PurityViolation } from './purity/guard';
+export { PURITY_RULES } from './purity/rules';
+export type { PurityRule, PurityRuleId } from './purity/rules';
+
+export {
+  BUILT_IN_L4_TASK_TEMPLATES,
+  BUILT_IN_TEMPLATES,
+  L1_SYSTEM_TEMPLATE,
+  L2_STYLE_TEMPLATE,
+  L3_SAMPLE_TEMPLATE,
+  L4_CHAPTER_TEMPLATE,
+  L5_NEGATIVE_ITEMS,
+  L5_VARIANT_COUNTS,
+  renderNegativeListByStrength,
+  renderTemplate,
+  resolveStrengthProfile,
+  selectSamplesByStrength,
+  STRENGTH_PROFILES,
+  structureInstructionFor,
+  TemplateRenderError,
+} from './templates';
+export type {
+  BuiltInTemplate,
+  ImitationStrength,
+  L4TaskKind,
+  L4TaskTemplate,
+  NegativeListVariant,
+  RenderTemplateOptions,
+  StrengthProfile,
+  TemplateVars,
+} from './templates';
 
 export type { NovelId };

@@ -1,0 +1,70 @@
+{
+  "id": "prompt-outline-01",
+  "bundle": {
+    "taskKind": "outline",
+    "segments": [
+      {
+        "key": "L1",
+        "versionId": "builtin-l1-v1",
+        "contentHash": "00c98d0304a5a09c2bc71c3e157b4620f8e8301b5f11c8a9656259b9c73562c7",
+        "tokens": 24,
+        "cacheable": true,
+        "stable": true,
+        "textStart": 0,
+        "textEnd": 14
+      },
+      {
+        "key": "L2",
+        "versionId": "builtin-l2-v1",
+        "contentHash": "1b971b3b0e77d660f0bc50faa745e0bc3d55edd93dd89796a497fd3e981cdb8c",
+        "tokens": 24,
+        "cacheable": true,
+        "stable": true,
+        "textStart": 16,
+        "textEnd": 30
+      },
+      {
+        "key": "L5",
+        "versionId": "builtin-l5-v1",
+        "contentHash": "cfa9c41ef2d1a400dec83a703b4f132c89e92a5bf80d747387defa7d9dceefff",
+        "tokens": 33,
+        "cacheable": true,
+        "stable": true,
+        "textStart": 32,
+        "textEnd": 51
+      },
+      {
+        "key": "L3",
+        "versionId": "sample-v1",
+        "contentHash": "7472f996de6f1e2a33778b9559016f253bcc7e0d60cbf41c440952f74f704cfd",
+        "tokens": 29,
+        "cacheable": false,
+        "stable": false,
+        "textStart": 53,
+        "textEnd": 70
+      },
+      {
+        "key": "L4",
+        "versionId": "builtin-l4-outline-v1",
+        "contentHash": "e34d35c341fe3647a2640ccc49515aa8e215f0b64d8b2580668907eda078b3f6",
+        "tokens": 33,
+        "cacheable": false,
+        "stable": false,
+        "textStart": 72,
+        "textEnd": 91
+      }
+    ],
+    "text": "你是小说主笔，只写当前章节。\n\n风格：短句为主，少用抽象词。\n\n负面清单：避免套话、总结句与模板比喻。\n\n样本：雨落在瓦上，他把信收进袖中。\n\n任务：生成第 1 章章纲，六字段齐全。",
+    "tokens": 155,
+    "budgetReport": {
+      "window": 128000,
+      "reservedTokens": 10000,
+      "usableTokens": 92400,
+      "usedTokens": 155,
+      "ratio": 0.0012109375,
+      "fits": true
+    },
+    "bundleHash": "63f27d0d43d7e72f6812111e176bbebf5222793f44cba11870626b3500b8d329",
+    "cachePrefixHash": "35a730187655161e953812bda0c58da77284cbaa1ee5f6d27a5d4ddc3f40d23d"
+  }
+}

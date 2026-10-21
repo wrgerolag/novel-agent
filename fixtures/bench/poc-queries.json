@@ -1,0 +1,320 @@
+{
+  "generatedAt": "2026-10-21T03:51:24.047Z",
+  "book": "fixtures/bench/poc-book.txt",
+  "bookTitle": "风起长街",
+  "seed": 20261021,
+  "embedding": "deterministic-hash(text) dim=1024 (lexical, not semantic)",
+  "method": "专用 50 万字生成小说（200 章）：17 个受控稀有 2 字名（各出现 1 次）+ 17 个常见词（≥20 块）+ 16 个唯一短语（各出现 1 次）；金标准=包含该字符串的所有块（由语料直接计算，不调用检索）",
+  "counts": {
+    "common2": 17,
+    "rare2": 17,
+    "ge3": 16
+  },
+  "stats": {
+    "words": 521369,
+    "chapters": 200,
+    "chunks": 1353
+  },
+  "queries": [
+    {
+      "query": "雨夜",
+      "tier": "2-common",
+      "goldChunks": 989,
+      "source": "opening"
+    },
+    {
+      "query": "灯下",
+      "tier": "2-common",
+      "goldChunks": 1100,
+      "source": "opening"
+    },
+    {
+      "query": "书房",
+      "tier": "2-common",
+      "goldChunks": 994,
+      "source": "opening"
+    },
+    {
+      "query": "窗外",
+      "tier": "2-common",
+      "goldChunks": 1000,
+      "source": "opening"
+    },
+    {
+      "query": "长街",
+      "tier": "2-common",
+      "goldChunks": 1243,
+      "source": "opening"
+    },
+    {
+      "query": "旧信",
+      "tier": "2-common",
+      "goldChunks": 154,
+      "source": "opening"
+    },
+    {
+      "query": "刀鞘",
+      "tier": "2-common",
+      "goldChunks": 40,
+      "source": "opening"
+    },
+    {
+      "query": "足迹",
+      "tier": "2-common",
+      "goldChunks": 1095,
+      "source": "opening"
+    },
+    {
+      "query": "掌心",
+      "tier": "2-common",
+      "goldChunks": 1091,
+      "source": "opening"
+    },
+    {
+      "query": "风口",
+      "tier": "2-common",
+      "goldChunks": 1220,
+      "source": "opening"
+    },
+    {
+      "query": "石阶",
+      "tier": "2-common",
+      "goldChunks": 1244,
+      "source": "opening"
+    },
+    {
+      "query": "灯影",
+      "tier": "2-common",
+      "goldChunks": 995,
+      "source": "opening"
+    },
+    {
+      "query": "寒意",
+      "tier": "2-common",
+      "goldChunks": 76,
+      "source": "opening"
+    },
+    {
+      "query": "故人",
+      "tier": "2-common",
+      "goldChunks": 110,
+      "source": "opening"
+    },
+    {
+      "query": "归途",
+      "tier": "2-common",
+      "goldChunks": 991,
+      "source": "opening"
+    },
+    {
+      "query": "马车",
+      "tier": "2-common",
+      "goldChunks": 1115,
+      "source": "opening"
+    },
+    {
+      "query": "衣袖",
+      "tier": "2-common",
+      "goldChunks": 1096,
+      "source": "opening"
+    },
+    {
+      "query": "岳珩",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "裴烬",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "温峤",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "陆昀",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "宋祁",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "谢澜",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "苏澈",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "萧砚",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "顾棠",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "林朔",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "闻笛",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "江烬",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "秦昭",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "柳眠",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "楚珩",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "程砚",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "许棠",
+      "tier": "2-rare",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "青石桥下的约定",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "归雁塔的旧信",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "琥珀铃响了三次",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "雪夜里的刀光",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "灯芯将尽时",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "南巷第三扇门",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "半枚铜钱的背面",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "暴雨前的蝉鸣",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "第七次敲钟",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "断线的纸鸢",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "枯井底的灯",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "墨迹未干的信",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "长廊尽头的影子",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "子时三刻的钟声",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "北岸渡口的船",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    },
+    {
+      "query": "雪落满旧台阶",
+      "tier": "3+",
+      "goldChunks": 1,
+      "source": "opening"
+    }
+  ]
+}

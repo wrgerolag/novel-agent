@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "file": "golden-01.txt",
+  "generatedBy": "ops/fixtures-style.ts",
+  "independentOf": "packages/ai-engine/src/style/metrics.ts",
+  "negativePhrases": [
+    "空气仿佛凝固",
+    "心中五味杂陈"
+  ],
+  "metrics": {
+    "charCount": 846,
+    "sentenceCount": 54,
+    "avgSentenceLen": 15.6667,
+    "sentenceCv": 0.5684,
+    "dialogueRatio": 0.0827,
+    "gram4Repeat": 0.0059,
+    "negativeHits": 2
+  }
+}

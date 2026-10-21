@@ -17,8 +17,8 @@ ops/*.pid
 # 工具与工作区私有目录
 .workbuddy/
 
-# 性能基准报告（bench 归后续 WBS）
-bench/reports/
+# 性能基准报告：S1-AI-03 起归档进仓库（可重复执行，报告是证据）
+bench/reports/*.tmp
 
 # vite 构建残留（config 依赖时间戳临时文件）
 *.timestamp-*.mjs
@@ -27,3 +27,6 @@ bench/reports/
 fixtures/refs/*.txt
 fixtures/refs/*.docx
 fixtures/refs/*.epub
+
+# POC-01 小说由 generatePocBook() 生成（固定 seed，可复现，体积大）
+fixtures/bench/*.txt
