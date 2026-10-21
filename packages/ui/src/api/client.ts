@@ -288,6 +288,34 @@ export interface RecoveryCandidateView {
   readonly createdAt: string;
 }
 
+/** 档案抽取运行（S1-AI-04）。 */
+export interface ExtractionRunView {
+  readonly id: string;
+  readonly status: 'running' | 'completed' | 'failed';
+  readonly totalChapters: number;
+  readonly doneChapters: number;
+  readonly skippedChapters: number;
+  readonly errorCode: string | null;
+}
+
+export interface ExtractionStepView {
+  readonly id: string;
+  readonly chapterNo: number;
+  readonly status: string;
+  readonly attempt: number;
+  readonly items: Record<string, unknown> | null;
+  readonly errorCode: string | null;
+}
+
+/** 待确认实体（审批后才进设定圣经）。 */
+export interface EntityProposalView {
+  readonly id: string;
+  readonly kind: 'character' | 'world';
+  readonly name: string;
+  readonly payload: Record<string, unknown>;
+  readonly status: 'pending' | 'approved' | 'rejected';
+}
+
 export interface ImportView {
   readonly id: string;
   readonly workId: string;
@@ -462,8 +490,21 @@ export const api = {
     }
   },
 
-  startArchive(workId: string): Promise<{ taskId: string }> {
+  startArchive(workId: string): Promise<{ taskId: string; runId: string; totalChapters: number }> {
     return request('POST', `/works/${workId}/archives`);
+  },
+  getExtractionRun(workId: string, runId: string): Promise<{ run: ExtractionRunView; steps: readonly ExtractionStepView[] }> {
+    return request('GET', `/works/${workId}/archive-extractions/${runId}`);
+  },
+  listEntityProposals(workId: string): Promise<{ items: readonly EntityProposalView[] }> {
+    return request('GET', `/works/${workId}/entity-proposals`);
+  },
+  decideEntityProposal(
+    id: string,
+    decision: 'approve' | 'reject',
+    patch?: Record<string, unknown>,
+  ): Promise<{ proposal: EntityProposalView; bible: Record<string, unknown> | null }> {
+    return request('POST', `/entity-proposals/${id}/${decision}`, patch === undefined ? {} : { patch });
   },
   async getLatestArchive(workId: string): Promise<ArchiveView | null> {
     try {

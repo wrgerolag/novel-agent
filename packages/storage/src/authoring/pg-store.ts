@@ -25,7 +25,12 @@ import type {
   BibleTimelineRecord,
   BibleWorldRecord,
   CreateMaterialInput,
+  CreateEntityProposalsInput,
+  CreateExtractionRunInput,
   CreateOutlineInput,
+  EntityProposalRecord,
+  ExtractionRunRecord,
+  ExtractionStepRecord,
   KnowledgeHit,
   ListMaterialsInput,
   ListWorksInput,
@@ -35,6 +40,7 @@ import type {
   OutlineDetailRecord,
   OutlineRecord,
   Page,
+  RecordExtractionStepInput,
   RefChapterRecord,
   RefListRecord,
   UpdateMaterialInput,
@@ -281,21 +287,20 @@ async function readArchive(q: Queryable, id: string): Promise<ArchiveRecord | nu
   const base = await q.query<ArchiveRow>('SELECT * FROM archives WHERE id = $1', [id]);
   const row = base.rows[0];
   if (row === undefined) return null;
-  const [characters, relations, world, style] = await Promise.all([
-    q.query<ArchiveCharacterRow>(
-      'SELECT * FROM archive_characters WHERE archive_id = $1 ORDER BY created_at, id',
-      [id],
-    ),
-    q.query<ArchiveRelationRow>(
-      'SELECT * FROM archive_relations WHERE archive_id = $1 ORDER BY created_at, id',
-      [id],
-    ),
-    q.query<ArchiveWorldRow>(
-      'SELECT * FROM archive_world WHERE archive_id = $1 ORDER BY created_at, id',
-      [id],
-    ),
-    q.query<ArchiveStyleRow>('SELECT * FROM archive_style WHERE archive_id = $1 LIMIT 1', [id]),
-  ]);
+  // 顺序查询：q 可能是事务内单个 client（Promise.all 会触发并发告警）。
+  const characters = await q.query<ArchiveCharacterRow>(
+    'SELECT * FROM archive_characters WHERE archive_id = $1 ORDER BY created_at, id',
+    [id],
+  );
+  const relations = await q.query<ArchiveRelationRow>(
+    'SELECT * FROM archive_relations WHERE archive_id = $1 ORDER BY created_at, id',
+    [id],
+  );
+  const world = await q.query<ArchiveWorldRow>(
+    'SELECT * FROM archive_world WHERE archive_id = $1 ORDER BY created_at, id',
+    [id],
+  );
+  const style = await q.query<ArchiveStyleRow>('SELECT * FROM archive_style WHERE archive_id = $1 LIMIT 1', [id]);
   return {
     id: row.id,
     workId: row.work_id,
@@ -430,6 +435,124 @@ async function copyArchiveChildren(
   );
 }
 
+function strOrNull(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+}
+
+interface ExtractionRunRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  task_id: string | null;
+  status: string;
+  total_chapters: number;
+  done_chapters: number;
+  skipped_chapters: number;
+  error_code: string | null;
+  created_at: Date;
+  finished_at: Date | null;
+}
+
+const toExtractionRun = (row: ExtractionRunRow): ExtractionRunRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  taskId: row.task_id,
+  status: row.status === 'completed' || row.status === 'failed' ? row.status : 'running',
+  totalChapters: row.total_chapters,
+  doneChapters: row.done_chapters,
+  skippedChapters: row.skipped_chapters,
+  errorCode: row.error_code,
+  createdAt: row.created_at,
+  finishedAt: row.finished_at,
+});
+
+interface ExtractionStepRow extends Record<string, unknown> {
+  id: string;
+  run_id: string;
+  ref_id: string | null;
+  chapter_no: number;
+  status: string;
+  attempt: number;
+  items_json: unknown;
+  tokens_in: number;
+  tokens_out: number;
+  duration_ms: number | null;
+  error_code: string | null;
+}
+
+const toExtractionStep = (row: ExtractionStepRow): ExtractionStepRecord => ({
+  id: row.id,
+  runId: row.run_id,
+  refId: row.ref_id,
+  chapterNo: row.chapter_no,
+  status:
+    row.status === 'done' || row.status === 'skipped' || row.status === 'failed' || row.status === 'running'
+      ? row.status
+      : 'pending',
+  attempt: row.attempt,
+  items:
+    typeof row.items_json === 'object' && row.items_json !== null
+      ? (row.items_json as Record<string, unknown>)
+      : null,
+  tokensIn: row.tokens_in,
+  tokensOut: row.tokens_out,
+  durationMs: row.duration_ms,
+  errorCode: row.error_code,
+});
+
+interface EntityProposalRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  run_id: string | null;
+  kind: string;
+  name: string;
+  payload_json: Record<string, unknown>;
+  status: string;
+  resolved_entity_id: string | null;
+  created_at: Date;
+  decided_at: Date | null;
+}
+
+const toEntityProposal = (row: EntityProposalRow): EntityProposalRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  runId: row.run_id,
+  kind: row.kind === 'world' ? 'world' : 'character',
+  name: row.name,
+  payload: row.payload_json,
+  status: row.status === 'approved' || row.status === 'rejected' ? row.status : 'pending',
+  resolvedEntityId: row.resolved_entity_id,
+  createdAt: row.created_at,
+  decidedAt: row.decided_at,
+});
+
+/** 复制圣经子表到新版本（与 updateBibleEntity 的复制口径一致）。 */
+async function cloneBibleChildren(client: Queryable, fromId: string, toId: string): Promise<void> {  await client.query(
+    `INSERT INTO bible_characters
+       (bible_id, name, role, appearance, identity, ability, traits, speech, first_chapter_no, status, notes)
+     SELECT $2, name, role, appearance, identity, ability, traits, speech, first_chapter_no, status, notes
+       FROM bible_characters WHERE bible_id = $1`,
+    [fromId, toId],
+  );
+  await client.query(
+    `INSERT INTO bible_world_rules (bible_id, name, rule, taboo)
+     SELECT $2, name, rule, taboo FROM bible_world_rules WHERE bible_id = $1`,
+    [fromId, toId],
+  );
+  await client.query(
+    `INSERT INTO bible_timeline (bible_id, label, story_time, chapter_no, event, characters_json)
+     SELECT $2, label, story_time, chapter_no, event, characters_json
+       FROM bible_timeline WHERE bible_id = $1`,
+    [fromId, toId],
+  );
+  await client.query(
+    `INSERT INTO bible_foreshadows
+       (bible_id, label, set_chapter_no, planned_payoff_chapter_no, status, notes)
+     SELECT $2, label, set_chapter_no, planned_payoff_chapter_no, status, notes
+       FROM bible_foreshadows WHERE bible_id = $1`,
+    [fromId, toId],
+  );
+}
+
 interface BibleRow extends Record<string, unknown> {
   id: string;
   work_id: string;
@@ -441,24 +564,23 @@ async function readBible(q: Queryable, id: string): Promise<BibleRecord> {
   const base = await q.query<BibleRow>('SELECT * FROM story_bible WHERE id = $1', [id]);
   const row = base.rows[0];
   if (row === undefined) throw new StateConflictError('story_bible', `设定圣经 ${id} 不存在`);
-  const [characters, world, timeline, foreshadows] = await Promise.all([
-    q.query<Record<string, unknown>>(
-      'SELECT * FROM bible_characters WHERE bible_id = $1 ORDER BY created_at, id',
-      [id],
-    ),
-    q.query<Record<string, unknown>>(
-      'SELECT * FROM bible_world_rules WHERE bible_id = $1 ORDER BY created_at, id',
-      [id],
-    ),
-    q.query<Record<string, unknown>>(
-      'SELECT * FROM bible_timeline WHERE bible_id = $1 ORDER BY chapter_no NULLS LAST, created_at, id',
-      [id],
-    ),
-    q.query<Record<string, unknown>>(
-      'SELECT * FROM bible_foreshadows WHERE bible_id = $1 ORDER BY created_at, id',
-      [id],
-    ),
-  ]);
+  // 顺序查询：q 可能是事务内的单个 client，Promise.all 会触发「client 正在执行查询」的并发告警。
+  const characters = await q.query<Record<string, unknown>>(
+    'SELECT * FROM bible_characters WHERE bible_id = $1 ORDER BY created_at, id',
+    [id],
+  );
+  const world = await q.query<Record<string, unknown>>(
+    'SELECT * FROM bible_world_rules WHERE bible_id = $1 ORDER BY created_at, id',
+    [id],
+  );
+  const timeline = await q.query<Record<string, unknown>>(
+    'SELECT * FROM bible_timeline WHERE bible_id = $1 ORDER BY chapter_no NULLS LAST, created_at, id',
+    [id],
+  );
+  const foreshadows = await q.query<Record<string, unknown>>(
+    'SELECT * FROM bible_foreshadows WHERE bible_id = $1 ORDER BY created_at, id',
+    [id],
+  );
   return {
     id: row.id,
     workId: row.work_id,
@@ -1020,6 +1142,233 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
         const archive = await readArchive(client, newId);
         if (archive === null) throw new StateConflictError('archives', `档案版本 ${newId} 读取失败`);
         return archive;
+      });
+    },
+
+    async createExtractionRun(input: CreateExtractionRunInput) {
+      const result = await pool.query<ExtractionRunRow>(
+        `INSERT INTO archive_extraction_runs (work_id, task_id, total_chapters)
+         VALUES ($1, $2, $3) RETURNING *`,
+        [input.workId, input.taskId ?? null, input.totalChapters],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('archive_extraction_runs', '抽取运行插入失败');
+      return toExtractionRun(row);
+    },
+
+    async recordExtractionStep(input: RecordExtractionStepInput) {
+      // 注意：ref_id 可为 NULL（参考书删除后收据仍在），而 PG 的 UNIQUE 不约束 NULL，
+      // 因此不能用 ON CONFLICT —— 先 UPDATE，未命中再 INSERT。
+      const updated = await pool.query(
+        `UPDATE archive_extraction_steps
+            SET status = $4, attempt = $5, items_json = $6::jsonb,
+                tokens_in = $7, tokens_out = $8, duration_ms = $9, error_code = $10,
+                updated_at = now()
+          WHERE run_id = $1
+            AND ref_id IS NOT DISTINCT FROM $2
+            AND chapter_no = $3`,
+        [
+          input.runId,
+          input.refId,
+          input.chapterNo,
+          input.status,
+          input.attempt,
+          input.items === undefined || input.items === null ? null : JSON.stringify(input.items),
+          input.tokensIn ?? 0,
+          input.tokensOut ?? 0,
+          input.durationMs ?? null,
+          input.errorCode ?? null,
+        ],
+      );
+      if ((updated.rowCount ?? 0) > 0) return;
+      await pool.query(
+        `INSERT INTO archive_extraction_steps
+           (run_id, ref_id, chapter_no, status, attempt, items_json, tokens_in, tokens_out, duration_ms, error_code)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10)`,
+        [
+          input.runId,
+          input.refId,
+          input.chapterNo,
+          input.status,
+          input.attempt,
+          input.items === undefined || input.items === null ? null : JSON.stringify(input.items),
+          input.tokensIn ?? 0,
+          input.tokensOut ?? 0,
+          input.durationMs ?? null,
+          input.errorCode ?? null,
+        ],
+      );
+    },
+
+    async finishExtractionRun(id, input) {
+      const result = await pool.query<ExtractionRunRow>(
+        `UPDATE archive_extraction_runs
+            SET status = $2, done_chapters = $3, skipped_chapters = $4,
+                error_code = $5, finished_at = now()
+          WHERE id = $1
+          RETURNING *`,
+        [id, input.status, input.doneChapters, input.skippedChapters, input.errorCode ?? null],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('archive_extraction_runs', `抽取运行 ${id} 不存在`);
+      return toExtractionRun(row);
+    },
+
+    async getExtractionRun(id) {
+      const run = await pool.query<ExtractionRunRow>(
+        'SELECT * FROM archive_extraction_runs WHERE id = $1',
+        [id],
+      );
+      const row = run.rows[0];
+      if (row === undefined) return null;
+      const steps = await pool.query<ExtractionStepRow>(
+        `SELECT * FROM archive_extraction_steps
+          WHERE run_id = $1
+          ORDER BY chapter_no, ref_id`,
+        [id],
+      );
+      return { run: toExtractionRun(row), steps: steps.rows.map(toExtractionStep) };
+    },
+
+    async createEntityProposals(input: CreateEntityProposalsInput) {
+      const rows: EntityProposalRecord[] = [];
+      const items = [
+        ...input.characters.map((item) => ({ kind: 'character' as const, ...item })),
+        ...input.world.map((item) => ({ kind: 'world' as const, ...item })),
+      ];
+      for (const item of items) {
+        const result = await pool.query<EntityProposalRow>(
+          `INSERT INTO entity_proposals (work_id, run_id, kind, name, payload_json)
+           VALUES ($1, $2, $3, $4, $5::jsonb)
+           ON CONFLICT (work_id, kind, name) DO UPDATE SET
+             payload_json = entity_proposals.payload_json || EXCLUDED.payload_json,
+             run_id = EXCLUDED.run_id
+           WHERE entity_proposals.status = 'pending'
+           RETURNING *`,
+          [input.workId, input.runId ?? null, item.kind, item.name, JSON.stringify(item.payload)],
+        );
+        const row = result.rows[0];
+        if (row !== undefined) rows.push(toEntityProposal(row));
+      }
+      return rows;
+    },
+
+    async listEntityProposals(workId, status = 'pending') {
+      const result = await pool.query<EntityProposalRow>(
+        `SELECT * FROM entity_proposals
+          WHERE work_id = $1 AND status = $2
+          ORDER BY created_at, id`,
+        [workId, status],
+      );
+      return result.rows.map(toEntityProposal);
+    },
+
+    async decideEntityProposal(id, decision, patch = {}) {
+      return inTransaction(pool, async (client) => {
+        const found = await client.query<EntityProposalRow>(
+          'SELECT * FROM entity_proposals WHERE id = $1 FOR UPDATE',
+          [id],
+        );
+        const row = found.rows[0];
+        if (row === undefined) throw new StateConflictError('entity_proposals', `提案 ${id} 不存在`);
+        if (row.status !== 'pending') {
+          throw new StateConflictError('entity_proposals', `提案 ${id} 已处理（${row.status}）`);
+        }
+        if (decision === 'reject') {
+          const updated = await client.query<EntityProposalRow>(
+            `UPDATE entity_proposals SET status = 'rejected', decided_at = now()
+              WHERE id = $1 RETURNING *`,
+            [id],
+          );
+          return { proposal: toEntityProposal(updated.rows[0] as EntityProposalRow), bible: null };
+        }
+
+        const payload = { ...row.payload_json, ...patch };
+        const name =
+          typeof payload.name === 'string' && payload.name.trim() !== '' ? payload.name.trim() : row.name;
+
+        const latest = await client.query<BibleRow>(
+          'SELECT * FROM story_bible WHERE work_id = $1 ORDER BY version DESC LIMIT 1',
+          [row.work_id],
+        );
+        const old = latest.rows[0];
+        let bibleId: string;
+        if (old === undefined) {
+          const created = await client.query<BibleRow>(
+            `INSERT INTO story_bible (work_id, version) VALUES ($1, 1) RETURNING *`,
+            [row.work_id],
+          );
+          bibleId = (created.rows[0] as BibleRow).id;
+        } else {
+          const created = await client.query<BibleRow>(
+            `INSERT INTO story_bible (work_id, version) VALUES ($1, $2) RETURNING *`,
+            [row.work_id, old.version + 1],
+          );
+          bibleId = (created.rows[0] as BibleRow).id;
+          await cloneBibleChildren(client, old.id, bibleId);
+        }
+
+        let entityId: string | undefined;
+        if (row.kind === 'character') {
+          const notes: string[] = [];
+          if (Array.isArray(payload.aliases) && payload.aliases.length > 0) {
+            notes.push(`别名：${payload.aliases.map((alias) => String(alias)).join('、')}`);
+          }
+          if (typeof payload.notes === 'string' && payload.notes.trim() !== '') notes.push(payload.notes.trim());
+          const inserted = await client.query<{ id: string }>(
+            `INSERT INTO bible_characters
+               (bible_id, name, role, identity, traits, speech, first_chapter_no, status, notes)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8)
+             ON CONFLICT (bible_id, name) DO UPDATE SET
+               role = COALESCE(bible_characters.role, EXCLUDED.role),
+               identity = COALESCE(bible_characters.identity, EXCLUDED.identity),
+               traits = COALESCE(bible_characters.traits, EXCLUDED.traits),
+               speech = COALESCE(bible_characters.speech, EXCLUDED.speech),
+               first_chapter_no = COALESCE(bible_characters.first_chapter_no, EXCLUDED.first_chapter_no),
+               notes = COALESCE(bible_characters.notes, EXCLUDED.notes),
+               updated_at = now()
+             RETURNING id`,
+            [
+              bibleId,
+              name,
+              strOrNull(payload.role),
+              strOrNull(payload.identity),
+              strOrNull(payload.traits),
+              strOrNull(payload.speech),
+              numOrNull(payload.firstChapterNo),
+              notes.length === 0 ? null : notes.join('；'),
+            ],
+          );
+          entityId = inserted.rows[0]?.id;
+        } else {
+          const inserted = await client.query<{ id: string }>(
+            `INSERT INTO bible_world_rules (bible_id, name, rule, taboo)
+             SELECT $1, $2, $3, $4
+              WHERE NOT EXISTS (
+                SELECT 1 FROM bible_world_rules WHERE bible_id = $1 AND name = $2
+              )
+             RETURNING id`,
+            [bibleId, name, strOrNull(payload.rule), strOrNull(payload.taboo)],
+          );
+          entityId = inserted.rows[0]?.id;
+          if (entityId === undefined) {
+            const existing = await client.query<{ id: string }>(
+              'SELECT id FROM bible_world_rules WHERE bible_id = $1 AND name = $2',
+              [bibleId, name],
+            );
+            entityId = existing.rows[0]?.id;
+          }
+        }
+
+        const updated = await client.query<EntityProposalRow>(
+          `UPDATE entity_proposals
+              SET status = 'approved', resolved_entity_id = $2, decided_at = now(), payload_json = $3::jsonb
+            WHERE id = $1
+            RETURNING *`,
+          [id, entityId ?? null, JSON.stringify(payload)],
+        );
+        const bible = await readBible(client, bibleId);
+        return { proposal: toEntityProposal(updated.rows[0] as EntityProposalRow), bible };
       });
     },
 

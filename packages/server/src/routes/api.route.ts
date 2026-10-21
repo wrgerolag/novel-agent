@@ -364,6 +364,30 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     return send(reply, request, await runtime.getLatestArchive(params(request).id ?? ''));
   });
 
+  // ── 抽取运行 / 实体提案（S1-AI-04） ────────────────────────────────────
+  app.get('/works/:id/archive-extractions/:runId', async (request, reply) => {
+    return send(reply, request, await runtime.getExtractionRun(params(request).runId ?? ''));
+  });
+
+  app.get('/works/:id/entity-proposals', async (request, reply) => {
+    return send(reply, request, await runtime.listEntityProposals(params(request).id ?? ''));
+  });
+
+  for (const decision of ['approve', 'reject'] as const) {
+    app.post(`/entity-proposals/:id/${decision}`, async (request, reply) => {
+      const body = request.body === undefined ? {} : bodyOf(request);
+      const patch =
+        typeof body.patch === 'object' && body.patch !== null && !Array.isArray(body.patch)
+          ? (body.patch as Record<string, unknown>)
+          : {};
+      return send(
+        reply,
+        request,
+        await runtime.decideEntityProposal(params(request).id ?? '', decision, patch),
+      );
+    });
+  }
+
   app.post('/works/:id/archives/:archiveId/versions', async (request, reply) => {
     const body = bodyOf(request);
     const rowVersion = rowVersionOf(body);

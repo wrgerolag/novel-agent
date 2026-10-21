@@ -13,6 +13,8 @@ import {
   type ArchiveCharacter,
   type ArchiveStyle,
   type ArchiveView,
+  type EntityProposalView,
+  type ExtractionRunView,
   type OutlineDetailView,
   type OutlineView,
   type RefItem,
@@ -63,6 +65,9 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
   const [plot, setPlot] = useState('');
   const [characters, setCharacters] = useState<readonly ArchiveCharacter[]>([]);
   const [world, setWorld] = useState<readonly ArchiveView['world'][number][]>([]);
+  const [proposals, setProposals] = useState<readonly EntityProposalView[]>([]);
+  const [runSummary, setRunSummary] = useState<ExtractionRunView | null>(null);
+  const [deciding, setDeciding] = useState('');
   const [style, setStyle] = useState({
     pov: '',
     paragraphRhythm: '',
@@ -88,12 +93,14 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     setLoading(true);
     setError('');
     try {
-      const [latest, refsResult] = await Promise.all([
+      const [latest, refsResult, proposalResult] = await Promise.all([
         api.getLatestArchive(resolved.id),
         api.listRefs(resolved.id),
+        api.listEntityProposals(resolved.id).catch(() => ({ items: [] as readonly EntityProposalView[] })),
       ]);
       applyArchive(latest);
       setRefs(refsResult.items);
+      setProposals(proposalResult.items);
     } catch (catchError) {
       setError(errorText(catchError, '档案加载失败'));
     } finally {
@@ -110,11 +117,18 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     setSaving(true);
     setError('');
     try {
-      const { taskId } = await api.startArchive(resolved.id);
-      const task = await api.waitForTask(taskId, { intervalMs: 400, timeoutMs: 30_000 });
+      const { taskId, runId } = await api.startArchive(resolved.id);
+      const task = await api.waitForTask(taskId, { intervalMs: 400, timeoutMs: 120_000 });
       if (task.status !== 'completed') throw new Error(task.errorCode ?? `档案抽取未完成（${task.status}）`);
+      const detail = await api.getExtractionRun(resolved.id, runId).catch(() => null);
+      setRunSummary(detail?.run ?? null);
       await load();
-      notify('档案已抽取', '可继续编辑人物、世界观与文风');
+      notify(
+        '档案已抽取',
+        detail === null
+          ? '可继续编辑人物、世界观与文风'
+          : `完成 ${String(detail.run.doneChapters)} 章，跳过 ${String(detail.run.skippedChapters)} 章；新实体待确认`,
+      );
     } catch (catchError) {
       setError(errorText(catchError, '档案抽取失败'));
     } finally {
@@ -158,6 +172,23 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
   );
   usePageCommands(commands);
 
+  const decide = async (proposal: EntityProposalView, decision: 'approve' | 'reject'): Promise<void> => {
+    setDeciding(proposal.id);
+    setError('');
+    try {
+      await api.decideEntityProposal(proposal.id, decision);
+      setProposals((current) => current.filter((item) => item.id !== proposal.id));
+      notify(
+        decision === 'approve' ? '已写入设定圣经' : '已驳回',
+        decision === 'approve' ? `${proposal.name} 已进入最新圣经版本` : `${proposal.name} 不会进入圣经`,
+      );
+    } catch (catchError) {
+      setError(errorText(catchError, '审批失败'));
+    } finally {
+      setDeciding('');
+    }
+  };
+
   if (resolved.id === '') return <WorkMissing loading={resolved.loading} />;
 
   const updateCharacter = (index: number, field: keyof ArchiveCharacter, value: string): void => {
@@ -189,6 +220,39 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
       </header>
 
       {error !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p> : null}
+
+      {proposals.length > 0 ? (
+        <Panel
+          title={`待确认实体 ${String(proposals.length)}`}
+          actions={<span className="muted">审批后才写入设定圣经</span>}
+        >
+          <p className="muted">
+            抽取发现的新实体不会直接生效；批准后会写入最新圣经版本（可回退），驳回则丢弃。
+          </p>
+          <ul className="list-plain" aria-label="待确认实体">
+            {proposals.map((proposal) => (
+              <li key={proposal.id} data-testid="entity-proposal">
+                <span>
+                  {proposal.kind === 'character' ? '人物' : '世界观'} · {proposal.name}
+                  {typeof proposal.payload.role === 'string' ? ` · ${proposal.payload.role}` : ''}
+                </span>
+                <span className="row">
+                  <Button size="sm" onClick={() => void decide(proposal, 'approve')} disabled={deciding === proposal.id}>批准</Button>
+                  <Button size="sm" variant="ghost" onClick={() => void decide(proposal, 'reject')} disabled={deciding === proposal.id}>驳回</Button>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </Panel>
+      ) : null}
+
+      {runSummary !== null ? (
+        <p className="muted" data-testid="extraction-summary">
+          上次抽取：完成 {runSummary.doneChapters} 章 · 跳过 {runSummary.skippedChapters} 章
+          {runSummary.errorCode === null ? '' : ` · ${runSummary.errorCode}`}
+        </p>
+      ) : null}
+
       {loading ? <Panel title="档案"><Skeleton lines={4} height={22} label="正在加载档案" /></Panel> : null}
 
       {!loading && archive === null ? (

@@ -165,6 +165,75 @@ export interface ArchiveInput {
   readonly style?: ArchiveStyleRecord | null;
 }
 
+/** 抽取运行（S1-AI-04）：一次运行对应一个任务，多参考书多章共用。 */
+export interface ExtractionRunRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly taskId: string | null;
+  readonly status: 'running' | 'completed' | 'failed';
+  readonly totalChapters: number;
+  readonly doneChapters: number;
+  readonly skippedChapters: number;
+  readonly errorCode: string | null;
+  readonly createdAt: Date;
+  readonly finishedAt: Date | null;
+}
+
+/** 逐章效果收据（A-10）。 */
+export interface ExtractionStepRecord {
+  readonly id: string;
+  readonly runId: string;
+  readonly refId: string | null;
+  readonly chapterNo: number;
+  readonly status: 'pending' | 'running' | 'done' | 'skipped' | 'failed';
+  readonly attempt: number;
+  readonly items: Record<string, unknown> | null;
+  readonly tokensIn: number;
+  readonly tokensOut: number;
+  readonly durationMs: number | null;
+  readonly errorCode: string | null;
+}
+
+/** 实体提案（A-08 最小版）：审批后才写入设定圣经。 */
+export interface EntityProposalRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly runId: string | null;
+  readonly kind: 'character' | 'world';
+  readonly name: string;
+  readonly payload: Record<string, unknown>;
+  readonly status: 'pending' | 'approved' | 'rejected';
+  readonly resolvedEntityId: string | null;
+  readonly createdAt: Date;
+  readonly decidedAt: Date | null;
+}
+
+export interface CreateExtractionRunInput {
+  readonly workId: string;
+  readonly taskId?: string | null;
+  readonly totalChapters: number;
+}
+
+export interface RecordExtractionStepInput {
+  readonly runId: string;
+  readonly refId: string | null;
+  readonly chapterNo: number;
+  readonly status: ExtractionStepRecord['status'];
+  readonly attempt: number;
+  readonly items?: Record<string, unknown> | null;
+  readonly tokensIn?: number;
+  readonly tokensOut?: number;
+  readonly durationMs?: number | null;
+  readonly errorCode?: string | null;
+}
+
+export interface CreateEntityProposalsInput {
+  readonly workId: string;
+  readonly runId?: string | null;
+  readonly characters: readonly { readonly name: string; readonly payload: Record<string, unknown> }[];
+  readonly world: readonly { readonly name: string; readonly payload: Record<string, unknown> }[];
+}
+
 export interface BibleCharacterRecord {
   readonly id: string;
   readonly name: string;
@@ -348,6 +417,24 @@ export interface AuthoringStore {
     expectedRowVersion: number,
     input: ArchiveInput,
   ): Promise<ArchiveRecord>;
+
+  /** 抽取运行与逐章收据（S1-AI-04）。 */
+  createExtractionRun(input: CreateExtractionRunInput): Promise<ExtractionRunRecord>;
+  recordExtractionStep(input: RecordExtractionStepInput): Promise<void>;
+  finishExtractionRun(
+    id: string,
+    input: { status: 'completed' | 'failed'; doneChapters: number; skippedChapters: number; errorCode?: string | null },
+  ): Promise<ExtractionRunRecord>;
+  getExtractionRun(id: string): Promise<{ run: ExtractionRunRecord; steps: readonly ExtractionStepRecord[] } | null>;
+
+  /** 实体提案（新实体待确认→审批→入设定圣经）。 */
+  createEntityProposals(input: CreateEntityProposalsInput): Promise<readonly EntityProposalRecord[]>;
+  listEntityProposals(workId: string, status?: EntityProposalRecord['status']): Promise<readonly EntityProposalRecord[]>;
+  decideEntityProposal(
+    id: string,
+    decision: 'approve' | 'reject',
+    patch?: Record<string, unknown>,
+  ): Promise<{ proposal: EntityProposalRecord; bible: BibleRecord | null }>;
 
   getLatestBible(workId: string): Promise<BibleRecord | null>;
   updateBibleEntity(

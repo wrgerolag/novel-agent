@@ -24,6 +24,8 @@ import {
   embedRefChunks,
   hybridSearch,
   importReferenceBook,
+  extractArchive,
+  computeStyleMetrics,
   type ChatGateway,
   type EmbeddingProvider,
 } from '@novel/ai-engine';
@@ -55,6 +57,8 @@ import type { Logger } from '../logger';
 import { ApiError, limitError, notFoundError, validationError } from '../api/errors';
 
 export const MAX_REF_WORDS = 1_000_000;
+/** 单次档案抽取的章节上限（超出的章节留到下次运行，避免一次抽整本烧钱）。 */
+export const MAX_ARCHIVE_CHAPTERS = 200;
 export const MAX_REFS_PER_WORK = 10;
 
 export const L0_REQUIRED_FIELDS = [
@@ -132,7 +136,14 @@ export interface AuthoringRuntime {
   listRefChapters(refId: string, input: { cursor?: string; limit?: number }): Promise<Page<RefChapterRecord>>;
   deleteRef(refId: string): Promise<{ deleted: true }>;
 
-  startArchiveExtraction(workId: string): Promise<{ taskId: string }>;
+  startArchiveExtraction(workId: string): Promise<{ taskId: string; runId: string; totalChapters: number }>;
+  getExtractionRun(runId: string): Promise<{ run: Record<string, unknown>; steps: readonly Record<string, unknown>[] }>;
+  listEntityProposals(workId: string): Promise<{ items: readonly Record<string, unknown>[] }>;
+  decideEntityProposal(
+    id: string,
+    decision: 'approve' | 'reject',
+    patch?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>>;
   getLatestArchive(workId: string): Promise<ArchiveRecord>;
   saveArchiveVersion(
     workId: string,
@@ -715,76 +726,192 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       if ((readyRefs.rows[0]?.n ?? 0) === 0) {
         throw new ApiError(409, 'E_STATE_CONFLICT', '没有已解析的参考书，无法抽取档案');
       }
+
+      // 逐章正文：ref_chunks 按章拼接（不读原文件）；上限保护避免一次抽整本书。
+      const chapterRows = await requireExecutor().query<{
+        ref_id: string;
+        chapter_no: number;
+        title: string | null;
+        body: string;
+      }>(
+        `SELECT rc.ref_id, rch.idx + 1 AS chapter_no, rch.title,
+                string_agg(rc.body, '' ORDER BY rc.idx) AS body
+           FROM ref_chunks rc
+           JOIN ref_chapters rch ON rch.id = rc.ref_chapter_id
+           JOIN refs r ON r.id = rc.ref_id
+          WHERE r.work_id = $1 AND r.status = 'ready'
+          GROUP BY rc.ref_id, rch.idx, rch.title
+          ORDER BY rc.ref_id, rch.idx
+          LIMIT ${String(MAX_ARCHIVE_CHAPTERS)}`,
+        [workId],
+      );
+      if (chapterRows.rows.length === 0) {
+        throw new ApiError(409, 'E_STATE_CONFLICT', '参考书没有可用章节，无法抽取档案');
+      }
+
       await prepareTask(workId, 'archive_extract');
       const task = await repos.tasks.create({
         workId,
         type: 'archive_extract',
-        totalUnits: 1,
-        payload: { workId },
+        totalUnits: chapterRows.rows.length,
+        payload: { workId, chapters: chapterRows.rows.length },
       });
+      const run = await store.createExtractionRun({
+        workId,
+        taskId: task.id,
+        totalChapters: chapterRows.rows.length,
+      });
+
       track(
         executeTask(task.id, null, async () => {
-          const excerpt = await requireExecutor().query<{ body: string }>(
-            `SELECT rc.body
-               FROM ref_chunks rc JOIN refs r ON r.id = rc.ref_id
-              WHERE r.work_id = $1 AND r.status = 'ready'
-              ORDER BY rc.ref_id, rc.idx LIMIT 40`,
-            [workId],
-          );
-          const source = excerpt.rows.map((row) => row.body).join('\n').slice(0, 30_000);
-          const result = await gateway.streamChat({
-            messages: [
-              {
-                role: 'system',
-                content:
-                  '你是小说档案抽取器。只输出 JSON：{"plotSummary":string,"characters":[{"name","role","identity","traits","firstChapterNo"}],"relations":[{"fromName","relation","toName"}],"world":[{"name","rule","taboo"}],"style":null}',
+          try {
+            const result = await extractArchive({
+              gateway,
+              chapters: chapterRows.rows.map((row) => ({
+                refId: row.ref_id,
+                chapterNo: row.chapter_no,
+                title: row.title,
+                body: row.body,
+              })),
+              onStep: async (receipt) => {
+                await store.recordExtractionStep({
+                  runId: run.id,
+                  refId: receipt.refId,
+                  chapterNo: receipt.chapterNo,
+                  status: receipt.status,
+                  attempt: receipt.attempts,
+                  items: {
+                    characters: receipt.characters,
+                    relations: receipt.relations,
+                    world: receipt.world,
+                  },
+                  tokensIn: receipt.tokensIn,
+                  tokensOut: receipt.tokensOut,
+                  durationMs: receipt.durationMs,
+                  errorCode: receipt.errorCode,
+                });
+                await requireExecutor()
+                  .query(
+                    `UPDATE tasks
+                        SET done_units = LEAST(total_units, done_units + 1),
+                            current_unit = $2, heartbeat_at = now(), updated_at = now()
+                      WHERE id = $1`,
+                    [task.id, `ch${String(receipt.chapterNo)}`],
+                  )
+                  .catch(() => undefined);
               },
-              { role: 'user', content: `参考书片段：\n${source}` },
-            ],
-            temperature: 0.2,
-          });
-          const parsed = parseJsonObject(result.text);
-          const characters = Array.isArray(parsed.characters)
-            ? parsed.characters.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
-            : [];
-          const relations = Array.isArray(parsed.relations)
-            ? parsed.relations.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
-            : [];
-          const world = Array.isArray(parsed.world)
-            ? parsed.world.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
-            : [];
-          await store.createArchive(workId, {
-            sourceKind: 'reference',
-            plotSummary: typeof parsed.plotSummary === 'string' ? parsed.plotSummary : null,
-            characters: characters.map((item) => ({
-              name: String(item.name ?? ''),
-              aliases: null,
-              role: typeof item.role === 'string' ? item.role : null,
-              identity: typeof item.identity === 'string' ? item.identity : null,
-              traits: typeof item.traits === 'string' ? item.traits : null,
-              speech: null,
-              firstChapterNo: typeof item.firstChapterNo === 'number' ? item.firstChapterNo : null,
-              confidence: null,
-              evidence: null,
-            })),
-            relations: relations.map((item) => ({
-              fromName: String(item.fromName ?? ''),
-              relation: String(item.relation ?? ''),
-              toName: String(item.toName ?? ''),
-              confidence: null,
-              evidence: null,
-            })),
-            world: world.map((item) => ({
-              name: String(item.name ?? ''),
-              rule: typeof item.rule === 'string' ? item.rule : null,
-              taboo: typeof item.taboo === 'string' ? item.taboo : null,
-              evidence: null,
-            })),
-            style: null,
-          });
+            });
+
+            const extraction = result.extraction;
+            const styleSamples = extraction.style?.samples.join('\n') ?? '';
+            const styleMetrics =
+              styleSamples.trim() === ''
+                ? null
+                : computeStyleMetrics(styleSamples).metrics;
+
+            await store.createArchive(workId, {
+              sourceKind: 'reference',
+              plotSummary: extraction.plotSummary,
+              characters: extraction.characters.map((character) => ({
+                name: character.name,
+                aliases: character.aliases.length === 0 ? null : character.aliases,
+                role: character.role,
+                identity: character.identity,
+                traits: character.traits,
+                speech: character.speech,
+                firstChapterNo: character.firstChapterNo,
+                confidence: character.confidence,
+                evidence: character.evidence,
+              })),
+              relations: extraction.relations.map((relation) => ({
+                fromName: relation.fromName,
+                relation: relation.relation,
+                toName: relation.toName,
+                confidence: relation.confidence,
+                evidence: relation.evidence,
+              })),
+              world: extraction.world.map((item) => ({
+                name: item.name,
+                rule: item.rule,
+                taboo: item.taboo,
+                evidence: item.evidence,
+              })),
+              style:
+                extraction.style === null
+                  ? null
+                  : {
+                      avgSentenceLen: styleMetrics?.avgSentenceLen ?? null,
+                      sentenceCv: styleMetrics?.sentenceCv ?? null,
+                      dialogueRatio: styleMetrics?.dialogueRatio ?? null,
+                      metaphorDensity: extraction.style.metaphorDensity,
+                      idiomDensity: extraction.style.idiomDensity,
+                      pov: extraction.style.pov,
+                      paragraphRhythm: extraction.style.paragraphRhythm,
+                      features: extraction.style.features,
+                      samples: extraction.style.samples,
+                    },
+            });
+
+            // 新实体进「待确认」：审批后才写入设定圣经（A-08 最小版）。
+            await store.createEntityProposals({
+              workId,
+              runId: run.id,
+              characters: extraction.characters.map((character) => ({
+                name: character.name,
+                payload: {
+                  name: character.name,
+                  aliases: character.aliases,
+                  role: character.role,
+                  identity: character.identity,
+                  traits: character.traits,
+                  speech: character.speech,
+                  firstChapterNo: character.firstChapterNo,
+                },
+              })),
+              world: extraction.world.map((item) => ({
+                name: item.name,
+                payload: { name: item.name, rule: item.rule, taboo: item.taboo },
+              })),
+            });
+
+            await store.finishExtractionRun(run.id, {
+              status: 'completed',
+              doneChapters: result.receipts.filter((receipt) => receipt.status === 'done').length,
+              skippedChapters: result.skippedChapters.length,
+            });
+          } catch (error) {
+            await store
+              .finishExtractionRun(run.id, {
+                status: 'failed',
+                doneChapters: 0,
+                skippedChapters: 0,
+                errorCode: errorCodeOf(error),
+              })
+              .catch(() => undefined);
+            throw error;
+          }
         }),
       );
-      return { taskId: task.id };
+      return { taskId: task.id, runId: run.id, totalChapters: chapterRows.rows.length };
+    },
+
+    async getExtractionRun(runId) {
+      const run = await requireStore().getExtractionRun(runId);
+      if (run === null) throw notFoundError(`抽取运行 ${runId} 不存在`);
+      return {
+        run: run.run as unknown as Record<string, unknown>,
+        steps: run.steps as unknown as readonly Record<string, unknown>[],
+      };
+    },
+
+    async listEntityProposals(workId) {
+      const items = await requireStore().listEntityProposals(workId, 'pending');
+      return { items: items as unknown as readonly Record<string, unknown>[] };
+    },
+
+    async decideEntityProposal(id, decision, patch = {}) {
+      const result = await requireStore().decideEntityProposal(id, decision, patch);
+      return result as unknown as Record<string, unknown>;
     },
 
     async getLatestArchive(workId) {

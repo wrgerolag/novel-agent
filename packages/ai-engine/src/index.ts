@@ -245,3 +245,22 @@ export { createChatMeter, estimateTokens, UsageRecordError } from './meter/usage
 export type { ChatCallContext, ChatMeter } from './meter/usage';
 
 export type { DomainId, PromptLayer, RepoId };
+
+// ── 档案抽取（S1-AI-04；FR-02） ──
+export { extractArchive, chaptersFromBodies, splitForCalls } from './archive/extract';
+export { finalizeStyle, mergeExtraction } from './archive/merge';
+export { parseArchiveJson } from './archive/parse';
+export { ARCHIVE_SYSTEM_PROMPT, buildArchiveUserPrompt } from './archive/prompts';
+export { EMPTY_EXTRACTION } from './archive/types';
+export type {
+  ArchiveExtraction,
+  ExtractArchiveOptions,
+  ExtractArchiveResult,
+  ExtractionChapter,
+  ExtractionStepReceipt,
+  ExtractionStepStatus,
+  ExtractedCharacter,
+  ExtractedRelation,
+  ExtractedStyle,
+  ExtractedWorld,
+} from './archive/types';

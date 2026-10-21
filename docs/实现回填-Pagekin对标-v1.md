@@ -62,4 +62,22 @@
 1. **段落对齐是 LCS 精确匹配**：大幅改写时可能退化为一个大 hunk（仍可逐段手动编辑），未做相似度对齐（Pagekin 的 DP 余弦方案按 N-03 不照抄）。
 2. **审稿快照绑定当前版本**：后端校验 `versionId` 必传且属于该章；「确认期间源稿变化」目前靠版本绑定＋快照不可变保证，未做 Pagekin 那种 `SOURCE_DRAFT_CHANGED` 二次校验（S2 可补）。
 3. **恢复候选「继续」= 载入编辑器**：不自动写成版本，需用户保存（符合「不自动进草稿」）。
-4. **迁移表数**：51 张（50 业务 + 账本），`S1-DATA-01` 断言已同步；架构 §5.2-H 记录新增两表。
+4. **迁移表数**：54 张（53 业务 + 账本），`S1-DATA-01` 断言已同步；架构 §5.2-H 记录新增两表。
+
+## 4. S1-AI-04 档案抽取（v1.7 补）
+
+| 项 | 落点 | 说明 |
+|---|---|---|
+| 分章抽取引擎 | `packages/ai-engine/src/archive/{types,prompts,parse,merge,extract}.ts` | 逐章调用；单章超长按段落切段（同一章号聚合）；解析失败重试 1 次；仍失败**整章 skipped 且不入累计结果**（不产脏数据） |
+| 文风（A-09） | `prompts.ts` + `merge.finalizeStyle` + 服务端 `computeStyleMetrics` | LLM 只出视角/节奏/特征/样本；数值指标本地计算（不让模型编数字）；文风提示词**禁复述情节/角色/专名** |
+| 运行与逐章收据（A-10） | 迁移 `0009_archive_extraction.sql`；authoring store | `archive_extraction_runs` + `archive_extraction_steps`（run/ref/chapter 维度；`ref_id` 可为 NULL，采用 UPDATE-then-INSERT 保证重跑幂等） |
+| 实体提案（A-08 最小版） | `0009` + `decideEntityProposal` | 抽取出的角色/世界观先入 `entity_proposals`（pending）；批准写入**新版本设定圣经**（角色含别名 notes；世界观去重），驳回丢弃；重复提案合并 payload 不新增行 |
+| API | `server/src/authoring/runtime.ts`、`routes/api.route.ts` | `POST /works/:id/archives` 返回 `runId/totalChapters`；`GET /works/:id/archive-extractions/:runId`；`GET /works/:id/entity-proposals`；`POST /entity-proposals/:id/{approve,reject}` |
+| UI | `packages/ui/src/pages/ArchiveOutlinePages.tsx` | 抽取后显示完成/跳过章数；「待确认实体」列表可批准/驳回，批准提示写入最新圣经版本 |
+
+**验证**：`packages/ai-engine/src/archive/extract.test.ts` 6 例（合并/重试/跳过/切段/归一化/文风补齐）；`packages/storage/src/authoring/extraction.integration.test.ts` 3 例（真库）；API 集成 16/16；全量构建与测试通过。
+
+**已知限制（AI-04）**：
+1. 单次运行章节上限 `MAX_ARCHIVE_CHAPTERS=200`（超出留到下次），未做「断点续跑」入口——收据已具备，S2 补 resume。
+2. 关系不生成提案（需两端实体先确认），S1 只把关系写入档案，不写圣经。
+3. 抽取运行未接 SSE 进度推送，UI 用 `waitForTask` 轮询；S2 运行侧页统一接。
