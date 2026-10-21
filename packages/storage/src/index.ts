@@ -228,3 +228,9 @@ export type {
   SseFrame,
   SseRecorder,
 } from './probes/types';
+
+// ── Key 保险箱（S2-API-01；ADR-13） ──
+export { EncryptedFileVault } from './security/encrypted-file-vault';
+/** 测试替身（生产禁用）：CI 无 DPAPI 时替代 EncryptedFileVault。 */
+export { MemoryVault } from './probes/fakes/memory-vault';
+export type { EncryptedFileVaultOptions } from './security/encrypted-file-vault';

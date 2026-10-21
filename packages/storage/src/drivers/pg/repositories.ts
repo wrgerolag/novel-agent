@@ -766,8 +766,8 @@ export function createPgRepositories(pool: Pool): {
     async create(input) {
       const result = await db.query<ModelRow>(
         `INSERT INTO model_configs
-            (mode, provider, kind, model_name, base_url, key_cipher, key_last4, capabilities_json, status)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, COALESCE($9, 'unverified'))
+            (mode, provider, kind, model_name, base_url, key_cipher, key_last4, capabilities_json, status, priority)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, COALESCE($9, 'unverified'), COALESCE($10, 0))
           RETURNING ${MODEL_COLUMNS}`,
         [
           input.mode,
@@ -781,6 +781,7 @@ export function createPgRepositories(pool: Pool): {
             ? null
             : JSON.stringify(input.capabilities),
           input.status ?? null,
+          input.priority ?? null,
         ],
       );
       return toModel(result.rows[0] as ModelRow);
@@ -803,6 +804,63 @@ export function createPgRepositories(pool: Pool): {
         [kind, status ?? null],
       );
       return result.rows.map(toModel);
+    },
+
+    async findByUnique(input) {
+      const result = await db.query<ModelRow>(
+        `SELECT ${MODEL_COLUMNS} FROM model_configs
+          WHERE mode = $1 AND provider = $2 AND model_name = $3 AND kind = $4
+          LIMIT 1`,
+        [input.mode, input.provider, input.modelName, input.kind],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toModel(row);
+    },
+
+    async listAll() {
+      const result = await db.query<ModelRow>(
+        `SELECT ${MODEL_COLUMNS} FROM model_configs
+          ORDER BY mode, kind, priority DESC, created_at`,
+      );
+      return result.rows.map(toModel);
+    },
+
+    async update(id, patch) {
+      const columns: string[] = [];
+      const values: unknown[] = [];
+      const push = (column: string, value: unknown): void => {
+        columns.push(`${column} = $${String(values.length + 2)}`);
+        values.push(value);
+      };
+      if (patch.modelName !== undefined) push('model_name', patch.modelName);
+      if (patch.baseUrl !== undefined) push('base_url', patch.baseUrl);
+      if (patch.keyCipher !== undefined) push('key_cipher', patch.keyCipher);
+      if (patch.keyLast4 !== undefined) push('key_last4', patch.keyLast4);
+      if (patch.capabilities !== undefined) {
+        push('capabilities_json', patch.capabilities === null ? null : JSON.stringify(patch.capabilities));
+      }
+      if (patch.status !== undefined) push('status', patch.status);
+      if (patch.priority !== undefined) push('priority', patch.priority);
+      if (patch.lastTestedAt !== undefined) push('last_tested_at', patch.lastTestedAt);
+      if (patch.testResult !== undefined) {
+        push('test_result_json', patch.testResult === null ? null : JSON.stringify(patch.testResult));
+      }
+      if (columns.length === 0) throw new StateConflictError('model_configs', '没有可更新的字段');
+      const result = await db.query<ModelRow>(
+        `UPDATE model_configs SET ${columns.join(', ')}, updated_at = now()
+          WHERE id = $1 RETURNING ${MODEL_COLUMNS}`,
+        [id, ...values],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('model_configs', `模型配置 ${id} 不存在`);
+      return toModel(row);
+    },
+
+    async delete(id) {
+      const result = await db.query('DELETE FROM model_configs WHERE id = $1', [id]);
+      if ((result.rowCount ?? 0) === 0) {
+        throw new StateConflictError('model_configs', `模型配置 ${id} 不存在`);
+      }
     },
 
     async setStatus(id, status) {

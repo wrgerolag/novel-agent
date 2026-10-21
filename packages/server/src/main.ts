@@ -14,6 +14,10 @@
  */
 'use strict';
 
+import { join } from 'node:path';
+
+import { EncryptedFileVault } from '@novel/storage';
+
 import { createApp } from './app';
 import { applyMigrations, createDoctorRuntime, ensureDataDirs } from './doctor';
 import { ConfigError, loadConfig } from './config';
@@ -143,8 +147,13 @@ async function main(): Promise<void> {
   }
 
   // 7) 创作域运行时（API-01；PG 不可用时写路由返回 503，读路由也不假装成功）
-  const authoring = createAuthoringRuntime({ config, logger, pool: doctor.pool });
-  const chapter = createChapterRuntime({ config, logger, pool: doctor.pool });
+  // KeyVault：模型 Key 加密存 data/keys/keys.enc（Windows 主密钥走 DPAPI）。
+  const vault = new EncryptedFileVault({
+    dir: join(config.dataDir, 'keys'),
+    warn: (message) => logger.warn(message),
+  });
+  const authoring = createAuthoringRuntime({ config, logger, pool: doctor.pool, vault });
+  const chapter = createChapterRuntime({ config, logger, pool: doctor.pool, vault });
   const transfer = createTransferRuntime({ config, logger, pool: doctor.pool });
 
   // 8) listen + /doctor 摘要

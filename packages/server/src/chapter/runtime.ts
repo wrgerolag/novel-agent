@@ -20,6 +20,7 @@ import {
   type AuthoringStore,
   type ChapterStore,
   type GenerationDetailRecord,
+  type KeyVault,
   type PgPool,
   type RepositorySet,
   type TaskSummaryRecord,
@@ -27,6 +28,7 @@ import {
 import { ApiError, notFoundError, validationError } from '../api/errors';
 import type { AppConfig } from '../config';
 import type { Logger } from '../logger';
+import { resolveChatModel } from '../models/resolver';
 import { createGenerationHub, type GenerationHub } from './sse-hub';
 
 const MODEL_WINDOW = 128_000;
@@ -42,6 +44,8 @@ export interface ChapterRuntimeOptions {
   readonly gatewayFactory?: () => ChatGateway | null;
   readonly store?: ChapterStore;
   readonly authoringStore?: AuthoringStore;
+  /** KeyVault（S2-API-01）：无 gatewayFactory 时按 model_configs 选模型并解 Key。 */
+  readonly vault?: KeyVault;
   readonly hub?: GenerationHub;
 }
 
@@ -150,19 +154,34 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     return repos;
   }
 
-  function gatewayForGeneration(): ChatGateway {
-    const gateway =
-      options.gatewayFactory !== undefined
-        ? options.gatewayFactory()
-        : config.fakeModel
-          ? createFakeGateway([{ text: FAKE_CHAPTER_TEXT }])
-          : null;
-    if (gateway === null) {
-      throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法生成章节', {
+  async function gatewayForGeneration(): Promise<{
+    gateway: ChatGateway;
+    modelId: string | null;
+    mode: 'byok' | 'platform';
+  }> {
+    if (options.gatewayFactory !== undefined) {
+      const injected = options.gatewayFactory();
+      if (injected === null) {
+        throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法生成章节', {
+          actionUrl: '/settings/models',
+        });
+      }
+      return { gateway: injected, modelId: null, mode: 'byok' };
+    }
+    if (config.fakeModel) {
+      return {
+        gateway: createFakeGateway([{ text: FAKE_CHAPTER_TEXT }]),
+        modelId: null,
+        mode: 'byok',
+      };
+    }
+    const resolved = await resolveChatModel(requireRepos(), options.vault ?? null);
+    if (resolved === null) {
+      throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型或 Key 已删除，无法生成章节', {
         actionUrl: '/settings/models',
       });
     }
-    return gateway;
+    return { gateway: resolved.gateway, modelId: resolved.config.id, mode: resolved.config.mode };
   }
 
   async function buildGenerationInput(chapterId: string): Promise<{
@@ -329,6 +348,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     workId: string;
     baseVersionId: string | null;
     gateway: ChatGateway;
+    modelId: string | null;
+    mode: 'byok' | 'platform';
   }): Promise<void> {
     const chapterStore = requireStore();
     const repository = requireRepos();
@@ -352,8 +373,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         context: prepared.context,
         prompt: prepared.prompt,
         ruleContext: prepared.ruleContext,
-        modelId: null,
-        mode: 'byok',
+        modelId: params.modelId,
+        mode: params.mode,
         role: 'writer',
         costMicro: 0n,
         baseVersionId: params.baseVersionId,
@@ -375,7 +396,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
             generationId: params.generationId,
             chapterId: params.chapterId,
             model: params.gateway.model,
-            mode: 'byok',
+            mode: params.mode,
             promptBundleHash: info.promptBundle.bundleHash,
             pipeline: {
               memoryModel: null,
@@ -539,7 +560,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         nextAction: '确认 L2 章纲',
       });
     }
-    const gateway = gatewayForGeneration();
+    const resolvedModel = await gatewayForGeneration();
 
     // 上一次生成失败后 task 会 paused；ux_active_task 会挡住重试，先清掉同作品 paused 的章任务。
     await chapterStore.cancelPausedChapterTasks(chapter.workId);
@@ -554,7 +575,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       workId: chapter.workId,
       chapterId,
       ...(input.autonomy === undefined ? {} : { autonomyMode: input.autonomy }),
-      mode: 'byok',
+      mode: resolvedModel.mode,
       dedupeKey,
       baseVersionId: chapter.currentVersionId,
     });
@@ -568,7 +589,9 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           chapterId,
           workId: chapter.workId,
           baseVersionId: chapter.currentVersionId,
-          gateway,
+          gateway: resolvedModel.gateway,
+          modelId: resolvedModel.modelId,
+          mode: resolvedModel.mode,
         }),
       );
     }

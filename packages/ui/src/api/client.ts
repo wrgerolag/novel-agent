@@ -277,6 +277,21 @@ export interface ReviewSnapshotView {
   readonly createdAt: string;
 }
 
+/** 模型配置（S2-API-01）：响应永不含 Key 明文。 */
+export interface ModelConfigView {
+  readonly id: string;
+  readonly mode: 'byok' | 'platform';
+  readonly provider: string;
+  readonly kind: 'chat' | 'embedding';
+  readonly modelName: string;
+  readonly baseUrl: string | null;
+  readonly keyLast4: string | null;
+  readonly hasKey: boolean;
+  readonly capabilities: Record<string, unknown> | null;
+  readonly status: 'unverified' | 'verified' | 'disabled';
+  readonly priority: number;
+}
+
 export interface RecoveryCandidateView {
   readonly id: string;
   readonly chapterId: string;
@@ -455,6 +470,28 @@ export const api = {
   resolveRecoveryCandidate(id: string, action: 'resume' | 'discard'): Promise<RecoveryCandidateView> {
     return request('POST', `/recovery-candidates/${id}/${action}`, {});
   },
+  listModels(): Promise<{ items: readonly ModelConfigView[] }> {
+    return request('GET', '/models');
+  },
+  saveModel(input: {
+    mode: 'byok' | 'platform';
+    provider: string;
+    kind: 'chat' | 'embedding';
+    modelName: string;
+    baseUrl?: string;
+    key?: string;
+    capabilities?: Record<string, unknown>;
+    priority?: number;
+  }): Promise<ModelConfigView> {
+    return request('POST', '/models', input);
+  },
+  testModelById(id: string): Promise<ModelConfigView & { ok: boolean; latencyMs: number; fileReference?: { ok: boolean; error?: string } | null }> {
+    return request('POST', `/models/${id}/test`, {});
+  },
+  deleteModel(id: string): Promise<{ deleted: true }> {
+    return request('DELETE', `/models/${id}`);
+  },
+
   createExport(workId: string, input: { format: 'txt' | 'docx' | 'epub'; scope: ExportScopeView }): Promise<{ exportId: string; status: string; progress: number }> {
     return request('POST', `/works/${workId}/export`, input);
   },

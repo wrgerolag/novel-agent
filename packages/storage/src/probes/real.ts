@@ -52,6 +52,15 @@ export const unconfiguredKeyVault: KeyVault = {
   async has(): Promise<boolean> {
     return false;
   },
+  async get(): Promise<string | null> {
+    return null;
+  },
+  async set(): Promise<void> {
+    throw new Error('KeyVault 未初始化：请使用 EncryptedFileVault 或 MemoryVault');
+  },
+  async delete(): Promise<void> {
+    // 未初始化时无可删除内容。
+  },
 };
 
 /** 真实网络 seam：原生 fetch 透传。 */

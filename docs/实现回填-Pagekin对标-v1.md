@@ -81,3 +81,19 @@
 1. 单次运行章节上限 `MAX_ARCHIVE_CHAPTERS=200`（超出留到下次），未做「断点续跑」入口——收据已具备，S2 补 resume。
 2. 关系不生成提案（需两端实体先确认），S1 只把关系写入档案，不写圣经。
 3. 抽取运行未接 SSE 进度推送，UI 用 `waitForTask` 轮询；S2 运行侧页统一接。
+
+## 5. S2-API-01 模型管理 + KeyVault（v1.8 补）
+
+| 项 | 落点 | 说明 |
+|---|---|---|
+| KeyVault | `packages/storage/src/security/encrypted-file-vault.ts` | AES-256-GCM 加密 `data/keys/keys.enc`；主密钥 32B，Windows 经 DPAPI(CurrentUser) 包裹（`master.key.dpapi`），非 Windows/测试写 0600 文件；原子写 + 并发串行化 |
+| CI 替身 | `MemoryVault`（`@novel/storage` 导出） | 无 DPAPI 环境替代；真实 DPAPI 用 `NOVEL_LOCAL_DPAPI=1` 的 @local-only 用例 |
+| 模型仓储 | `ModelConfigsRepository` + PG 实现 | `findByUnique/listAll/update/delete`；响应永不含 `key_cipher` |
+| API | `server/src/authoring/runtime.ts` + `routes/api.route.ts` | `GET/POST /models`、`POST /models/:id/test`、`DELETE /models/:id`；保存时 Key 入 Vault，仅回 `keyLast4` |
+| 连通性测试 | 同上 | chat：`streamChat(ping)`；embedding：`embed(['ping'])`；`file_reference` 能力位做「上传 ≥1 万字 txt → 引用 → 删除」冒烟，失败只降能力位、不删模型 |
+| 生成取 Key | `server/src/models/resolver.ts` | 按 mode（byok 优先）+ priority 选配置，Vault 解 Key 装配网关；无可用配置 → `E_KEY_MISSING`（chapter/authoring 均已接入） |
+| UI | `pages/SettingsPage.tsx` + `api/client.ts` | 设置页保存/测试/删除模型；Key 仅显示后 4 位；测试已保存模型走 `POST /models/:id/test` |
+
+**验证**：`EncryptedFileVault` 单测 4 例（含密文不含明文、篡改检测）；模型 API 集成 8 例（无明文、更新不新增、删 Key→409、删模型清 Key、embedding）；resolver 4 例（优先级/缺 Key/无 Vault）；全量构建与测试通过。
+
+**已知限制**：file-id 冒烟只对真实 provider 执行（FakeModel 下跳过）；DPAPI 真实路径需 `NOVEL_LOCAL_DPAPI=1` 手动跑。

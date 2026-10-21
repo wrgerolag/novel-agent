@@ -36,10 +36,16 @@ export interface KeyVaultStatus {
   decryptable: boolean;
 }
 
-/** Key 保险箱最小接口（S1-INF-02 只用到 status；读写由 ADR-13 任务展开）。 */
+/** Key 保险箱最小接口（ADR-13：模型 Key 不入 .env，加密存 keys.enc）。 */
 export interface KeyVault {
   status(): Promise<KeyVaultStatus>;
   has(provider: string): Promise<boolean>;
+  /** 按模型配置 id 取明文 Key（仅进程内使用，禁止落日志/响应）。 */
+  get(keyId: string): Promise<string | null>;
+  /** 写入/覆盖 Key（provider 仅用于 status 展示与 has 判断）。 */
+  set(keyId: string, secret: string, provider?: string): Promise<void>;
+  /** 删除 Key（模型配置删除或用户主动清除）。 */
+  delete(keyId: string): Promise<void>;
 }
 
 /** 网络（EX-04/06：502/超时/429/中途截断剧本化响应）。 */

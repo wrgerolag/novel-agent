@@ -24,6 +24,7 @@ let workSettings = {
 const settingsPuts: Record<string, unknown>[] = [];
 const workPatches: Record<string, unknown>[] = [];
 const modelTests: Record<string, unknown>[] = [];
+let modelsStore: Record<string, unknown>[] = [];
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify({ code: 0, data, message: '' }), {
@@ -67,6 +68,35 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
       };
     }
     return json({ settings: workSettings, effectiveFrom: '后续章节' });
+  }
+  if (method === 'GET' && path === '/models') return json({ items: modelsStore });
+  if (method === 'POST' && path === '/models') {
+    const kind = body?.kind === 'embedding' ? 'embedding' : 'chat';
+    const record = {
+      id: `m-${kind}`,
+      mode: 'byok',
+      provider: String(body?.provider ?? 'openai-compatible'),
+      kind,
+      modelName: String(body?.modelName ?? ''),
+      baseUrl: typeof body?.baseUrl === 'string' ? body.baseUrl : null,
+      keyLast4: typeof body?.key === 'string' ? body.key.slice(-4) : null,
+      hasKey: typeof body?.key === 'string',
+      capabilities: body?.capabilities ?? null,
+      status: 'unverified',
+      priority: 0,
+    };
+    modelsStore = [...modelsStore.filter((item) => item.id !== record.id), record];
+    return json(record, 201);
+  }
+  if (method === 'POST' && /^\/models\/m-(chat|embedding)\/test$/u.test(path)) {
+    const id = path.split('/')[2] ?? '';
+    const record = modelsStore.find((item) => item.id === id) ?? {};
+    return json({ ...record, ok: true, latencyMs: 5, status: 'verified' });
+  }
+  if (method === 'DELETE' && /^\/models\/m-(chat|embedding)$/u.test(path)) {
+    const id = path.split('/')[2] ?? '';
+    modelsStore = modelsStore.filter((item) => item.id !== id);
+    return json({ deleted: true });
   }
   if (method === 'POST' && path === '/models/test') {
     if (body !== null) modelTests.push(body);
@@ -171,6 +201,7 @@ beforeEach(() => {
   settingsPuts.length = 0;
   workPatches.length = 0;
   modelTests.length = 0;
+  modelsStore = [];
   vi.stubGlobal('fetch', fetchMock);
   fetchMock.mockClear();
 });

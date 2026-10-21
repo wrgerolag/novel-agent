@@ -576,6 +576,23 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     );
   });
 
+  // ── 模型管理（S2-API-01；Key 加密存 KeyVault，响应永不含明文） ──────────
+  app.get('/models', async (request, reply) => {
+    return send(reply, request, await runtime.listModels());
+  });
+
+  app.post('/models', async (request, reply) => {
+    return send(reply, request, await runtime.saveModel(bodyOf(request)), 201);
+  });
+
+  app.post('/models/:id/test', async (request, reply) => {
+    return send(reply, request, await runtime.testModelById(params(request).id ?? ''));
+  });
+
+  app.delete('/models/:id', async (request, reply) => {
+    return send(reply, request, await runtime.deleteModel(params(request).id ?? ''));
+  });
+
   app.post('/prompts/check', async (request, reply) => {
     const body = bodyOf(request);
     if (typeof body.layer !== 'string' || typeof body.content !== 'string') {

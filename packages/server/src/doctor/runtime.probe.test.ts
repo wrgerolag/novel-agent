@@ -37,6 +37,9 @@ const lowDiskProbe: DiskProbe = {
 const readyVault: KeyVault = {
   status: async () => ({ initialized: true, providers: ['qwen-long'], decryptable: true }),
   has: async () => true,
+  get: async () => 'sk-test',
+  set: async () => undefined,
+  delete: async () => undefined,
 };
 
 afterEach(() => {

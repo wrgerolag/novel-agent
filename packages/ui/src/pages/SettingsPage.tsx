@@ -13,6 +13,7 @@ import { CONTEXT_SEGMENT_KINDS } from '@novel/shared-types';
 import {
   api,
   ApiError,
+  type ModelConfigView,
   type WorkSettingsView,
 } from '../api/client';
 import { Button, Chip, Panel, Skeleton, Tabs } from '../components';
@@ -32,6 +33,7 @@ const SEGMENT_LABELS: Record<string, string> = {
 };
 
 interface ModelDraft {
+  id: string;
   provider: string;
   baseUrl: string;
   model: string;
@@ -43,6 +45,7 @@ interface ModelDraft {
 
 function defaultModel(): ModelDraft {
   return {
+    id: '',
     provider: 'openai-compatible',
     baseUrl: '',
     model: '',
@@ -57,6 +60,7 @@ function modelFromSettings(value: unknown, fallback: ModelDraft): ModelDraft {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return fallback;
   const row = value as Record<string, unknown>;
   return {
+    id: '',
     provider: typeof row.provider === 'string' ? row.provider : fallback.provider,
     baseUrl: typeof row.baseUrl === 'string' ? row.baseUrl : '',
     model: typeof row.model === 'string' ? row.model : '',
@@ -122,6 +126,35 @@ export function SettingsPage(): ReactElement {
       const models = typeof global.models === 'object' && global.models !== null ? (global.models as Record<string, unknown>) : {};
       setChat(modelFromSettings(models.chat, defaultModel()));
       setEmbedding(modelFromSettings(models.embedding, defaultModel()));
+      const savedModels = await api
+        .listModels()
+        .catch(() => ({ items: [] as readonly ModelConfigView[] }));
+      const pick = (kind: 'chat' | 'embedding'): ModelConfigView | undefined =>
+        savedModels.items.find((item) => item.mode === 'byok' && item.kind === kind);
+      const chatSaved = pick('chat');
+      if (chatSaved !== undefined) {
+        setChat({
+          ...defaultModel(),
+          id: chatSaved.id,
+          provider: chatSaved.provider,
+          baseUrl: chatSaved.baseUrl ?? '',
+          model: chatSaved.modelName,
+          keyLast4: chatSaved.keyLast4 ?? '',
+          status: chatSaved.status === 'verified' ? '已验证' : '未验证',
+        });
+      }
+      const embeddingSaved = pick('embedding');
+      if (embeddingSaved !== undefined) {
+        setEmbedding({
+          ...defaultModel(),
+          id: embeddingSaved.id,
+          provider: embeddingSaved.provider,
+          baseUrl: embeddingSaved.baseUrl ?? '',
+          model: embeddingSaved.modelName,
+          keyLast4: embeddingSaved.keyLast4 ?? '',
+          status: embeddingSaved.status === 'verified' ? '已验证' : '未验证',
+        });
+      }
       setPromptDrafts(Array.isArray(global.promptDrafts) ? (global.promptDrafts as Record<string, unknown>[]) : []);
       if (work.id !== '') {
         const current = await api.getWorkSettings(work.id);
@@ -145,6 +178,17 @@ export function SettingsPage(): ReactElement {
   const testModel = async (kind: 'chat' | 'embedding'): Promise<void> => {
     const draft = kind === 'chat' ? chat : embedding;
     const setDraft = kind === 'chat' ? setChat : setEmbedding;
+    if (draft.id !== '' && draft.key.trim() === '') {
+      setDraft({ ...draft, status: '测试中…', latencyMs: null });
+      try {
+        const result = await api.testModelById(draft.id);
+        setDraft({ ...draft, status: `连通正常（${String(result.latencyMs)}ms）`, latencyMs: result.latencyMs });
+        notify('模型连通性正常', `${draft.model} · ${String(result.latencyMs)}ms`);
+      } catch (catchError) {
+        setDraft({ ...draft, status: catchError instanceof ApiError ? catchError.message : '测试失败', latencyMs: null });
+      }
+      return;
+    }
     if (draft.baseUrl.trim() === '' || draft.model.trim() === '' || draft.key.trim() === '') {
       setDraft({ ...draft, status: '请填写 baseUrl / 模型名 / Key 后再测试', latencyMs: null });
       return;
@@ -172,15 +216,57 @@ export function SettingsPage(): ReactElement {
 
   const saveModels = async (): Promise<void> => {
     try {
+      const drafts = { chat, embedding } as const;
+      const saved: Partial<Record<'chat' | 'embedding', ModelConfigView>> = {};
+      for (const kind of ['chat', 'embedding'] as const) {
+        const draft = drafts[kind];
+        // 未填写的类型跳过（允许只配对话模型或只配嵌入模型）
+        if (draft.baseUrl.trim() === '' && draft.model.trim() === '') continue;
+        if (draft.baseUrl.trim() === '' || draft.model.trim() === '') {
+          throw new Error(`${kind === 'chat' ? '对话' : '嵌入'}模型需要同时填写 Base URL 与模型名`);
+        }
+        saved[kind] = await api.saveModel({
+          mode: 'byok',
+          provider: draft.provider.trim() === '' ? 'openai-compatible' : draft.provider.trim(),
+          kind,
+          modelName: draft.model.trim(),
+          baseUrl: draft.baseUrl.trim(),
+          ...(draft.key.trim() === '' ? {} : { key: draft.key.trim() }),
+          ...(kind === 'chat'
+            ? { capabilities: { context_len: 128000, file_reference: false } }
+            : { capabilities: { dim: 1024 } }),
+        });
+      }
+      const chatRecord = saved.chat;
+      const embeddingRecord = saved.embedding;
+      if (chatRecord !== undefined) {
+        setChat((current) => ({ ...current, id: chatRecord.id, key: '', keyLast4: chatRecord.keyLast4 ?? '', status: '已保存' }));
+      }
+      if (embeddingRecord !== undefined) {
+        setEmbedding((current) => ({ ...current, id: embeddingRecord.id, key: '', keyLast4: embeddingRecord.keyLast4 ?? '', status: '已保存' }));
+      }
       await api.updateSettings({
         models: {
-          chat: { provider: chat.provider, baseUrl: chat.baseUrl, model: chat.model, keyLast4: chat.keyLast4 },
-          embedding: { provider: embedding.provider, baseUrl: embedding.baseUrl, model: embedding.model, keyLast4: embedding.keyLast4 },
+          chat: { provider: chatRecord?.provider ?? chat.provider, baseUrl: chat.baseUrl, model: chat.model, keyLast4: chatRecord?.keyLast4 ?? chat.keyLast4 },
+          embedding: { provider: embeddingRecord?.provider ?? embedding.provider, baseUrl: embedding.baseUrl, model: embedding.model, keyLast4: embeddingRecord?.keyLast4 ?? embedding.keyLast4 },
         },
       });
-      notify('模型设置已保存', 'Key 只保存后 4 位；完整 Key 不落库');
+      notify('模型设置已保存', 'Key 已加密存入本机 KeyVault，界面只显示后 4 位');
     } catch (catchError) {
-      notify('保存失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
+      notify('保存失败', catchError instanceof ApiError ? catchError.message : catchError instanceof Error ? catchError.message : '请稍后重试', 'error');
+    }
+  };
+
+  const removeModel = async (kind: 'chat' | 'embedding'): Promise<void> => {
+    const draft = kind === 'chat' ? chat : embedding;
+    const setDraft = kind === 'chat' ? setChat : setEmbedding;
+    if (draft.id === '') return;
+    try {
+      await api.deleteModel(draft.id);
+      setDraft({ ...defaultModel(), provider: draft.provider, baseUrl: draft.baseUrl, model: draft.model });
+      notify('已删除模型', 'Key 已从 KeyVault 删除');
+    } catch (catchError) {
+      notify('删除失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
     }
   };
 
@@ -336,8 +422,12 @@ export function SettingsPage(): ReactElement {
                           </div>
                           <div className="row">
                             <Button onClick={() => void testModel(kind)}>测试连通性</Button>
+                            {draft.id === '' ? null : (
+                              <Button variant="ghost" onClick={() => void removeModel(kind)}>删除模型</Button>
+                            )}
                             {draft.status === '' ? null : <span className="muted" role="status">{draft.status}</span>}
                           </div>
+                          <p className="muted">Key 加密保存在本机 KeyVault（keys.enc），页面只显示后 4 位；删除模型会同时删除 Key。</p>
                         </section>
                       );
                     })}

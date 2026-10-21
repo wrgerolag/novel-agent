@@ -370,11 +370,36 @@ export interface ModelConfigsRepository {
     keyLast4?: string | null;
     capabilities?: Record<string, unknown> | null;
     status?: 'unverified' | 'verified' | 'disabled';
+    priority?: number;
   }): Promise<ModelConfigRecord>;
   getById(id: string): Promise<ModelConfigRecord | null>;
+  /** 按唯一键（mode/provider/model/kind）找已有配置，用于「保存即更新」。 */
+  findByUnique(input: {
+    mode: 'byok' | 'platform';
+    provider: string;
+    kind: 'chat' | 'embedding';
+    modelName: string;
+  }): Promise<ModelConfigRecord | null>;
+  /** 管理页列表：全部配置（不返回 key_cipher）。 */
+  listAll(): Promise<ModelConfigRecord[]>;
   /** 按类型列候选（status 缺省 = 不筛；'disabled' 永不参与路由）。 */
   listByKind(kind: 'chat' | 'embedding', status?: 'unverified' | 'verified' | 'disabled'): Promise<ModelConfigRecord[]>;
+  update(
+    id: string,
+    patch: {
+      modelName?: string;
+      baseUrl?: string | null;
+      keyCipher?: string | null;
+      keyLast4?: string | null;
+      capabilities?: Record<string, unknown> | null;
+      status?: 'unverified' | 'verified' | 'disabled';
+      priority?: number;
+      lastTestedAt?: Date | null;
+      testResult?: Record<string, unknown> | null;
+    },
+  ): Promise<ModelConfigRecord>;
   setStatus(id: string, status: 'unverified' | 'verified' | 'disabled'): Promise<ModelConfigRecord>;
+  delete(id: string): Promise<void>;
 }
 
 /** 一次调用的计量记录（token 数必须非空——验收②的「每次调用写 usage_ledger」）。 */

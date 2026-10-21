@@ -17,6 +17,7 @@ import { basename, extname, join } from 'node:path';
 import {
   asSqlDb,
   createFakeGateway,
+  createGatewayFromConfig,
   createHashEmbeddingProvider,
   createOpenAiCompatibleEmbeddingProvider,
   createOpenAiCompatibleGateway,
@@ -38,6 +39,7 @@ import {
   type ArchiveInput,
   type ArchiveRecord,
   type AuthoringStore,
+  type KeyVault,
   type BibleEntity,
   type BibleRecord,
   type MaterialRecord,
@@ -54,6 +56,7 @@ import {
 } from '@novel/storage';
 import type { AppConfig } from '../config';
 import type { Logger } from '../logger';
+import { resolveChatModel } from '../models/resolver';
 import { ApiError, limitError, notFoundError, validationError } from '../api/errors';
 
 export const MAX_REF_WORDS = 1_000_000;
@@ -86,6 +89,8 @@ export interface AuthoringRuntimeOptions {
   /** 删除作品前的自动备份（默认 pg_dump -Fc）；测试可注入。 */
   readonly backup?: (workId: string) => Promise<void>;
   readonly store?: AuthoringStore;
+  /** KeyVault（S2-API-01）：无 gatewayFactory 时按 model_configs 选模型并解 Key。 */
+  readonly vault?: KeyVault;
 }
 
 export interface ClarifyMessage {
@@ -207,6 +212,12 @@ export interface AuthoringRuntime {
     model: string;
     key: string;
   }): Promise<{ ok: true; kind: 'chat' | 'embedding'; model: string; provider: string; latencyMs: number }>;
+
+  /** 模型管理（S2-API-01）：列表/保存/测试已保存配置/删除。 */
+  listModels(): Promise<{ items: readonly Record<string, unknown>[] }>;
+  saveModel(input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  testModelById(id: string): Promise<Record<string, unknown>>;
+  deleteModel(id: string): Promise<{ deleted: true }>;
   /** 设置页：提示词纯净检查（与 PromptAssembler 同一实现）。 */
   checkPrompt(layer: string, content: string): Promise<{
     ok: boolean;
@@ -304,12 +315,78 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
     }),
   };
 
-  function gatewayFor(kind: GatewayKind): ChatGateway | null {
+  async function gatewayFor(kind: GatewayKind): Promise<ChatGateway | null> {
     if (options.gatewayFactory !== undefined) return options.gatewayFactory(kind);
     if (config.fakeModel) {
       return createFakeGateway([{ text: fakeTurnsByKind[kind], tokensIn: 40, tokensOut: 80 }]);
     }
-    return null;
+    if (repos === null || options.vault === undefined) return null;
+    const resolved = await resolveChatModel(repos, options.vault);
+    return resolved?.gateway ?? null;
+  }
+
+  function requireVault(): KeyVault {
+    if (options.vault === undefined) {
+      throw new ApiError(503, 'E_VAULT_UNAVAILABLE', 'KeyVault 未初始化：无法读写模型 Key');
+    }
+    return options.vault;
+  }
+
+  function modelView(record: {
+    id: string;
+    mode: string;
+    provider: string;
+    kind: string;
+    modelName: string;
+    baseUrl: string | null;
+    keyLast4: string | null;
+    capabilities: Record<string, unknown> | null;
+    status: string;
+    priority: number;
+  }): Record<string, unknown> {
+    return {
+      id: record.id,
+      mode: record.mode,
+      provider: record.provider,
+      kind: record.kind,
+      modelName: record.modelName,
+      baseUrl: record.baseUrl,
+      keyLast4: record.keyLast4,
+      hasKey: record.keyLast4 !== null,
+      capabilities: record.capabilities,
+      status: record.status,
+      priority: record.priority,
+    };
+  }
+
+  /** file-id 能力冒烟：上传 ≥1 万字 txt → 引用（返回 id）→ 删除；失败只降能力位。 */
+  async function smokeFileReference(
+    record: { baseUrl: string | null; modelName: string },
+    key: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (record.baseUrl === null) return { ok: false, error: '缺少 baseUrl' };
+    const base = record.baseUrl.replace(/\/+$/u, '');
+    const sample = '记忆档案馆的档案记录。'.repeat(1_200);
+    try {
+      const form = new FormData();
+      form.append('purpose', 'assistants');
+      form.append('file', new Blob([sample], { type: 'text/plain' }), 'memory-smoke.txt');
+      const uploaded = await fetch(`${base}/files`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}` },
+        body: form,
+      });
+      if (!uploaded.ok) return { ok: false, error: `上传失败 HTTP ${String(uploaded.status)}` };
+      const payload = (await uploaded.json()) as { id?: unknown };
+      if (typeof payload.id !== 'string') return { ok: false, error: '上传响应缺少 file id' };
+      await fetch(`${base}/files/${payload.id}`, {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${key}` },
+      }).catch(() => undefined);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
   }
 
   function requireStore(): AuthoringStore {
@@ -712,7 +789,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const repos = requireRepos();
       const work = await store.getWork(workId);
       if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
-      const gateway = gatewayFor('archive');
+      const gateway = await gatewayFor('archive');
       if (gateway === null) {
         throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法抽取档案', {
           actionUrl: '/settings/models',
@@ -981,7 +1058,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         });
         return { outlineId: outline.id, taskId: null };
       }
-      const gateway = gatewayFor('outline');
+      const gateway = await gatewayFor('outline');
       if (gateway === null) {
         throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法生成大纲', {
           actionUrl: '/settings/models',
@@ -1084,7 +1161,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
       if (messages.length === 0) throw validationError('messages 不能为空');
       if (messages.length > 30) throw limitError('单轮澄清最多 30 条消息');
-      const gateway = gatewayFor('clarify');
+      const gateway = await gatewayFor('clarify');
       if (gateway === null) {
         throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法进行需求澄清', {
           actionUrl: '/settings/models',
@@ -1303,6 +1380,137 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         throw new ApiError(502, 'E_MODEL_5XX', `模型连通性测试失败：${message}`);
       }
       return { ok: true, kind: input.kind, model, provider, latencyMs: Date.now() - startedAt };
+    },
+
+    async listModels() {
+      const models = await requireRepos().models.listAll();
+      return { items: models.map((model) => modelView(model)) };
+    },
+
+    async saveModel(input) {
+      const reposStore = requireRepos();
+      const vault = requireVault();
+      const mode = input.mode === 'platform' ? 'platform' : input.mode === 'byok' ? 'byok' : null;
+      if (mode === null) throw validationError('mode 必须是 byok/platform');
+      const kind = input.kind === 'embedding' ? 'embedding' : input.kind === 'chat' ? 'chat' : null;
+      if (kind === null) throw validationError('kind 必须是 chat/embedding');
+      const provider = String(input.provider ?? '').trim();
+      const modelName = String(input.modelName ?? input.model_name ?? '').trim();
+      if (provider === '' || modelName === '') throw validationError('provider / modelName 必传');
+      const rawBaseUrl = typeof input.baseUrl === 'string' ? input.baseUrl.trim().replace(/\/+$/u, '') : '';
+      if (kind === 'chat' && rawBaseUrl === '') throw validationError('chat 模型必须配置 baseUrl');
+      if (rawBaseUrl !== '' && !/^https?:\/\//u.test(rawBaseUrl)) throw validationError('baseUrl 必须是 http(s) 地址');
+      const capabilities =
+        typeof input.capabilities === 'object' && input.capabilities !== null && !Array.isArray(input.capabilities)
+          ? (input.capabilities as Record<string, unknown>)
+          : null;
+      const priority = Number.isInteger(input.priority) ? Number(input.priority) : 0;
+
+      const existing = await reposStore.models.findByUnique({ mode, provider, kind, modelName });
+      let record =
+        existing === null
+          ? await reposStore.models.create({
+              mode,
+              provider,
+              kind,
+              modelName,
+              baseUrl: rawBaseUrl === '' ? null : rawBaseUrl,
+              capabilities,
+              priority,
+            })
+          : await reposStore.models.update(existing.id, {
+              baseUrl: rawBaseUrl === '' ? null : rawBaseUrl,
+              capabilities,
+              priority,
+            });
+
+      const key = typeof input.key === 'string' ? input.key.trim() : '';
+      if (key !== '') {
+        if (key.length < 8) throw validationError('Key 长度过短');
+        await vault.set(record.id, key, provider);
+        record = await reposStore.models.update(record.id, {
+          keyLast4: key.slice(-4),
+          status: 'unverified',
+        });
+      }
+      return modelView(record);
+    },
+
+    async testModelById(id) {
+      const reposStore = requireRepos();
+      const vault = requireVault();
+      const record = await reposStore.models.getById(id);
+      if (record === null) throw notFoundError(`模型配置 ${id} 不存在`);
+      const key = await vault.get(id);
+      if (key === null || key.trim() === '') {
+        throw new ApiError(409, 'E_KEY_MISSING', '该模型没有可用 Key（可能已删除）', {
+          actionUrl: '/settings/models',
+        });
+      }
+      if (config.fakeModel) {
+        const updated = await reposStore.models.update(id, {
+          status: 'verified',
+          lastTestedAt: new Date(),
+          testResult: { ok: true, fake: true },
+        });
+        return { ...modelView(updated), ok: true, latencyMs: 8 };
+      }
+
+      const startedAt = Date.now();
+      let capabilities = { ...(record.capabilities ?? {}) };
+      let fileReference: { ok: boolean; error?: string } | null = null;
+      try {
+        if (record.kind === 'chat') {
+          const gateway = createGatewayFromConfig(record, key, { timeoutMs: 10_000 });
+          await gateway.streamChat({ messages: [{ role: 'user', content: 'ping' }], maxTokens: 1 });
+        } else {
+          if (record.baseUrl === null) throw new Error('embedding 配置缺少 baseUrl');
+          const embedding = createOpenAiCompatibleEmbeddingProvider({
+            baseUrl: record.baseUrl,
+            apiKey: key,
+            model: record.modelName,
+            provider: record.provider,
+            dim: 1024,
+            timeoutMs: 10_000,
+          });
+          await embedding.embed(['ping']);
+        }
+        if (record.kind === 'chat' && capabilities.file_reference === true) {
+          fileReference = await smokeFileReference(record, key);
+          if (!fileReference.ok) capabilities = { ...capabilities, file_reference: false };
+        }
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        const message = error instanceof Error ? error.message : String(error);
+        await reposStore.models
+          .update(id, { status: 'unverified', lastTestedAt: new Date(), testResult: { ok: false, message } })
+          .catch(() => undefined);
+        if (code === 'E_KEY_INVALID') throw new ApiError(409, 'E_KEY_INVALID', message);
+        if (code === 'E_MODEL_TIMEOUT') throw new ApiError(504, 'E_MODEL_TIMEOUT', message);
+        throw new ApiError(502, 'E_MODEL_5XX', `模型连通性测试失败：${message}`);
+      }
+      const latencyMs = Date.now() - startedAt;
+      const updated = await reposStore.models.update(id, {
+        status: 'verified',
+        capabilities,
+        lastTestedAt: new Date(),
+        testResult: { ok: true, latencyMs, fileReference },
+      });
+      return {
+        ...modelView(updated),
+        ok: true,
+        latencyMs,
+        capabilities,
+        fileReference,
+      };
+    },
+
+    async deleteModel(id) {
+      const reposStore = requireRepos();
+      const vault = requireVault();
+      await vault.delete(id);
+      await reposStore.models.delete(id);
+      return { deleted: true as const };
     },
 
     async checkPrompt(layer, content) {
