@@ -45,3 +45,4 @@ coverage/
 
 # 基准中间结果（报告才是产物）
 bench/reports/.bench-*.json
+bench/reports/.trial-run.json
