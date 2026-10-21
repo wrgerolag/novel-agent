@@ -93,6 +93,17 @@ export interface TaskRecord {
   readonly totalUnits: number;
   readonly currentUnit: string | null;
   readonly rowVersion: number;
+  /** 章边界暂停请求（ADR-07：Runner 消费后置 paused）。 */
+  readonly pauseRequested: boolean;
+  readonly autonomyMode: string | null;
+  readonly payload: Record<string, unknown> | null;
+  readonly resumeCursor: Record<string, unknown> | null;
+  readonly errorCode: string | null;
+  readonly errorMessageJson: Record<string, unknown> | null;
+  readonly heartbeatAt: Date | null;
+  readonly startedAt: Date | null;
+  readonly pausedAt: Date | null;
+  readonly finishedAt: Date | null;
 }
 
 export interface TaskStepRecord {
@@ -102,6 +113,9 @@ export interface TaskStepRecord {
   readonly status: string;
   readonly attempt: number;
   readonly resultVersionId: string | null;
+  readonly checkpoint: Record<string, unknown> | null;
+  readonly startedAt: Date | null;
+  readonly finishedAt: Date | null;
 }
 
 export interface GenerationRecord {
@@ -174,10 +188,40 @@ export interface TasksRepository {
     totalUnits?: number;
     status?: string;
     autonomyMode?: string;
+    payload?: Record<string, unknown> | null;
   }): Promise<TaskRecord>;
   getById(id: string): Promise<TaskRecord | null>;
+  /** 按状态批量取任务（runner 启动兜底轮询 / reconcile 用）。 */
+  listByStatus(statuses: string | readonly string[], limit?: number): Promise<TaskRecord[]>;
+  /** queued → running；已在 running 时幂等返回。 */
+  start(id: string): Promise<TaskRecord>;
+  /** 刷新 heartbeat_at（不 bump row_version）；任务已不在 running 时静默。 */
+  heartbeat(id: string): Promise<void>;
+  /** running → paused；errorMessageJson 由调用方构造（EX-12 四要素）。 */
+  pause(
+    id: string,
+    input: { errorCode: string; errorMessageJson: Record<string, unknown> },
+  ): Promise<TaskRecord>;
+  /**
+   * 请求暂停：running 只置 pause_requested（当前章提交后由 Runner 置 paused）；
+   * queued 直接置 paused（没有在跑的章）。章边界语义见 ADR-07。
+   */
+  requestPause(id: string): Promise<TaskRecord>;
+  /** paused/failed → running；清空 error_code/paused_at。 */
+  resume(id: string): Promise<TaskRecord>;
+  /** running → completed（已完成时幂等返回）。 */
+  complete(id: string): Promise<TaskRecord>;
   addStep(input: { taskId: string; unitKey: string; status?: string }): Promise<TaskStepRecord>;
   getStep(taskId: string, unitKey: string): Promise<TaskStepRecord | null>;
+  listSteps(taskId: string, statuses?: string | readonly string[]): Promise<TaskStepRecord[]>;
+  /** step → running 且 attempt+1（pending/running/failed 可重试）。 */
+  startStep(taskId: string, unitKey: string): Promise<TaskStepRecord>;
+  /** step → failed 并写 checkpoint（attempt 已在 startStep 记过，不重复加）。 */
+  failStep(
+    taskId: string,
+    unitKey: string,
+    checkpoint: Record<string, unknown>,
+  ): Promise<TaskStepRecord>;
   updateStatus(id: string, expectedRowVersion: number, status: string): Promise<TaskRecord>;
 }
 

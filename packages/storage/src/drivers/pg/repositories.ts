@@ -49,8 +49,9 @@ const WORK_COLUMNS =
 const CHAPTER_COLUMNS =
   'id, work_id, chapter_no, status, row_version, current_version_id, word_count, deleted_at';
 const TASK_COLUMNS =
-  'id, work_id, type, status, done_units, total_units, current_unit, row_version';
-const STEP_COLUMNS = 'id, task_id, unit_key, status, attempt, result_version_id';
+  'id, work_id, type, status, done_units, total_units, current_unit, row_version, pause_requested, autonomy_mode, payload_json, resume_cursor_json, error_code, error_message_json, heartbeat_at, started_at, paused_at, finished_at';
+const STEP_COLUMNS =
+  'id, task_id, unit_key, status, attempt, result_version_id, checkpoint_json, started_at, finished_at';
 const GENERATION_COLUMNS = 'id, work_id, chapter_id, kind, role, status';
 const MODEL_COLUMNS =
   'id, mode, provider, kind, model_name, base_url, key_last4, capabilities_json, status, priority';
@@ -95,6 +96,16 @@ interface TaskRow extends Record<string, unknown> {
   total_units: number;
   current_unit: string | null;
   row_version: number;
+  pause_requested: boolean;
+  autonomy_mode: string | null;
+  payload_json: Record<string, unknown> | null;
+  resume_cursor_json: Record<string, unknown> | null;
+  error_code: string | null;
+  error_message_json: Record<string, unknown> | null;
+  heartbeat_at: Date | null;
+  started_at: Date | null;
+  paused_at: Date | null;
+  finished_at: Date | null;
 }
 interface StepRow extends Record<string, unknown> {
   id: string;
@@ -103,6 +114,9 @@ interface StepRow extends Record<string, unknown> {
   status: string;
   attempt: number;
   result_version_id: string | null;
+  checkpoint_json: Record<string, unknown> | null;
+  started_at: Date | null;
+  finished_at: Date | null;
 }
 interface GenerationRow extends Record<string, unknown> {
   id: string;
@@ -151,6 +165,16 @@ const toTask = (row: TaskRow): TaskRecord => ({
   totalUnits: row.total_units,
   currentUnit: row.current_unit,
   rowVersion: row.row_version,
+  pauseRequested: row.pause_requested,
+  autonomyMode: row.autonomy_mode,
+  payload: row.payload_json,
+  resumeCursor: row.resume_cursor_json,
+  errorCode: row.error_code,
+  errorMessageJson: row.error_message_json,
+  heartbeatAt: row.heartbeat_at,
+  startedAt: row.started_at,
+  pausedAt: row.paused_at,
+  finishedAt: row.finished_at,
 });
 const toStep = (row: StepRow): TaskStepRecord => ({
   id: row.id,
@@ -159,6 +183,9 @@ const toStep = (row: StepRow): TaskStepRecord => ({
   status: row.status,
   attempt: row.attempt,
   resultVersionId: row.result_version_id,
+  checkpoint: row.checkpoint_json,
+  startedAt: row.started_at,
+  finishedAt: row.finished_at,
 });
 const toGeneration = (row: GenerationRow): GenerationRecord => ({
   id: row.id,
@@ -439,11 +466,20 @@ export function createPgRepositories(pool: Pool): {
 
   const tasks: TasksRepository = {
     async create(input) {
+      const payload =
+        input.payload === undefined || input.payload === null ? null : JSON.stringify(input.payload);
       const result = await db.query<TaskRow>(
-        `INSERT INTO tasks (work_id, type, total_units, status, autonomy_mode)
-         VALUES ($1, $2, COALESCE($3, 0), COALESCE($4, 'queued'), $5)
+        `INSERT INTO tasks (work_id, type, total_units, status, autonomy_mode, payload_json)
+         VALUES ($1, $2, COALESCE($3, 0), COALESCE($4, 'queued'), $5, $6::jsonb)
          RETURNING ${TASK_COLUMNS}`,
-        [input.workId, input.type, input.totalUnits ?? null, input.status ?? null, input.autonomyMode ?? null],
+        [
+          input.workId,
+          input.type,
+          input.totalUnits ?? null,
+          input.status ?? null,
+          input.autonomyMode ?? null,
+          payload,
+        ],
       ).catch((error: unknown) => mapUnique('tasks', error));
       return toTask(result.rows[0] as TaskRow);
     },
@@ -455,6 +491,116 @@ export function createPgRepositories(pool: Pool): {
       );
       const row = result.rows[0];
       return row === undefined ? null : toTask(row);
+    },
+
+    async listByStatus(statuses, limit) {
+      const list = typeof statuses === 'string' ? [statuses] : [...statuses];
+      const result = await db.query<TaskRow>(
+        `SELECT ${TASK_COLUMNS} FROM tasks
+          WHERE status = ANY($1::text[])
+          ORDER BY created_at, id
+          LIMIT $2`,
+        [list, limit ?? 100],
+      );
+      return result.rows.map(toTask);
+    },
+
+    async start(id) {
+      const result = await db.query<TaskRow>(
+        `UPDATE tasks
+            SET status = 'running', pause_requested = false,
+                started_at = COALESCE(started_at, now()),
+                heartbeat_at = now(), row_version = row_version + 1, updated_at = now()
+          WHERE id = $1 AND status IN ('queued', 'running')
+          RETURNING ${TASK_COLUMNS}`,
+        [id],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('tasks', `任务 ${id} 不在 queued/running，无法启动`);
+      return toTask(row);
+    },
+
+    async heartbeat(id) {
+      // 心跳只更新时间戳，不 bump row_version：否则每 10s 都会与用户操作抢乐观锁。
+      await db.query(
+        `UPDATE tasks SET heartbeat_at = now(), updated_at = now()
+          WHERE id = $1 AND status = 'running'`,
+        [id],
+      );
+    },
+
+    async pause(id, input) {
+      const result = await db.query<TaskRow>(
+        `UPDATE tasks
+            SET status = 'paused', pause_requested = false,
+                paused_at = COALESCE(paused_at, now()),
+                error_code = $2, error_message_json = $3::jsonb,
+                heartbeat_at = now(), row_version = row_version + 1, updated_at = now()
+          WHERE id = $1 AND status IN ('running', 'paused')
+          RETURNING ${TASK_COLUMNS}`,
+        [id, input.errorCode, JSON.stringify(input.errorMessageJson)],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('tasks', `任务 ${id} 不在 running/paused，无法暂停`);
+      return toTask(row);
+    },
+
+    async requestPause(id) {
+      const result = await db.query<TaskRow>(
+        `UPDATE tasks
+            SET pause_requested = (status = 'running'),
+                status = CASE WHEN status = 'queued' THEN 'paused' ELSE status END,
+                paused_at = CASE WHEN status = 'queued' THEN now() ELSE paused_at END,
+                error_code = CASE WHEN status = 'queued' THEN 'E_USER_PAUSED' ELSE error_code END,
+                row_version = row_version + 1, updated_at = now()
+          WHERE id = $1 AND status IN ('queued', 'running', 'paused')
+          RETURNING ${TASK_COLUMNS}`,
+        [id],
+      );
+      const row = result.rows[0];
+      if (row === undefined) {
+        throw new StateConflictError('tasks', `任务 ${id} 不可暂停（completed/cancelled）`);
+      }
+      return toTask(row);
+    },
+
+    async resume(id) {
+      const result = await db.query<TaskRow>(
+        `WITH resumed AS (
+           UPDATE tasks
+              SET status = 'running', pause_requested = false,
+                  paused_at = NULL, error_code = NULL,
+                  error_message_json = NULL, heartbeat_at = now(),
+                  row_version = row_version + 1, updated_at = now()
+            WHERE id = $1 AND status IN ('paused', 'failed')
+            RETURNING ${TASK_COLUMNS}
+         ), reset_failed_steps AS (
+           UPDATE task_steps
+              SET status = 'pending', attempt = 0, checkpoint_json = NULL,
+                  finished_at = NULL, updated_at = now()
+            WHERE task_id = $1 AND status = 'failed'
+         )
+         SELECT * FROM resumed`,
+        [id],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('tasks', `任务 ${id} 不在 paused/failed，无法恢复`);
+      return toTask(row);
+    },
+
+    async complete(id) {
+      const result = await db.query<TaskRow>(
+        `UPDATE tasks
+            SET status = 'completed', pause_requested = false,
+                finished_at = COALESCE(finished_at, now()),
+                heartbeat_at = now(), row_version = row_version + 1, updated_at = now()
+          WHERE id = $1 AND status IN ('running', 'completed')
+          RETURNING ${TASK_COLUMNS}`,
+        [id],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('tasks', `任务 ${id} 不在 running/completed，无法完成`);
+      return toTask(row);
     },
 
     async addStep(input) {
@@ -474,6 +620,52 @@ export function createPgRepositories(pool: Pool): {
       );
       const row = result.rows[0];
       return row === undefined ? null : toStep(row);
+    },
+
+    async listSteps(taskId, statuses) {
+      const list = statuses === undefined ? null : typeof statuses === 'string' ? [statuses] : [...statuses];
+      const result = await db.query<StepRow>(
+        `SELECT ${STEP_COLUMNS} FROM task_steps
+          WHERE task_id = $1
+            AND ($2::text[] IS NULL OR status = ANY($2::text[]))
+          ORDER BY created_at, unit_key`,
+        [taskId, list],
+      );
+      return result.rows.map(toStep);
+    },
+
+    async startStep(taskId, unitKey) {
+      const result = await db.query<StepRow>(
+        `UPDATE task_steps
+            SET status = 'running', attempt = attempt + 1,
+                started_at = COALESCE(started_at, now()), finished_at = NULL,
+                updated_at = now()
+          WHERE task_id = $1 AND unit_key = $2
+            AND status IN ('pending', 'running', 'failed')
+          RETURNING ${STEP_COLUMNS}`,
+        [taskId, unitKey],
+      );
+      const row = result.rows[0];
+      if (row === undefined) {
+        throw new StateConflictError('task_steps', `检查点 ${unitKey} 不可重试（可能已完成）`);
+      }
+      return toStep(row);
+    },
+
+    async failStep(taskId, unitKey, checkpoint) {
+      const result = await db.query<StepRow>(
+        `UPDATE task_steps
+            SET status = 'failed', checkpoint_json = $3::jsonb,
+                finished_at = now(), updated_at = now()
+          WHERE task_id = $1 AND unit_key = $2 AND status = 'running'
+          RETURNING ${STEP_COLUMNS}`,
+        [taskId, unitKey, JSON.stringify(checkpoint)],
+      );
+      const row = result.rows[0];
+      if (row === undefined) {
+        throw new StateConflictError('task_steps', `检查点 ${unitKey} 不在 running，无法记失败`);
+      }
+      return toStep(row);
     },
 
     async updateStatus(id, expectedRowVersion, status) {

@@ -209,6 +209,23 @@ export { decodePlainText, gbkAvailable } from './refs/formats/txt';
 export { extractDocxText, parseDocx } from './refs/formats/docx';
 export { extractXhtmlText, parseEpub } from './refs/formats/epub';
 
+// ── 长任务引擎（S1-AI-08；ADR-07） ──
+export { buildErrorSummary, createTaskRunner } from './task/runner';
+export type { TaskRunner } from './task/runner';
+export { createTaskRunnerStore } from './task/store';
+export type {
+  RetryBackoff,
+  RunnerStep,
+  RunnerTask,
+  RunUnit,
+  RunUnitContext,
+  TaskErrorSummary,
+  TaskRunnerLogger,
+  TaskRunnerOptions,
+  TaskRunnerStore,
+  TaskRunResult,
+} from './task/types';
+
 // ── 计量（S1-AI-01） ──
 export { createChatMeter, estimateTokens, UsageRecordError } from './meter/usage';
 export type { ChatCallContext, ChatMeter } from './meter/usage';
