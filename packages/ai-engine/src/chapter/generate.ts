@@ -24,6 +24,13 @@ import type { ChapterRuleContext, RuleReport } from '../check/types';
 import type { ChatGateway, ChatMessage, ChunkHandler } from '../gateway/types';
 import { computeStyleMetrics, type StyleReport } from '../style/metrics';
 
+export interface GenerationReadyInfo {
+  readonly generationId: string;
+  readonly contextManifest: ContextManifest;
+  readonly contextWarnings: readonly ContextWarning[];
+  readonly promptBundle: PromptBundle;
+}
+
 export interface ChapterGenerationInput {
   readonly workId: string;
   readonly chapterId: string;
@@ -35,6 +42,10 @@ export interface ChapterGenerationInput {
   readonly ruleContext: ChapterRuleContext;
   readonly negativePhrases?: readonly string[];
   readonly onToken?: ChunkHandler;
+  /** S1-API-02：由调用方先建 generation（幂等键/SSE meta 需要），本链路不再新建。 */
+  readonly generationId?: string;
+  /** 上下文/提示词装配完成后、调用模型前触发（用于 SSE meta 与落元数据）。 */
+  readonly onGenerationReady?: (info: GenerationReadyInfo) => void | Promise<void>;
   readonly modelId?: string | null;
   readonly mode?: 'byok' | 'platform' | null;
   readonly role?: 'memory' | 'writer' | 'auditor' | null;
@@ -81,20 +92,41 @@ export async function generateChapter(
   input: ChapterGenerationInput,
 ): Promise<ChapterGenerationResult> {
   const startedAt = Date.now();
-  const context = buildContext(input.context);
-  const promptBundle = assemblePrompt(input.prompt);
 
-  const generation = await storage.generations.create({
-    workId: input.workId,
-    chapterId: input.chapterId,
-    kind: 'chapter',
-    role: input.role ?? 'writer',
-    taskId: input.taskId,
-    mode: input.mode ?? null,
-  });
+  let context: ReturnType<typeof buildContext>;
+  let promptBundle: PromptBundle;
+  try {
+    context = buildContext(input.context);
+    promptBundle = assemblePrompt(input.prompt);
+  } catch (error) {
+    // 新生成在装配失败时不建 generation（AI-07 验收）；调用方预建的 generation 必须收敛为 failed。
+    if (input.generationId !== undefined) {
+      await storage.generations.finish(input.generationId, 'failed').catch(() => undefined);
+    }
+    throw error;
+  }
+
+  const generationId =
+    input.generationId ??
+    (
+      await storage.generations.create({
+        workId: input.workId,
+        chapterId: input.chapterId,
+        kind: 'chapter',
+        role: input.role ?? 'writer',
+        taskId: input.taskId,
+        mode: input.mode ?? null,
+      })
+    ).id;
 
   let committed = false;
   try {
+    await input.onGenerationReady?.({
+      generationId,
+      contextManifest: context.manifest,
+      contextWarnings: context.warnings,
+      promptBundle,
+    });
     const chat = await input.gateway.streamChat(
       { messages: messagesFromBundle(promptBundle) },
       input.onToken,
@@ -115,7 +147,7 @@ export async function generateChapter(
         expectedChapterRowVersion: chapter.rowVersion,
         body: chat.text,
         origin: 'ai',
-        generationId: generation.id,
+        generationId,
         taskId: input.taskId,
         unitKey: input.unitKey,
         usage: {
@@ -129,10 +161,10 @@ export async function generateChapter(
       }),
     );
     committed = true;
-    await storage.generations.finish(generation.id, 'completed');
+    await storage.generations.finish(generationId, 'completed');
 
     return {
-      generationId: generation.id,
+      generationId,
       versionId: commit.versionId,
       versionNo: commit.versionNo,
       chapter: commit.chapter,
@@ -146,7 +178,7 @@ export async function generateChapter(
     };
   } catch (error) {
     if (!committed) {
-      await storage.generations.finish(generation.id, 'failed').catch(() => undefined);
+      await storage.generations.finish(generationId, 'failed').catch(() => undefined);
     }
     throw error;
   }

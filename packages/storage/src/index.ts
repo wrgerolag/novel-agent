@@ -128,6 +128,28 @@ export type {
   WorkSettingsRecord,
 } from './authoring';
 
+// ── 章节/版本/生成/任务读取面（S1-API-02） ──
+export { createChapterStore } from './chapter-store';
+export type {
+  ChapterDetailRecord,
+  ChapterStore,
+  ChapterSummaryRecord,
+  ChapterVersionBodyRecord,
+  CreateChapterGenerationInput,
+  CreateChapterGenerationResult,
+  CreateChapterInput,
+  GenerationDetailRecord,
+  GenerationSummaryRecord,
+  ListChaptersInput,
+  SaveVersionInput,
+  TaskControlResult,
+  TaskDetailRecord,
+  TaskStepSummaryRecord,
+  TaskSummaryRecord,
+  UpdateChapterPatch,
+  UpdateGenerationMetaInput,
+} from './chapter-store';
+
 // ── 队列 / 对账（S1-DATA-03；ADR-07 / ADR-20） ──
 export { createRedisQueue, queueKeys } from './redis/queue';
 export type {

@@ -1,0 +1,780 @@
+/**
+ * 章节 API 的 PG 实现（S1-API-02）。
+ *
+ * 与 RepositorySet 的边界：
+ * - 章边界提交（版本/章节/step/任务游标/账本 5 条）仍由 `commitChapter` 负责；
+ * - 这里负责 API 读写、手动版本、采纳/回退、生成幂等（EX-15）与任务控制。
+ */
+'use strict';
+
+import type { Pool, PoolClient } from 'pg';
+import {
+  ActiveConflictError,
+  RowVersionConflictError,
+  StateConflictError,
+  isUniqueViolation,
+} from '../repository/errors';
+import type {
+  ChapterDetailRecord,
+  ChapterStore,
+  ChapterSummaryRecord,
+  ChapterVersionBodyRecord,
+  CreateChapterGenerationResult,
+  CreateChapterInput,
+  GenerationDetailRecord,
+  ListChaptersInput,
+  SaveVersionInput,
+  TaskDetailRecord,
+  TaskSummaryRecord,
+  UpdateChapterPatch,
+} from './types';
+
+interface Queryable {
+  query<R extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<{ rows: R[]; rowCount: number | null }>;
+}
+
+function countWords(body: string): number {
+  return body.replace(/\s+/gu, '').length;
+}
+
+function encodeCursor(parts: readonly (string | number)[]): string {
+  return Buffer.from(JSON.stringify(parts), 'utf8').toString('base64url');
+}
+
+function decodeCursor(cursor: string | undefined): readonly string[] | null {
+  if (cursor === undefined || cursor === '') return null;
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+    return Array.isArray(parsed) ? parsed.map((item: unknown) => String(item)) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function inTransaction<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+interface ChapterRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  chapter_no: number;
+  volume_no: number;
+  title: string | null;
+  order_index: number;
+  status: string;
+  current_version_id: string | null;
+  adopted_version_id: string | null;
+  word_count: number;
+  row_version: number;
+  updated_at: Date;
+}
+
+const CHAPTER_COLUMNS =
+  'id, work_id, chapter_no, volume_no, title, order_index, status, current_version_id, adopted_version_id, word_count, row_version, updated_at';
+
+const toChapter = (row: ChapterRow): ChapterSummaryRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  chapterNo: row.chapter_no,
+  volumeNo: row.volume_no,
+  title: row.title,
+  orderIndex: row.order_index,
+  status: row.status,
+  currentVersionId: row.current_version_id,
+  adoptedVersionId: row.adopted_version_id,
+  wordCount: row.word_count,
+  rowVersion: row.row_version,
+  updatedAt: row.updated_at,
+});
+
+interface VersionRow extends Record<string, unknown> {
+  id: string;
+  chapter_id: string;
+  version_no: number;
+  body: string;
+  word_count: number;
+  origin: string;
+  created_at: Date;
+}
+
+const toVersion = (row: VersionRow): ChapterVersionBodyRecord => ({
+  id: row.id,
+  chapterId: row.chapter_id,
+  versionNo: row.version_no,
+  body: row.body,
+  wordCount: row.word_count,
+  origin: row.origin,
+  createdAt: row.created_at,
+});
+
+interface TaskRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  type: string;
+  status: string;
+  autonomy_mode: string | null;
+  done_units: number;
+  total_units: number;
+  current_unit: string | null;
+  row_version: number;
+  error_code: string | null;
+  error_message_json: Record<string, unknown> | null;
+  heartbeat_at: Date | null;
+  started_at: Date | null;
+  paused_at: Date | null;
+  finished_at: Date | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+const TASK_COLUMNS =
+  'id, work_id, type, status, autonomy_mode, done_units, total_units, current_unit, row_version, error_code, error_message_json, heartbeat_at, started_at, paused_at, finished_at, created_at, updated_at';
+
+const toTask = (row: TaskRow): TaskSummaryRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  type: row.type,
+  status: row.status,
+  autonomyMode: row.autonomy_mode,
+  doneUnits: row.done_units,
+  totalUnits: row.total_units,
+  currentUnit: row.current_unit,
+  rowVersion: row.row_version,
+  errorCode: row.error_code,
+  errorMessageJson: row.error_message_json,
+  heartbeatAt: row.heartbeat_at,
+  startedAt: row.started_at,
+  pausedAt: row.paused_at,
+  finishedAt: row.finished_at,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+interface GenerationRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  chapter_id: string | null;
+  task_id: string | null;
+  kind: string;
+  role: string | null;
+  status: string;
+  model_id: string | null;
+  mode: string | null;
+  prompt_bundle_hash: string | null;
+  cache_prefix_hash: string | null;
+  context_manifest_json: Record<string, unknown> | null;
+  tokens_in: number;
+  tokens_out: number;
+  cost_micro: string;
+  duration_ms: number | null;
+  ttft_ms: number | null;
+  error_code: string | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+const toGeneration = (row: GenerationRow): Omit<GenerationDetailRecord, 'usage' | 'version'> => ({
+  id: row.id,
+  workId: row.work_id,
+  chapterId: row.chapter_id,
+  taskId: row.task_id,
+  kind: row.kind,
+  role: row.role,
+  status: row.status,
+  modelId: row.model_id,
+  mode: row.mode,
+  promptBundleHash: row.prompt_bundle_hash,
+  cachePrefixHash: row.cache_prefix_hash,
+  contextManifest: row.context_manifest_json,
+  tokensIn: row.tokens_in,
+  tokensOut: row.tokens_out,
+  costMicro: row.cost_micro,
+  durationMs: row.duration_ms,
+  ttftMs: row.ttft_ms,
+  errorCode: row.error_code,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+async function readTaskDetail(q: Queryable, id: string): Promise<TaskDetailRecord | null> {
+  const taskResult = await q.query<TaskRow>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE id = $1`, [id]);
+  const row = taskResult.rows[0];
+  if (row === undefined) return null;
+  const steps = await q.query<Record<string, unknown>>(
+    `SELECT id, unit_key, status, attempt, result_version_id, checkpoint_json, started_at, finished_at
+       FROM task_steps WHERE task_id = $1 ORDER BY created_at, unit_key`,
+    [id],
+  );
+  return {
+    task: toTask(row),
+    steps: steps.rows.map((step) => ({
+      id: String(step.id),
+      unitKey: String(step.unit_key),
+      status: String(step.status),
+      attempt: Number(step.attempt),
+      resultVersionId: (step.result_version_id as string | null) ?? null,
+      checkpoint: (step.checkpoint_json as Record<string, unknown> | null) ?? null,
+      startedAt: (step.started_at as Date | null) ?? null,
+      finishedAt: (step.finished_at as Date | null) ?? null,
+    })),
+  };
+}
+
+export function createChapterStore(pool: Pool): ChapterStore {
+  return {
+    async listChapters(workId: string, input: ListChaptersInput = {}) {
+      const limit = Math.min(Math.max(input.limit ?? 50, 1), 200);
+      const cursor = decodeCursor(input.cursor);
+      const result = await pool.query<ChapterRow>(
+        `SELECT ${CHAPTER_COLUMNS} FROM chapters
+          WHERE work_id = $1 AND deleted_at IS NULL
+            AND ($2::int IS NULL OR volume_no = $2)
+            AND ($3::text IS NULL OR status = $3)
+            AND ($4::int IS NULL OR (order_index, id) > ($4, $5::uuid))
+          ORDER BY order_index, id LIMIT $6`,
+        [
+          workId,
+          input.volumeNo ?? null,
+          input.status ?? null,
+          cursor?.[0] === undefined ? null : Number(cursor[0]),
+          cursor?.[1] ?? '00000000-0000-0000-0000-000000000000',
+          limit,
+        ],
+      );
+      const last = result.rows[result.rows.length - 1];
+      return {
+        items: result.rows.map(toChapter),
+        nextCursor:
+          result.rows.length === limit && last !== undefined
+            ? encodeCursor([last.order_index, last.id])
+            : null,
+      };
+    },
+
+    async getChapter(id) {
+      const result = await pool.query<ChapterRow>(
+        `SELECT ${CHAPTER_COLUMNS} FROM chapters WHERE id = $1 AND deleted_at IS NULL`,
+        [id],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toChapter(row);
+    },
+
+    async getChapterDetail(id) {
+      const chapter = await this.getChapter(id);
+      if (chapter === null) return null;
+      const version =
+        chapter.currentVersionId === null
+          ? null
+          : await this.getVersion(chapter.currentVersionId);
+      const meta = await pool.query<Record<string, unknown>>(
+        'SELECT * FROM chapter_meta WHERE chapter_id = $1',
+        [id],
+      );
+      return {
+        chapter,
+        currentVersion: version,
+        meta: meta.rows[0] ?? null,
+      } satisfies ChapterDetailRecord;
+    },
+
+    async createChapter(input: CreateChapterInput) {
+      return inTransaction(pool, async (client) => {
+        const next = await client.query<{ chapter_no: number; order_index: number }>(
+          `SELECT COALESCE(MAX(chapter_no), 0) + 1 AS chapter_no,
+                  COALESCE(MAX(order_index), 0) + 1 AS order_index
+             FROM chapters WHERE work_id = $1`,
+          [input.workId],
+        );
+        const chapterNo = input.chapterNo ?? next.rows[0]?.chapter_no ?? 1;
+        const orderIndex = input.orderIndex ?? next.rows[0]?.order_index ?? 1;
+        const result = await client
+          .query<ChapterRow>(
+            `INSERT INTO chapters (work_id, chapter_no, title, volume_no, order_index, outline_chapter_id)
+             VALUES ($1,$2,$3,COALESCE($4,1),$5,$6)
+             RETURNING ${CHAPTER_COLUMNS}`,
+            [
+              input.workId,
+              chapterNo,
+              input.title ?? null,
+              input.volumeNo ?? null,
+              orderIndex,
+              input.outlineChapterId ?? null,
+            ],
+          )
+          .catch((error: unknown) => {
+            if (isUniqueViolation(error)) {
+              throw new StateConflictError(
+                'chapters',
+                `作品 ${input.workId} 已存在第 ${String(chapterNo)} 章`,
+              );
+            }
+            throw error;
+          });
+        return toChapter(result.rows[0] as ChapterRow);
+      });
+    },
+
+    async updateChapter(id, expectedRowVersion, patch: UpdateChapterPatch) {
+      const hasTitle = Object.prototype.hasOwnProperty.call(patch, 'title');
+      const result = await pool.query<ChapterRow>(
+        `UPDATE chapters
+            SET title = CASE WHEN $3::boolean THEN $4::text ELSE title END,
+                volume_no = COALESCE($5::int, volume_no),
+                order_index = COALESCE($6::int, order_index),
+                row_version = row_version + 1, updated_at = now()
+          WHERE id = $1 AND row_version = $2 AND deleted_at IS NULL
+          RETURNING ${CHAPTER_COLUMNS}`,
+        [id, expectedRowVersion, hasTitle, patch.title ?? null, patch.volumeNo ?? null, patch.orderIndex ?? null],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new RowVersionConflictError('chapters', id, expectedRowVersion);
+      return toChapter(row);
+    },
+
+    async saveVersion(input: SaveVersionInput) {
+      return inTransaction(pool, async (client) => {
+        const current = await client.query<ChapterRow>(
+          `SELECT ${CHAPTER_COLUMNS} FROM chapters WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+          [input.chapterId],
+        );
+        const chapter = current.rows[0];
+        if (chapter === undefined) throw new StateConflictError('chapters', `章节 ${input.chapterId} 不存在`);
+        if (input.expectedRowVersion !== undefined && chapter.row_version !== input.expectedRowVersion) {
+          throw new RowVersionConflictError('chapters', input.chapterId, input.expectedRowVersion);
+        }
+        const wordCount = countWords(input.body);
+        const inserted = await client.query<VersionRow>(
+          `INSERT INTO chapter_versions (chapter_id, version_no, body, word_count, origin, parent_version_id, generation_id)
+           SELECT $1::uuid, COALESCE(MAX(version_no), 0) + 1, $2::text, $3::int, $4::text,
+                  COALESCE($5::uuid, $6::uuid), $7::uuid
+             FROM chapter_versions WHERE chapter_id = $1
+           RETURNING *`,
+          [
+            input.chapterId,
+            input.body,
+            wordCount,
+            input.origin ?? 'human',
+            input.parentVersionId ?? null,
+            chapter.current_version_id,
+            input.generationId ?? null,
+          ],
+        );
+        const version = toVersion(inserted.rows[0] as VersionRow);
+        const updated = await client.query<ChapterRow>(
+          `UPDATE chapters
+              SET current_version_id = $2, word_count = $3, status = 'draft',
+                  row_version = row_version + 1, updated_at = now()
+            WHERE id = $1 RETURNING ${CHAPTER_COLUMNS}`,
+          [input.chapterId, version.id, wordCount],
+        );
+        return { version, chapter: toChapter(updated.rows[0] as ChapterRow) };
+      });
+    },
+
+    async getVersion(id) {
+      const result = await pool.query<VersionRow>(
+        'SELECT * FROM chapter_versions WHERE id = $1',
+        [id],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toVersion(row);
+    },
+
+    async listVersionDetails(chapterId) {
+      const result = await pool.query<VersionRow>(
+        'SELECT * FROM chapter_versions WHERE chapter_id = $1 ORDER BY version_no',
+        [chapterId],
+      );
+      return result.rows.map(toVersion);
+    },
+
+    async rollback(chapterId, targetVersionId) {
+      return inTransaction(pool, async (client) => {
+        const current = await client.query<ChapterRow>(
+          `SELECT ${CHAPTER_COLUMNS} FROM chapters WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+          [chapterId],
+        );
+        const chapter = current.rows[0];
+        if (chapter === undefined) throw new StateConflictError('chapters', `章节 ${chapterId} 不存在`);
+        const target = await client.query<VersionRow>(
+          'SELECT * FROM chapter_versions WHERE id = $1 AND chapter_id = $2',
+          [targetVersionId, chapterId],
+        );
+        const targetRow = target.rows[0];
+        if (targetRow === undefined) {
+          throw new StateConflictError('chapter_versions', `版本 ${targetVersionId} 不属于章节 ${chapterId}`);
+        }
+        const inserted = await client.query<VersionRow>(
+          `INSERT INTO chapter_versions (chapter_id, version_no, body, word_count, origin, parent_version_id)
+           SELECT $1, COALESCE(MAX(version_no), 0) + 1, $2, $3, 'human', $4
+             FROM chapter_versions WHERE chapter_id = $1
+           RETURNING *`,
+          [chapterId, targetRow.body, targetRow.word_count, chapter.current_version_id],
+        );
+        const version = toVersion(inserted.rows[0] as VersionRow);
+        const updated = await client.query<ChapterRow>(
+          `UPDATE chapters
+              SET current_version_id = $2, word_count = $3, status = 'draft',
+                  row_version = row_version + 1, updated_at = now()
+            WHERE id = $1 RETURNING ${CHAPTER_COLUMNS}`,
+          [chapterId, version.id, version.wordCount],
+        );
+        return { version, chapter: toChapter(updated.rows[0] as ChapterRow) };
+      });
+    },
+
+    async adopt(chapterId, versionId) {
+      return inTransaction(pool, async (client) => {
+        const current = await client.query<ChapterRow>(
+          `SELECT ${CHAPTER_COLUMNS} FROM chapters WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+          [chapterId],
+        );
+        const chapter = current.rows[0];
+        if (chapter === undefined) throw new StateConflictError('chapters', `章节 ${chapterId} 不存在`);
+        const target = versionId ?? chapter.current_version_id;
+        if (target === null) throw new StateConflictError('chapters', `章节 ${chapterId} 还没有可采纳的版本`);
+        const version = await client.query<{ id: string }>(
+          'SELECT id FROM chapter_versions WHERE id = $1 AND chapter_id = $2',
+          [target, chapterId],
+        );
+        if (version.rows[0] === undefined) {
+          throw new StateConflictError('chapter_versions', `版本 ${target} 不属于章节 ${chapterId}`);
+        }
+        const updated = await client.query<ChapterRow>(
+          `UPDATE chapters
+              SET status = 'adopted', adopted_version_id = $2, current_version_id = $2,
+                  row_version = row_version + 1, updated_at = now()
+            WHERE id = $1 RETURNING ${CHAPTER_COLUMNS}`,
+          [chapterId, target],
+        );
+        return toChapter(updated.rows[0] as ChapterRow);
+      });
+    },
+
+    async createChapterGeneration(input) {
+      try {
+        return await inTransaction(pool, async (client) => {
+          const chapterResult = await client.query<ChapterRow>(
+            `SELECT ${CHAPTER_COLUMNS} FROM chapters WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+            [input.chapterId],
+          );
+          const chapter = chapterResult.rows[0];
+          if (chapter === undefined || chapter.work_id !== input.workId) {
+            throw new StateConflictError('chapters', `章节 ${input.chapterId} 不属于作品 ${input.workId}`);
+          }
+          if (input.dedupeKey !== undefined && input.dedupeKey !== null) {
+            const existing = await client.query<{ id: string; task_id: string | null }>(
+              'SELECT id, task_id FROM generations WHERE chapter_id = $1 AND dedupe_key = $2',
+              [input.chapterId, input.dedupeKey],
+            );
+            const row = existing.rows[0];
+            if (row !== undefined && row.task_id !== null) {
+              return {
+                generationId: row.id,
+                taskId: row.task_id,
+                unitKey: `ch-${String(chapter.chapter_no)}`,
+                chapterNo: chapter.chapter_no,
+                deduped: true,
+              } satisfies CreateChapterGenerationResult;
+            }
+          }
+          const active = await client.query<{ id: string }>(
+            `SELECT id FROM generations
+              WHERE chapter_id = $1 AND kind = 'chapter' AND status IN ('queued', 'running', 'paused')
+              LIMIT 1`,
+            [input.chapterId],
+          );
+          if (active.rows[0] !== undefined) {
+            throw new ActiveConflictError(
+              'generations',
+              'ux_active_generation',
+              `章节 ${input.chapterId} 已有活跃生成 ${active.rows[0].id}`,
+            );
+          }
+          const taskResult = await client.query<TaskRow>(
+            `INSERT INTO tasks (work_id, type, status, total_units, autonomy_mode, payload_json)
+             VALUES ($1, 'chapter_write', 'queued', 1, $2, $3::jsonb)
+             RETURNING ${TASK_COLUMNS}`,
+            [
+              input.workId,
+              input.autonomyMode ?? null,
+              JSON.stringify({ chapterId: input.chapterId, chapterNo: chapter.chapter_no }),
+            ],
+          );
+          const task = taskResult.rows[0] as TaskRow;
+          const unitKey = `ch-${String(chapter.chapter_no)}`;
+          await client.query(
+            `INSERT INTO task_steps (task_id, unit_key, status) VALUES ($1, $2, 'pending')`,
+            [task.id, unitKey],
+          );
+          const generationResult = await client.query<{ id: string }>(
+            `INSERT INTO generations (work_id, chapter_id, task_id, kind, role, mode, status, dedupe_key)
+             VALUES ($1,$2,$3,'chapter','writer',$4,'queued',$5)
+             RETURNING id`,
+            [input.workId, input.chapterId, task.id, input.mode ?? 'byok', input.dedupeKey ?? null],
+          );
+          const generationId = generationResult.rows[0]?.id;
+          if (generationId === undefined) throw new StateConflictError('generations', '生成记录插入失败');
+          await client.query(
+            `UPDATE chapters SET status = 'generating', row_version = row_version + 1, updated_at = now()
+              WHERE id = $1`,
+            [input.chapterId],
+          );
+          return {
+            generationId,
+            taskId: task.id,
+            unitKey,
+            chapterNo: chapter.chapter_no,
+            deduped: false,
+          } satisfies CreateChapterGenerationResult;
+        });
+      } catch (error) {
+        if (isUniqueViolation(error) && error.constraint === 'ux_generation_dedupe') {
+          const existing = await pool.query<{ id: string; task_id: string | null }>(
+            'SELECT id, task_id FROM generations WHERE chapter_id = $1 AND dedupe_key = $2',
+            [input.chapterId, input.dedupeKey ?? null],
+          );
+          const row = existing.rows[0];
+          if (row !== undefined && row.task_id !== null) {
+            const chapter = await this.getChapter(input.chapterId);
+            return {
+              generationId: row.id,
+              taskId: row.task_id,
+              unitKey: `ch-${String(chapter?.chapterNo ?? 1)}`,
+              chapterNo: chapter?.chapterNo ?? 1,
+              deduped: true,
+            };
+          }
+        }
+        if (isUniqueViolation(error)) {
+          throw new ActiveConflictError(
+            'generations',
+            error.constraint ?? 'ux_active_generation',
+            '同一章只允许一个活跃的正文生成',
+          );
+        }
+        throw error;
+      }
+    },
+
+    async markGenerationRunning(id) {
+      await pool.query(
+        `UPDATE generations SET status = 'running', updated_at = now()
+          WHERE id = $1 AND status IN ('queued', 'running')`,
+        [id],
+      );
+    },
+
+    async updateGenerationMeta(id, input) {
+      await pool.query(
+        `UPDATE generations
+            SET prompt_bundle_hash = $2, cache_prefix_hash = $3,
+                context_manifest_json = $4::jsonb, prompt_versions_json = $5::jsonb,
+                outline_version = $6, updated_at = now()
+          WHERE id = $1`,
+        [
+          id,
+          input.promptBundleHash,
+          input.cachePrefixHash,
+          JSON.stringify(input.contextManifest),
+          input.promptVersions === undefined || input.promptVersions === null
+            ? null
+            : JSON.stringify(input.promptVersions),
+          input.outlineVersion ?? null,
+        ],
+      );
+    },
+
+    async updateGenerationUsage(id, input) {
+      await pool.query(
+        `UPDATE generations
+            SET duration_ms = $2, ttft_ms = $3,
+                tokens_in = (SELECT COALESCE(SUM(tokens_in), 0)::int FROM usage_ledger WHERE generation_id = $1),
+                tokens_out = (SELECT COALESCE(SUM(tokens_out), 0)::int FROM usage_ledger WHERE generation_id = $1),
+                cost_micro = (SELECT COALESCE(SUM(cost_micro), 0) FROM usage_ledger WHERE generation_id = $1),
+                updated_at = now()
+          WHERE id = $1`,
+        [id, input.durationMs, input.ttftMs],
+      );
+    },
+
+    async finishGeneration(id, status, errorCode) {
+      await pool.query(
+        `UPDATE generations SET status = $2, error_code = $3, updated_at = now() WHERE id = $1`,
+        [id, status, errorCode ?? null],
+      );
+    },
+
+    async getGeneration(id) {
+      const result = await pool.query<GenerationRow>(
+        `SELECT id, work_id, chapter_id, task_id, kind, role, status, model_id, mode,
+                prompt_bundle_hash, cache_prefix_hash, context_manifest_json,
+                tokens_in, tokens_out, cost_micro::text AS cost_micro, duration_ms, ttft_ms,
+                error_code, created_at, updated_at
+           FROM generations WHERE id = $1`,
+        [id],
+      );
+      const row = result.rows[0];
+      if (row === undefined) return null;
+      const [usage, version] = await Promise.all([
+        pool.query<{ tokens_in: number; tokens_out: number; cost_micro: string; calls: number }>(
+          `SELECT COALESCE(SUM(tokens_in),0)::int AS tokens_in,
+                  COALESCE(SUM(tokens_out),0)::int AS tokens_out,
+                  COALESCE(SUM(cost_micro),0)::text AS cost_micro,
+                  count(*)::int AS calls
+             FROM usage_ledger WHERE generation_id = $1`,
+          [id],
+        ),
+        pool.query<{ id: string; version_no: number; word_count: number }>(
+          `SELECT id, version_no, word_count FROM chapter_versions
+            WHERE generation_id = $1 ORDER BY version_no DESC LIMIT 1`,
+          [id],
+        ),
+      ]);
+      return {
+        ...toGeneration(row),
+        usage: {
+          tokensIn: usage.rows[0]?.tokens_in ?? 0,
+          tokensOut: usage.rows[0]?.tokens_out ?? 0,
+          costMicro: usage.rows[0]?.cost_micro ?? '0',
+          calls: usage.rows[0]?.calls ?? 0,
+        },
+        version:
+          version.rows[0] === undefined
+            ? null
+            : {
+                id: version.rows[0].id,
+                versionNo: version.rows[0].version_no,
+                wordCount: version.rows[0].word_count,
+              },
+      } satisfies GenerationDetailRecord;
+    },
+
+    async resetChapterAfterGeneration(chapterId) {
+      await pool.query(
+        `UPDATE chapters SET status = 'draft', row_version = row_version + 1, updated_at = now()
+          WHERE id = $1 AND status = 'generating'`,
+        [chapterId],
+      );
+    },
+
+    async listTasks(input) {
+      const limit = Math.min(Math.max(input.limit ?? 20, 1), 100);
+      const cursor = decodeCursor(input.cursor);
+      const result = await pool.query<TaskRow>(
+        `SELECT ${TASK_COLUMNS} FROM tasks
+          WHERE ($1::uuid IS NULL OR work_id = $1)
+            AND ($2::text IS NULL OR status = $2)
+            AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4::uuid))
+          ORDER BY created_at DESC, id DESC LIMIT $5`,
+        [
+          input.workId ?? null,
+          input.status ?? null,
+          cursor?.[0] ?? null,
+          cursor?.[1] ?? '00000000-0000-0000-0000-000000000000',
+          limit,
+        ],
+      );
+      const last = result.rows[result.rows.length - 1];
+      return {
+        items: result.rows.map(toTask),
+        nextCursor:
+          result.rows.length === limit && last !== undefined
+            ? encodeCursor([last.created_at.toISOString(), last.id])
+            : null,
+      };
+    },
+
+    async getTaskDetail(id) {
+      return readTaskDetail(pool, id);
+    },
+
+    async controlTask(id, action) {
+      return inTransaction(pool, async (client) => {
+        const current = await client.query<TaskRow>(
+          `SELECT ${TASK_COLUMNS} FROM tasks WHERE id = $1 FOR UPDATE`,
+          [id],
+        );
+        const task = current.rows[0];
+        if (task === undefined) throw new StateConflictError('tasks', `任务 ${id} 不存在`);
+        if (action === 'pause') {
+          const updated = await client.query<TaskRow>(
+            `UPDATE tasks
+                SET pause_requested = (status = 'running'),
+                    status = CASE WHEN status = 'queued' THEN 'paused' ELSE status END,
+                    paused_at = CASE WHEN status = 'queued' THEN now() ELSE paused_at END,
+                    error_code = CASE WHEN status = 'queued' THEN 'E_USER_PAUSED' ELSE error_code END,
+                    row_version = row_version + 1, updated_at = now()
+              WHERE id = $1 RETURNING ${TASK_COLUMNS}`,
+            [id],
+          );
+          return { task: toTask(updated.rows[0] as TaskRow) };
+        }
+        if (action === 'resume' || action === 'retry') {
+          if (action === 'retry' && !['paused', 'failed'].includes(task.status)) {
+            if (['queued', 'running'].includes(task.status)) {
+              return { task: toTask(task) };
+            }
+            throw new StateConflictError('tasks', `任务 ${id} 状态为 ${task.status}，不能重试`);
+          }
+          if (!['paused', 'failed'].includes(task.status)) {
+            return { task: toTask(task) };
+          }
+          const updated = await client.query<TaskRow>(
+            `WITH resumed AS (
+               UPDATE tasks
+                  SET status = 'running', pause_requested = false, paused_at = NULL,
+                      error_code = NULL, error_message_json = NULL, heartbeat_at = now(),
+                      row_version = row_version + 1, updated_at = now()
+                WHERE id = $1 AND status IN ('paused', 'failed')
+                RETURNING ${TASK_COLUMNS}
+             ), reset_steps AS (
+               UPDATE task_steps SET status = 'pending', attempt = 0, checkpoint_json = NULL,
+                      finished_at = NULL, updated_at = now()
+                WHERE task_id = $1 AND status IN ('failed', 'running')
+             )
+             SELECT * FROM resumed`,
+            [id],
+          );
+          return { task: toTask(updated.rows[0] as TaskRow) };
+        }
+        // cancel：幂等；已完成/已取消直接返回当前状态
+        if (['completed', 'cancelled'].includes(task.status)) return { task: toTask(task) };
+        const updated = await client.query<TaskRow>(
+          `UPDATE tasks SET status = 'cancelled', pause_requested = false,
+                  finished_at = now(), row_version = row_version + 1, updated_at = now()
+            WHERE id = $1 RETURNING ${TASK_COLUMNS}`,
+          [id],
+        );
+        await client.query(
+          `UPDATE generations SET status = 'aborted', abort_reason = 'user_cancelled', updated_at = now()
+            WHERE task_id = $1 AND status IN ('queued', 'running', 'paused')`,
+          [id],
+        );
+        await client.query(
+          `UPDATE chapters SET status = 'draft', row_version = row_version + 1, updated_at = now()
+            WHERE id IN (SELECT chapter_id FROM generations WHERE task_id = $1)
+              AND status = 'generating'`,
+          [id],
+        );
+        return { task: toTask(updated.rows[0] as TaskRow) };
+      });
+    },
+  };
+}

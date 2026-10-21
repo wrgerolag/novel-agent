@@ -1,0 +1,291 @@
+/**
+ * 章节 / 版本 / 生成 / SSE 路由（S1-API-02；接口组 25–37、42–43）。
+ *
+ * SSE 用原生响应（reply.hijack）：meta 首帧、token 增量、done/error 末帧，
+ * Last-Event-ID 从环形缓冲补发；超出缓冲发 `resync` 让前端改拉 GET /generations/{id}。
+ */
+'use strict';
+
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+
+import { notFoundError, success, toApiError, validationError } from '../api/errors';
+import type { ChapterRuntime } from '../chapter/runtime';
+import type { SseFrame } from '@novel/storage';
+import type { Logger } from '../logger';
+
+export interface ChapterRoutesOptions {
+  readonly runtime: ChapterRuntime;
+  readonly logger: Logger;
+}
+
+function params(request: FastifyRequest): Record<string, string> {
+  return request.params as Record<string, string>;
+}
+
+function bodyOf(request: FastifyRequest): Record<string, unknown> {
+  const body: unknown = request.body;
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    throw validationError('请求体必须是 JSON 对象');
+  }
+  return body as Record<string, unknown>;
+}
+
+function queryOf(request: FastifyRequest): Record<string, unknown> {
+  return (request.query ?? {}) as Record<string, unknown>;
+}
+
+function intQuery(value: unknown, field: string): number | undefined {
+  if (value === undefined || value === '') return undefined;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) throw validationError(`${field} 必须是正整数`);
+  return parsed;
+}
+
+function rowVersionOf(body: Record<string, unknown>): number {
+  const parsed = Number(body.row_version ?? body.rowVersion);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw validationError('row_version 必传且必须是非负整数');
+  }
+  return parsed;
+}
+
+function send<T>(reply: FastifyReply, request: FastifyRequest, data: T, status = 200): FastifyReply {
+  return reply.status(status).send(success(data, request.id));
+}
+
+function lastEventIdOf(request: FastifyRequest): string | undefined {
+  const header = request.headers['last-event-id'];
+  if (typeof header === 'string' && header !== '') return header;
+  const query = queryOf(request);
+  return typeof query.lastEventId === 'string' && query.lastEventId !== ''
+    ? query.lastEventId
+    : undefined;
+}
+
+function writeFrame(raw: NodeJS.WritableStream, frame: SseFrame): void {
+  raw.write(`id: ${frame.id}\nevent: ${frame.event}\ndata: ${frame.data}\n\n`);
+}
+
+export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutesOptions): Promise<void> {
+  const { runtime, logger } = options;
+
+  app.setErrorHandler((error: unknown, request, reply) => {
+    const mapped = toApiError(error);
+    if (mapped.status >= 500) {
+      logger.error('章节 API 失败', {
+        reqId: request.id,
+        method: request.method,
+        url: request.url,
+        code: mapped.body.code,
+        err: (error as Error)?.message,
+      });
+    }
+    return reply.status(mapped.status).send({ ...mapped.body, requestId: request.id });
+  });
+
+  // ── 章节（#25–#28） ────────────────────────────────────────────────────
+  app.get('/works/:id/chapters', async (request, reply) => {
+    const query = queryOf(request);
+    const volumeNo = intQuery(query.volumeNo ?? query.volume_no, 'volumeNo');
+    const data = await runtime.listChapters(params(request).id ?? '', {
+      ...(typeof query.cursor === 'string' ? { cursor: query.cursor } : {}),
+      ...(intQuery(query.limit, 'limit') === undefined ? {} : { limit: Number(query.limit) }),
+      ...(volumeNo === undefined ? {} : { volumeNo }),
+      ...(typeof query.status === 'string' ? { status: query.status } : {}),
+    });
+    return send(reply, request, data);
+  });
+
+  app.post('/chapters', async (request, reply) => {
+    return send(reply, request, await runtime.createChapter(bodyOf(request)), 201);
+  });
+
+  app.get('/chapters/:id', async (request, reply) => {
+    return send(reply, request, await runtime.getChapter(params(request).id ?? ''));
+  });
+
+  app.patch('/chapters/:id', async (request, reply) => {
+    const body = bodyOf(request);
+    const rowVersion = rowVersionOf(body);
+    const patch: Record<string, unknown> = {};
+    if (body.title !== undefined) patch.title = body.title;
+    if (body.volumeNo !== undefined) patch.volumeNo = Number(body.volumeNo);
+    else if (body.volume_no !== undefined) patch.volumeNo = Number(body.volume_no);
+    if (body.orderIndex !== undefined) patch.orderIndex = Number(body.orderIndex);
+    else if (body.order_index !== undefined) patch.orderIndex = Number(body.order_index);
+    return send(
+      reply,
+      request,
+      await runtime.updateChapter(params(request).id ?? '', rowVersion, patch),
+    );
+  });
+
+  // ── 版本（#29–#31） ────────────────────────────────────────────────────
+  app.post('/chapters/:id/versions', async (request, reply) => {
+    const body = bodyOf(request);
+    return send(
+      reply,
+      request,
+      await runtime.saveVersion(params(request).id ?? '', body),
+      201,
+    );
+  });
+
+  app.get('/chapters/:id/versions', async (request, reply) => {
+    return send(reply, request, await runtime.listVersions(params(request).id ?? ''));
+  });
+
+  app.get('/versions/:id', async (request, reply) => {
+    return send(reply, request, await runtime.getVersion(params(request).id ?? ''));
+  });
+
+  app.post('/chapters/:id/rollback', async (request, reply) => {
+    const body = bodyOf(request);
+    const versionId = body.versionId ?? body.version_id;
+    if (typeof versionId !== 'string' || versionId === '') throw validationError('versionId 必传');
+    return send(reply, request, await runtime.rollback(params(request).id ?? '', versionId), 201);
+  });
+
+  app.post('/chapters/:id/adopt', async (request, reply) => {
+    const body = request.body === undefined ? {} : bodyOf(request);
+    const versionId = body.versionId ?? body.version_id;
+    return send(
+      reply,
+      request,
+      await runtime.adopt(
+        params(request).id ?? '',
+        typeof versionId === 'string' && versionId !== '' ? versionId : undefined,
+      ),
+    );
+  });
+
+  // ── 生成（#33、#36） ───────────────────────────────────────────────────
+  app.post('/chapters/:id/generations', async (request, reply) => {
+    const body = bodyOf(request);
+    if (body.kind !== undefined && body.kind !== 'chapter') {
+      throw validationError('当前仅支持 kind=chapter');
+    }
+    const headerKey = request.headers['idempotency-key'];
+    const idempotencyKey =
+      (typeof headerKey === 'string' && headerKey !== '' ? headerKey : undefined) ??
+      (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined);
+    const result = await runtime.startGeneration(params(request).id ?? '', {
+      ...(typeof body.autonomy === 'string' ? { autonomy: body.autonomy } : {}),
+      ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+    });
+    return send(reply, request, result, result.deduped ? 200 : 202);
+  });
+
+  app.post('/chapters/:id/regenerate', async (request, reply) => {
+    const result = await runtime.regenerate(params(request).id ?? '');
+    return send(reply, request, result, 202);
+  });
+
+  app.get('/generations/:id', async (request, reply) => {
+    return send(reply, request, await runtime.getGeneration(params(request).id ?? ''));
+  });
+
+  // ── SSE（#34） ─────────────────────────────────────────────────────────
+  app.get('/generations/:id/stream', async (request, reply) => {
+    const generationId = params(request).id ?? '';
+    const generation = await runtime.getGeneration(generationId);
+    const lastId = lastEventIdOf(request);
+
+    reply.hijack();
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+
+    let closed = false;
+    let heartbeat: NodeJS.Timeout | null = null;
+    let unsubscribe: (() => void) | null = null;
+    const cleanup = (): void => {
+      if (closed) return;
+      closed = true;
+      if (heartbeat !== null) clearInterval(heartbeat);
+      unsubscribe?.();
+    };
+    const end = (): void => {
+      cleanup();
+      if (!raw.writableEnded) raw.end();
+    };
+    raw.on('close', cleanup);
+
+    const frames = runtime.hub.frames(generationId);
+    if (
+      lastId !== undefined &&
+      lastId !== '0' &&
+      frames.length > 0 &&
+      !runtime.hub.hasFrame(generationId, lastId)
+    ) {
+      raw.write(
+        `event: resync\ndata: ${JSON.stringify({ generationId, reason: 'buffer_overflow' })}\n\n`,
+      );
+      end();
+      return;
+    }
+    if (frames.length === 0 && ['completed', 'failed', 'aborted'].includes(generation.status)) {
+      raw.write(
+        `event: resync\ndata: ${JSON.stringify({ generationId, reason: 'not_in_memory' })}\n\n`,
+      );
+      end();
+      return;
+    }
+
+    heartbeat = setInterval(() => {
+      if (!closed) raw.write(': ping\n\n');
+    }, 15_000);
+    heartbeat.unref?.();
+
+    const opened = runtime.hub.open(
+      generationId,
+      lastId,
+      (frame) => {
+        if (closed) return;
+        writeFrame(raw, frame);
+        if (frame.event === 'done' || frame.event === 'error') end();
+      },
+      () => end(),
+    );
+    unsubscribe = opened.unsubscribe;
+  });
+
+  // ── 任务（#42–#43） ────────────────────────────────────────────────────
+  app.get('/tasks', async (request, reply) => {
+    const query = queryOf(request);
+    const workId =
+      typeof query.work_id === 'string'
+        ? query.work_id
+        : typeof query.workId === 'string'
+          ? query.workId
+          : undefined;
+    return send(
+      reply,
+      request,
+      await runtime.listTasks({
+        ...(workId === undefined ? {} : { workId }),
+        ...(typeof query.status === 'string' ? { status: query.status } : {}),
+        ...(typeof query.cursor === 'string' ? { cursor: query.cursor } : {}),
+        ...(intQuery(query.limit, 'limit') === undefined ? {} : { limit: Number(query.limit) }),
+      }),
+    );
+  });
+
+  app.get('/tasks/:id', async (request, reply) => {
+    return send(reply, request, await runtime.getTask(params(request).id ?? ''));
+  });
+
+  for (const action of ['pause', 'resume', 'cancel', 'retry'] as const) {
+    app.post(`/tasks/:id/${action}`, async (request, reply) => {
+      return send(reply, request, await runtime.controlTask(params(request).id ?? '', action));
+    });
+  }
+
+  app.setNotFoundHandler((request) => {
+    throw notFoundError(`路由不存在：${request.method} ${request.url}`);
+  });
+}

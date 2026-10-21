@@ -8,7 +8,7 @@
 
 /** 状态冲突基类（HTTP 409）。 */
 export class StateConflictError extends Error {
-  readonly code = 'E_STATE_CONFLICT';
+  readonly code: string = 'E_STATE_CONFLICT';
   readonly httpStatus = 409;
 
   constructor(
@@ -33,6 +33,9 @@ export class RowVersionConflictError extends StateConflictError {
 
 /** 并发唯一约束冲突（partial unique：一章一活跃生成 / 一作品一活跃任务）。 */
 export class ActiveConflictError extends StateConflictError {
+  /** §6.2：同章活跃生成/同作品同类型活跃任务的专用码。 */
+  override readonly code = 'E_ACTIVE_TASK_EXISTS';
+
   constructor(
     entity: string,
     readonly constraint: string,
