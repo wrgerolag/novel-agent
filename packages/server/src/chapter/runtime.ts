@@ -10,9 +10,11 @@ import { createHash } from 'node:crypto';
 
 import {
   createFakeGateway,
+  createFailoverGateway,
   generateChapter,
   priceRuleFromRow,
   type ChatGateway,
+  type FailoverCandidate,
   type PriceRule,
 } from '@novel/ai-engine';
 import {
@@ -27,11 +29,13 @@ import {
   type RepositorySet,
   type TaskSummaryRecord,
 } from '@novel/storage';
+import type { ModelTaskType } from '@novel/shared-types';
+
 import { ApiError, notFoundError, validationError } from '../api/errors';
 import { budgetView, createBudgetGuard, type BudgetGuard } from '../budget/guard';
 import type { AppConfig } from '../config';
 import type { Logger } from '../logger';
-import { resolveChatModel } from '../models/resolver';
+import { resolveChatCandidates } from '../models/resolver';
 import { createGenerationHub, type GenerationHub } from './sse-hub';
 
 const MODEL_WINDOW = 128_000;
@@ -54,6 +58,10 @@ export interface ChapterRuntimeOptions {
   readonly budgetGuard?: BudgetGuard;
   /** 记忆官单次成本上限（微元，默认 0.30 元；AI-06 使用）。 */
   readonly memoryCostCapMicro?: bigint;
+  /** 候选模型工厂（测试注入多模型故障切换；生产走 resolver）。 */
+  readonly candidateFactory?: () => readonly FailoverCandidate[] | null;
+  /** 故障切换重试间隔（测试设 0 免等待）。 */
+  readonly failoverRetryDelayMs?: number;
 }
 
 export interface StartGenerationResult {
@@ -210,12 +218,28 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
   }
 
   async function gatewayForGeneration(): Promise<{
-    gateway: ChatGateway;
-    modelId: string | null;
-    mode: 'byok' | 'platform';
-    modelName: string | null;
-    price: PriceRule | null;
+    candidates: readonly FailoverCandidate[];
+    prices: ReadonlyMap<string, PriceRule | null>;
+    primaryModelId: string | null;
+    primaryMode: 'byok' | 'platform';
+    primaryModelName: string | null;
   }> {
+    if (options.candidateFactory !== undefined) {
+      const injected = options.candidateFactory();
+      if (injected === null || injected.length === 0) {
+        throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法生成章节', {
+          actionUrl: '/settings/models',
+        });
+      }
+      const first = injected[0]!;
+      return {
+        candidates: injected,
+        prices: new Map(),
+        primaryModelId: first.modelId,
+        primaryMode: first.mode ?? 'byok',
+        primaryModelName: first.modelName,
+      };
+    }
     if (options.gatewayFactory !== undefined) {
       const injected = options.gatewayFactory();
       if (injected === null) {
@@ -223,38 +247,76 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           actionUrl: '/settings/models',
         });
       }
-      return { gateway: injected, modelId: null, mode: 'byok', modelName: null, price: null };
+      return {
+        candidates: [
+          { gateway: injected, modelId: null, modelName: injected.model, mode: 'byok' },
+        ],
+        prices: new Map(),
+        primaryModelId: null,
+        primaryMode: 'byok',
+        primaryModelName: injected.model,
+      };
     }
     if (config.fakeModel) {
+      const gateway = createFakeGateway([{ text: FAKE_CHAPTER_TEXT }]);
       return {
-        gateway: createFakeGateway([{ text: FAKE_CHAPTER_TEXT }]),
-        modelId: null,
-        mode: 'byok',
-        modelName: null,
-        price: null,
+        candidates: [{ gateway, modelId: null, modelName: gateway.model, mode: 'byok' }],
+        prices: new Map(),
+        primaryModelId: null,
+        primaryMode: 'byok',
+        primaryModelName: gateway.model,
       };
     }
     const repos = requireRepos();
-    // S2-API-02：按「主笔」任务路由取模型（未配置时回落到写作/全局优先级）。
-    const resolved = await resolveChatModel(repos, options.vault ?? null, {
+    // S2-API-02/01：按「主笔」任务路由取**候选列表**（主 → 备 → 兜底），故障切换直接用。
+    const resolved = await resolveChatCandidates(repos, options.vault ?? null, {
       taskType: 'writer',
       platformKeys: config.platformKeys,
     });
-    if (resolved === null) {
+    if (resolved.length === 0) {
       throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型或 Key 已删除，无法生成章节', {
         actionUrl: '/settings/models',
       });
     }
-    const priceRow = await repos.prices
-      .resolve(resolved.config.modelName, new Date())
-      .catch(() => null);
+    const prices = new Map<string, PriceRule | null>();
+    for (const candidate of resolved) {
+      const priceRow = await repos.prices
+        .resolve(candidate.config.modelName, new Date())
+        .catch(() => null);
+      prices.set(candidate.config.id, priceRow === null ? null : priceRuleFromRow(priceRow));
+    }
+    const first = resolved[0]!;
     return {
-      gateway: resolved.gateway,
-      modelId: resolved.config.id,
-      mode: resolved.config.mode,
-      modelName: resolved.config.modelName,
-      price: priceRow === null ? null : priceRuleFromRow(priceRow),
+      candidates: resolved.map((candidate) => ({
+        gateway: candidate.gateway,
+        modelId: candidate.config.id,
+        modelName: candidate.config.modelName,
+        mode: candidate.mode,
+      })),
+      prices,
+      primaryModelId: first.config.id,
+      primaryMode: first.mode,
+      primaryModelName: first.config.modelName,
     };
+  }
+
+  /** 把「主笔」路由切到实际可用的备用模型（后续章直接用它，EX-04）。 */
+  async function persistModelSwitch(
+    taskType: ModelTaskType,
+    fromModelId: string | null,
+    toModelId: string,
+  ): Promise<void> {
+    const repos = requireRepos();
+    const route = await repos.modelRoutes.get(taskType);
+    const fallbacks = [fromModelId, ...(route?.fallbackModelIds ?? [])].filter(
+      (id): id is string => typeof id === 'string' && id !== toModelId,
+    );
+    await repos.modelRoutes.upsert({
+      taskType,
+      primaryModelId: toModelId,
+      fallbackModelIds: [...new Set(fallbacks)],
+      params: route?.params ?? null,
+    });
   }
 
   async function buildGenerationInput(chapterId: string): Promise<{
@@ -420,10 +482,11 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     chapterId: string;
     workId: string;
     baseVersionId: string | null;
-    gateway: ChatGateway;
-    modelId: string | null;
-    mode: 'byok' | 'platform';
-    price: PriceRule | null;
+    candidates: readonly FailoverCandidate[];
+    prices: ReadonlyMap<string, PriceRule | null>;
+    primaryModelId: string | null;
+    primaryMode: 'byok' | 'platform';
+    primaryModelName: string | null;
   }): Promise<void> {
     const chapterStore = requireStore();
     const repository = requireRepos();
@@ -431,6 +494,58 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     let partial = '';
     let firstTokenAt: number | null = null;
     const startedAt = Date.now();
+
+    // S2-AI-01：一次逻辑调用内的重试与切模型（attempts 落库、切换改路由、SSE warning）。
+    const failover = createFailoverGateway({
+      candidates: params.candidates,
+      ...(options.failoverRetryDelayMs === undefined
+        ? {}
+        : { retryDelayMs: options.failoverRetryDelayMs }),
+      onAttempt: (attempt) =>
+        repository.generationAttempts
+          .record({
+            generationId: params.generationId,
+            attemptNo: attempt.attemptNo,
+            modelId: attempt.modelId,
+            errorCode: attempt.errorCode,
+            httpStatus: attempt.httpStatus,
+            startedAt: attempt.startedAt,
+            endedAt: attempt.endedAt,
+          })
+          .then(() => undefined)
+          .catch(() => undefined),
+      onSwitch: async (info) => {
+        await repository.events
+          .record({
+            name: 'model_switched',
+            workId: params.workId,
+            chapterId: params.chapterId,
+            taskId: params.taskId,
+            props: {
+              taskType: 'writer',
+              fromModelId: info.fromModelId,
+              toModelId: info.toModelId,
+              fromModelName: info.fromModelName,
+              toModelName: info.toModelName,
+              attemptNo: info.attemptNo,
+              errorCode: info.errorCode,
+            },
+          })
+          .catch(() => undefined);
+        if (info.toModelId !== null) {
+          await persistModelSwitch('writer', info.fromModelId, info.toModelId).catch((error: unknown) => {
+            logger.warn('切换模型路由失败（本次生成仍继续）', { err: errorMessageOf(error) });
+          });
+        }
+        hub.publish(params.generationId, 'warning', {
+          code: 'E_MODEL_SWITCHED',
+          message: `主模型 ${info.fromModelName} 连续失败，已切换备用模型 ${info.toModelName}`,
+          fromModel: info.fromModelName,
+          toModel: info.toModelName,
+          attemptNo: info.attemptNo,
+        });
+      },
+    });
     try {
       await repository.tasks.start(params.taskId);
       await repository.tasks.startStep(params.taskId, params.unitKey);
@@ -443,15 +558,17 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         taskId: params.taskId,
         unitKey: params.unitKey,
         generationId: params.generationId,
-        gateway: params.gateway,
+        gateway: failover,
         context: prepared.context,
         prompt: prepared.prompt,
         ruleContext: prepared.ruleContext,
-        modelId: params.modelId,
-        mode: params.mode,
+        modelId: params.primaryModelId,
+        mode: params.primaryMode,
         role: 'writer',
-        price: params.price,
         pricedAt: new Date(),
+        priceResolver: (modelId) => (modelId === null ? null : params.prices.get(modelId) ?? null),
+        currentModelId: () => failover.lastUsed()?.modelId ?? null,
+        currentMode: () => failover.lastUsed()?.mode ?? params.primaryMode,
         baseVersionId: params.baseVersionId,
         onToken: (delta, meta) => {
           if (firstTokenAt === null) firstTokenAt = Date.now();
@@ -473,12 +590,12 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           hub.publish(params.generationId, 'meta', {
             generationId: params.generationId,
             chapterId: params.chapterId,
-            model: params.gateway.model,
-            mode: params.mode,
+            model: params.primaryModelName ?? failover.model,
+            mode: params.primaryMode,
             promptBundleHash: info.promptBundle.bundleHash,
             pipeline: {
               memoryModel: null,
-              writerModel: params.gateway.model,
+              writerModel: params.primaryModelName ?? failover.model,
               auditorModel: null,
               memoryMode: 'off',
               constraintBundleHash: null,
@@ -494,12 +611,18 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           hub.publish(params.generationId, 'phase', {
             role: 'writer',
             status: 'started',
-            model: params.gateway.model,
+            model: params.primaryModelName ?? failover.model,
             cachePrefixHash: info.promptBundle.cachePrefixHash,
           });
         },
       });
 
+      await chapterStore
+        .updateGenerationModel(params.generationId, {
+          modelId: result.usedModelId,
+          mode: result.usedMode,
+        })
+        .catch(() => undefined);
       await chapterStore.updateGenerationUsage(params.generationId, {
         durationMs: result.durationMs,
         ttftMs: firstTokenAt === null ? null : firstTokenAt - startedAt,
@@ -576,6 +699,9 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         words: result.chapter.wordCount,
         durationMs: result.durationMs,
         ttftMs: firstTokenAt === null ? null : firstTokenAt - startedAt,
+        model: failover.lastUsed()?.modelName ?? params.primaryModelName,
+        switched: failover.switched(),
+        attempts: failover.attemptCount(),
         pending: result.stale,
         staleReason: result.staleReason,
       });
@@ -626,8 +752,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         hub.publish(params.generationId, 'meta', {
           generationId: params.generationId,
           chapterId: params.chapterId,
-          model: params.gateway.model,
-          mode: params.mode,
+          model: params.primaryModelName ?? failover.model,
+          mode: params.primaryMode,
           promptBundleHash: null,
           pipeline: null,
           budget: { limitMicro: '0', usedMicro: '0' },
@@ -638,7 +764,10 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         message,
         retryable: isRetryable(code),
         taskId: params.taskId,
-        attempt: 1,
+        attempt: failover.attemptCount() > 0 ? failover.attemptCount() : 1,
+        ...(failover.switched() && failover.lastUsed() !== null
+          ? { fallbackModel: failover.lastUsed()?.modelName }
+          : {}),
       });
       hub.finish(params.generationId);
     }
@@ -687,9 +816,10 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       workId: chapter.workId,
       chapterId,
       ...(input.autonomy === undefined ? {} : { autonomyMode: input.autonomy }),
-      mode: resolvedModel.mode,
+      mode: resolvedModel.primaryMode,
       dedupeKey,
       baseVersionId: chapter.currentVersionId,
+      modelId: resolvedModel.primaryModelId,
     });
     hub.ensure(created.generationId);
     if (!created.deduped) {
@@ -701,10 +831,11 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           chapterId,
           workId: chapter.workId,
           baseVersionId: chapter.currentVersionId,
-          gateway: resolvedModel.gateway,
-          modelId: resolvedModel.modelId,
-          mode: resolvedModel.mode,
-          price: resolvedModel.price,
+          candidates: resolvedModel.candidates,
+          prices: resolvedModel.prices,
+          primaryModelId: resolvedModel.primaryModelId,
+          primaryMode: resolvedModel.primaryMode,
+          primaryModelName: resolvedModel.primaryModelName,
         }),
       );
     }

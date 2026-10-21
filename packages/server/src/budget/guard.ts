@@ -140,22 +140,20 @@ export function createBudgetGuard(options: BudgetGuardOptions): BudgetGuard {
         pct: state.pct,
       });
     }
-    if (fired.length > 0 && options.pool !== undefined && options.pool !== null) {
-      // 埋点/审计：events 表是只追加事实表，失败不影响主链路。
-      await options.pool
-        .query(
-          `INSERT INTO events (name, work_id, props_json) VALUES ('budget_alert', $1, $2::jsonb)`,
-          [
-            workId,
-            JSON.stringify({
-              thresholds: fired.map((alert) => alert.threshold),
-              usedMicro: state.usedMicro.toString(),
-              limitMicro: state.limitMicro.toString(),
-              pct: state.pct,
-              action: state.action,
-            }),
-          ],
-        )
+    if (fired.length > 0) {
+      // 埋点/审计：events 是只追加事实表，失败不影响主链路。
+      await repos.events
+        .record({
+          name: 'budget_alert',
+          workId,
+          props: {
+            thresholds: fired.map((alert) => alert.threshold),
+            usedMicro: state.usedMicro.toString(),
+            limitMicro: state.limitMicro.toString(),
+            pct: state.pct,
+            action: state.action,
+          },
+        })
         .catch(() => undefined);
     }
     return fired;

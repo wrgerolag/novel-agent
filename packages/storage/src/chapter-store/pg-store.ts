@@ -795,8 +795,8 @@ export function createChapterStore(pool: Pool): ChapterStore {
           );
           const generationResult = await client.query<{ id: string }>(
             `INSERT INTO generations
-               (work_id, chapter_id, task_id, kind, role, mode, status, dedupe_key, base_version_id)
-             VALUES ($1,$2,$3,'chapter','writer',$4,'queued',$5,$6)
+               (work_id, chapter_id, task_id, kind, role, mode, status, dedupe_key, base_version_id, model_id)
+             VALUES ($1,$2,$3,'chapter','writer',$4,'queued',$5,$6,$7)
              RETURNING id`,
             [
               input.workId,
@@ -805,6 +805,7 @@ export function createChapterStore(pool: Pool): ChapterStore {
               input.mode ?? 'byok',
               input.dedupeKey ?? null,
               input.baseVersionId ?? null,
+              input.modelId ?? null,
             ],
           );
           const generationId = generationResult.rows[0]?.id;
@@ -896,6 +897,13 @@ export function createChapterStore(pool: Pool): ChapterStore {
       await pool.query(
         `UPDATE generations SET status = $2, error_code = $3, updated_at = now() WHERE id = $1`,
         [id, status, errorCode ?? null],
+      );
+    },
+
+    async updateGenerationModel(id, input) {
+      await pool.query(
+        `UPDATE generations SET model_id = $2, mode = COALESCE($3, mode), updated_at = now() WHERE id = $1`,
+        [id, input.modelId, input.mode ?? null],
       );
     },
 

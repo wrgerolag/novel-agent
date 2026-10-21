@@ -342,6 +342,10 @@ export interface RepositorySet {
   readonly prices: PriceTableRepository;
   /** 作品预算与告警幂等标记（FR-14）。 */
   readonly budgets: BudgetsRepository;
+  /** 生成尝试留痕（EX-04：主模型重试 + 切备用）。 */
+  readonly generationAttempts: GenerationAttemptsRepository;
+  /** 只追加事件（`model_switched` / `budget_alert` 等）。 */
+  readonly events: EventsRepository;
   /** 用量账本（每次模型调用必须落一条，FR-14/18）。 */
   readonly usage: UsageLedgerRepository;
   /** 参考书及其章节/分块（S1-AI-02：批量 upsert 是幂等的唯一保证）。 */
@@ -459,6 +463,56 @@ export interface PriceTableRepository {
     currency?: string;
     effectiveFrom?: Date;
   }): Promise<PriceRecord>;
+}
+
+/** 一次生成尝试（EX-04：重试与切模型留痕；`attempt_no` 从 1 递增）。 */
+export interface GenerationAttemptRecord {
+  readonly id: string;
+  readonly generationId: string;
+  readonly attemptNo: number;
+  readonly modelId: string | null;
+  readonly errorCode: string | null;
+  readonly httpStatus: number | null;
+  readonly startedAt: Date | null;
+  readonly endedAt: Date | null;
+}
+
+export interface GenerationAttemptsRepository {
+  record(input: {
+    generationId: string;
+    attemptNo: number;
+    modelId?: string | null;
+    errorCode?: string | null;
+    httpStatus?: number | null;
+    startedAt?: Date | null;
+    endedAt?: Date | null;
+  }): Promise<GenerationAttemptRecord>;
+  listByGeneration(generationId: string): Promise<GenerationAttemptRecord[]>;
+}
+
+/** 只追加事件（埋点/审计；`events.name` 见 PRD 10.2 与架构 §6.4）。 */
+export interface EventRecord {
+  readonly id: string;
+  readonly ts: Date;
+  readonly name: string;
+  readonly workId: string | null;
+  readonly chapterId: string | null;
+  readonly taskId: string | null;
+  readonly props: Record<string, unknown> | null;
+}
+
+export interface EventsRepository {
+  record(input: {
+    name: string;
+    workId?: string | null;
+    chapterId?: string | null;
+    taskId?: string | null;
+    props?: Record<string, unknown> | null;
+  }): Promise<{ id: string }>;
+  listByName(
+    name: string,
+    input?: { workId?: string; limit?: number },
+  ): Promise<readonly EventRecord[]>;
 }
 
 /** 预算行（PRD FR-14；告警幂等靠两个 sent 标记）。 */

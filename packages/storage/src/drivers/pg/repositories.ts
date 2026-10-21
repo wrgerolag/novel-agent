@@ -20,6 +20,10 @@ import {
 import type {
   BudgetRecord,
   BudgetsRepository,
+  EventRecord,
+  EventsRepository,
+  GenerationAttemptRecord,
+  GenerationAttemptsRepository,
   ChapterRecord,
   ChapterVersionRecord,
   ChaptersRepository,
@@ -50,6 +54,51 @@ import { createExecutor } from './executor';
 export function countWords(body: string): number {
   return body.replace(/\s+/gu, '').length;
 }
+
+interface AttemptRow extends Record<string, unknown> {
+  id: string;
+  generation_id: string;
+  attempt_no: number;
+  model_id: string | null;
+  error_code: string | null;
+  http_status: number | null;
+  started_at: Date | null;
+  ended_at: Date | null;
+}
+
+const ATTEMPT_COLUMNS =
+  'id, generation_id, attempt_no, model_id, error_code, http_status, started_at, ended_at';
+
+const toAttempt = (row: AttemptRow): GenerationAttemptRecord => ({
+  id: row.id,
+  generationId: row.generation_id,
+  attemptNo: row.attempt_no,
+  modelId: row.model_id,
+  errorCode: row.error_code,
+  httpStatus: row.http_status,
+  startedAt: row.started_at,
+  endedAt: row.ended_at,
+});
+
+interface EventRow extends Record<string, unknown> {
+  id: string;
+  ts: Date;
+  name: string;
+  work_id: string | null;
+  chapter_id: string | null;
+  task_id: string | null;
+  props_json: Record<string, unknown> | null;
+}
+
+const toEvent = (row: EventRow): EventRecord => ({
+  id: row.id,
+  ts: row.ts,
+  name: row.name,
+  workId: row.work_id,
+  chapterId: row.chapter_id,
+  taskId: row.task_id,
+  props: row.props_json,
+});
 
 interface ModelRouteRow extends Record<string, unknown> {
   task_type: string;
@@ -363,6 +412,8 @@ export function createPgRepositories(pool: Pool): {
   modelRoutes: ModelRoutesRepository;
   prices: PriceTableRepository;
   budgets: BudgetsRepository;
+  generationAttempts: GenerationAttemptsRepository;
+  events: EventsRepository;
   usage: UsageLedgerRepository;
   refs: RefsRepository;
 } {
@@ -1104,6 +1155,66 @@ export function createPgRepositories(pool: Pool): {
     },
   };
 
+  const generationAttempts: GenerationAttemptsRepository = {
+    async record(input) {
+      const result = await db.query<AttemptRow>(
+        `INSERT INTO generation_attempts
+           (generation_id, attempt_no, model_id, error_code, http_status, started_at, ended_at)
+         VALUES ($1, $2, $3, $4, $5, COALESCE($6, now()), COALESCE($7, now()))
+         RETURNING ${ATTEMPT_COLUMNS}`,
+        [
+          input.generationId,
+          input.attemptNo,
+          input.modelId ?? null,
+          input.errorCode ?? null,
+          input.httpStatus ?? null,
+          input.startedAt ?? null,
+          input.endedAt ?? null,
+        ],
+      );
+      return toAttempt(result.rows[0] as AttemptRow);
+    },
+
+    async listByGeneration(generationId) {
+      const result = await db.query<AttemptRow>(
+        `SELECT ${ATTEMPT_COLUMNS} FROM generation_attempts
+          WHERE generation_id = $1 ORDER BY attempt_no`,
+        [generationId],
+      );
+      return result.rows.map(toAttempt);
+    },
+  };
+
+  const events: EventsRepository = {
+    async record(input) {
+      const result = await db.query<{ id: string }>(
+        `INSERT INTO events (name, work_id, chapter_id, task_id, props_json)
+         VALUES ($1, $2, $3, $4, $5::jsonb)
+         RETURNING id`,
+        [
+          input.name,
+          input.workId ?? null,
+          input.chapterId ?? null,
+          input.taskId ?? null,
+          input.props === undefined || input.props === null ? null : JSON.stringify(input.props),
+        ],
+      );
+      return { id: result.rows[0]?.id ?? '' };
+    },
+
+    async listByName(name, input) {
+      const result = await db.query<EventRow>(
+        `SELECT id, ts, name, work_id, chapter_id, task_id, props_json
+           FROM events
+          WHERE name = $1 AND ($2::uuid IS NULL OR work_id = $2)
+          ORDER BY ts DESC
+          LIMIT $3`,
+        [name, input?.workId ?? null, input?.limit ?? 50],
+      );
+      return result.rows.map(toEvent);
+    },
+  };
+
   const usage: UsageLedgerRepository = {
     async record(input) {
       const result = await db.query<{ id: string }>(
@@ -1333,5 +1444,18 @@ export function createPgRepositories(pool: Pool): {
     },
   };
 
-  return { works, chapters, tasks, generations, models, modelRoutes, prices, budgets, usage, refs };
+  return {
+    works,
+    chapters,
+    tasks,
+    generations,
+    models,
+    modelRoutes,
+    prices,
+    budgets,
+    generationAttempts,
+    events,
+    usage,
+    refs,
+  };
 }

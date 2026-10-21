@@ -155,6 +155,8 @@ export interface CreateChapterGenerationInput {
   readonly baseVersionId?: string | null;
   /** 已含 5 分钟时间桶；null = 未使用幂等键。 */
   readonly dedupeKey?: string | null;
+  /** 发起时选中的模型（S2-AI-01：故障切换后会被 updateGenerationModel 改成实际模型）。 */
+  readonly modelId?: string | null;
 }
 
 export interface CreateChapterGenerationResult {
@@ -309,6 +311,8 @@ export interface ChapterStore {
   finishGeneration(id: string, status: 'completed' | 'failed' | 'aborted', errorCode?: string | null): Promise<void>;
   /** 回写生成结果版本与 stale 原因（PRD FR-09）。 */
   setGenerationResult(id: string, input: { resultVersionId?: string | null; staleReason?: string | null }): Promise<void>;
+  /** 记录实际使用的模型（EX-04：切换后与发起时不同）。 */
+  updateGenerationModel(id: string, input: { modelId: string | null; mode?: 'byok' | 'platform' | null }): Promise<void>;
   getGeneration(id: string): Promise<GenerationDetailRecord | null>;
   resetChapterAfterGeneration(chapterId: string): Promise<void>;
 

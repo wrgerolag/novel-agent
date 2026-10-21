@@ -241,6 +241,21 @@ export type {
 } from './task/types';
 
 // ── 计量（S1-AI-01） ──
+// ── 故障切换（S2-AI-01；EX-04） ──
+export {
+  createFailoverGateway,
+  DEFAULT_MAX_ATTEMPTS_PER_MODEL,
+  DEFAULT_RETRY_DELAY_MS,
+  isRetryableModelError,
+} from './gateway/failover';
+export type {
+  FailoverAttempt,
+  FailoverCandidate,
+  FailoverGateway,
+  FailoverGatewayOptions,
+  FailoverSwitch,
+} from './gateway/failover';
+
 export { createChatMeter, estimateTokens, UsageRecordError } from './meter/usage';
 export type { ChatCallContext, ChatMeter } from './meter/usage';
 

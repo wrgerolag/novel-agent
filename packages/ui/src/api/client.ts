@@ -182,6 +182,10 @@ export interface GenerationStreamHandlers {
   readonly onConsistency?: (data: { open: number; issues: readonly Record<string, unknown>[] }) => void;
   readonly onStyle?: (data: Record<string, unknown>) => void;
   readonly onCost?: (data: Record<string, unknown>) => void;
+  /** SSE warning（降级提示：模型切换、预算软限、上下文裁剪…）。 */
+  readonly onWarning?: (data: Record<string, unknown>) => void;
+  /** 预算告警帧（80%/100% 首次触发）。 */
+  readonly onBudget?: (data: Record<string, unknown>) => void;
   readonly onDone?: (data: Record<string, unknown>) => void;
   readonly onError?: (data: { code: string; message: string; retryable: boolean; taskId?: string }) => void;
   readonly onResync?: (data: Record<string, unknown>) => void;
@@ -832,6 +836,8 @@ export async function streamGeneration(
             });
           } else if (event === 'style') handlers.onStyle?.(data);
           else if (event === 'cost') handlers.onCost?.(data);
+          else if (event === 'warning') handlers.onWarning?.(data);
+          else if (event === 'budget') handlers.onBudget?.(data);
           else if (event === 'done') {
             handlers.onDone?.(data);
             stopped = true;

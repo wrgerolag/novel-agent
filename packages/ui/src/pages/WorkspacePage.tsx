@@ -119,6 +119,7 @@ export function WorkspacePage({
   const [recovery, setRecovery] = useState<readonly RecoveryCandidateView[]>([]);
   const [tasks, setTasks] = useState<readonly TaskView[]>([]);
   const [staleNotice, setStaleNotice] = useState('');
+  const [warningNotice, setWarningNotice] = useState('');
 
   const [issueDecisions, setIssueDecisions] = useState<Record<string, 'apply' | 'ignore' | 'waive'>>({});
   const [authorItems, setAuthorItems] = useState<readonly { id: string; text: string }[]>([]);
@@ -310,6 +311,26 @@ export function WorkspacePage({
       },
       onCost: (data) => {
         if (epoch === epochRef.current) setCost(data);
+      },
+      onWarning: (data) => {
+        if (epoch !== epochRef.current) return;
+        if (data.code === 'E_MODEL_SWITCHED') {
+          setWarningNotice(String(data.message ?? '主模型失败，已切换备用模型，本章仍会继续。'));
+        }
+      },
+      onBudget: (data) => {
+        if (epoch !== epochRef.current) return;
+        const alerts = Array.isArray(data.alerts) ? data.alerts : [];
+        const thresholds = alerts
+          .map((item) => (typeof item === 'object' && item !== null ? Number((item as { threshold?: unknown }).threshold) : NaN))
+          .filter((value) => Number.isFinite(value));
+        if (thresholds.length > 0) {
+          setWarningNotice(
+            `预算已用到 ${thresholds.includes(100) ? '100%' : '80%'}（${String(data.pct ?? '')}%）；${
+              data.action === 'pause' ? '超限后将暂停发起新任务，已完成章节保留。' : '仅提醒，不会中断生成。'
+            }`,
+          );
+        }
       },
       onDone: (data) => {
         if (epoch !== epochRef.current) return;
@@ -684,6 +705,9 @@ export function WorkspacePage({
             >
               {staleNotice !== '' ? (
                 <p role="status" data-testid="stale-notice" style={{ color: 'var(--accent-ink)' }}>{staleNotice}</p>
+              ) : null}
+              {warningNotice !== '' ? (
+                <p role="status" data-testid="warning-notice" className="muted">{warningNotice}</p>
               ) : null}
               {generating ? (
                 <div className="editor-sheet" aria-live="polite" data-testid="streaming-text">{streamedText}</div>

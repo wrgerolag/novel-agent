@@ -64,6 +64,14 @@ export interface ChapterGenerationInput {
   readonly price?: PriceRule | null;
   /** 计价时点（决定峰谷窗口）；缺省 now。 */
   readonly pricedAt?: Date;
+  /**
+   * 实际使用的模型（故障切换后由网关回填）：在 `streamChat` 返回后调用。
+   * 不传则用静态 `modelId`（S1 行为）。
+   */
+  readonly currentModelId?: () => string | null;
+  readonly currentMode?: () => 'byok' | 'platform' | null;
+  /** 按模型取价（切换后价格可能不同）；优先于 `price`。 */
+  readonly priceResolver?: (modelId: string | null) => PriceRule | null;
 }
 
 export interface ChapterGenerationResult {
@@ -78,6 +86,9 @@ export interface ChapterGenerationResult {
   readonly style: StyleReport;
   readonly rules: RuleReport;
   readonly durationMs: number;
+  /** 实际使用的模型（EX-04 切换后与发起时不同）。 */
+  readonly usedModelId: string | null;
+  readonly usedMode: 'byok' | 'platform' | null;
   /** 源稿在生成期间被修改：版本落 pending，未覆盖当前正文。 */
   readonly stale: boolean;
   readonly staleReason: string | null;
@@ -156,14 +167,20 @@ export async function generateChapter(
 
     const tokensIn = chat.usage.tokensIn > 0 ? chat.usage.tokensIn : promptBundle.tokens;
     const tokensOut = chat.usage.tokensOut;
+    const usedModelId = input.currentModelId?.() ?? input.modelId ?? null;
+    const usedMode = input.currentMode?.() ?? input.mode ?? null;
+    const rule =
+      input.priceResolver !== undefined
+        ? input.priceResolver(usedModelId)
+        : (input.price ?? null);
     const costMicro =
-      input.price === undefined || input.price === null
+      rule === null
         ? (input.costMicro ?? 0n)
         : computeCostMicro({
             tokensIn,
             tokensOut,
             cacheHitInputTokens: chat.usage.cacheHitInputTokens ?? 0,
-            rule: input.price,
+            rule,
             ...(input.pricedAt === undefined ? {} : { at: input.pricedAt }),
           });
 
@@ -188,8 +205,8 @@ export async function generateChapter(
         pending: stale,
         wordCountUnit: WORD_COUNT_UNIT_VERSION,
         usage: {
-          modelId: input.modelId ?? null,
-          mode: input.mode ?? null,
+          modelId: usedModelId,
+          mode: usedMode,
           role: input.role ?? 'writer',
           tokensIn,
           tokensOut,
@@ -212,6 +229,8 @@ export async function generateChapter(
       style,
       rules,
       durationMs: Date.now() - startedAt,
+      usedModelId,
+      usedMode,
       stale,
       staleReason,
     };
