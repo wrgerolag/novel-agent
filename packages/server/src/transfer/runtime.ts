@@ -1,0 +1,525 @@
+/**
+ * 导出/导入运行时（S1-API-03）。
+ *
+ * - 导出：导出任务落 exports 表，后台渲染 txt/docx/epub，完成后可下载；
+ * - 导入：上传建作品 → 解析（EX-19 无标题按 3000 字降级）→ 人工调章 → 提交建档；
+ *   提交时写 own_manuscript 档案、自动创建 consistency-check 任务并产出 issues。
+ */
+'use strict';
+
+import { createHash } from 'node:crypto';
+import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { basename, extname, join } from 'node:path';
+
+import {
+  detectManuscriptContradictions,
+  parseBook,
+  type ManuscriptIssue,
+} from '@novel/ai-engine';
+import {
+  createAuthoringStore,
+  createChapterStore,
+  createPoolExecutor,
+  createRepositories,
+  createTransferStore,
+  type AuthoringStore,
+  type ChapterStore,
+  type ExportFormat,
+  type ExportRecord,
+  type ExportScope,
+  type ImportChapterRecord,
+  type ImportRecord,
+  type PgPool,
+  type RepositorySet,
+  type TransferStore,
+} from '@novel/storage';
+import { ApiError, limitError, notFoundError, validationError } from '../api/errors';
+import type { AppConfig } from '../config';
+import type { Logger } from '../logger';
+import { buildExport } from './exporter';
+
+const MAX_IMPORT_BYTES = 200 * 1024 * 1024;
+const CHAR_FALLBACK = 3000;
+
+export interface TransferRuntimeOptions {
+  readonly config: AppConfig;
+  readonly logger: Logger;
+  readonly pool: PgPool | null;
+  readonly transferStore?: TransferStore;
+  readonly authoringStore?: AuthoringStore;
+  readonly chapterStore?: ChapterStore;
+}
+
+export interface TransferRuntime {
+  createExport(
+    workId: string,
+    input: { format: unknown; scope?: unknown },
+  ): Promise<{ exportId: string; status: string; progress: number }>;
+  getExport(id: string): Promise<ExportRecord>;
+  downloadExport(id: string): Promise<{ path: string; fileName: string; mimeType: string }>;
+
+  createImport(input: {
+    workId?: string | null;
+    title?: string | null;
+    filePath: string;
+    fileName: string;
+    sizeBytes: number;
+  }): Promise<{ importId: string; workId: string; status: string }>;
+  listImports(workId?: string): Promise<{ items: readonly ImportRecord[] }>;
+  getImport(id: string): Promise<ImportRecord>;
+  parseImport(id: string): Promise<{
+    importId: string;
+    status: string;
+    detectedChapters: number;
+    wordCount: number;
+    strategy: string;
+  }>;
+  updateImportChapters(id: string, chapters: unknown): Promise<ImportRecord>;
+  commitImport(id: string): Promise<{
+    importId: string;
+    workId: string;
+    chapterCount: number;
+    taskId: string;
+    consistency: { issues: number; detected: number; taskStatus: string };
+  }>;
+  listIssues(workId: string): Promise<{ items: readonly Record<string, unknown>[] }>;
+
+  drain(): Promise<void>;
+}
+
+function formatOf(value: unknown): ExportFormat {
+  if (value === 'txt' || value === 'docx' || value === 'epub') return value;
+  throw validationError('format 必须是 txt/docx/epub');
+}
+
+function scopeOf(value: unknown): ExportScope {
+  if (value === undefined || value === null) return { scope: 'all' };
+  if (typeof value !== 'object' || Array.isArray(value)) throw validationError('scope 必须是对象');
+  const raw = value as Record<string, unknown>;
+  const scope = raw.scope ?? 'all';
+  if (scope === 'all') return { scope: 'all' };
+  if (scope === 'volume') {
+    const volumeNo = Number(raw.volumeNo ?? raw.volume_no);
+    if (!Number.isInteger(volumeNo) || volumeNo < 1) throw validationError('volumeNo 必须是正整数');
+    return { scope: 'volume', volumeNo };
+  }
+  if (scope === 'range') {
+    const from = Number(raw.fromChapter ?? raw.from_chapter);
+    const to = Number(raw.toChapter ?? raw.to_chapter);
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from) {
+      throw validationError('range 需要 fromChapter ≤ toChapter 且均为正整数');
+    }
+    return { scope: 'range', fromChapter: from, toChapter: to };
+  }
+  throw validationError('scope 必须是 all/volume/range');
+}
+
+function mimeOf(format: ExportFormat): string {
+  if (format === 'epub') return 'application/epub+zip';
+  if (format === 'docx') {
+    return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  }
+  return 'text/plain; charset=utf-8';
+}
+
+function importFormatOf(fileName: string): 'txt' | 'docx' | 'epub' {
+  const ext = extname(fileName).toLowerCase();
+  if (ext === '.txt' || ext === '.text') return 'txt';
+  if (ext === '.docx') return 'docx';
+  if (ext === '.epub') return 'epub';
+  throw new ApiError(415, 'E_UNSUPPORTED_FORMAT', `不支持的导入格式：${ext || '(无扩展名)'}`);
+}
+
+function importChaptersFromParsed(parsed: Awaited<ReturnType<typeof parseBook>>): {
+  chapters: ImportChapterRecord[];
+  strategy: 'heading' | 'char_count';
+} {
+  if (parsed.chapters.length > 1 || (parsed.chapters.length === 1 && parsed.text.length <= CHAR_FALLBACK)) {
+    return {
+      strategy: 'heading',
+      chapters: parsed.chapters.map((chapter, index) => ({
+        no: index + 1,
+        title: chapter.title ?? `第${String(index + 1)}章`,
+        charStart: chapter.charStart,
+        charEnd: chapter.charEnd,
+        wordCount: chapter.wordCount,
+      })),
+    };
+  }
+  const chapters: ImportChapterRecord[] = [];
+  let start = 0;
+  let no = 1;
+  while (start < parsed.text.length) {
+    const end = Math.min(start + CHAR_FALLBACK, parsed.text.length);
+    const body = parsed.text.slice(start, end);
+    chapters.push({
+      no,
+      title: `第${String(no)}章`,
+      charStart: start,
+      charEnd: end,
+      wordCount: body.replace(/\s+/gu, '').length,
+    });
+    start = end;
+    no += 1;
+  }
+  return { chapters, strategy: 'char_count' };
+}
+
+function validateChapters(chapters: readonly ImportChapterRecord[], textLength: number): void {
+  if (chapters.length === 0) throw validationError('chapters 不能为空');
+  let previousEnd = -1;
+  for (const chapter of chapters) {
+    if (
+      !Number.isInteger(chapter.charStart) ||
+      !Number.isInteger(chapter.charEnd) ||
+      chapter.charStart < 0 ||
+      chapter.charEnd <= chapter.charStart ||
+      chapter.charEnd > textLength
+    ) {
+      throw validationError(`章节 ${String(chapter.no)} 的字符区间非法`);
+    }
+    if (chapter.charStart < previousEnd) {
+      throw validationError(`章节 ${String(chapter.no)} 与上一章区间重叠`);
+    }
+    previousEnd = chapter.charEnd;
+  }
+}
+
+function issueDimension(issue: ManuscriptIssue): 'char' | 'timeline' | 'foreshadow' | 'outline' {
+  return issue.dimension;
+}
+
+export function createTransferRuntime(options: TransferRuntimeOptions): TransferRuntime {
+  const { config, logger, pool } = options;
+  const transfers = options.transferStore ?? (pool === null ? null : createTransferStore(pool));
+  const authoring = options.authoringStore ?? (pool === null ? null : createAuthoringStore(pool));
+  const chapters = options.chapterStore ?? (pool === null ? null : createChapterStore(pool));
+  const repos: RepositorySet | null = pool === null ? null : createRepositories(pool, { dataDir: config.dataDir });
+  const executor = pool === null ? null : createPoolExecutor(pool);
+  const jobs = new Set<Promise<void>>();
+
+  function track(job: Promise<void>): void {
+    const guarded = job.catch((error: unknown) => {
+      logger.error('导出后台任务异常', { err: error instanceof Error ? error.message : String(error) });
+    });
+    jobs.add(guarded);
+    void guarded.finally(() => jobs.delete(guarded));
+  }
+
+  function requireTransfers(): TransferStore {
+    if (transfers === null) {
+      throw new ApiError(503, 'E_DB_UNAVAILABLE', '数据库未连接：写操作暂不可用（EX-22）', {
+        cause: 'connect_failed',
+      }, 2);
+    }
+    return transfers;
+  }
+
+  function requireAuthoring(): AuthoringStore {
+    if (authoring === null) throw new ApiError(503, 'E_DB_UNAVAILABLE', '数据库未连接（EX-22）');
+    return authoring;
+  }
+
+  function requireChapters(): ChapterStore {
+    if (chapters === null) throw new ApiError(503, 'E_DB_UNAVAILABLE', '数据库未连接（EX-22）');
+    return chapters;
+  }
+
+  function requireRepos(): RepositorySet {
+    if (repos === null) throw new ApiError(503, 'E_DB_UNAVAILABLE', '数据库未连接（EX-22）');
+    return repos;
+  }
+
+  function errorCodeOf(error: unknown): string {
+    const code = (error as { code?: unknown } | null)?.code;
+    return typeof code === 'string' && code !== '' ? code : 'E_EXPORT_FAILED';
+  }
+
+  return {
+    async createExport(workId, input) {
+      const format = formatOf(input.format);
+      const scope = scopeOf(input.scope);
+      // 先同步校验范围（避免建了任务才发现无可导出章节）；真正的渲染在后台。
+      const store = requireTransfers();
+      const work = await requireAuthoring().getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const rows = await store.getExportChapters(workId, scope);
+      if (rows.length === 0) {
+        throw new ApiError(409, 'E_STATE_CONFLICT', '所选范围内没有可导出的章节');
+      }
+      const record = await store.createExport({ workId, format, scope });
+      track(
+        (async (): Promise<void> => {
+          try {
+            await store.markExportRunning(record.id);
+            await store.updateExportProgress(record.id, 40);
+            const built = await buildExport({
+              title: work.title,
+              format,
+              chapters: rows,
+              includeAiNotice: true,
+            });
+            await store.updateExportProgress(record.id, 90);
+            const outDir = join(config.dataDir, 'exports');
+            await mkdir(outDir, { recursive: true });
+            const outPath = join(outDir, `${record.id}.${format}`);
+            await writeFile(outPath, built.buffer);
+            await store.completeExport(record.id, {
+              filePath: outPath,
+              fileName: built.fileName,
+              sizeBytes: built.buffer.byteLength,
+              wordCount: built.wordCount,
+            });
+            logger.info('导出完成', { exportId: record.id, format, bytes: built.buffer.byteLength });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            logger.error('导出失败', { exportId: record.id, err: message });
+            await store.failExport(record.id, errorCodeOf(error)).catch(() => undefined);
+          }
+        })(),
+      );
+      return { exportId: record.id, status: record.status, progress: record.progress };
+    },
+
+    async getExport(id) {
+      const record = await requireTransfers().getExport(id);
+      if (record === null) throw notFoundError(`导出 ${id} 不存在`);
+      return record;
+    },
+
+    async downloadExport(id) {
+      const store = requireTransfers();
+      const record = await store.getExport(id);
+      if (record === null) throw notFoundError(`导出 ${id} 不存在`);
+      if (record.status !== 'completed' || record.filePath === null || record.fileName === null) {
+        throw new ApiError(409, 'E_STATE_CONFLICT', `导出尚未完成（当前 ${record.status}）`);
+      }
+      try {
+        await stat(record.filePath);
+      } catch {
+        throw notFoundError(`导出文件不存在：${record.fileName}`);
+      }
+      return {
+        path: record.filePath,
+        fileName: record.fileName,
+        mimeType: mimeOf(record.format),
+      };
+    },
+
+    async createImport(input) {
+      const format = importFormatOf(input.fileName);
+      if (input.sizeBytes > MAX_IMPORT_BYTES) throw limitError('导入文件上限 200MB');
+      const store = requireTransfers();
+      const authoringStore = requireAuthoring();
+      let workId = input.workId ?? null;
+      if (workId === null) {
+        const created = await authoringStore.createWork({
+          title: input.title ?? basename(input.fileName, extname(input.fileName)) ?? '导入作品',
+        });
+        workId = created.work.id;
+      } else {
+        const work = await authoringStore.getWork(workId);
+        if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      }
+      const bytes = await readFile(input.filePath);
+      const fileHash = createHash('sha256').update(bytes).digest('hex');
+      const dir = join(config.dataDir, 'imports', workId);
+      await mkdir(dir, { recursive: true });
+      const targetPath = join(dir, `${fileHash.slice(0, 16)}${extname(input.fileName).toLowerCase()}`);
+      await copyFile(input.filePath, targetPath);
+      const record = await store.createImport({
+        workId,
+        fileName: input.fileName,
+        filePath: targetPath,
+        fileHash,
+        format,
+      });
+      return { importId: record.id, workId, status: record.status };
+    },
+
+    async listImports(workId) {
+      return { items: await requireTransfers().listImports(workId) };
+    },
+
+    async getImport(id) {
+      const record = await requireTransfers().getImport(id);
+      if (record === null) throw notFoundError(`导入 ${id} 不存在`);
+      return record;
+    },
+
+    async parseImport(id) {
+      const store = requireTransfers();
+      const record = await store.getImport(id);
+      if (record === null) throw notFoundError(`导入 ${id} 不存在`);
+      if (record.committedAt !== null) throw new ApiError(409, 'E_STATE_CONFLICT', '导入已提交，不能重新解析');
+      if (record.filePath === null) throw notFoundError(`导入 ${id} 缺少文件`);
+      await store.markImportParsing(id);
+      try {
+        const parsed = await parseBook({ filePath: record.filePath });
+        const { chapters, strategy } = importChaptersFromParsed(parsed);
+        const report = {
+          strategy,
+          degraded: strategy === 'char_count',
+          chapterCount: chapters.length,
+          wordCount: parsed.wordCount,
+          timings: parsed.timings,
+        };
+        const updated = await store.markImportParsed(id, {
+          wordCount: parsed.wordCount,
+          strategy,
+          chapters,
+          report,
+        });
+        if (strategy === 'char_count' && executor !== null) {
+          await executor
+            .query(
+              `INSERT INTO events (name, work_id, props_json) VALUES ('import_degraded', $1, $2::jsonb)`,
+              [record.workId, JSON.stringify({ importId: id, chapterCount: chapters.length })],
+            )
+            .catch(() => undefined);
+        }
+        return {
+          importId: id,
+          status: updated.status,
+          detectedChapters: updated.chapters.length,
+          wordCount: updated.wordCount,
+          strategy: updated.strategy ?? strategy,
+        };
+      } catch (error) {
+        const code = errorCodeOf(error) === 'E_EXPORT_FAILED' ? 'E_REF_PARSE_FAILED' : errorCodeOf(error);
+        await store.markImportFailed(id, code, { error: error instanceof Error ? error.message : String(error) });
+        throw error;
+      }
+    },
+
+    async updateImportChapters(id, value) {
+      const record = await requireTransfers().getImport(id);
+      if (record === null) throw notFoundError(`导入 ${id} 不存在`);
+      if (record.status !== 'ready') throw new ApiError(409, 'E_STATE_CONFLICT', '导入尚未解析完成');
+      if (!Array.isArray(value)) throw validationError('chapters 必须是数组');
+      const chapters: ImportChapterRecord[] = value.map((item, index) => {
+        if (typeof item !== 'object' || item === null) {
+          throw validationError(`chapters[${String(index)}] 必须是对象`);
+        }
+        const row = item as Record<string, unknown>;
+        return {
+          no: Number(row.no ?? index + 1),
+          title: typeof row.title === 'string' ? row.title : `第${String(index + 1)}章`,
+          charStart: Number(row.charStart ?? row.char_start),
+          charEnd: Number(row.charEnd ?? row.char_end),
+          wordCount: Number(row.wordCount ?? row.word_count ?? 0),
+        };
+      });
+      return requireTransfers().updateImportChapters(id, chapters);
+    },
+
+    async commitImport(id) {
+      const store = requireTransfers();
+      const chapterStore = requireChapters();
+      const reposStore = requireRepos();
+      const record = await store.getImport(id);
+      if (record === null) throw notFoundError(`导入 ${id} 不存在`);
+      if (record.committedAt !== null) throw new ApiError(409, 'E_STATE_CONFLICT', '导入已提交');
+      if (record.status !== 'ready') throw new ApiError(409, 'E_STATE_CONFLICT', '导入尚未解析完成');
+      if (record.filePath === null) throw notFoundError(`导入 ${id} 缺少文件`);
+      const parsed = await parseBook({ filePath: record.filePath });
+      const sourceChapters = record.chapters;
+      validateChapters(sourceChapters, parsed.text.length);
+
+      const createdChapters: { chapterId: string; versionId: string; chapterNo: number; body: string }[] = [];
+      for (const chapter of sourceChapters) {
+        const body = parsed.text.slice(chapter.charStart, chapter.charEnd);
+        const created = await chapterStore.createChapter({
+          workId: record.workId,
+          chapterNo: chapter.no,
+          title: chapter.title,
+          volumeNo: 1,
+          orderIndex: chapter.no,
+        });
+        const saved = await chapterStore.saveVersion({
+          chapterId: created.id,
+          body,
+          origin: 'import',
+        });
+        createdChapters.push({
+          chapterId: created.id,
+          versionId: saved.version.id,
+          chapterNo: chapter.no,
+          body,
+        });
+      }
+
+      await requireAuthoring().createArchive(record.workId, {
+        sourceKind: 'own_manuscript',
+        plotSummary: parsed.text.slice(0, 500),
+        characters: [],
+        relations: [],
+        world: [],
+        style: null,
+      });
+
+      const detected = detectManuscriptContradictions(
+        createdChapters.map((chapter) => ({
+          chapterNo: chapter.chapterNo,
+          title: sourceChapters.find((item) => item.no === chapter.chapterNo)?.title ?? '',
+          body: chapter.body,
+        })),
+      );
+      const byChapterNo = new Map(createdChapters.map((chapter) => [chapter.chapterNo, chapter]));
+      const task = await reposStore.tasks.create({
+        workId: record.workId,
+        type: 'consistency_check',
+        totalUnits: createdChapters.length,
+        payload: { importId: id, detector: 'import_rule_v1' },
+      });
+      await reposStore.tasks.start(task.id);
+      const issues = detected.map((issue) => {
+        const target = byChapterNo.get(issue.chapterNo);
+        if (target === undefined) throw new Error(`矛盾定位到不存在的章节 ${String(issue.chapterNo)}`);
+        return {
+          chapterId: target.chapterId,
+          versionId: target.versionId,
+          dimension: issueDimension(issue),
+          severity: 'warn' as const,
+          spanStart: issue.spanStart,
+          spanEnd: issue.spanEnd,
+          quote: issue.quote,
+          evidence: issue.evidence as unknown as Record<string, unknown>,
+          detectorVersion: 'import-rule-v1',
+        };
+      });
+      const inserted = await store.insertConsistencyIssues(record.workId, issues);
+      if (executor !== null) {
+        await executor.query(
+          `UPDATE tasks SET done_units = total_units, current_unit = 'consistency', updated_at = now()
+            WHERE id = $1`,
+          [task.id],
+        );
+      }
+      await reposStore.tasks.complete(task.id);
+      await store.markImportCommitted(id, {
+        committedAt: new Date().toISOString(),
+        chapterCount: createdChapters.length,
+        consistency: { taskId: task.id, issues: inserted, detector: 'import_rule_v1' },
+      });
+      return {
+        importId: id,
+        workId: record.workId,
+        chapterCount: createdChapters.length,
+        taskId: task.id,
+        consistency: { issues: inserted, detected: detected.length, taskStatus: 'completed' },
+      };
+    },
+
+    async listIssues(workId) {
+      const items = await requireTransfers().listConsistencyIssues(workId);
+      return { items: items as unknown as Record<string, unknown>[] };
+    },
+
+    async drain() {
+      while (jobs.size > 0) {
+        await Promise.allSettled([...jobs]);
+      }
+    },
+  };
+}

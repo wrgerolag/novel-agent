@@ -13,10 +13,12 @@ import { opsRoutes } from './routes/ops.route';
 import { healthRoutes } from './routes/health.route';
 import { apiRoutes } from './routes/api.route';
 import { chapterRoutes } from './routes/chapter.route';
+import { transferRoutes } from './routes/transfer.route';
 import { createOpsRuntime, type OpsRuntime } from './ops/runtime';
 import type { DoctorRuntime } from './doctor/runtime';
 import type { AuthoringRuntime } from './authoring/runtime';
 import type { ChapterRuntime } from './chapter/runtime';
+import type { TransferRuntime } from './transfer/runtime';
 
 export interface AppOptions {
   readonly config: AppConfig;
@@ -28,6 +30,8 @@ export interface AppOptions {
   readonly authoring?: AuthoringRuntime;
   /** 章节/生成/SSE 运行时（S1-API-02）；传入后挂载 /api/v1。 */
   readonly chapter?: ChapterRuntime;
+  /** 导出/导入运行时（S1-API-03）；传入后挂载 /api/v1。 */
+  readonly transfer?: TransferRuntime;
 }
 
 /** 构造应用（不 listen；listen 在 main.ts 的启动序末端）。 */
@@ -92,6 +96,13 @@ export async function createApp(options: AppOptions): Promise<FastifyInstance> {
     await app.register(chapterRoutes, {
       prefix: '/api/v1',
       runtime: options.chapter,
+      logger,
+    });
+  }
+  if (options.transfer !== undefined) {
+    await app.register(transferRoutes, {
+      prefix: '/api/v1',
+      runtime: options.transfer,
       logger,
     });
   }

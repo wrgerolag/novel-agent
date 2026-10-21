@@ -32,15 +32,15 @@ describe('withTestDb 隔离', () => {
     expect(proof.rows[0]?.port).toBe(5433);
   });
 
-  it('迁移 48 张表（47 业务 + 账本），新增表由 reset 自动纳入', async () => {
+  it('迁移 49 张表（48 业务 + 账本），新增表由 reset 自动纳入', async () => {
     const tables = await testDb.pool.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'",
     );
-    expect(tables.rows[0]?.n).toBe(48);
+    expect(tables.rows[0]?.n).toBe(49);
   });
 
   // 20 个快速用例：共享 worker schema，但每例使用唯一 work id/标题；
-  // 逐例 TRUNCATE 46 表 CASCADE 在本机约 0.5s/次，会把 10s 门拖垮（实测 17.7s）。
+  // 逐例 TRUNCATE 47 张业务表 CASCADE 在本机约 0.5s/次，会把 10s 门拖垮（实测 17.7s）。
   // schema 隔离由下面的 reset 用例单独验收，工厂默认 reset 仍是“全表 TRUNCATE”。
   for (let index = 0; index < 20; index += 1) {
     it(`case-${String(index)}：独立 work 写入与回读`, async () => {

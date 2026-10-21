@@ -21,6 +21,7 @@ import { createLogger } from './logger';
 import { createOpsRuntime } from './ops/runtime';
 import { createAuthoringRuntime } from './authoring/runtime';
 import { createChapterRuntime } from './chapter/runtime';
+import { createTransferRuntime } from './transfer/runtime';
 
 /** PG 探测重试参数（§11：≤10 次 × 500ms；单次 2s 超时）。 */
 const PG_PROBE_ATTEMPTS = 10;
@@ -144,9 +145,10 @@ async function main(): Promise<void> {
   // 7) 创作域运行时（API-01；PG 不可用时写路由返回 503，读路由也不假装成功）
   const authoring = createAuthoringRuntime({ config, logger, pool: doctor.pool });
   const chapter = createChapterRuntime({ config, logger, pool: doctor.pool });
+  const transfer = createTransferRuntime({ config, logger, pool: doctor.pool });
 
   // 8) listen + /doctor 摘要
-  const app = await createApp({ config, logger, doctor, ops, authoring, chapter });
+  const app = await createApp({ config, logger, doctor, ops, authoring, chapter, transfer });
   try {
     await app.listen({ host: config.host, port: config.port });
   } catch (error) {

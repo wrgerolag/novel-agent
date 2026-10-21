@@ -22,7 +22,8 @@
     "@novel/prompt-kit": "workspace:*",
     "@novel/shared-types": "workspace:*",
     "@novel/storage": "workspace:*",
-    "fastify": "^5.2.1"
+    "fastify": "^5.2.1",
+    "jszip": "^3.10.2"
   },
   "devDependencies": {
     "@types/node": "^22",

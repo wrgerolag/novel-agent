@@ -203,6 +203,20 @@ export type {
   ChapterGenerationInput,
   ChapterGenerationResult,
 } from './chapter/generate';
+export {
+  detectManuscriptContradictions,
+  type ManuscriptChapterInput,
+  type ManuscriptDimension,
+  type ManuscriptIssue,
+  type ManuscriptIssueEvidence,
+} from './import/consistency';
+export {
+  generateManuscriptFixture,
+  type GenerateManuscriptOptions,
+  type ManuscriptChapterFixture,
+  type ManuscriptFixture,
+  type PlantedContradiction,
+} from './import/fixture';
 export { hashBytes, importReferenceBook } from './refs/import-ref';
 export type { ImportOutcome, ImportRefInput, ImportStorage } from './refs/import-ref';
 export { decodePlainText, gbkAvailable } from './refs/formats/txt';

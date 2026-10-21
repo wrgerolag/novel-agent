@@ -30,3 +30,6 @@ fixtures/refs/*.epub
 
 # POC-01 小说由 generatePocBook() 生成（固定 seed，可复现，体积大）
 fixtures/bench/*.txt
+
+# 半成品导入数据集由 ops/fixtures-import.ts 生成（15 万字，体积大）
+fixtures/imports/*.txt

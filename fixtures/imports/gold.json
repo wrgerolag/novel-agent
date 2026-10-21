@@ -1,0 +1,186 @@
+{
+  "generator": "packages/ai-engine/src/import/fixture.ts",
+  "seed": "fixed-template-v1",
+  "withHeadings": {
+    "file": "manuscript-20ch.txt",
+    "chapterCount": 20,
+    "wordCount": 151105
+  },
+  "withoutHeadings": {
+    "file": "manuscript-no-headings.txt",
+    "wordCount": 150959,
+    "expectedStrategy": "char_count",
+    "expectedChapters": 58
+  },
+  "contradictions": [
+    {
+      "id": "hair-color",
+      "subject": "林晚",
+      "attribute": "头发",
+      "dimension": "char",
+      "first": {
+        "chapterNo": 1,
+        "quote": "林晚的头发是黑色。"
+      },
+      "later": {
+        "chapterNo": 9,
+        "quote": "林晚的头发是银白色。"
+      }
+    },
+    {
+      "id": "age",
+      "subject": "林晚",
+      "attribute": "年龄",
+      "dimension": "timeline",
+      "first": {
+        "chapterNo": 2,
+        "quote": "林晚今年二十七岁。"
+      },
+      "later": {
+        "chapterNo": 11,
+        "quote": "林晚今年三十一岁。"
+      }
+    },
+    {
+      "id": "height",
+      "subject": "周沉",
+      "attribute": "身高",
+      "dimension": "char",
+      "first": {
+        "chapterNo": 3,
+        "quote": "周沉身高一米八二。"
+      },
+      "later": {
+        "chapterNo": 12,
+        "quote": "周沉身高一米七五。"
+      }
+    },
+    {
+      "id": "profession",
+      "subject": "周沉",
+      "attribute": "职业",
+      "dimension": "char",
+      "first": {
+        "chapterNo": 4,
+        "quote": "周沉的职业是修复师。"
+      },
+      "later": {
+        "chapterNo": 13,
+        "quote": "周沉的职业是保安。"
+      }
+    },
+    {
+      "id": "birthplace",
+      "subject": "林晚",
+      "attribute": "出生地",
+      "dimension": "char",
+      "first": {
+        "chapterNo": 5,
+        "quote": "林晚的出生地是临江。"
+      },
+      "later": {
+        "chapterNo": 14,
+        "quote": "林晚的出生地是北川。"
+      }
+    },
+    {
+      "id": "scar",
+      "subject": "林晚",
+      "attribute": "左手背",
+      "dimension": "char",
+      "first": {
+        "chapterNo": 6,
+        "quote": "林晚的左手背是光滑的。"
+      },
+      "later": {
+        "chapterNo": 15,
+        "quote": "林晚的左手背是凹凸不平的。"
+      }
+    },
+    {
+      "id": "relation",
+      "subject": "林晚",
+      "attribute": "关系",
+      "dimension": "char",
+      "first": {
+        "chapterNo": 7,
+        "quote": "林晚是周沉的妹妹。"
+      },
+      "later": {
+        "chapterNo": 16,
+        "quote": "林晚是周沉的妻子。"
+      }
+    },
+    {
+      "id": "envelope-color",
+      "subject": "信封",
+      "attribute": "颜色",
+      "dimension": "char",
+      "first": {
+        "chapterNo": 8,
+        "quote": "信封的颜色是红色。"
+      },
+      "later": {
+        "chapterNo": 17,
+        "quote": "信封的颜色是蓝色。"
+      }
+    },
+    {
+      "id": "eye-color",
+      "subject": "林晚",
+      "attribute": "眼睛",
+      "dimension": "char",
+      "first": {
+        "chapterNo": 10,
+        "quote": "林晚的眼睛是灰蓝色。"
+      },
+      "later": {
+        "chapterNo": 18,
+        "quote": "林晚的眼睛是深黑色。"
+      }
+    },
+    {
+      "id": "key-location",
+      "subject": "青铜钥匙",
+      "attribute": "位置",
+      "dimension": "char",
+      "first": {
+        "chapterNo": 1,
+        "quote": "青铜钥匙藏在钟楼第三级台阶下。"
+      },
+      "later": {
+        "chapterNo": 19,
+        "quote": "青铜钥匙藏在图书馆地下室。"
+      }
+    },
+    {
+      "id": "ring-material",
+      "subject": "林晚",
+      "attribute": "戒指",
+      "dimension": "char",
+      "first": {
+        "chapterNo": 3,
+        "quote": "林晚的戒指是银的。"
+      },
+      "later": {
+        "chapterNo": 19,
+        "quote": "林晚的戒指是铜的。"
+      }
+    },
+    {
+      "id": "dead-reappears",
+      "subject": "周沉",
+      "attribute": "存活",
+      "dimension": "foreshadow",
+      "first": {
+        "chapterNo": 19,
+        "quote": "周沉死了。"
+      },
+      "later": {
+        "chapterNo": 20,
+        "quote": "周沉推门走进档案馆。"
+      }
+    }
+  ],
+  "note": "12 处矛盾均可用 detectManuscriptContradictions 确定性检出；文本为原创模板生成，不含版权语料。"
+}

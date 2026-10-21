@@ -150,6 +150,21 @@ export type {
   UpdateGenerationMetaInput,
 } from './chapter-store';
 
+// ── 导出/导入（S1-API-03） ──
+export { createTransferStore } from './transfer-store';
+export type {
+  ConsistencyIssueInput,
+  ConsistencyIssueRecord,
+  ExportChapterRecord,
+  ExportFormat,
+  ExportRecord,
+  ExportScope,
+  ExportScopeKind,
+  ImportChapterRecord,
+  ImportRecord,
+  TransferStore,
+} from './transfer-store';
+
 // ── 队列 / 对账（S1-DATA-03；ADR-07 / ADR-20） ──
 export { createRedisQueue, queueKeys } from './redis/queue';
 export type {
