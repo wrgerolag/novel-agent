@@ -20,6 +20,7 @@ export default defineWorkspace([
       name: 'packages',
       pool: 'forks',
       fileParallelism: false,
+      setupFiles: ['vitest.setup.ts'],
       // 单 fork：WorkBuddy fs 垫片下多 fork 并发写 vitest SSR 缓存会 EPERM（2026-10-20 实测）
       poolOptions: { forks: { singleFork: true } },
       include: [

@@ -13,16 +13,13 @@ import App from './App';
 import { COMPONENT_NAMES, componentSlug } from './components';
 import { NAV_PAGES } from './navigation';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
 let root: Root | null = null;
 let container: HTMLElement;
 
 async function renderAt(hash: string): Promise<void> {
-  window.location.hash = hash;
-  window.dispatchEvent(new HashChangeEvent('hashchange'));
   await act(async () => {
-    await Promise.resolve();
+    window.location.hash = hash;
+    await new Promise((resolve) => setTimeout(resolve, 0));
   });
 }
 
