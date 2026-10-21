@@ -314,6 +314,36 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
   });
 
   // ── 任务（#42–#43） ────────────────────────────────────────────────────
+  // ── 预算与用量（S2-API-02；FR-14/18） ─────────────────────────────────
+  app.get('/works/:id/budget', async (request, reply) => {
+    return send(reply, request, await runtime.getBudget(params(request).id ?? ''));
+  });
+
+  app.put('/works/:id/budget', async (request, reply) => {
+    return send(reply, request, await runtime.putBudget(params(request).id ?? '', bodyOf(request)));
+  });
+
+  app.get('/works/:id/usage', async (request, reply) => {
+    const query = queryOf(request);
+    const parse = (key: string): Date | undefined => {
+      const raw = query[key];
+      if (raw === undefined || raw === '') return undefined;
+      const date = new Date(String(raw));
+      if (Number.isNaN(date.getTime())) throw validationError(`${key} 必须是合法时间`);
+      return date;
+    };
+    const from = parse('from');
+    const to = parse('to');
+    return send(
+      reply,
+      request,
+      await runtime.getUsage(
+        params(request).id ?? '',
+        from === undefined && to === undefined ? undefined : { ...(from === undefined ? {} : { from }), ...(to === undefined ? {} : { to }) },
+      ),
+    );
+  });
+
   app.get('/tasks', async (request, reply) => {
     const query = queryOf(request);
     const workId =

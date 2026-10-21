@@ -50,6 +50,12 @@ export interface AppConfig {
   readonly version: string;
   /** .env 来源路径（找不到为 null）。 */
   readonly envFile: string | null;
+  /**
+   * 平台托管 Key（S2-API-02）：`provider → key`，`'*'` 为通用兜底。
+   * 来源：`NOVEL_PLATFORM_KEY`（通用）与 `NOVEL_PLATFORM_KEY_<PROVIDER>`（覆盖）。
+   * **只在服务端内存中使用，绝不出现在任何响应**。
+   */
+  readonly platformKeys: Readonly<Record<string, string>>;
 }
 
 export class ConfigError extends Error {
@@ -112,6 +118,21 @@ function readVersion(repoRoot: string): string {
   } catch {
     return '0.0.0';
   }
+}
+
+/** 解析平台托管 Key（NOVEL_PLATFORM_KEY / NOVEL_PLATFORM_KEY_<PROVIDER>）。 */
+export function readPlatformKeys(env: Record<string, string | undefined>): Record<string, string> {
+  const keys: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined || value.trim() === '') continue;
+    if (name === 'NOVEL_PLATFORM_KEY') {
+      keys['*'] = value.trim();
+      continue;
+    }
+    const match = /^NOVEL_PLATFORM_KEY_([A-Z0-9_]+)$/u.exec(name);
+    if (match !== null) keys[match[1]!.toLowerCase().replace(/_/gu, '-')] = value.trim();
+  }
+  return keys;
 }
 
 function toBool(value: string | undefined): boolean {
@@ -180,5 +201,6 @@ export function loadConfig(
     repoRoot,
     version: readVersion(repoRoot),
     envFile,
+    platformKeys: readPlatformKeys(merged),
   };
 }

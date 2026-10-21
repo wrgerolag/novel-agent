@@ -277,6 +277,79 @@ export interface ReviewSnapshotView {
   readonly createdAt: string;
 }
 
+/** 预算视图（S2-API-02）：微元用字符串，避免 JSON 精度问题。 */
+export interface BudgetView {
+  readonly hasBudget: boolean;
+  readonly limitMicro: string;
+  readonly usedMicro: string;
+  readonly pct: number;
+  readonly level: 'ok' | 'warn80' | 'warn100';
+  readonly action: 'warn' | 'pause';
+  readonly blockNew: boolean;
+  readonly alert80Sent: boolean;
+  readonly alert100Sent: boolean;
+}
+
+/** 用量聚合（成本看板数据源；与预算同一算法）。 */
+export interface UsageTotalsView {
+  readonly tokensIn: number;
+  readonly tokensOut: number;
+  readonly cacheHitTokens: number;
+  readonly cacheMissTokens: number;
+  readonly costMicro: string;
+  readonly calls: number;
+}
+
+export interface UsageView {
+  readonly totals: UsageTotalsView;
+  readonly byRole: readonly (UsageTotalsView & { readonly role: 'memory' | 'writer' | 'auditor' })[];
+  readonly byModel: readonly (UsageTotalsView & {
+    readonly modelId: string | null;
+    readonly modelName: string | null;
+  })[];
+  readonly budget: BudgetView;
+}
+
+/** 9 类任务路由（S2-API-02）。 */
+export interface ModelRouteView {
+  readonly taskType: string;
+  readonly label: string;
+  readonly primaryModelId: string | null;
+  readonly primary: {
+    readonly id: string;
+    readonly provider: string;
+    readonly modelName: string;
+    readonly mode: string;
+    readonly status: string;
+  } | null;
+  readonly fallbackModelIds: readonly string[];
+  readonly fallbacks: readonly {
+    readonly id: string;
+    readonly provider: string;
+    readonly modelName: string;
+    readonly mode: string;
+    readonly status: string;
+  }[];
+  readonly params: Record<string, unknown> | null;
+  readonly configured: boolean;
+}
+
+export interface PriceView {
+  readonly modelName: string;
+  readonly currency: string;
+  readonly inputPer1mMicro: string;
+  readonly outputPer1mMicro: string;
+  readonly cacheHitInputPer1mMicro: string | null;
+  readonly peakMultiplier: number | null;
+  readonly windows: readonly {
+    readonly days?: readonly number[];
+    readonly start: string;
+    readonly end: string;
+    readonly multiplier: number;
+  }[];
+  readonly effectiveFrom: string;
+}
+
 /** 模型配置（S2-API-01）：响应永不含 Key 明文。 */
 export interface ModelConfigView {
   readonly id: string;
@@ -490,6 +563,51 @@ export const api = {
   },
   deleteModel(id: string): Promise<{ deleted: true }> {
     return request('DELETE', `/models/${id}`);
+  },
+
+  // ── 预算 / 用量 / 任务路由 / 价目表（S2-API-02） ──────────────────────
+  getBudget(workId: string): Promise<BudgetView> {
+    return request('GET', `/works/${workId}/budget`);
+  },
+  putBudget(
+    workId: string,
+    input: { limitMicro?: string; limitYuan?: number; action: 'warn' | 'pause' },
+  ): Promise<BudgetView> {
+    return request('PUT', `/works/${workId}/budget`, input);
+  },
+  getUsage(workId: string, range?: { from?: string; to?: string }): Promise<UsageView> {
+    const query = range === undefined
+      ? ''
+      : `?${new URLSearchParams({
+          ...(range.from === undefined ? {} : { from: range.from }),
+          ...(range.to === undefined ? {} : { to: range.to }),
+        }).toString()}`;
+    return request('GET', `/works/${workId}/usage${query}`);
+  },
+  listModelRoutes(): Promise<{ items: readonly ModelRouteView[] }> {
+    return request('GET', '/models/routes');
+  },
+  saveModelRoute(input: {
+    taskType: string;
+    primaryModelId: string | null;
+    fallbackModelIds?: readonly string[];
+    params?: Record<string, unknown>;
+  }): Promise<ModelRouteView> {
+    return request('PUT', '/models/routes', input);
+  },
+  listPrices(): Promise<{ items: readonly PriceView[] }> {
+    return request('GET', '/models/prices');
+  },
+  savePrice(input: {
+    modelName: string;
+    inputPer1mMicro: string;
+    outputPer1mMicro: string;
+    cacheHitInputPer1mMicro?: string;
+    peakMultiplier?: number;
+    windows?: readonly { days?: readonly number[]; start: string; end: string; multiplier: number }[];
+    effectiveFrom?: string;
+  }): Promise<PriceView> {
+    return request('PUT', '/models/prices', input);
   },
 
   createExport(workId: string, input: { format: 'txt' | 'docx' | 'epub'; scope: ExportScopeView }): Promise<{ exportId: string; status: string; progress: number }> {

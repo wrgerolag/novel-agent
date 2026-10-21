@@ -164,4 +164,153 @@ describe('S2-API-01 模型管理', () => {
     });
     expect(bad.statusCode).toBe(400);
   });
+
+});
+
+describe('S2-API-02 任务路由与价目表', () => {
+  let chatPrimary = '';
+  let chatBackup = '';
+  let embedId = '';
+
+  async function createModel(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const saved = await app.inject({ method: 'POST', url: '/api/v1/models', payload });
+    expect(saved.statusCode).toBe(201);
+    return dataOf(saved);
+  }
+
+  beforeAll(async () => {
+    const primary = await createModel({
+      mode: 'byok',
+      provider: 'deepseek',
+      kind: 'chat',
+      modelName: 'deepseek-flash',
+      baseUrl: 'https://api.deepseek.com/v1',
+      key: 'sk-primary-1111',
+      priority: 10,
+    });
+    chatPrimary = String(primary.id);
+    const backup = await createModel({
+      mode: 'byok',
+      provider: 'deepseek',
+      kind: 'chat',
+      modelName: 'deepseek-v4-pro',
+      baseUrl: 'https://api.deepseek.com/v1',
+      key: 'sk-backup-2222',
+      priority: 5,
+    });
+    chatBackup = String(backup.id);
+    const embed = await createModel({
+      mode: 'platform',
+      provider: 'qwen',
+      kind: 'embedding',
+      modelName: 'text-embedding-v3',
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      capabilities: { dim: 1024 },
+    });
+    embedId = String(embed.id);
+  });
+
+  it('平台托管模型无需用户 Key（hasKey=false，响应不含明文）', async () => {
+    const list = await app.inject({ method: 'GET', url: '/api/v1/models' });
+    const items = (dataOf(list) as { items: { id: string; mode: string; hasKey: boolean }[] }).items;
+    const platform = items.find((item) => item.id === embedId);
+    expect(platform?.mode).toBe('platform');
+    expect(platform?.hasKey).toBe(false);
+    expect(list.body).not.toContain('sk-');
+  });
+
+  it('GET /models/routes 返回 9 类（未配置也在列）', async () => {
+    const listed = await app.inject({ method: 'GET', url: '/api/v1/models/routes' });
+    expect(listed.statusCode).toBe(200);
+    const items = (dataOf(listed) as { items: { taskType: string; configured: boolean }[] }).items;
+    expect(items).toHaveLength(9);
+    expect(items.map((item) => item.taskType)).toEqual([
+      'outline',
+      'chapter_write',
+      'consistency_check',
+      'embedding',
+      'summary',
+      'revise',
+      'memory_extract',
+      'writer',
+      'fullbook_audit',
+    ]);
+    expect(items.every((item) => item.configured === false)).toBe(true);
+  });
+
+  it('保存主备路由：主/备模型回显、configured=true', async () => {
+    const saved = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/models/routes',
+      payload: { taskType: 'writer', primaryModelId: chatPrimary, fallbackModelIds: [chatBackup] },
+    });
+    expect(saved.statusCode).toBe(200);
+    const data = dataOf(saved);
+    expect(data.configured).toBe(true);
+    expect(data.primaryModelId).toBe(chatPrimary);
+    expect(data.fallbackModelIds).toEqual([chatBackup]);
+
+    const listed = await app.inject({ method: 'GET', url: '/api/v1/models/routes' });
+    const items = (dataOf(listed) as { items: { taskType: string; configured: boolean; primary: { modelName: string } | null }[] }).items;
+    const writer = items.find((item) => item.taskType === 'writer');
+    expect(writer?.configured).toBe(true);
+    expect(writer?.primary?.modelName).toBe('deepseek-flash');
+  });
+
+  it('路由类型不匹配 / 未知任务 → 400', async () => {
+    const mismatch = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/models/routes',
+      payload: { taskType: 'writer', primaryModelId: embedId },
+    });
+    expect(mismatch.statusCode).toBe(400);
+    const unknown = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/models/routes',
+      payload: { taskType: 'not_a_task', primaryModelId: chatPrimary },
+    });
+    expect(unknown.statusCode).toBe(400);
+  });
+
+  it('价目表：保存后可按生效时间读取（微元字符串）', async () => {
+    const saved = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/models/prices',
+      payload: {
+        modelName: 'deepseek-flash',
+        inputPer1mMicro: '1000000',
+        outputPer1mMicro: '2000000',
+        cacheHitInputPer1mMicro: '200000',
+        peakMultiplier: 2,
+        windows: [{ days: [1, 2, 3, 4, 5], start: '09:00', end: '12:00', multiplier: 2 }],
+      },
+    });
+    expect(saved.statusCode).toBe(200);
+    const data = dataOf(saved);
+    expect(data.inputPer1mMicro).toBe('1000000');
+    expect(data.cacheHitInputPer1mMicro).toBe('200000');
+    const listed = await app.inject({ method: 'GET', url: '/api/v1/models/prices' });
+    const items = (dataOf(listed) as { items: { modelName: string }[] }).items;
+    expect(items.some((item) => item.modelName === 'deepseek-flash')).toBe(true);
+  });
+
+  it('价目表非法值 → 400（负数 / 非法时间窗）', async () => {
+    const negative = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/models/prices',
+      payload: { modelName: 'x', inputPer1mMicro: '-1', outputPer1mMicro: '1' },
+    });
+    expect(negative.statusCode).toBe(400);
+    const badWindow = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/models/prices',
+      payload: {
+        modelName: 'x',
+        inputPer1mMicro: '1',
+        outputPer1mMicro: '1',
+        windows: [{ start: '25:00', end: '26:00', multiplier: 2 }],
+      },
+    });
+    expect(badWindow.statusCode).toBe(400);
+  });
 });

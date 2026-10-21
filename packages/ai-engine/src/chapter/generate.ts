@@ -24,6 +24,7 @@ import { checkChapterRules } from '../check/rule-checker';
 import type { ChapterRuleContext, RuleReport } from '../check/types';
 import type { ChatGateway, ChatMessage, ChunkHandler } from '../gateway/types';
 import { computeStyleMetrics, type StyleReport } from '../style/metrics';
+import { computeCostMicro, type PriceRule } from '../meter/pricing';
 
 export interface GenerationReadyInfo {
   readonly generationId: string;
@@ -56,6 +57,13 @@ export interface ChapterGenerationInput {
   readonly mode?: 'byok' | 'platform' | null;
   readonly role?: 'memory' | 'writer' | 'auditor' | null;
   readonly costMicro?: bigint;
+  /**
+   * 价目（S2-API-02）：传了就按 `tokens × 单价 × 峰谷倍率` 计费；
+   * 不传则沿用 `costMicro`（无价目表时只记 token，PRD 13.2）。
+   */
+  readonly price?: PriceRule | null;
+  /** 计价时点（决定峰谷窗口）；缺省 now。 */
+  readonly pricedAt?: Date;
 }
 
 export interface ChapterGenerationResult {
@@ -146,6 +154,19 @@ export async function generateChapter(
     });
     const rules = checkChapterRules(chat.text, input.ruleContext);
 
+    const tokensIn = chat.usage.tokensIn > 0 ? chat.usage.tokensIn : promptBundle.tokens;
+    const tokensOut = chat.usage.tokensOut;
+    const costMicro =
+      input.price === undefined || input.price === null
+        ? (input.costMicro ?? 0n)
+        : computeCostMicro({
+            tokensIn,
+            tokensOut,
+            cacheHitInputTokens: chat.usage.cacheHitInputTokens ?? 0,
+            rule: input.price,
+            ...(input.pricedAt === undefined ? {} : { at: input.pricedAt }),
+          });
+
     const chapter = await storage.chapters.getById(input.chapterId);
     if (chapter === null) throw new Error(`章节不存在：${input.chapterId}`);
 
@@ -170,9 +191,9 @@ export async function generateChapter(
           modelId: input.modelId ?? null,
           mode: input.mode ?? null,
           role: input.role ?? 'writer',
-          tokensIn: chat.usage.tokensIn > 0 ? chat.usage.tokensIn : promptBundle.tokens,
-          tokensOut: chat.usage.tokensOut,
-          costMicro: input.costMicro ?? 0n,
+          tokensIn,
+          tokensOut,
+          costMicro,
         },
       }),
     );

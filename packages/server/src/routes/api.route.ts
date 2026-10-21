@@ -593,6 +593,23 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     return send(reply, request, await runtime.deleteModel(params(request).id ?? ''));
   });
 
+  // ── 9 类任务路由 + 价目表（S2-API-02；FR-14/22） ──────────────────────
+  app.get('/models/routes', async (request, reply) => {
+    return send(reply, request, await runtime.listModelRoutes());
+  });
+
+  app.put('/models/routes', async (request, reply) => {
+    return send(reply, request, await runtime.saveModelRoute(bodyOf(request)));
+  });
+
+  app.get('/models/prices', async (request, reply) => {
+    return send(reply, request, await runtime.listPrices());
+  });
+
+  app.put('/models/prices', async (request, reply) => {
+    return send(reply, request, await runtime.savePrice(bodyOf(request)));
+  });
+
   app.post('/prompts/check', async (request, reply) => {
     const body = bodyOf(request);
     if (typeof body.layer !== 'string' || typeof body.content !== 'string') {

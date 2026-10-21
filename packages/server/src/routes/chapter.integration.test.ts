@@ -572,4 +572,56 @@ describe('S1-API-02 章节/生成/SSE（真库）', () => {
     const retryEvents = await readSse(`/generations/${retryId}/stream`);
     expect(retryEvents[retryEvents.length - 1]?.event).toBe('done');
   });
+
+  it('预算：pause + 超限 → 409；用量接口与账本一致；提高预算后恢复', async () => {
+    const saved = await api('PUT', `/works/${workId}/budget`, { limitYuan: 0.000001, action: 'pause' });
+    expect(saved.status).toBe(200);
+    expect((dataOf(saved) as { limitMicro: string }).limitMicro).toBe('1');
+
+    // 本文件前面的用例已产生 0 成本账本行；这里清空后精确断言（测试库独立，安全）
+    await db.pool.query('DELETE FROM usage_ledger WHERE work_id = $1', [workId]);
+    await db.pool.query(
+      `INSERT INTO usage_ledger (work_id, role, mode, tokens_in, tokens_out, cost_micro)
+       VALUES ($1, 'writer', 'platform', 100, 50, 10)`,
+      [workId],
+    );
+
+    const blocked = await api(
+      'POST',
+      `/chapters/${chapter2}/generations`,
+      {},
+      { 'idempotency-key': 'budget-block' },
+    );
+    expect(blocked.status).toBe(409);
+    expect(blocked.body.code).toBe('E_BUDGET_EXCEEDED');
+    const detail = (blocked.body as unknown as { detail: { limitMicro: string; usedMicro: string } })
+      .detail;
+    expect(detail.limitMicro).toBe('1');
+    expect(detail.usedMicro).toBe('10');
+
+    const usage = await api('GET', `/works/${workId}/usage`);
+    expect(usage.status).toBe(200);
+    const usageData = dataOf(usage) as {
+      totals: { costMicro: string; calls: number };
+      byRole: { role: string; costMicro: string }[];
+    };
+    expect(usageData.totals.costMicro).toBe('10');
+    expect(usageData.totals.calls).toBe(1);
+    expect(usageData.byRole.find((item) => item.role === 'writer')?.costMicro).toBe('10');
+
+    const budgetView = await api('GET', `/works/${workId}/budget`);
+    const view = dataOf(budgetView) as { pct: number; level: string; blockNew: boolean };
+    expect(view.pct).toBe(1000);
+    expect(view.level).toBe('warn100');
+    expect(view.blockNew).toBe(true);
+
+    const raised = await api('PUT', `/works/${workId}/budget`, { limitYuan: 100, action: 'warn' });
+    const raisedView = dataOf(raised) as { blockNew: boolean; limitMicro: string; alert100Sent: boolean };
+    expect(raisedView.limitMicro).toBe('100000000');
+    expect(raisedView.alert100Sent).toBe(false);
+    expect(raisedView.blockNew).toBe(false);
+
+    await db.pool.query('DELETE FROM usage_ledger WHERE work_id = $1', [workId]);
+    await db.pool.query('DELETE FROM budgets WHERE work_id = $1', [workId]);
+  });
 });

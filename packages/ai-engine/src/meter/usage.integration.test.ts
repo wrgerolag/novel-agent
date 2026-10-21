@@ -119,6 +119,16 @@ describe('用量账本（每次调用一条，token 非空）', () => {
       },
       sumCostMicro: async () => 0n,
       countByGeneration: async () => 0,
+      aggregate: async () => ({
+        tokensIn: 0,
+        tokensOut: 0,
+        cacheHitTokens: 0,
+        cacheMissTokens: 0,
+        costMicro: 0n,
+        calls: 0,
+      }),
+      aggregateByRole: async () => [],
+      aggregateByModel: async () => [],
     };
     const meter = createChatMeter({ usage: brokenUsage });
     const fake = createFakeGateway([{ text: '这一章已经生成出来了。' }]);

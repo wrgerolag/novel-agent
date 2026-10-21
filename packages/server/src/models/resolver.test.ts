@@ -7,7 +7,7 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryVault } from '@novel/storage';
 import type { ModelConfigRecord, RepositorySet } from '@novel/storage';
-import { resolveChatModel } from './resolver';
+import { resolveChatCandidates, resolveChatModel } from './resolver';
 
 function config(overrides: Partial<ModelConfigRecord> & { id: string }): ModelConfigRecord {
   return {
@@ -24,10 +24,21 @@ function config(overrides: Partial<ModelConfigRecord> & { id: string }): ModelCo
   };
 }
 
-function reposOf(models: readonly ModelConfigRecord[]): RepositorySet {
+function reposOf(
+  models: readonly ModelConfigRecord[],
+  routes: Record<string, { primaryModelId: string | null; fallbackModelIds: readonly string[] }> = {},
+): RepositorySet {
   return {
     models: {
-      listByKind: async () => [...models],
+      listByKind: async (kind: string) => models.filter((model) => model.kind === kind),
+    },
+    modelRoutes: {
+      get: async (taskType: string) => {
+        const route = routes[taskType];
+        return route === undefined
+          ? null
+          : { taskType, primaryModelId: route.primaryModelId, fallbackModelIds: route.fallbackModelIds, params: null };
+      },
     },
   } as unknown as RepositorySet;
 }
@@ -76,5 +87,52 @@ describe('resolveChatModel', () => {
 
   it('vault 为 null → null（调用方返回 E_KEY_MISSING）', async () => {
     expect(await resolveChatModel(reposOf([config({ id: 'm1' })]), null)).toBeNull();
+  });
+
+  it('平台托管：用户无 Key，服务端 Key 生效（NOVEL_PLATFORM_KEY*）', async () => {
+    const models = [config({ id: 'p1', mode: 'platform', provider: 'qwen', modelName: 'qwen-long' })];
+    const resolved = await resolveChatModel(reposOf(models), null, {
+      platformKeys: { qwen: 'sk-platform-qwen' },
+    });
+    expect(resolved?.config.id).toBe('p1');
+    expect(resolved?.mode).toBe('platform');
+    expect(resolved?.apiKey).toBe('sk-platform-qwen');
+
+    // 通配 Key 兜底
+    const wildcard = await resolveChatModel(reposOf(models), null, {
+      platformKeys: { '*': 'sk-platform-any' },
+    });
+    expect(wildcard?.apiKey).toBe('sk-platform-any');
+
+    // 无平台 Key 且无 Vault → 不可用
+    expect(await resolveChatModel(reposOf(models), null, { platformKeys: {} })).toBeNull();
+  });
+
+  it('任务路由：主模型优先于全局优先级；候选顺序 = 主 → 备 → 其余', async () => {
+    const vault = new MemoryVault();
+    for (const id of ['m-low', 'm-high', 'm-backup']) await vault.set(id, `sk-${id}`, 'deepseek');
+    const models = [
+      config({ id: 'm-low', priority: 1 }),
+      config({ id: 'm-high', priority: 99 }),
+      config({ id: 'm-backup', priority: 0 }),
+    ];
+    const repos = reposOf(models, {
+      writer: { primaryModelId: 'm-low', fallbackModelIds: ['m-backup'] },
+    });
+    const candidates = await resolveChatCandidates(repos, vault, { taskType: 'writer' });
+    expect(candidates.map((item) => item.config.id)).toEqual(['m-low', 'm-backup', 'm-high']);
+    expect(candidates[0]?.taskType).toBe('writer');
+  });
+
+  it('任务路由缺配时用同义路由（writer ↔ chapter_write）', async () => {
+    const vault = new MemoryVault();
+    await vault.set('m1', 'sk-1', 'deepseek');
+    await vault.set('m2', 'sk-2', 'deepseek');
+    const models = [config({ id: 'm1', priority: 50 }), config({ id: 'm2', priority: 1 })];
+    const repos = reposOf(models, {
+      chapter_write: { primaryModelId: 'm2', fallbackModelIds: [] },
+    });
+    const candidates = await resolveChatCandidates(repos, vault, { taskType: 'writer' });
+    expect(candidates[0]?.config.id).toBe('m2');
   });
 });

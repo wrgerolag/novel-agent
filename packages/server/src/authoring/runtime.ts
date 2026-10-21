@@ -31,6 +31,7 @@ import {
   type EmbeddingProvider,
 } from '@novel/ai-engine';
 import { checkPurity, type PromptSegmentKey } from '@novel/prompt-kit';
+import { MODEL_TASK_LABELS, MODEL_TASK_TYPES, type ModelTaskType } from '@novel/shared-types';
 import {
   createAuthoringStore,
   createPoolExecutor,
@@ -215,6 +216,12 @@ export interface AuthoringRuntime {
 
   /** 模型管理（S2-API-01）：列表/保存/测试已保存配置/删除。 */
   listModels(): Promise<{ items: readonly Record<string, unknown>[] }>;
+  /** 9 类任务的主备模型路由（S2-API-02）。 */
+  listModelRoutes(): Promise<{ items: readonly Record<string, unknown>[] }>;
+  saveModelRoute(input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** 价目表（手工录入；成本看板/预算的唯一价格源）。 */
+  listPrices(): Promise<{ items: readonly Record<string, unknown>[] }>;
+  savePrice(input: Record<string, unknown>): Promise<Record<string, unknown>>;
   saveModel(input: Record<string, unknown>): Promise<Record<string, unknown>>;
   testModelById(id: string): Promise<Record<string, unknown>>;
   deleteModel(id: string): Promise<{ deleted: true }>;
@@ -320,8 +327,13 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
     if (config.fakeModel) {
       return createFakeGateway([{ text: fakeTurnsByKind[kind], tokensIn: 40, tokensOut: 80 }]);
     }
-    if (repos === null || options.vault === undefined) return null;
-    const resolved = await resolveChatModel(repos, options.vault);
+    if (repos === null) return null;
+    // 9 类任务路由（S2-API-02）：档案抽取走 summary、大纲/澄清走 outline；平台模式无需用户 Key。
+    const taskType = kind === 'archive' ? 'summary' : 'outline';
+    const resolved = await resolveChatModel(repos, options.vault ?? null, {
+      taskType,
+      platformKeys: config.platformKeys,
+    });
     return resolved?.gateway ?? null;
   }
 
@@ -330,6 +342,68 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       throw new ApiError(503, 'E_VAULT_UNAVAILABLE', 'KeyVault 未初始化：无法读写模型 Key');
     }
     return options.vault;
+  }
+
+  function modelBrief(record: {
+    id: string;
+    provider: string;
+    modelName: string;
+    mode: string;
+    status: string;
+  }): Record<string, unknown> {
+    return {
+      id: record.id,
+      provider: record.provider,
+      modelName: record.modelName,
+      mode: record.mode,
+      status: record.status,
+    };
+  }
+
+  /** 微元入参：接受数字或十进制字符串，必须是 0–1e15 的整数。 */
+  function parseMicroAmount(value: unknown, field: string): bigint {
+    if (value === undefined || value === null || value === '') {
+      throw validationError(`${field} 必传`);
+    }
+    const text = typeof value === 'number' ? String(Math.trunc(value)) : String(value).trim();
+    if (!/^\d{1,15}$/u.test(text)) throw validationError(`${field} 必须是非负整数（微元）`);
+    return BigInt(text);
+  }
+
+  /** 价格窗口校验（days 0=周日；start>end 表示跨零点）。 */
+  function parsePriceWindows(
+    value: unknown,
+  ): readonly { days?: readonly number[]; start: string; end: string; multiplier: number }[] {
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value)) throw validationError('windows 必须是数组');
+    return value.map((item, index) => {
+      if (typeof item !== 'object' || item === null) {
+        throw validationError(`windows[${String(index)}] 必须是对象`);
+      }
+      const window = item as Record<string, unknown>;
+      const start = String(window.start ?? '');
+      const end = String(window.end ?? '');
+      const clock = /^([01]?\d|2[0-3]):([0-5]\d)$/u;
+      if (!clock.test(start) || !clock.test(end)) {
+        throw validationError(`windows[${String(index)}] 的 start/end 必须是 HH:mm`);
+      }
+      const multiplier = Number(window.multiplier);
+      if (!Number.isFinite(multiplier) || multiplier <= 0 || multiplier > 100) {
+        throw validationError(`windows[${String(index)}] 的 multiplier 必须在 (0, 100]`);
+      }
+      const daysRaw = window.days;
+      if (daysRaw !== undefined) {
+        if (!Array.isArray(daysRaw) || daysRaw.some((day) => !Number.isInteger(day) || Number(day) < 0 || Number(day) > 6)) {
+          throw validationError(`windows[${String(index)}] 的 days 必须是 0–6 的整数数组`);
+        }
+      }
+      return {
+        ...(daysRaw === undefined ? {} : { days: (daysRaw as number[]).map((day) => Number(day)) }),
+        start,
+        end,
+        multiplier,
+      };
+    });
   }
 
   function modelView(record: {
@@ -1385,6 +1459,155 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
     async listModels() {
       const models = await requireRepos().models.listAll();
       return { items: models.map((model) => modelView(model)) };
+    },
+
+    async listModelRoutes() {
+      const reposStore = requireRepos();
+      const [routes, models] = await Promise.all([
+        reposStore.modelRoutes.list(),
+        reposStore.models.listAll(),
+      ]);
+      const byId = new Map(models.map((model) => [model.id, model]));
+      return {
+        items: MODEL_TASK_TYPES.map((taskType) => {
+          const route = routes.find((item) => item.taskType === taskType) ?? null;
+          const primary = route?.primaryModelId === null || route?.primaryModelId === undefined
+            ? null
+            : byId.get(route.primaryModelId) ?? null;
+          const fallbacks = (route?.fallbackModelIds ?? [])
+            .map((id) => byId.get(id) ?? null)
+            .filter((item): item is NonNullable<typeof item> => item !== null)
+            .map((model) => modelBrief(model));
+          return {
+            taskType,
+            label: MODEL_TASK_LABELS[taskType],
+            primaryModelId: route?.primaryModelId ?? null,
+            primary: primary === null ? null : modelBrief(primary),
+            fallbackModelIds: route?.fallbackModelIds ?? [],
+            fallbacks,
+            params: route?.params ?? null,
+            configured: route !== null && route.primaryModelId !== null,
+          };
+        }),
+      };
+    },
+
+    async saveModelRoute(input) {
+      const rawTask = String(input.taskType ?? input.task_type ?? '');
+      if (!(MODEL_TASK_TYPES as readonly string[]).includes(rawTask)) {
+        throw validationError(`taskType 必须是 9 类之一：${MODEL_TASK_TYPES.join('/')}`);
+      }
+      const taskType = rawTask as ModelTaskType;
+      const kind = taskType === 'embedding' ? 'embedding' : 'chat';
+      const reposStore = requireRepos();
+      const models = await reposStore.models.listAll();
+      const byId = new Map(models.map((model) => [model.id, model]));
+
+      const rawPrimary = input.primaryModelId ?? input.primary_model_id ?? null;
+      let primaryModelId: string | null = null;
+      if (rawPrimary !== null && rawPrimary !== undefined && rawPrimary !== '') {
+        const primary = byId.get(String(rawPrimary));
+        if (primary === undefined) throw validationError(`主模型 ${String(rawPrimary)} 不存在`);
+        if (primary.kind !== kind) {
+          throw validationError(`${MODEL_TASK_LABELS[taskType]}任务需要 ${kind} 模型，${primary.modelName} 是 ${primary.kind}`);
+        }
+        if (primary.status === 'disabled') throw validationError('主模型已停用');
+        primaryModelId = primary.id;
+      }
+
+      const rawFallback = input.fallbackModelIds ?? input.fallback_model_ids ?? [];
+      if (!Array.isArray(rawFallback)) throw validationError('fallbackModelIds 必须是数组');
+      const fallbackIds: string[] = [];
+      for (const id of rawFallback) {
+        const model = byId.get(String(id));
+        if (model === undefined) throw validationError(`备用模型 ${String(id)} 不存在`);
+        if (model.kind !== kind) throw validationError(`备用模型 ${model.modelName} 不是 ${kind} 类型`);
+        if (model.status === 'disabled') throw validationError(`备用模型 ${model.modelName} 已停用`);
+        if (!fallbackIds.includes(model.id) && model.id !== primaryModelId) fallbackIds.push(model.id);
+      }
+
+      const params =
+        typeof input.params === 'object' && input.params !== null && !Array.isArray(input.params)
+          ? (input.params as Record<string, unknown>)
+          : null;
+      const route = await reposStore.modelRoutes.upsert({
+        taskType,
+        primaryModelId,
+        fallbackModelIds: fallbackIds,
+        params,
+      });
+      return {
+        taskType: route.taskType,
+        label: MODEL_TASK_LABELS[taskType],
+        primaryModelId: route.primaryModelId,
+        fallbackModelIds: route.fallbackModelIds,
+        params: route.params,
+        configured: route.primaryModelId !== null,
+      };
+    },
+
+    async listPrices() {
+      const items = await requireRepos().prices.list();
+      return {
+        items: items.map((price) => ({
+          modelName: price.modelName,
+          currency: price.currency,
+          inputPer1mMicro: price.inputPer1mMicro.toString(),
+          outputPer1mMicro: price.outputPer1mMicro.toString(),
+          cacheHitInputPer1mMicro: price.cacheHitInputPer1mMicro?.toString() ?? null,
+          peakMultiplier: price.peakMultiplier,
+          windows: price.windows,
+          effectiveFrom: price.effectiveFrom,
+        })),
+      };
+    },
+
+    async savePrice(input) {
+      const modelName = String(input.modelName ?? input.model_name ?? '').trim();
+      if (modelName === '') throw validationError('modelName 必传');
+      const inputMicro = parseMicroAmount(input.inputPer1mMicro ?? input.input_per_1m_micro, 'inputPer1mMicro');
+      const outputMicro = parseMicroAmount(input.outputPer1mMicro ?? input.output_per_1m_micro, 'outputPer1mMicro');
+      const cacheHitRaw = input.cacheHitInputPer1mMicro ?? input.cache_hit_input_per_1m_micro;
+      const cacheHitMicro =
+        cacheHitRaw === undefined || cacheHitRaw === null || cacheHitRaw === ''
+          ? null
+          : parseMicroAmount(cacheHitRaw, 'cacheHitInputPer1mMicro');
+      const peakRaw = input.peakMultiplier ?? input.peak_multiplier;
+      const peakMultiplier =
+        peakRaw === undefined || peakRaw === null || peakRaw === ''
+          ? null
+          : Number(peakRaw);
+      if (peakMultiplier !== null && (!Number.isFinite(peakMultiplier) || peakMultiplier <= 0 || peakMultiplier > 100)) {
+        throw validationError('peakMultiplier 必须在 (0, 100] 之间');
+      }
+      const windows = parsePriceWindows(input.windows);
+      const effectiveFromRaw = input.effectiveFrom ?? input.effective_from;
+      const effectiveFrom =
+        typeof effectiveFromRaw === 'string' && effectiveFromRaw !== ''
+          ? new Date(effectiveFromRaw)
+          : undefined;
+      if (effectiveFrom !== undefined && Number.isNaN(effectiveFrom.getTime())) {
+        throw validationError('effectiveFrom 必须是合法时间');
+      }
+      const price = await requireRepos().prices.upsert({
+        modelName,
+        inputPer1mMicro: inputMicro,
+        outputPer1mMicro: outputMicro,
+        cacheHitInputPer1mMicro: cacheHitMicro,
+        peakMultiplier,
+        windows,
+        ...(effectiveFrom === undefined ? {} : { effectiveFrom }),
+      });
+      return {
+        modelName: price.modelName,
+        currency: price.currency,
+        inputPer1mMicro: price.inputPer1mMicro.toString(),
+        outputPer1mMicro: price.outputPer1mMicro.toString(),
+        cacheHitInputPer1mMicro: price.cacheHitInputPer1mMicro?.toString() ?? null,
+        peakMultiplier: price.peakMultiplier,
+        windows: price.windows,
+        effectiveFrom: price.effectiveFrom,
+      };
     },
 
     async saveModel(input) {

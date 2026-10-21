@@ -922,9 +922,18 @@ export function createChapterStore(pool: Pool): ChapterStore {
       const row = result.rows[0];
       if (row === undefined) return null;
       const [usage, version] = await Promise.all([
-        pool.query<{ tokens_in: number; tokens_out: number; cost_micro: string; calls: number }>(
+        pool.query<{
+          tokens_in: number;
+          tokens_out: number;
+          cache_hit: number;
+          cache_miss: number;
+          cost_micro: string;
+          calls: number;
+        }>(
           `SELECT COALESCE(SUM(tokens_in),0)::int AS tokens_in,
                   COALESCE(SUM(tokens_out),0)::int AS tokens_out,
+                  COALESCE(SUM(cache_hit_input_tokens),0)::int AS cache_hit,
+                  COALESCE(SUM(cache_miss_input_tokens),0)::int AS cache_miss,
                   COALESCE(SUM(cost_micro),0)::text AS cost_micro,
                   count(*)::int AS calls
              FROM usage_ledger WHERE generation_id = $1`,
@@ -941,6 +950,8 @@ export function createChapterStore(pool: Pool): ChapterStore {
         usage: {
           tokensIn: usage.rows[0]?.tokens_in ?? 0,
           tokensOut: usage.rows[0]?.tokens_out ?? 0,
+          cacheHitTokens: usage.rows[0]?.cache_hit ?? 0,
+          cacheMissTokens: usage.rows[0]?.cache_miss ?? 0,
           costMicro: usage.rows[0]?.cost_micro ?? '0',
           calls: usage.rows[0]?.calls ?? 0,
         },

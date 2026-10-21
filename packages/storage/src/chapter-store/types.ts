@@ -134,6 +134,8 @@ export interface GenerationDetailRecord extends GenerationSummaryRecord {
   readonly usage: {
     readonly tokensIn: number;
     readonly tokensOut: number;
+    readonly cacheHitTokens: number;
+    readonly cacheMissTokens: number;
     readonly costMicro: string;
     readonly calls: number;
   };

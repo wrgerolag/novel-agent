@@ -50,3 +50,59 @@ export type ContextSegmentKind = (typeof CONTEXT_SEGMENT_KINDS)[number];
  */
 export const WORD_COUNT_UNIT_VERSION = 'cjk-v1' as const;
 export type WordCountUnitVersion = typeof WORD_COUNT_UNIT_VERSION;
+
+/**
+ * 模型任务类型（S2-API-02，9 类；PRD FR-14 / FR-22）。
+ * 每类可在 `model_routes` 配置主模型 + 备用模型，未配置时按 `model_configs.priority` 兜底。
+ */
+export const MODEL_TASK_TYPES = [
+  'outline',
+  'chapter_write',
+  'consistency_check',
+  'embedding',
+  'summary',
+  'revise',
+  'memory_extract',
+  'writer',
+  'fullbook_audit',
+] as const;
+
+export type ModelTaskType = (typeof MODEL_TASK_TYPES)[number];
+
+export const MODEL_TASK_LABELS: Readonly<Record<ModelTaskType, string>> = {
+  outline: '大纲',
+  chapter_write: '写作',
+  consistency_check: '校验',
+  embedding: '嵌入',
+  summary: '摘要',
+  revise: '修订',
+  memory_extract: '记忆',
+  writer: '主笔',
+  fullbook_audit: '巡检',
+};
+
+/** 任务类型 → 计量角色（usage_ledger.role 只有三值，PRD §9.4）。 */
+export const MODEL_TASK_ROLE: Readonly<Record<ModelTaskType, 'memory' | 'writer' | 'auditor'>> = {
+  outline: 'writer',
+  chapter_write: 'writer',
+  consistency_check: 'auditor',
+  embedding: 'writer',
+  summary: 'writer',
+  revise: 'writer',
+  memory_extract: 'memory',
+  writer: 'writer',
+  fullbook_audit: 'auditor',
+};
+
+/** 未配置路由时的同类别名（避免「写作」配了、「主笔」没配就掉到全局优先级）。 */
+export const MODEL_TASK_ALIASES: Readonly<Record<ModelTaskType, readonly ModelTaskType[]>> = {
+  outline: [],
+  chapter_write: ['writer'],
+  consistency_check: ['fullbook_audit'],
+  embedding: [],
+  summary: [],
+  revise: [],
+  memory_extract: [],
+  writer: ['chapter_write'],
+  fullbook_audit: ['consistency_check'],
+};

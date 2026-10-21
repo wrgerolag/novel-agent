@@ -52,7 +52,8 @@
     "bench": "tsx ops/bench.ts",
     "bench:ingest": "tsx ops/bench-ingest.ts",
     "bench:chapter": "tsx ops/bench-chapter.ts",
-    "trial": "tsx ops/trial-run.ts"
+    "trial": "tsx ops/trial-run.ts",
+    "prices:seed": "tsx ops/seed-prices.ts"
   },
   "devDependencies": {
     "@types/node": "^22",

@@ -336,6 +336,12 @@ export interface RepositorySet {
   /** 模型配置（S1-AI-01：BYOK 一档 chat 模型即可跑通网关）。
    *  名字用 `models` 而非 `modelConfigs`，与表名的常见简称一致（`model_configs`）。 */
   readonly models: ModelConfigsRepository;
+  /** 9 类任务的主备路由（S2-API-02）。 */
+  readonly modelRoutes: ModelRoutesRepository;
+  /** 价目表（计价唯一数据源，FR-13.5）。 */
+  readonly prices: PriceTableRepository;
+  /** 作品预算与告警幂等标记（FR-14）。 */
+  readonly budgets: BudgetsRepository;
   /** 用量账本（每次模型调用必须落一条，FR-14/18）。 */
   readonly usage: UsageLedgerRepository;
   /** 参考书及其章节/分块（S1-AI-02：批量 upsert 是幂等的唯一保证）。 */
@@ -402,6 +408,95 @@ export interface ModelConfigsRepository {
   delete(id: string): Promise<void>;
 }
 
+/** 任务路由行（9 类任务各一条；S2-API-02）。 */
+export interface ModelRouteRecord {
+  readonly taskType: string;
+  readonly primaryModelId: string | null;
+  readonly fallbackModelIds: readonly string[];
+  readonly params: Record<string, unknown> | null;
+}
+
+export interface ModelRoutesRepository {
+  list(): Promise<ModelRouteRecord[]>;
+  get(taskType: string): Promise<ModelRouteRecord | null>;
+  upsert(input: {
+    taskType: string;
+    primaryModelId: string | null;
+    fallbackModelIds?: readonly string[];
+    params?: Record<string, unknown> | null;
+  }): Promise<ModelRouteRecord>;
+  remove(taskType: string): Promise<void>;
+}
+
+/** 价目表行（手工录入；同一模型可有多条生效时间，取 ≤ now 的最新一条）。 */
+export interface PriceRecord {
+  readonly modelName: string;
+  readonly currency: string;
+  readonly inputPer1mMicro: bigint;
+  readonly outputPer1mMicro: bigint;
+  readonly cacheHitInputPer1mMicro: bigint | null;
+  readonly peakMultiplier: number | null;
+  readonly windows: readonly {
+    readonly days?: readonly number[];
+    readonly start: string;
+    readonly end: string;
+    readonly multiplier: number;
+  }[];
+  readonly effectiveFrom: Date;
+}
+
+export interface PriceTableRepository {
+  list(): Promise<PriceRecord[]>;
+  /** 指定时点生效的价目（无 → null，成本按 0 记、只记 token）。 */
+  resolve(modelName: string, at: Date): Promise<PriceRecord | null>;
+  upsert(input: {
+    modelName: string;
+    inputPer1mMicro: bigint;
+    outputPer1mMicro: bigint;
+    cacheHitInputPer1mMicro?: bigint | null;
+    peakMultiplier?: number | null;
+    windows?: PriceRecord['windows'] | null;
+    currency?: string;
+    effectiveFrom?: Date;
+  }): Promise<PriceRecord>;
+}
+
+/** 预算行（PRD FR-14；告警幂等靠两个 sent 标记）。 */
+export interface BudgetRecord {
+  readonly workId: string;
+  readonly limitMicro: bigint;
+  readonly alert80Sent: boolean;
+  readonly alert100Sent: boolean;
+  readonly action: 'warn' | 'pause';
+}
+
+export interface BudgetsRepository {
+  get(workId: string): Promise<BudgetRecord | null>;
+  /** 写入/更新预算；limit 变动时重置两条告警标记（新额度要能再次告警）。 */
+  upsert(input: { workId: string; limitMicro: bigint; action: 'warn' | 'pause' }): Promise<BudgetRecord>;
+  /** 幂等置位：只有当标记还是 false 时才更新并返回 true（并发安全）。 */
+  markAlert(workId: string, threshold: 80 | 100): Promise<boolean>;
+}
+
+/** 用量聚合（成本看板 / 预算判定共用；容差 0，禁止两套算法）。 */
+export interface UsageAggregate {
+  readonly tokensIn: number;
+  readonly tokensOut: number;
+  readonly cacheHitTokens: number;
+  readonly cacheMissTokens: number;
+  readonly costMicro: bigint;
+  readonly calls: number;
+}
+
+export interface UsageAggregateByRole extends UsageAggregate {
+  readonly role: 'memory' | 'writer' | 'auditor';
+}
+
+export interface UsageAggregateByModel extends UsageAggregate {
+  readonly modelId: string | null;
+  readonly modelName: string | null;
+}
+
 /** 一次调用的计量记录（token 数必须非空——验收②的「每次调用写 usage_ledger」）。 */
 export interface UsageRecordInput {
   readonly workId?: string | null;
@@ -424,4 +519,10 @@ export interface UsageLedgerRepository {
   /** 作品累计成本（微元；bigint 语义，禁止在 SQL 里 SUM 后当 number 用）。 */
   sumCostMicro(workId: string): Promise<bigint>;
   countByGeneration(generationId: string): Promise<number>;
+  /** 作品用量聚合（可选时间窗，左闭右开）。 */
+  aggregate(workId: string, range?: { from?: Date; to?: Date }): Promise<UsageAggregate>;
+  /** 按角色聚合（成本看板「按角色」与预算同源）。 */
+  aggregateByRole(workId: string, range?: { from?: Date; to?: Date }): Promise<readonly UsageAggregateByRole[]>;
+  /** 按模型聚合（成本看板「按模型」）。 */
+  aggregateByModel(workId: string, range?: { from?: Date; to?: Date }): Promise<readonly UsageAggregateByModel[]>;
 }

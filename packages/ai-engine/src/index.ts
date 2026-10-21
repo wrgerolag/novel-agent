@@ -244,6 +244,23 @@ export type {
 export { createChatMeter, estimateTokens, UsageRecordError } from './meter/usage';
 export type { ChatCallContext, ChatMeter } from './meter/usage';
 
+// ── 计价与预算（S2-API-02；FR-14） ──
+export {
+  computeCostMicro,
+  estimateCostMicro,
+  multiplierAt,
+  priceRuleFromRow,
+} from './meter/pricing';
+export type { CostInput, PriceRule, PriceWindow } from './meter/pricing';
+export {
+  alertThresholds,
+  BUDGET_WARN_RATIO,
+  DEFAULT_MEMORY_COST_CAP_MICRO,
+  evaluateBudget,
+  memoryCostCapDecision,
+} from './policies/budget';
+export type { BudgetAction, BudgetLevel, BudgetSnapshot } from './policies/budget';
+
 export type { DomainId, PromptLayer, RepoId };
 
 // ── 档案抽取（S1-AI-04；FR-02） ──

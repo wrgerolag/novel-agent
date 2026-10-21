@@ -11,7 +11,9 @@ import { createHash } from 'node:crypto';
 import {
   createFakeGateway,
   generateChapter,
+  priceRuleFromRow,
   type ChatGateway,
+  type PriceRule,
 } from '@novel/ai-engine';
 import {
   createAuthoringStore,
@@ -26,6 +28,7 @@ import {
   type TaskSummaryRecord,
 } from '@novel/storage';
 import { ApiError, notFoundError, validationError } from '../api/errors';
+import { budgetView, createBudgetGuard, type BudgetGuard } from '../budget/guard';
 import type { AppConfig } from '../config';
 import type { Logger } from '../logger';
 import { resolveChatModel } from '../models/resolver';
@@ -47,6 +50,10 @@ export interface ChapterRuntimeOptions {
   /** KeyVault（S2-API-01）：无 gatewayFactory 时按 model_configs 选模型并解 Key。 */
   readonly vault?: KeyVault;
   readonly hub?: GenerationHub;
+  /** 预算闸门（测试可注入替身；默认按 pool 构造）。 */
+  readonly budgetGuard?: BudgetGuard;
+  /** 记忆官单次成本上限（微元，默认 0.30 元；AI-06 使用）。 */
+  readonly memoryCostCapMicro?: bigint;
 }
 
 export interface StartGenerationResult {
@@ -94,7 +101,32 @@ export interface ChapterRuntime {
   getTask(id: string): Promise<Record<string, unknown>>;
   controlTask(id: string, action: 'pause' | 'resume' | 'cancel' | 'retry'): Promise<TaskSummaryRecord>;
 
+  /** 预算（S2-API-02）：读写作品预算与当前用量。 */
+  getBudget(workId: string): Promise<Record<string, unknown>>;
+  putBudget(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** 用量聚合（成本看板数据源；按角色/模型拆分，与预算同一算法）。 */
+  getUsage(workId: string, range?: { from?: Date; to?: Date }): Promise<Record<string, unknown>>;
+
   drain(): Promise<void>;
+}
+
+/** 预算入参：`limitMicro`（字符串/数字）优先，其次 `limitYuan`；0 = 不设预算。 */
+function parseLimitMicro(input: Record<string, unknown>): bigint {
+  const rawMicro = input.limitMicro ?? input.limit_micro;
+  if (rawMicro !== undefined && rawMicro !== null && rawMicro !== '') {
+    const text = typeof rawMicro === 'string' ? rawMicro.trim() : String(rawMicro);
+    if (!/^\d{1,15}$/u.test(text)) throw validationError('limitMicro 必须是非负整数（微元）');
+    return BigInt(text);
+  }
+  const rawYuan = input.limitYuan ?? input.limit_yuan;
+  if (rawYuan === undefined || rawYuan === null || rawYuan === '') {
+    throw validationError('limitMicro 或 limitYuan 必传（0 表示不设预算）');
+  }
+  const yuan = Number(rawYuan);
+  if (!Number.isFinite(yuan) || yuan < 0 || yuan > 1_000_000) {
+    throw validationError('limitYuan 必须是 0–1000000 之间的数字');
+  }
+  return BigInt(Math.round(yuan * 1_000_000));
 }
 
 function errorCodeOf(error: unknown): string {
@@ -154,10 +186,35 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     return repos;
   }
 
+  let guardCache: BudgetGuard | null = null;
+
+  function requireBudget(): BudgetGuard {
+    if (guardCache !== null) return guardCache;
+    const injected = options.budgetGuard;
+    if (injected !== undefined) {
+      guardCache = injected;
+      return injected;
+    }
+    if (pool === null) {
+      throw new ApiError(503, 'E_DB_UNAVAILABLE', '数据库未连接：预算不可判定');
+    }
+    guardCache = createBudgetGuard({
+      repos: requireRepos(),
+      pool,
+      logger,
+      ...(options.memoryCostCapMicro === undefined
+        ? {}
+        : { memoryCostCapMicro: options.memoryCostCapMicro }),
+    });
+    return guardCache;
+  }
+
   async function gatewayForGeneration(): Promise<{
     gateway: ChatGateway;
     modelId: string | null;
     mode: 'byok' | 'platform';
+    modelName: string | null;
+    price: PriceRule | null;
   }> {
     if (options.gatewayFactory !== undefined) {
       const injected = options.gatewayFactory();
@@ -166,22 +223,38 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           actionUrl: '/settings/models',
         });
       }
-      return { gateway: injected, modelId: null, mode: 'byok' };
+      return { gateway: injected, modelId: null, mode: 'byok', modelName: null, price: null };
     }
     if (config.fakeModel) {
       return {
         gateway: createFakeGateway([{ text: FAKE_CHAPTER_TEXT }]),
         modelId: null,
         mode: 'byok',
+        modelName: null,
+        price: null,
       };
     }
-    const resolved = await resolveChatModel(requireRepos(), options.vault ?? null);
+    const repos = requireRepos();
+    // S2-API-02：按「主笔」任务路由取模型（未配置时回落到写作/全局优先级）。
+    const resolved = await resolveChatModel(repos, options.vault ?? null, {
+      taskType: 'writer',
+      platformKeys: config.platformKeys,
+    });
     if (resolved === null) {
       throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型或 Key 已删除，无法生成章节', {
         actionUrl: '/settings/models',
       });
     }
-    return { gateway: resolved.gateway, modelId: resolved.config.id, mode: resolved.config.mode };
+    const priceRow = await repos.prices
+      .resolve(resolved.config.modelName, new Date())
+      .catch(() => null);
+    return {
+      gateway: resolved.gateway,
+      modelId: resolved.config.id,
+      mode: resolved.config.mode,
+      modelName: resolved.config.modelName,
+      price: priceRow === null ? null : priceRuleFromRow(priceRow),
+    };
   }
 
   async function buildGenerationInput(chapterId: string): Promise<{
@@ -350,6 +423,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     gateway: ChatGateway;
     modelId: string | null;
     mode: 'byok' | 'platform';
+    price: PriceRule | null;
   }): Promise<void> {
     const chapterStore = requireStore();
     const repository = requireRepos();
@@ -376,7 +450,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         modelId: params.modelId,
         mode: params.mode,
         role: 'writer',
-        costMicro: 0n,
+        price: params.price,
+        pricedAt: new Date(),
         baseVersionId: params.baseVersionId,
         onToken: (delta, meta) => {
           if (firstTokenAt === null) firstTokenAt = Date.now();
@@ -392,6 +467,9 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
             promptVersions: null,
             outlineVersion: null,
           });
+          const budgetAtStart = await requireBudget()
+            .snapshot(params.workId)
+            .catch(() => null);
           hub.publish(params.generationId, 'meta', {
             generationId: params.generationId,
             chapterId: params.chapterId,
@@ -406,7 +484,12 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
               constraintBundleHash: null,
               cachePrefixHash: info.promptBundle.cachePrefixHash,
             },
-            budget: { limitMicro: '0', usedMicro: '0' },
+            budget: {
+              limitMicro: budgetAtStart?.limitMicro.toString() ?? '0',
+              usedMicro: budgetAtStart?.usedMicro.toString() ?? '0',
+              pct: budgetAtStart?.pct ?? 0,
+              action: budgetAtStart?.action ?? 'warn',
+            },
           });
           hub.publish(params.generationId, 'phase', {
             role: 'writer',
@@ -452,15 +535,40 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         revision: { available: true, autoReviseOn: false },
       });
       const usage = await chapterStore.getGeneration(params.generationId);
+      const byRole = await repository.usage
+        .aggregateByRole(params.workId)
+        .catch(() => []);
+      const alerts = await requireBudget()
+        .recordAlerts(params.workId)
+        .catch(() => []);
+      const budgetAfter = await requireBudget()
+        .snapshot(params.workId)
+        .catch(() => null);
+      const roleOf = (role: 'memory' | 'writer' | 'auditor'): string =>
+        byRole.find((item) => item.role === role)?.costMicro.toString() ?? '0';
       hub.publish(params.generationId, 'cost', {
         tokensIn: usage?.usage.tokensIn ?? 0,
         tokensOut: usage?.usage.tokensOut ?? 0,
         costMicro: usage?.usage.costMicro ?? '0',
-        byRole: { writer: usage?.usage.costMicro ?? '0' },
-        cache: { hitTokens: 0, missTokens: usage?.usage.tokensIn ?? 0 },
-        cumulativeMicro: usage?.usage.costMicro ?? '0',
-        budgetPct: 0,
+        byRole: {
+          memory: roleOf('memory'),
+          writer: roleOf('writer'),
+          auditor: roleOf('auditor'),
+        },
+        cache: {
+          hitTokens: usage?.usage.cacheHitTokens ?? 0,
+          missTokens: usage?.usage.cacheMissTokens ?? usage?.usage.tokensIn ?? 0,
+        },
+        cumulativeMicro: budgetAfter?.usedMicro.toString() ?? usage?.usage.costMicro ?? '0',
+        budgetPct: budgetAfter?.pct ?? 0,
+        ...(budgetAfter === null ? {} : { budget: budgetView(budgetAfter) }),
       });
+      if (alerts.length > 0) {
+        hub.publish(params.generationId, 'budget', {
+          alerts: alerts.map((alert) => ({ threshold: alert.threshold, pct: alert.pct })),
+          ...(budgetAfter === null ? {} : budgetView(budgetAfter)),
+        });
+      }
       hub.publish(params.generationId, 'done', {
         status: 'completed',
         versionId: result.versionId,
@@ -519,7 +627,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           generationId: params.generationId,
           chapterId: params.chapterId,
           model: params.gateway.model,
-          mode: 'byok',
+          mode: params.mode,
           promptBundleHash: null,
           pipeline: null,
           budget: { limitMicro: '0', usedMicro: '0' },
@@ -560,6 +668,10 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         nextAction: '确认 L2 章纲',
       });
     }
+    // 预算门禁（S2-API-02）：action=pause 且预计超限 → 409，不取消已完成章。
+    await requireBudget().assertCanStart(chapter.workId, {
+      unitLabel: `第 ${String(chapter.chapterNo)} 章`,
+    });
     const resolvedModel = await gatewayForGeneration();
 
     // 上一次生成失败后 task 会 paused；ux_active_task 会挡住重试，先清掉同作品 paused 的章任务。
@@ -592,6 +704,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           gateway: resolvedModel.gateway,
           modelId: resolvedModel.modelId,
           mode: resolvedModel.mode,
+          price: resolvedModel.price,
         }),
       );
     }
@@ -805,6 +918,61 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
 
     async resolveRecoveryCandidate(id, action) {
       return requireStore().resolveRecoveryCandidate(id, action) as unknown as Record<string, unknown>;
+    },
+
+    async getBudget(workId) {
+      const work = await requireAuthoring().getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      return budgetView(await requireBudget().snapshot(workId));
+    },
+
+    async putBudget(workId, input) {
+      const work = await requireAuthoring().getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const actionRaw = input.action ?? 'warn';
+      if (actionRaw !== 'warn' && actionRaw !== 'pause') {
+        throw validationError('action 必须是 warn/pause');
+      }
+      const limitMicro = parseLimitMicro(input);
+      await requireRepos().budgets.upsert({ workId, limitMicro, action: actionRaw });
+      return budgetView(await requireBudget().snapshot(workId));
+    },
+
+    async getUsage(workId, range) {
+      const work = await requireAuthoring().getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const reposUsage = requireRepos();
+      const [totals, byRole, byModel, budget] = await Promise.all([
+        reposUsage.usage.aggregate(workId, range),
+        reposUsage.usage.aggregateByRole(workId, range),
+        reposUsage.usage.aggregateByModel(workId, range),
+        requireBudget().snapshot(workId),
+      ]);
+      const view = (item: {
+        tokensIn: number;
+        tokensOut: number;
+        cacheHitTokens: number;
+        cacheMissTokens: number;
+        costMicro: bigint;
+        calls: number;
+      }): Record<string, unknown> => ({
+        tokensIn: item.tokensIn,
+        tokensOut: item.tokensOut,
+        cacheHitTokens: item.cacheHitTokens,
+        cacheMissTokens: item.cacheMissTokens,
+        costMicro: item.costMicro.toString(),
+        calls: item.calls,
+      });
+      return {
+        totals: view(totals),
+        byRole: byRole.map((item) => ({ role: item.role, ...view(item) })),
+        byModel: byModel.map((item) => ({
+          modelId: item.modelId,
+          modelName: item.modelName,
+          ...view(item),
+        })),
+        budget: budgetView(budget),
+      };
     },
 
     startGeneration,

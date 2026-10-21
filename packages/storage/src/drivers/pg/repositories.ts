@@ -18,6 +18,8 @@ import {
   isUniqueViolation,
 } from '../../repository/errors';
 import type {
+  BudgetRecord,
+  BudgetsRepository,
   ChapterRecord,
   ChapterVersionRecord,
   ChaptersRepository,
@@ -27,11 +29,16 @@ import type {
   GenerationsRepository,
   ModelConfigRecord,
   ModelConfigsRepository,
+  ModelRouteRecord,
+  ModelRoutesRepository,
+  PriceRecord,
+  PriceTableRepository,
   RefRecord,
   RefsRepository,
   TaskRecord,
   TaskStepRecord,
   TasksRepository,
+  UsageAggregate,
   UsageLedgerRepository,
   TxContext,
   WorkRecord,
@@ -43,6 +50,85 @@ import { createExecutor } from './executor';
 export function countWords(body: string): number {
   return body.replace(/\s+/gu, '').length;
 }
+
+interface ModelRouteRow extends Record<string, unknown> {
+  task_type: string;
+  primary_model_id: string | null;
+  fallback_json: unknown;
+  params_json: Record<string, unknown> | null;
+}
+
+const toModelRoute = (row: ModelRouteRow): ModelRouteRecord => {
+  const fallback = row.fallback_json as { ids?: unknown } | readonly string[] | null;
+  const ids = Array.isArray(fallback)
+    ? (fallback as readonly string[])
+    : Array.isArray((fallback as { ids?: unknown } | null)?.ids)
+      ? ((fallback as { ids: readonly string[] }).ids)
+      : [];
+  return {
+    taskType: row.task_type,
+    primaryModelId: row.primary_model_id,
+    fallbackModelIds: ids.filter((id): id is string => typeof id === 'string'),
+    params: row.params_json,
+  };
+};
+
+interface PriceRow extends Record<string, unknown> {
+  model_name: string;
+  currency: string;
+  input_per_1m_micro: string;
+  output_per_1m_micro: string;
+  cache_hit_input_per_1m_micro: string | null;
+  peak_multiplier: string | null;
+  offpeak_windows_json: { windows?: PriceRecord['windows'] } | null;
+  effective_from: Date;
+}
+
+const toPrice = (row: PriceRow): PriceRecord => ({
+  modelName: row.model_name,
+  currency: row.currency,
+  inputPer1mMicro: BigInt(row.input_per_1m_micro),
+  outputPer1mMicro: BigInt(row.output_per_1m_micro),
+  cacheHitInputPer1mMicro:
+    row.cache_hit_input_per_1m_micro === null ? null : BigInt(row.cache_hit_input_per_1m_micro),
+  peakMultiplier: row.peak_multiplier === null ? null : Number(row.peak_multiplier),
+  windows: row.offpeak_windows_json?.windows ?? [],
+  effectiveFrom: row.effective_from,
+});
+
+interface BudgetRow extends Record<string, unknown> {
+  work_id: string;
+  limit_micro: string;
+  alert_80_sent: boolean;
+  alert_100_sent: boolean;
+  action: 'warn' | 'pause';
+}
+
+const toBudget = (row: BudgetRow): BudgetRecord => ({
+  workId: row.work_id,
+  limitMicro: BigInt(row.limit_micro),
+  alert80Sent: row.alert_80_sent,
+  alert100Sent: row.alert_100_sent,
+  action: row.action,
+});
+
+interface AggregateRow extends Record<string, unknown> {
+  tokens_in: number;
+  tokens_out: number;
+  cache_hit: number;
+  cache_miss: number;
+  cost_micro: string;
+  calls: number;
+}
+
+const toAggregate = (row: AggregateRow | undefined): UsageAggregate => ({
+  tokensIn: row?.tokens_in ?? 0,
+  tokensOut: row?.tokens_out ?? 0,
+  cacheHitTokens: row?.cache_hit ?? 0,
+  cacheMissTokens: row?.cache_miss ?? 0,
+  costMicro: BigInt(row?.cost_micro ?? '0'),
+  calls: row?.calls ?? 0,
+});
 
 const WORK_COLUMNS =
   'id, title, status, row_version, word_count_cached, chapter_count_cached, created_at, updated_at, deleted_at';
@@ -274,6 +360,9 @@ export function createPgRepositories(pool: Pool): {
   tasks: TasksRepository;
   generations: GenerationsRepository;
   models: ModelConfigsRepository;
+  modelRoutes: ModelRoutesRepository;
+  prices: PriceTableRepository;
+  budgets: BudgetsRepository;
   usage: UsageLedgerRepository;
   refs: RefsRepository;
 } {
@@ -875,6 +964,146 @@ export function createPgRepositories(pool: Pool): {
     },
   };
 
+  const modelRoutes: ModelRoutesRepository = {
+    async list() {
+      const result = await db.query<ModelRouteRow>(
+        'SELECT task_type, primary_model_id, fallback_json, params_json FROM model_routes ORDER BY task_type',
+      );
+      return result.rows.map(toModelRoute);
+    },
+
+    async get(taskType) {
+      const result = await db.query<ModelRouteRow>(
+        'SELECT task_type, primary_model_id, fallback_json, params_json FROM model_routes WHERE task_type = $1',
+        [taskType],
+      );
+      return result.rows[0] === undefined ? null : toModelRoute(result.rows[0]);
+    },
+
+    async upsert(input) {
+      const result = await db.query<ModelRouteRow>(
+        `INSERT INTO model_routes (task_type, primary_model_id, fallback_json, params_json)
+         VALUES ($1, $2, $3::jsonb, $4::jsonb)
+         ON CONFLICT (task_type) DO UPDATE SET
+           primary_model_id = EXCLUDED.primary_model_id,
+           fallback_json = EXCLUDED.fallback_json,
+           params_json = EXCLUDED.params_json,
+           updated_at = now()
+         RETURNING task_type, primary_model_id, fallback_json, params_json`,
+        [
+          input.taskType,
+          input.primaryModelId,
+          JSON.stringify({ ids: input.fallbackModelIds ?? [] }),
+          input.params === undefined || input.params === null ? null : JSON.stringify(input.params),
+        ],
+      );
+      return toModelRoute(result.rows[0] as ModelRouteRow);
+    },
+
+    async remove(taskType) {
+      await db.query('DELETE FROM model_routes WHERE task_type = $1', [taskType]);
+    },
+  };
+
+  const prices: PriceTableRepository = {
+    async list() {
+      const result = await db.query<PriceRow>(
+        `SELECT model_name, currency, input_per_1m_micro::text AS input_per_1m_micro,
+                output_per_1m_micro::text AS output_per_1m_micro,
+                cache_hit_input_per_1m_micro::text AS cache_hit_input_per_1m_micro,
+                peak_multiplier::text AS peak_multiplier, offpeak_windows_json, effective_from
+           FROM price_table ORDER BY model_name, effective_from DESC`,
+      );
+      return result.rows.map(toPrice);
+    },
+
+    async resolve(modelName, at) {
+      const result = await db.query<PriceRow>(
+        `SELECT model_name, currency, input_per_1m_micro::text AS input_per_1m_micro,
+                output_per_1m_micro::text AS output_per_1m_micro,
+                cache_hit_input_per_1m_micro::text AS cache_hit_input_per_1m_micro,
+                peak_multiplier::text AS peak_multiplier, offpeak_windows_json, effective_from
+           FROM price_table
+          WHERE model_name = $1 AND effective_from <= $2
+          ORDER BY effective_from DESC LIMIT 1`,
+        [modelName, at],
+      );
+      return result.rows[0] === undefined ? null : toPrice(result.rows[0]);
+    },
+
+    async upsert(input) {
+      const result = await db.query<PriceRow>(
+        `INSERT INTO price_table
+           (model_name, currency, input_per_1m_micro, output_per_1m_micro,
+            cache_hit_input_per_1m_micro, peak_multiplier, offpeak_windows_json, effective_from)
+         VALUES ($1, COALESCE($2, 'CNY'), $3, $4, $5, $6, $7::jsonb, COALESCE($8, now()))
+         ON CONFLICT (model_name, effective_from) DO UPDATE SET
+           input_per_1m_micro = EXCLUDED.input_per_1m_micro,
+           output_per_1m_micro = EXCLUDED.output_per_1m_micro,
+           cache_hit_input_per_1m_micro = EXCLUDED.cache_hit_input_per_1m_micro,
+           peak_multiplier = EXCLUDED.peak_multiplier,
+           offpeak_windows_json = EXCLUDED.offpeak_windows_json,
+           currency = EXCLUDED.currency
+         RETURNING model_name, currency, input_per_1m_micro::text AS input_per_1m_micro,
+                   output_per_1m_micro::text AS output_per_1m_micro,
+                   cache_hit_input_per_1m_micro::text AS cache_hit_input_per_1m_micro,
+                   peak_multiplier::text AS peak_multiplier, offpeak_windows_json, effective_from`,
+        [
+          input.modelName,
+          input.currency ?? null,
+          input.inputPer1mMicro.toString(),
+          input.outputPer1mMicro.toString(),
+          input.cacheHitInputPer1mMicro === undefined || input.cacheHitInputPer1mMicro === null
+            ? null
+            : input.cacheHitInputPer1mMicro.toString(),
+          input.peakMultiplier ?? null,
+          input.windows === undefined || input.windows === null
+            ? null
+            : JSON.stringify({ windows: input.windows }),
+          input.effectiveFrom ?? null,
+        ],
+      );
+      return toPrice(result.rows[0] as PriceRow);
+    },
+  };
+
+  const budgets: BudgetsRepository = {
+    async get(workId) {
+      const result = await db.query<BudgetRow>(
+        'SELECT work_id, limit_micro::text AS limit_micro, alert_80_sent, alert_100_sent, action FROM budgets WHERE work_id = $1',
+        [workId],
+      );
+      return result.rows[0] === undefined ? null : toBudget(result.rows[0]);
+    },
+
+    async upsert(input) {
+      const result = await db.query<BudgetRow>(
+        `INSERT INTO budgets (work_id, limit_micro, action)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (work_id) DO UPDATE SET
+           alert_80_sent = CASE WHEN budgets.limit_micro <> EXCLUDED.limit_micro THEN false ELSE budgets.alert_80_sent END,
+           alert_100_sent = CASE WHEN budgets.limit_micro <> EXCLUDED.limit_micro THEN false ELSE budgets.alert_100_sent END,
+           limit_micro = EXCLUDED.limit_micro,
+           action = EXCLUDED.action,
+           updated_at = now()
+         RETURNING work_id, limit_micro::text AS limit_micro, alert_80_sent, alert_100_sent, action`,
+        [input.workId, input.limitMicro.toString(), input.action],
+      );
+      return toBudget(result.rows[0] as BudgetRow);
+    },
+
+    async markAlert(workId, threshold) {
+      const column = threshold === 80 ? 'alert_80_sent' : 'alert_100_sent';
+      const result = await db.query<{ work_id: string }>(
+        `UPDATE budgets SET ${column} = true, updated_at = now()
+          WHERE work_id = $1 AND ${column} = false
+         RETURNING work_id`,
+        [workId],
+      );
+      return (result.rowCount ?? 0) > 0;
+    },
+  };
+
   const usage: UsageLedgerRepository = {
     async record(input) {
       const result = await db.query<{ id: string }>(
@@ -916,6 +1145,66 @@ export function createPgRepositories(pool: Pool): {
         [generationId],
       );
       return result.rows[0]?.n ?? 0;
+    },
+
+    async aggregate(workId, range) {
+      const result = await db.query<AggregateRow>(
+        `SELECT COALESCE(SUM(tokens_in), 0)::int AS tokens_in,
+                COALESCE(SUM(tokens_out), 0)::int AS tokens_out,
+                COALESCE(SUM(cache_hit_input_tokens), 0)::int AS cache_hit,
+                COALESCE(SUM(cache_miss_input_tokens), 0)::int AS cache_miss,
+                COALESCE(SUM(cost_micro), 0)::text AS cost_micro,
+                count(*)::int AS calls
+           FROM usage_ledger
+          WHERE work_id = $1
+            AND ($2::timestamptz IS NULL OR occurred_at >= $2)
+            AND ($3::timestamptz IS NULL OR occurred_at < $3)`,
+        [workId, range?.from ?? null, range?.to ?? null],
+      );
+      return toAggregate(result.rows[0] as AggregateRow | undefined);
+    },
+
+    async aggregateByRole(workId, range) {
+      const result = await db.query<AggregateRow & { role: 'memory' | 'writer' | 'auditor' }>(
+        `SELECT role,
+                COALESCE(SUM(tokens_in), 0)::int AS tokens_in,
+                COALESCE(SUM(tokens_out), 0)::int AS tokens_out,
+                COALESCE(SUM(cache_hit_input_tokens), 0)::int AS cache_hit,
+                COALESCE(SUM(cache_miss_input_tokens), 0)::int AS cache_miss,
+                COALESCE(SUM(cost_micro), 0)::text AS cost_micro,
+                count(*)::int AS calls
+           FROM usage_ledger
+          WHERE work_id = $1 AND role IS NOT NULL
+            AND ($2::timestamptz IS NULL OR occurred_at >= $2)
+            AND ($3::timestamptz IS NULL OR occurred_at < $3)
+          GROUP BY role ORDER BY role`,
+        [workId, range?.from ?? null, range?.to ?? null],
+      );
+      return result.rows.map((row) => ({ ...toAggregate(row), role: row.role }));
+    },
+
+    async aggregateByModel(workId, range) {
+      const result = await db.query<AggregateRow & { model_id: string | null; model_name: string | null }>(
+        `SELECT u.model_id, m.model_name,
+                COALESCE(SUM(u.tokens_in), 0)::int AS tokens_in,
+                COALESCE(SUM(u.tokens_out), 0)::int AS tokens_out,
+                COALESCE(SUM(u.cache_hit_input_tokens), 0)::int AS cache_hit,
+                COALESCE(SUM(u.cache_miss_input_tokens), 0)::int AS cache_miss,
+                COALESCE(SUM(u.cost_micro), 0)::text AS cost_micro,
+                count(*)::int AS calls
+           FROM usage_ledger u
+           LEFT JOIN model_configs m ON m.id = u.model_id
+          WHERE u.work_id = $1
+            AND ($2::timestamptz IS NULL OR u.occurred_at >= $2)
+            AND ($3::timestamptz IS NULL OR u.occurred_at < $3)
+          GROUP BY u.model_id, m.model_name ORDER BY cost_micro DESC NULLS LAST`,
+        [workId, range?.from ?? null, range?.to ?? null],
+      );
+      return result.rows.map((row) => ({
+        ...toAggregate(row),
+        modelId: row.model_id,
+        modelName: row.model_name,
+      }));
     },
   };
 
@@ -1044,5 +1333,5 @@ export function createPgRepositories(pool: Pool): {
     },
   };
 
-  return { works, chapters, tasks, generations, models, usage, refs };
+  return { works, chapters, tasks, generations, models, modelRoutes, prices, budgets, usage, refs };
 }
