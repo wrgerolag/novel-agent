@@ -139,8 +139,11 @@ describe('S1-UI-01 无障碍与键盘流程', () => {
     await press(window, 'k', { ctrlKey: true });
     const secondInput = document.querySelector<HTMLInputElement>('.command-input');
     expect(secondInput).not.toBeNull();
-    await setInput(secondInput as HTMLInputElement, '保存设置');
+    await setInput(secondInput as HTMLInputElement, '保存当前设置');
     await press(secondInput as HTMLInputElement, 'Enter');
-    expect(container.textContent).toContain('设置已保存');
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(container.textContent).toContain('模型设置已保存');
   });
 });

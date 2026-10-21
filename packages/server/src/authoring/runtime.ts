@@ -18,6 +18,8 @@ import {
   asSqlDb,
   createFakeGateway,
   createHashEmbeddingProvider,
+  createOpenAiCompatibleEmbeddingProvider,
+  createOpenAiCompatibleGateway,
   embedQuery,
   embedRefChunks,
   hybridSearch,
@@ -25,6 +27,7 @@ import {
   type ChatGateway,
   type EmbeddingProvider,
 } from '@novel/ai-engine';
+import { checkPurity, type PromptSegmentKey } from '@novel/prompt-kit';
 import {
   createAuthoringStore,
   createPoolExecutor,
@@ -184,6 +187,20 @@ export interface AuthoringRuntime {
 
   getAppSettings(): Promise<Record<string, unknown>>;
   putAppSettings(patch: Record<string, unknown>): Promise<Record<string, unknown>>;
+
+  /** 设置页：一次性模型连通性测试（Key 只在内存中使用，不落库）。 */
+  testModel(input: {
+    kind: 'chat' | 'embedding';
+    provider?: string;
+    baseUrl: string;
+    model: string;
+    key: string;
+  }): Promise<{ ok: true; kind: 'chat' | 'embedding'; model: string; provider: string; latencyMs: number }>;
+  /** 设置页：提示词纯净检查（与 PromptAssembler 同一实现）。 */
+  checkPrompt(layer: string, content: string): Promise<{
+    ok: boolean;
+    violations: readonly { ruleId: string; message: string; span: readonly [number, number]; excerpt: string }[];
+  }>;
 
   /** 等待所有后台任务结束（测试/优雅退出用）。 */
   drain(): Promise<void>;
@@ -1110,6 +1127,68 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         exfiltrationAck: false,
         'backup.encrypt': false,
         ...stored,
+      };
+    },
+
+    async testModel(input) {
+      const baseUrl = input.baseUrl.trim().replace(/\/+$/u, '');
+      const model = input.model.trim();
+      const key = input.key.trim();
+      if (baseUrl === '' || model === '' || key === '') {
+        throw validationError('baseUrl / model / key 均不能为空');
+      }
+      if (!/^https?:\/\//u.test(baseUrl)) throw validationError('baseUrl 必须是 http(s) 地址');
+      if (input.kind !== 'chat' && input.kind !== 'embedding') {
+        throw validationError('kind 必须是 chat/embedding');
+      }
+      const rawProvider = input.provider?.trim() ?? '';
+      const provider = rawProvider === '' ? 'openai-compatible' : rawProvider;
+      if (config.fakeModel) {
+        return { ok: true, kind: input.kind, model, provider: 'fake', latencyMs: 8 };
+      }
+      const startedAt = Date.now();
+      try {
+        if (input.kind === 'chat') {
+          const gateway = createOpenAiCompatibleGateway({
+            baseUrl,
+            apiKey: key,
+            model,
+            provider,
+            timeoutMs: 10_000,
+          });
+          await gateway.streamChat({ messages: [{ role: 'user', content: 'ping' }], maxTokens: 1 });
+        } else {
+          const embedding = createOpenAiCompatibleEmbeddingProvider({
+            baseUrl,
+            apiKey: key,
+            model,
+            provider,
+            dim: 1024,
+            timeoutMs: 10_000,
+          });
+          await embedding.embed(['ping']);
+        }
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        const message = error instanceof Error ? error.message : String(error);
+        if (code === 'E_KEY_INVALID') throw new ApiError(409, 'E_KEY_INVALID', message, undefined);
+        if (code === 'E_MODEL_TIMEOUT') throw new ApiError(504, 'E_MODEL_TIMEOUT', message);
+        throw new ApiError(502, 'E_MODEL_5XX', `模型连通性测试失败：${message}`);
+      }
+      return { ok: true, kind: input.kind, model, provider, latencyMs: Date.now() - startedAt };
+    },
+
+    async checkPrompt(layer, content) {
+      if (!/^L[1-7]$/u.test(layer)) throw validationError('layer 必须是 L1–L7');
+      const result = checkPurity(content, layer as PromptSegmentKey);
+      return {
+        ok: result.ok,
+        violations: result.violations.map((violation) => ({
+          ruleId: violation.ruleId,
+          message: violation.message,
+          span: violation.span,
+          excerpt: violation.excerpt,
+        })),
       };
     },
 

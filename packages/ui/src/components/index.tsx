@@ -288,12 +288,21 @@ export function Tabs({
   items,
   label,
   initialId,
+  activeId,
+  onChange,
 }: {
   readonly items: readonly TabItem[];
   readonly label: string;
   readonly initialId?: string;
+  readonly activeId?: string;
+  readonly onChange?: (id: string) => void;
 }): ReactElement {
-  const [active, setActive] = useState(initialId ?? items[0]?.id ?? '');
+  const [internalActive, setInternalActive] = useState(initialId ?? items[0]?.id ?? '');
+  const active = activeId ?? internalActive;
+  const setActive = (id: string): void => {
+    if (activeId === undefined) setInternalActive(id);
+    onChange?.(id);
+  };
   const base = useId();
   const refs = useRef<Record<string, HTMLButtonElement | null>>({});
   const current = items.find((item) => item.id === active) ?? items[0];

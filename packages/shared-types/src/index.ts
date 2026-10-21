@@ -21,3 +21,21 @@ export type Result<T, E = AppError> =
 
 /** schema 版本哨兵（真实值由 storage 的迁移账本维护，架构 §5.1）。 */
 export const SCHEMA_VERSION = 1;
+
+/**
+ * 上下文 manifest 的段类型白名单（架构 §9.6 / UI-05「会发送哪些内容」同源）。
+ * AI-05 组装器与设置页都从这里取，禁止各写一份。
+ */
+export const CONTEXT_SEGMENT_KINDS = [
+  'bible',
+  'outline',
+  'constraint',
+  'summary',
+  'recall',
+  'reference',
+  'prompt',
+  'sample',
+  'output_reserve',
+] as const;
+
+export type ContextSegmentKind = (typeof CONTEXT_SEGMENT_KINDS)[number];

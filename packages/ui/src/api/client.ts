@@ -68,6 +68,15 @@ export interface WorkList {
   readonly nextCursor: string | null;
 }
 
+export interface WorkSettingsView {
+  readonly workId: string;
+  readonly refCount: number;
+  readonly imitationStrength: 'light' | 'medium' | 'heavy';
+  readonly autonomyMode: 'step' | 'auto_after_outline' | 'checkpoint';
+  readonly autoRevise: boolean;
+  readonly embeddingMode: 'local' | 'remote';
+}
+
 export interface RefItem {
   readonly id: string;
   readonly title: string;
@@ -304,6 +313,27 @@ export const api = {
   },
   getSettings(): Promise<Record<string, unknown>> {
     return request('GET', '/settings');
+  },
+  testModel(input: {
+    kind: 'chat' | 'embedding';
+    provider: string;
+    baseUrl: string;
+    model: string;
+    key: string;
+  }): Promise<{ ok: boolean; kind: string; model: string; provider: string; latencyMs: number }> {
+    return request('POST', '/models/test', input);
+  },
+  checkPrompt(layer: string, content: string): Promise<{
+    ok: boolean;
+    violations: readonly { ruleId: string; message: string; span: [number, number]; excerpt: string }[];
+  }> {
+    return request('POST', '/prompts/check', { layer, content });
+  },
+  getWorkSettings(workId: string): Promise<WorkSettingsView> {
+    return request('GET', `/works/${workId}/settings`);
+  },
+  updateWorkSettings(workId: string, patch: Record<string, unknown>): Promise<{ settings: WorkSettingsView; effectiveFrom: string }> {
+    return request('PATCH', `/works/${workId}/settings`, patch);
   },
   updateSettings(patch: Record<string, unknown>): Promise<Record<string, unknown>> {
     return request('PUT', '/settings', patch);

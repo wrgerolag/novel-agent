@@ -19,6 +19,7 @@ import {
 } from '../api/client';
 import { Button, Chip, Panel, Skeleton, StatStrip, Tabs } from '../components';
 import { usePageCommands, useToast } from '../context';
+import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
 
 const L0_FIELDS = [
   ['genre', '题材'],
@@ -32,43 +33,6 @@ const L0_FIELDS = [
   ['worldHook', '世界观钩子'],
   ['sellingPoint', '卖点'],
 ] as const;
-
-function useResolvedWorkId(workId?: string): { id: string; loading: boolean } {
-  const stored = typeof localStorage === 'undefined' ? null : localStorage.getItem('novel:lastWorkId');
-  const [id, setId] = useState(workId ?? stored ?? '');
-  const [loading, setLoading] = useState(workId === undefined && stored === null);
-
-  useEffect(() => {
-    if (workId !== undefined) {
-      setId(workId);
-      setLoading(false);
-      return;
-    }
-    if (id !== '') {
-      setLoading(false);
-      return;
-    }
-    let alive = true;
-    void api.listWorks()
-      .then((result) => {
-        if (!alive) return;
-        setId(result.items[0]?.id ?? '');
-        setLoading(false);
-      })
-      .catch(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [workId, id]);
-
-  useEffect(() => {
-    if (id !== '') localStorage.setItem('novel:lastWorkId', id);
-  }, [id]);
-
-  return { id, loading };
-}
 
 function errorText(error: unknown, fallback: string): string {
   return error instanceof ApiError ? error.message : fallback;

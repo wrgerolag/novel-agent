@@ -17,7 +17,8 @@ import { ComponentsPage, ComponentDemoPage } from './pages/ComponentsPages';
 import { ImportPage } from './pages/ImportPage';
 import { LibraryPage } from './pages/LibraryPage';
 import { NewWorkWizardPage } from './pages/NewWorkWizardPage';
-import { SettingsPage, TransferPage } from './pages/SettingsTransferPages';
+import { SettingsPage } from './pages/SettingsPage';
+import { TransferPage } from './pages/SettingsTransferPages';
 import { StatsPage, WorkspacePage } from './pages/WorkspaceStatsPages';
 import type { AppRoute } from './navigation';
 

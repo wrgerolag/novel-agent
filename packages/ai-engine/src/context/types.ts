@@ -9,16 +9,9 @@
  */
 'use strict';
 
-export type ContextSegmentKind =
-  | 'bible'
-  | 'outline'
-  | 'constraint'
-  | 'summary'
-  | 'recall'
-  | 'reference'
-  | 'prompt'
-  | 'sample'
-  | 'output_reserve';
+import type { ContextSegmentKind } from '@novel/shared-types';
+
+export type { ContextSegmentKind };
 
 export interface ContextItem {
   readonly id: string;

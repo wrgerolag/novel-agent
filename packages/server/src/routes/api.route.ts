@@ -531,6 +531,35 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     );
   });
 
+  // ── 设置页辅助（UI-05；Key 只在内存中测试，不落库） ──────────────────
+  app.post('/models/test', async (request, reply) => {
+    const body = bodyOf(request);
+    const kind = body.kind === 'embedding' ? 'embedding' : body.kind === 'chat' ? 'chat' : null;
+    if (kind === null) throw validationError('kind 必须是 chat/embedding');
+    if (typeof body.baseUrl !== 'string' || typeof body.model !== 'string' || typeof body.key !== 'string') {
+      throw validationError('baseUrl / model / key 必传');
+    }
+    return send(
+      reply,
+      request,
+      await runtime.testModel({
+        kind,
+        baseUrl: body.baseUrl,
+        model: body.model,
+        key: body.key,
+        ...(typeof body.provider === 'string' ? { provider: body.provider } : {}),
+      }),
+    );
+  });
+
+  app.post('/prompts/check', async (request, reply) => {
+    const body = bodyOf(request);
+    if (typeof body.layer !== 'string' || typeof body.content !== 'string') {
+      throw validationError('layer / content 必传');
+    }
+    return send(reply, request, await runtime.checkPrompt(body.layer, body.content));
+  });
+
   // ── 全局设置（#52） ────────────────────────────────────────────────────
   app.get('/settings', async (request, reply) => {
     return send(reply, request, await runtime.getAppSettings());

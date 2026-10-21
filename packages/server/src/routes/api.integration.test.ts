@@ -759,6 +759,47 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(missingWork.statusCode).toBe(404);
   });
 
+  it('设置页辅助：模型连通性（fake，不落 Key）与提示词纯净检查', async () => {
+    const tested = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models/test',
+      payload: {
+        kind: 'chat',
+        provider: 'openai-compatible',
+        baseUrl: 'https://example.invalid/v1',
+        model: 'fake-chat',
+        key: 'sk-secret-should-never-return',
+      },
+    });
+    expect(tested.statusCode).toBe(200);
+    const testedData = dataOf(tested) as { ok: boolean; latencyMs: number };
+    expect(testedData.ok).toBe(true);
+    expect(tested.body).not.toContain('sk-secret-should-never-return');
+
+    const impure = await app.inject({
+      method: 'POST',
+      url: '/api/v1/prompts/check',
+      payload: { layer: 'L1', content: '请过滤敏感内容。' },
+    });
+    expect(impure.statusCode).toBe(200);
+    const impureData = dataOf(impure) as {
+      ok: boolean;
+      violations: { span: [number, number]; excerpt: string }[];
+    };
+    expect(impureData.ok).toBe(false);
+    expect(impureData.violations[0]?.excerpt).toBe('过滤敏感内容');
+    expect('请过滤敏感内容。'.slice(...(impureData.violations[0]?.span ?? [0, 0]))).toBe(
+      impureData.violations[0]?.excerpt,
+    );
+
+    const pure = await app.inject({
+      method: 'POST',
+      url: '/api/v1/prompts/check',
+      payload: { layer: 'L1', content: '你是小说主笔，只写当前章节。' },
+    });
+    expect((dataOf(pure) as { ok: boolean }).ok).toBe(true);
+  });
+
   it('全局设置：#52 GET/PUT（exfiltrationAck 幂等）；非法值 400', async () => {
     const initial = await app.inject({ method: 'GET', url: '/api/v1/settings' });
     expect(initial.statusCode).toBe(200);
