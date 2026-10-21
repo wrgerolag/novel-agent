@@ -432,7 +432,7 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
         .filter((item) => item !== '');
       await api.updateOutline(l0.id, payload);
       await load();
-      setNotice('上级大纲已更新：L1/L2 已失效，请重新确认 L2 后才能进入创作。');
+      setNotice('上级大纲已更新：L1/L2 已失效，需重新生成并确认 L2 后才能进入创作。');
       notify('L0 已保存', '下级 L1/L2 已失效，需重新确认');
     } catch (catchError) {
       setError(errorText(catchError, '大纲保存失败'));
@@ -521,7 +521,7 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
 
           {descendantsInvalidated ? (
             <p role="alert" style={{ color: 'var(--amber)' }}>
-              上级大纲已更新，L1/L2 已被标记为失效；请重新确认 L1 与 L2 后才能进入创作。
+              上级大纲已更新，L1/L2 已被标记为失效；需重新生成并确认 L1/L2 后才能进入创作。
             </p>
           ) : null}
 
@@ -553,7 +553,11 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
 
           <Panel title="创作门禁">
             <div className="row">
-              <Button variant="primary" onClick={confirmL2} disabled={saving || l2 === null || canCreate}>
+              <Button
+                variant="primary"
+                onClick={confirmL2}
+                disabled={saving || l2 === null || canCreate || l1?.status !== 'confirmed'}
+              >
                 {canCreate ? 'L2 已确认' : '确认 L2'}
               </Button>
               <Button
