@@ -1,0 +1,27 @@
+/* S1-UI-01：与 docs/原型-小说创作智能体-v0.2.html 的 :root 逐项一致。
+   由 `pnpm verify:tokens` 脚本比对（差异必须为 0）；不要在组件里写死颜色。 */
+:root{
+  --paper:#F5F2EA;
+  --paper-2:#FBF9F3;
+  --paper-3:#EFEBE0;
+  --ink:#1B1917;
+  --ink-2:#5C564C;
+  --ink-3:#8C8577;
+  --rule:#DDD6C7;
+  --rule-strong:#C6BCA7;
+  --accent:#B5382E;
+  --accent-ink:#8C2820;
+  --accent-weak:#F2E1DC;
+  --green:#2F5D4E;
+  --green-weak:#E3EDE7;
+  --amber:#94642A;
+  --amber-weak:#F3E8D6;
+  --sans:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  --serif:"LXGW WenKai Screen","LXGW WenKai","Songti SC","Source Han Serif SC","SimSun",serif;
+  --mono:"JetBrains Mono","SFMono-Regular",Consolas,monospace;
+  --r1:4px; --r2:8px; --r3:14px;
+  --sh1:0 1px 2px rgba(27,25,23,.05);
+  --sh2:0 10px 30px rgba(27,25,23,.08);
+  --t-fast:160ms; --t-base:320ms;
+  --ease:cubic-bezier(.16,1,.3,1);
+}

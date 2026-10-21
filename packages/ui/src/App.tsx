@@ -1,25 +1,169 @@
-import type { ReactElement } from 'react';
-import type { NovelId } from '@novel/shared-types';
-
 /**
- * 骨架期占位页（S1-UI-01 起接入真实路由与 design tokens）。
+ * S1-UI-01 应用壳：hash 路由 + 左侧导航 + ⌘K 命令面板 + Toast 容器。
  *
- * 同时演示架构 §3.2 规则①：ui 只从 @novel/shared-types 取**类型**，
- * 不 import 任何其它 packages/*（由根 `pnpm verify` 断言）。
+ * 8 个演示页面（作品库/档案/大纲/工作台/统计/导入导出/设置/组件库）与
+ * 12 个组件示例页；不 import 任何后端包（架构 §3.2 规则①）。
  */
-export interface AppProps {
-  /** 预创建工作 id（骨架期未使用，仅固定契约形状）。 */
-  readonly workId?: NovelId;
+'use strict';
+
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import './styles/global.css';
+import { Button, type ToastMessage } from './components';
+import { AppProviders, type PageCommand } from './context';
+import { CommandPalette, type PaletteCommand } from './features/CommandPalette';
+import { NAV_PAGES, parseRoute, routeFor, titleFor } from './navigation';
+import { ArchivePage, OutlinePage } from './pages/ArchiveOutlinePages';
+import { ComponentsPage, ComponentDemoPage } from './pages/ComponentsPages';
+import { LibraryPage } from './pages/LibraryPage';
+import { SettingsPage, TransferPage } from './pages/SettingsTransferPages';
+import { StatsPage, WorkspacePage } from './pages/WorkspaceStatsPages';
+
+function currentRoute(): { page: string; component?: string } {
+  return parseRoute(window.location.hash);
 }
 
-export default function App({ workId }: AppProps = {}): ReactElement {
-  // 骨架期显式消费入参，避免 noUnusedParameters 误报；S1-UI-01 起接入路由参数。
-  void workId;
+export default function App(): ReactElement {
+  const [route, setRoute] = useState(currentRoute);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteCommands, setPaletteCommands] = useState<readonly PaletteCommand[]>([]);
+  const [toasts, setToasts] = useState<readonly ToastMessage[]>([]);
+  const pageProvider = useRef<() => readonly PageCommand[]>(() => []);
+  const toastSeq = useRef(1);
+
+  const notify = useCallback((title: string, message?: string, variant?: 'success' | 'error'): void => {
+    const id = toastSeq.current;
+    toastSeq.current += 1;
+    setToasts((current) => [...current, {
+      id,
+      title,
+      ...(message === undefined ? {} : { message }),
+      ...(variant === undefined ? {} : { variant }),
+    }]);
+  }, []);
+
+  const setPageCommandProvider = useCallback((provider: () => readonly PageCommand[]): void => {
+    pageProvider.current = provider;
+  }, []);
+
+  useEffect(() => {
+    const onHashChange = (): void => setRoute(currentRoute());
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  useEffect(() => {
+    document.title = `${titleFor(route)} · 小说创作智能体`;
+    document.documentElement.lang = 'zh-CN';
+  }, [route]);
+
+  const navigate = useCallback((page: string): void => {
+    window.location.hash = routeFor(page);
+  }, []);
+
+  const navCommands = useMemo<readonly PaletteCommand[]>(
+    () =>
+      NAV_PAGES.map((page) => ({
+        id: `nav.${page.id}`,
+        label: `前往：${page.label}`,
+        hint: page.id,
+        group: '导航',
+        run: () => navigate(page.id),
+      })),
+    [navigate],
+  );
+
+  const openPalette = useCallback((): void => {
+    const pageCommands = pageProvider.current().map<PaletteCommand>((command) => ({ ...command, group: '页面' }));
+    setPaletteCommands([...pageCommands, ...navCommands]);
+    setPaletteOpen(true);
+  }, [navCommands]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        if (paletteOpen) setPaletteOpen(false);
+        else openPalette();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [openPalette, paletteOpen]);
+
+  const renderPage = (): ReactElement => {
+    if (route.page === 'components') {
+      return route.component === undefined ? <ComponentsPage /> : <ComponentDemoPage slug={route.component} />;
+    }
+    switch (route.page) {
+      case 'archive':
+        return <ArchivePage />;
+      case 'outline':
+        return <OutlinePage />;
+      case 'workspace':
+        return <WorkspacePage />;
+      case 'stats':
+        return <StatsPage />;
+      case 'transfer':
+        return <TransferPage />;
+      case 'settings':
+        return <SettingsPage />;
+      case 'works':
+      default:
+        return <LibraryPage />;
+    }
+  };
 
   return (
-    <main className="app-skeleton">
-      <h1>小说创作智能体</h1>
-      <p>monorepo 骨架已就绪（S1-INF-01）；界面开发自 S1-UI-01 起。</p>
-    </main>
+    <AppProviders
+      setPageCommandProvider={setPageCommandProvider}
+      notify={notify}
+      toasts={toasts}
+      dismissToast={(id) => setToasts((current) => current.filter((toast) => toast.id !== id))}
+    >
+      <a className="skip-link" href="#main-content">跳到主内容</a>
+      <div className="app-shell">
+        <aside className="rail" aria-label="主导航">
+          <div className="brand" aria-hidden="true">墨</div>
+          <nav className="rail-nav" aria-label="页面">
+            {NAV_PAGES.map((page) => (
+              <a
+                key={page.id}
+                className="rail-btn"
+                href={routeFor(page.id)}
+                aria-current={route.page === page.id ? 'page' : undefined}
+              >
+                <span className="rail-icon" aria-hidden="true">{page.icon}</span>
+                <span>{page.label}</span>
+              </a>
+            ))}
+          </nav>
+          <div className="rail-foot">S1 · v0.1</div>
+        </aside>
+
+        <div className="main">
+          <header className="topbar">
+            <div className="topbar__title">{titleFor(route)}</div>
+            <div className="topbar__hint">
+              <Button size="sm" variant="ghost" onClick={openPalette} aria-label="打开命令面板（Ctrl+K）">
+                命令面板 <span className="kbd" aria-hidden="true">Ctrl K</span>
+              </Button>
+            </div>
+          </header>
+          <main className="content" id="main-content" tabIndex={-1}>
+            {renderPage()}
+          </main>
+        </div>
+      </div>
+
+      <CommandPalette
+        open={paletteOpen}
+        commands={paletteCommands}
+        onClose={() => setPaletteOpen(false)}
+        onRun={(command) => {
+          setPaletteOpen(false);
+          command.run();
+        }}
+      />
+    </AppProviders>
   );
 }

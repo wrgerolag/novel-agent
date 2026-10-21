@@ -1,0 +1,126 @@
+// @vitest-environment jsdom
+/**
+ * S1-UI-01 验收：8 个页面 + 12 个组件示例页 axe 0 critical；
+ * ⌘K 键盘完成「切页 → 命令面板 → 页内命令」。
+ */
+'use strict';
+
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import axe from 'axe-core';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import App from './App';
+import { COMPONENT_NAMES, componentSlug } from './components';
+import { NAV_PAGES } from './navigation';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root | null = null;
+let container: HTMLElement;
+
+async function renderAt(hash: string): Promise<void> {
+  window.location.hash = hash;
+  window.dispatchEvent(new HashChangeEvent('hashchange'));
+  await act(async () => {
+    await Promise.resolve();
+  });
+}
+
+async function renderApp(): Promise<void> {
+  container = document.getElementById('root') as HTMLElement;
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(<App />);
+  });
+}
+
+async function setInput(input: HTMLInputElement, value: string): Promise<void> {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  setter?.call(input, value);
+  await act(async () => {
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+async function press(target: EventTarget, key: string, options: KeyboardEventInit = {}): Promise<void> {
+  await act(async () => {
+    target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+beforeEach(async () => {
+  document.body.innerHTML = '<div id="root"></div>';
+  document.title = '小说创作智能体';
+  document.documentElement.lang = 'zh-CN';
+  window.location.hash = '#/works';
+});
+
+afterEach(async () => {
+  await act(async () => {
+    root?.unmount();
+  });
+  root = null;
+  document.body.innerHTML = '';
+});
+
+describe('S1-UI-01 无障碍与键盘流程', () => {
+  it('8 个页面 + 12 个组件示例页 axe 0 critical', async () => {
+    await renderApp();
+    const routes = [
+      ...NAV_PAGES.map((page) => `#/${page.id}`),
+      ...COMPONENT_NAMES.map((name) => `#/components/${componentSlug(name)}`),
+    ];
+    const failures: string[] = [];
+    for (const route of routes) {
+      await renderAt(route);
+      const results = await axe.run(container, {
+        runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa'] },
+        rules: { 'color-contrast': { enabled: false } },
+      });
+      const critical = results.violations.filter((violation) => violation.impact === 'critical');
+      if (critical.length > 0) {
+        failures.push(`${route}: ${critical.map((violation) => violation.id).join(',')}`);
+      }
+    }
+    expect(failures).toEqual([]);
+    expect(routes).toHaveLength(20);
+  });
+
+  it('12 个组件各有独立示例页并逐一枚举', async () => {
+    await renderApp();
+    await renderAt('#/components');
+    const links = [...(container.querySelectorAll<HTMLAnchorElement>('.component-link'))];
+    expect(links).toHaveLength(12);
+    for (const name of COMPONENT_NAMES) {
+      const slug = componentSlug(name);
+      await renderAt(`#/components/${slug}`);
+      expect(container.querySelector(`[data-testid="component-demo-${slug}"]`)).not.toBeNull();
+      expect(container.querySelector('h1')?.textContent).toContain(name);
+    }
+  });
+
+  it('⌘K：切页 → 打开命令面板 → 执行页内命令', async () => {
+    await renderApp();
+    expect(container.querySelector('h1')?.textContent).toContain('作品库');
+
+    await press(window, 'k', { ctrlKey: true });
+    const palette = document.querySelector('[role="dialog"][aria-label="命令面板"]');
+    expect(palette).not.toBeNull();
+    const input = document.querySelector<HTMLInputElement>('.command-input');
+    expect(input).not.toBeNull();
+    expect(document.activeElement).toBe(input);
+
+    await setInput(input as HTMLInputElement, '设置');
+    await press(input as HTMLInputElement, 'Enter');
+    expect(window.location.hash).toBe('#/settings');
+    expect(container.querySelector('h1')?.textContent).toContain('设置');
+
+    await press(window, 'k', { ctrlKey: true });
+    const secondInput = document.querySelector<HTMLInputElement>('.command-input');
+    expect(secondInput).not.toBeNull();
+    await setInput(secondInput as HTMLInputElement, '保存设置');
+    await press(secondInput as HTMLInputElement, 'Enter');
+    expect(container.textContent).toContain('设置已保存');
+  });
+});

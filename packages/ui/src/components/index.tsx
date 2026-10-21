@@ -1,0 +1,486 @@
+/**
+ * S1-UI-01 基础组件（12 个）：Button / Chip / Panel / Rule / StatStrip /
+ * Skeleton / Toast / Dialog / Drawer / Tabs / VirtualList / DiffView。
+ *
+ * 约束：
+ * - 只消费 CSS token，不写死颜色；
+ * - 每个交互组件都有可见焦点与可访问名称（axe 0 critical）；
+ * - 组件不依赖业务状态，页面只组合。
+ */
+'use strict';
+
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ButtonHTMLAttributes,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
+
+// ── Button ────────────────────────────────────────────────────────────────
+export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  readonly variant?: 'primary' | 'secondary' | 'ghost' | 'danger';
+  readonly size?: 'sm' | 'md' | 'lg';
+}
+
+export function Button({
+  variant = 'secondary',
+  size = 'md',
+  className = '',
+  type = 'button',
+  ...rest
+}: ButtonProps): ReactElement {
+  const variantClass = variant === 'secondary' ? '' : ` ui-button--${variant}`;
+  return (
+    <button
+      type={type}
+      className={`ui-button${variantClass}${size === 'md' ? '' : ` ui-button--${size}`}${className === '' ? '' : ` ${className}`}`}
+      {...rest}
+    />
+  );
+}
+
+// ── Chip ─────────────────────────────────────────────────────────────────
+export interface ChipProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  readonly selected?: boolean;
+  readonly tone?: 'accent' | 'green' | 'amber';
+}
+
+export function Chip({
+  selected = false,
+  tone = 'accent',
+  className = '',
+  type = 'button',
+  ...rest
+}: ChipProps): ReactElement {
+  return (
+    <button
+      type={type}
+      aria-pressed={selected}
+      className={`ui-chip${tone === 'accent' ? '' : ` ui-chip--${tone}`}${className === '' ? '' : ` ${className}`}`}
+      {...rest}
+    />
+  );
+}
+
+// ── Panel ────────────────────────────────────────────────────────────────
+export interface PanelProps {
+  readonly title: ReactNode;
+  readonly actions?: ReactNode;
+  readonly children: ReactNode;
+  readonly className?: string;
+}
+
+export function Panel({ title, actions, children, className = '' }: PanelProps): ReactElement {
+  const id = useId();
+  return (
+    <section className={`ui-panel${className === '' ? '' : ` ${className}`}`} aria-labelledby={id}>
+      <header className="ui-panel__head">
+        <h2 className="ui-panel__title" id={id}>{title}</h2>
+        {actions === undefined ? null : <div className="row">{actions}</div>}
+      </header>
+      <div className="ui-panel__body">{children}</div>
+    </section>
+  );
+}
+
+// ── Rule ─────────────────────────────────────────────────────────────────
+export function Rule({ label }: { readonly label?: string }): ReactElement {
+  return (
+    <div className="ui-rule" role={label === undefined ? 'separator' : undefined}>
+      {label === undefined ? <span className="visually-hidden">分隔线</span> : <span>{label}</span>}
+    </div>
+  );
+}
+
+// ── StatStrip ────────────────────────────────────────────────────────────
+export interface StatItem {
+  readonly label: string;
+  readonly value: ReactNode;
+  readonly hint?: string;
+}
+
+export function StatStrip({ items }: { readonly items: readonly StatItem[] }): ReactElement {
+  return (
+    <dl className="ui-stat-strip">
+      {items.map((item) => (
+        <div className="ui-stat" key={item.label}>
+          <dt className="ui-stat__label">{item.label}</dt>
+          <dd className="ui-stat__value">{item.value}</dd>
+          {item.hint === undefined ? null : <dd className="ui-stat__hint">{item.hint}</dd>}
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+// ── Skeleton ─────────────────────────────────────────────────────────────
+export function Skeleton({
+  width = '100%',
+  height = 14,
+  lines = 1,
+  label = '正在加载',
+}: {
+  readonly width?: number | string;
+  readonly height?: number;
+  readonly lines?: number;
+  readonly label?: string;
+}): ReactElement {
+  return (
+    <div role="status" aria-live="polite" aria-busy="true">
+      <span className="visually-hidden">{label}</span>
+      {Array.from({ length: lines }, (_, index) => (
+        <div
+          key={index}
+          className="ui-skeleton"
+          style={{ width: index === lines - 1 && lines > 1 ? '62%' : width, height, marginBottom: 8 }}
+        />
+      ))}
+    </div>
+  );
+}
+
+// ── Toast ────────────────────────────────────────────────────────────────
+export interface ToastMessage {
+  readonly id: number;
+  readonly title: string;
+  readonly message?: string;
+  readonly variant?: 'success' | 'error';
+}
+
+export function ToastRegion({
+  toasts,
+  onDismiss,
+}: {
+  readonly toasts: readonly ToastMessage[];
+  readonly onDismiss: (id: number) => void;
+}): ReactElement {
+  return (
+    <div className="ui-toast-region" aria-live="polite" aria-atomic="false">
+      {toasts.map((toast) => (
+        <div
+          key={toast.id}
+          className={`ui-toast${toast.variant === 'error' ? ' ui-toast--error' : ''}`}
+          role={toast.variant === 'error' ? 'alert' : 'status'}
+        >
+          <div className="ui-toast__body">
+            <div className="ui-toast__title">{toast.title}</div>
+            {toast.message === undefined ? null : <div className="ui-toast__msg">{toast.message}</div>}
+          </div>
+          <Button size="sm" variant="ghost" onClick={() => onDismiss(toast.id)} aria-label={`关闭通知：${toast.title}`}>
+            ×
+          </Button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ── Dialog / Drawer ──────────────────────────────────────────────────────
+function useOverlayFocus(open: boolean, onClose: () => void): React.RefObject<HTMLDivElement> {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const node = ref.current;
+    const focusables = (): HTMLElement[] =>
+      node === null
+        ? []
+        : [...node.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')].filter(
+            (element) => !element.hasAttribute('disabled'),
+          );
+    focusables()[0]?.focus();
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const list = focusables();
+      if (list.length === 0) return;
+      const first = list[0];
+      const last = list[list.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first?.focus();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      previous?.focus();
+    };
+  }, [open, onClose]);
+  return ref;
+}
+
+export interface DialogProps {
+  readonly open: boolean;
+  readonly title: string;
+  readonly onClose: () => void;
+  readonly children: ReactNode;
+  readonly footer?: ReactNode;
+}
+
+export function Dialog({ open, title, onClose, children, footer }: DialogProps): ReactElement | null {
+  const id = useId();
+  const ref = useOverlayFocus(open, onClose);
+  if (!open) return null;
+  return (
+    <div className="ui-overlay ui-overlay--center">
+      <div className="ui-dialog" role="dialog" aria-modal="true" aria-labelledby={id} ref={ref}>
+        <div className="ui-dialog__head">
+          <h2 className="ui-dialog__title" id={id}>{title}</h2>
+          <Button variant="ghost" size="sm" onClick={onClose} aria-label="关闭对话框">×</Button>
+        </div>
+        <div className="ui-dialog__body">{children}</div>
+        {footer === undefined ? null : <div className="ui-dialog__foot">{footer}</div>}
+      </div>
+    </div>
+  );
+}
+
+export function Drawer({
+  open,
+  title,
+  onClose,
+  children,
+}: {
+  readonly open: boolean;
+  readonly title: string;
+  readonly onClose: () => void;
+  readonly children: ReactNode;
+}): ReactElement | null {
+  const id = useId();
+  const ref = useOverlayFocus(open, onClose);
+  if (!open) return null;
+  return (
+    <div className="ui-overlay ui-overlay--right">
+      <div className="ui-drawer" role="dialog" aria-modal="true" aria-labelledby={id} ref={ref}>
+        <div className="ui-drawer__head">
+          <h2 className="ui-drawer__title" id={id}>{title}</h2>
+          <Button variant="ghost" size="sm" onClick={onClose} aria-label="关闭抽屉">×</Button>
+        </div>
+        <div className="ui-drawer__body">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+// ── Tabs ─────────────────────────────────────────────────────────────────
+export interface TabItem {
+  readonly id: string;
+  readonly label: string;
+  readonly content: ReactNode;
+}
+
+export function Tabs({
+  items,
+  label,
+  initialId,
+}: {
+  readonly items: readonly TabItem[];
+  readonly label: string;
+  readonly initialId?: string;
+}): ReactElement {
+  const [active, setActive] = useState(initialId ?? items[0]?.id ?? '');
+  const base = useId();
+  const refs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const current = items.find((item) => item.id === active) ?? items[0];
+
+  const onKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLButtonElement>): void => {
+      if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft' && event.key !== 'Home' && event.key !== 'End') {
+        return;
+      }
+      event.preventDefault();
+      const index = items.findIndex((item) => item.id === active);
+      const nextIndex =
+        event.key === 'Home'
+          ? 0
+          : event.key === 'End'
+            ? items.length - 1
+            : event.key === 'ArrowRight'
+              ? (index + 1) % items.length
+              : (index - 1 + items.length) % items.length;
+      const next = items[nextIndex];
+      if (next === undefined) return;
+      setActive(next.id);
+      refs.current[next.id]?.focus();
+    },
+    [active, items],
+  );
+
+  return (
+    <div>
+      <div className="ui-tabs__list" role="tablist" aria-label={label}>
+        {items.map((item) => (
+          <button
+            key={item.id}
+            ref={(element) => { refs.current[item.id] = element; }}
+            type="button"
+            role="tab"
+            className="ui-tab"
+            id={`${base}-tab-${item.id}`}
+            aria-controls={`${base}-panel-${item.id}`}
+            aria-selected={active === item.id}
+            tabIndex={active === item.id ? 0 : -1}
+            onClick={() => setActive(item.id)}
+            onKeyDown={onKeyDown}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+      {current === undefined ? null : (
+        <div
+          className="ui-tabpanel"
+          role="tabpanel"
+          id={`${base}-panel-${current.id}`}
+          aria-labelledby={`${base}-tab-${current.id}`}
+          tabIndex={0}
+        >
+          {current.content}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── VirtualList ──────────────────────────────────────────────────────────
+export interface VirtualListProps<T> {
+  readonly items: readonly T[];
+  readonly height?: number;
+  readonly itemHeight?: number;
+  readonly overscan?: number;
+  readonly label: string;
+  readonly renderItem: (item: T, index: number) => ReactNode;
+}
+
+export function VirtualList<T>({
+  items,
+  height = 320,
+  itemHeight = 32,
+  overscan = 6,
+  label,
+  renderItem,
+}: VirtualListProps<T>): ReactElement {
+  const [scrollTop, setScrollTop] = useState(0);
+  const viewport = useRef<HTMLDivElement>(null);
+  const start = Math.max(0, Math.floor(scrollTop / itemHeight) - overscan);
+  const visibleCount = Math.ceil(height / itemHeight) + overscan * 2;
+  const end = Math.min(items.length, start + visibleCount);
+  const slice = useMemo(() => items.slice(start, end), [items, start, end]);
+
+  return (
+    <div className="ui-virtual">
+      <div
+        className="ui-virtual__viewport"
+        ref={viewport}
+        style={{ height }}
+        onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+        tabIndex={0}
+        role="list"
+        aria-label={label}
+      >
+        <div className="ui-virtual__spacer" style={{ height: items.length * itemHeight, position: 'relative' }}>
+          {slice.map((item, offset) => {
+            const index = start + offset;
+            return (
+              <div
+                className="ui-virtual__item"
+                key={index}
+                role="listitem"
+                aria-setsize={items.length}
+                aria-posinset={index + 1}
+                style={{ top: index * itemHeight, height: itemHeight }}
+              >
+                <span className="ui-virtual__index">{String(index + 1).padStart(4, '0')}</span>
+                <span>{renderItem(item, index)}</span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── DiffView ─────────────────────────────────────────────────────────────
+export interface DiffRow {
+  readonly left: string;
+  readonly right: string;
+  readonly type: 'same' | 'changed' | 'added' | 'removed';
+}
+
+export function DiffView({
+  leftTitle,
+  rightTitle,
+  rows,
+}: {
+  readonly leftTitle: string;
+  readonly rightTitle: string;
+  readonly rows: readonly DiffRow[];
+}): ReactElement {
+  return (
+    <div className="ui-diff" role="table" aria-label={`${leftTitle} 与 ${rightTitle} 的差异`}>
+      <div className="ui-diff__row" role="row">
+        <div className="ui-diff__cell" role="columnheader">{leftTitle}</div>
+        <div className="ui-diff__cell" role="columnheader">{rightTitle}</div>
+      </div>
+      {rows.map((row, index) => (
+        <div className="ui-diff__row" role="row" key={index}>
+          <div
+            className={`ui-diff__cell${row.type === 'changed' || row.type === 'removed' ? ' ui-diff__cell--del' : row.type === 'added' ? ' ui-diff__cell--empty' : ''}`}
+            role="cell"
+          >
+            <span className="ui-diff__label">{row.type === 'removed' || row.type === 'changed' ? '原文' : ' '}</span>
+            {row.left}
+          </div>
+          <div
+            className={`ui-diff__cell${row.type === 'changed' || row.type === 'added' ? ' ui-diff__cell--ins' : row.type === 'removed' ? ' ui-diff__cell--empty' : ''}`}
+            role="cell"
+          >
+            <span className="ui-diff__label">{row.type === 'added' || row.type === 'changed' ? '修订' : ' '}</span>
+            {row.right}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export const COMPONENT_NAMES = [
+  'Button',
+  'Chip',
+  'Panel',
+  'Rule',
+  'StatStrip',
+  'Skeleton',
+  'Toast',
+  'Dialog',
+  'Drawer',
+  'Tabs',
+  'VirtualList',
+  'DiffView',
+] as const;
+
+export type ComponentName = (typeof COMPONENT_NAMES)[number];
+
+export function componentSlug(name: string): string {
+  return name.toLowerCase();
+}
+
+export function styleWidth(width: number | string): CSSProperties {
+  return { width };
+}

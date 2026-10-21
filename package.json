@@ -43,6 +43,7 @@
     "refs:verify": "tsx ops/refs-acceptance.ts",
     "bench:retrieval": "tsx ops/bench-retrieval.ts",
     "ops:export-smoke": "tsx ops/export-smoke.ts",
+    "verify:tokens": "tsx ops/verify-ui-tokens.ts",
     "ai08:crash": "tsx ops/ai08-crash.ts --mode=app",
     "ai08:crash:db": "tsx ops/ai08-crash.ts --mode=db"
   },
