@@ -1,83 +1,8 @@
 'use strict';
 
 import { useMemo, useState, type ReactElement } from 'react';
-import { Button, Chip, Panel, Skeleton, StatStrip, Tabs, VirtualList } from '../components';
+import { Button, Panel, Skeleton, StatStrip } from '../components';
 import { usePageCommands, useToast } from '../context';
-
-const CHAPTERS = Array.from({ length: 2000 }, (_, index) => ({
-  no: index + 1,
-  title: `第${String(index + 1)}章 · ${['雨停之后', '匿名档案', '钟楼回声', '旧疤', '双重影子'][index % 5]}`,
-}));
-
-export function WorkspacePage(): ReactElement {
-  const { notify } = useToast();
-  const commands = useMemo(
-    () => [
-      { id: 'workspace.generate', label: '生成下一章', hint: '从当前章纲继续写作', run: () => notify('已加入生成队列', '第 13 章将在章边界开始生成') },
-      { id: 'workspace.pause', label: '暂停任务', hint: '当前章完成后暂停', run: () => notify('已请求暂停', '将在当前章完成后暂停（≤5 秒不再发起新请求）') },
-    ],
-    [notify],
-  );
-  usePageCommands(commands);
-
-  return (
-    <div className="page" data-testid="page-workspace">
-      <header className="page-header">
-        <div>
-          <div className="kicker">WORKSPACE</div>
-          <h1>工作台 · 记忆档案馆</h1>
-          <p>章节树（虚拟滚动）/ 编辑器 / 智能体面板三栏；成本常驻，检查点只在章边界。</p>
-        </div>
-        <div className="row">
-          <Chip selected>自动档：大纲确认后全自动</Chip>
-          <Button variant="primary" onClick={() => notify('已加入生成队列', '第 13 章将在章边界开始生成')}>生成下一章</Button>
-        </div>
-      </header>
-
-      <div className="workspace-grid">
-        <section className="workspace-col" aria-label="章节树">
-          <Panel title="章节" actions={<span className="muted mono">2000</span>}>
-            <VirtualList
-              items={CHAPTERS}
-              height={520}
-              label="章节树（2000 章）"
-              renderItem={(chapter) => (
-                <span className="spread" style={{ width: '100%' }}>
-                  <span>{chapter.title}</span>
-                  {chapter.no === 12 ? <span className="muted">编辑中</span> : null}
-                </span>
-              )}
-            />
-          </Panel>
-        </section>
-
-        <section className="workspace-col" aria-label="编辑器">
-          <Panel title="第 12 章 · 雨停之后" actions={<span className="muted mono">2846 字 · 已保存 10:41</span>}>
-            <div className="editor-sheet">
-              <p>雨是后半夜停的。林晚站在旧档案馆的门口，雨水沿着檐角滴落，在石阶上敲出细小的回声。</p>
-              <p>她记得自己来过这里，却记不起上一次是什么时候。门内的灯没有亮，只有值班室的窗口浮着一层灰白。</p>
-              <p>“你还是来了。”周沉的声音从阴影里传来。他手里拿着一只没有署名的档案袋。</p>
-            </div>
-          </Panel>
-        </section>
-
-        <section className="workspace-col" aria-label="智能体面板">
-          <Panel title="智能体" actions={<Chip selected tone="green">写作中</Chip>}>
-            <Tabs
-              label="智能体面板"
-              items={[
-                { id: 'context', label: '上下文', content: <p>圣经 8 条 · 章纲 1 条 · 召回 6 条；预算 52%。</p> },
-                { id: 'checks', label: '校验', content: <ul className="list-plain"><li><span>人物属性冲突</span><span>0</span></li><li><span>时间线冲突</span><span>1</span></li><li><span>伏笔未回收</span><span>2</span></li></ul> },
-                { id: 'style', label: '文风', content: <p>句长 CV 0.52 · 对话 0.31 · 套话命中 0。</p> },
-                { id: 'cost', label: '成本', content: <p className="mono">本章 ¥0.0286 · 累计 ¥18.60 / ¥80.00</p> },
-              ]}
-            />
-          </Panel>
-        </section>
-      </div>
-    </div>
-  );
-}
 
 export function StatsPage(): ReactElement {
   const { notify } = useToast();

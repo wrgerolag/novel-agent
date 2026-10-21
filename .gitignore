@@ -33,3 +33,6 @@ fixtures/bench/*.txt
 
 # 半成品导入数据集由 ops/fixtures-import.ts 生成（15 万字，体积大）
 fixtures/imports/*.txt
+
+# 2000 章作品由 ops/fixtures-2000.ts 写入测试库（manifest 含随机 workId）
+fixtures/large-work/

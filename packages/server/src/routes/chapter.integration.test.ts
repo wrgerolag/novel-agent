@@ -330,6 +330,16 @@ describe('S1-API-02 章节/生成/SSE（真库）', () => {
     expect(events[0]?.event).toBe('meta');
     expect(events[events.length - 1]?.event).toBe('done');
     expect(events.some((event) => event.event === 'error')).toBe(false);
+    const eventNames = events.map((event) => event.event);
+    expect(eventNames).toContain('consistency');
+    expect(eventNames).toContain('cost');
+    expect(eventNames.lastIndexOf('done')).toBe(events.length - 1);
+    const cost = events.find((event) => event.event === 'cost')?.data as {
+      tokensIn: number;
+      costMicro: string;
+    };
+    expect(cost.tokensIn).toBeGreaterThan(0);
+    expect(typeof cost.costMicro).toBe('string');
     const ids = events.map((event) => Number(event.id));
     expect(ids.every((id, index) => index === 0 || id > (ids[index - 1] ?? 0))).toBe(true);
 
@@ -549,5 +559,17 @@ describe('S1-API-02 章节/生成/SSE（真库）', () => {
     const chapter = await api('GET', `/chapters/${chapter1}`);
     expect((dataOf(chapter).chapter as { status: string }).status).toBe('draft');
     gatewayMode = 'ok';
+
+    // 失败后 paused 任务不能永久挡住重试：startGeneration 先取消同作品 paused 章任务
+    const retry = await api(
+      'POST',
+      `/chapters/${chapter1}/generations`,
+      {},
+      { 'idempotency-key': 'retry-after-fail' },
+    );
+    expect(retry.status).toBe(202);
+    const retryId = String(dataOf(retry).generationId);
+    const retryEvents = await readSse(`/generations/${retryId}/stream`);
+    expect(retryEvents[retryEvents.length - 1]?.event).toBe('done');
   });
 });

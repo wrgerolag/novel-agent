@@ -183,6 +183,8 @@ export interface ChapterStore {
   rollback(chapterId: string, targetVersionId: string): Promise<{ version: ChapterVersionBodyRecord; chapter: ChapterSummaryRecord }>;
   adopt(chapterId: string, versionId?: string): Promise<ChapterSummaryRecord>;
 
+  /** 取消同作品 chapter_write 的 paused 任务（重试生成前调用，释放 ux_active_task）。 */
+  cancelPausedChapterTasks(workId: string): Promise<number>;
   createChapterGeneration(input: CreateChapterGenerationInput): Promise<CreateChapterGenerationResult>;
   markGenerationRunning(id: string): Promise<void>;
   updateGenerationMeta(id: string, input: UpdateGenerationMetaInput): Promise<void>;

@@ -19,7 +19,8 @@ import { LibraryPage } from './pages/LibraryPage';
 import { NewWorkWizardPage } from './pages/NewWorkWizardPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { TransferPage } from './pages/SettingsTransferPages';
-import { StatsPage, WorkspacePage } from './pages/WorkspaceStatsPages';
+import { StatsPage } from './pages/WorkspaceStatsPages';
+import { WorkspacePage } from './pages/WorkspacePage';
 import type { AppRoute } from './navigation';
 
 function currentRoute(): AppRoute {
@@ -71,7 +72,16 @@ export default function App(): ReactElement {
         label: `前往：${page.label}`,
         hint: page.id,
         group: '导航',
-        run: () => navigate(page.id),
+        run: () => {
+          if (page.id === 'workspace') {
+            const last = localStorage.getItem('novel:lastWorkId');
+            if (last !== null && last !== '') {
+              window.location.hash = `#/works/${last}/workspace`;
+              return;
+            }
+          }
+          navigate(page.id);
+        },
       })),
     [navigate],
   );
@@ -103,7 +113,14 @@ export default function App(): ReactElement {
     if (route.page === 'works' && route.segments[1] === 'outline') {
       return <OutlinePage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;
     }
-    if (route.page === 'works' && route.segments[1] === 'workspace') return <WorkspacePage />;
+    if (route.page === 'works' && route.segments[1] === 'workspace') {
+      return (
+        <WorkspacePage
+          {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })}
+          {...(route.segments[2] === undefined ? {} : { chapterNo: route.segments[2] })}
+        />
+      );
+    }
     if (route.page === 'import') return <ImportPage />;
     if (route.page === 'components') {
       return route.segments[0] === undefined ? <ComponentsPage /> : <ComponentDemoPage slug={route.segments[0]} />;

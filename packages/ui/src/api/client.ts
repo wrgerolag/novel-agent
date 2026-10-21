@@ -31,11 +31,15 @@ async function request<T>(
   method: string,
   path: string,
   body?: unknown,
+  headers: Record<string, string> = {},
 ): Promise<T> {
   const isForm = typeof FormData !== 'undefined' && body instanceof FormData;
   const response = await fetch(`${API_BASE}${path}`, {
     method,
-    headers: isForm ? {} : body === undefined ? {} : { 'content-type': 'application/json' },
+    headers: {
+      ...(isForm || body === undefined ? {} : { 'content-type': 'application/json' }),
+      ...headers,
+    },
     ...(body === undefined ? {} : { body: isForm ? body : JSON.stringify(body) }),
   });
   const envelope = (await response.json().catch(() => ({}))) as Partial<Envelope<T>>;
@@ -122,6 +126,82 @@ export interface ArchiveView {
   readonly characters: readonly ArchiveCharacter[];
   readonly world: readonly ArchiveWorld[];
   readonly style: ArchiveStyle | null;
+}
+
+export interface ChapterItem {
+  readonly id: string;
+  readonly workId: string;
+  readonly chapterNo: number;
+  readonly volumeNo: number;
+  readonly title: string | null;
+  readonly orderIndex: number;
+  readonly status: string;
+  readonly currentVersionId: string | null;
+  readonly adoptedVersionId: string | null;
+  readonly wordCount: number;
+  readonly rowVersion: number;
+  readonly updatedAt: string;
+}
+
+export interface ChapterVersionItem {
+  readonly id: string;
+  readonly versionNo: number;
+  readonly body: string;
+  readonly wordCount: number;
+  readonly origin: string;
+  readonly createdAt: string;
+}
+
+export interface ChapterDetailView {
+  readonly chapter: ChapterItem;
+  readonly currentVersion: ChapterVersionItem | null;
+  readonly meta: Record<string, unknown> | null;
+}
+
+export interface GenerationView {
+  readonly id: string;
+  readonly workId: string;
+  readonly chapterId: string | null;
+  readonly taskId: string | null;
+  readonly status: string;
+  readonly tokensIn: number;
+  readonly tokensOut: number;
+  readonly costMicro: string;
+  readonly durationMs: number | null;
+  readonly ttftMs: number | null;
+  readonly errorCode: string | null;
+  readonly usage: { tokensIn: number; tokensOut: number; costMicro: string; calls: number };
+  readonly version: { id: string; versionNo: number; wordCount: number } | null;
+}
+
+export interface GenerationStreamHandlers {
+  readonly onMeta?: (data: Record<string, unknown>) => void;
+  readonly onToken?: (text: string, index: number) => void;
+  readonly onConsistency?: (data: { open: number; issues: readonly Record<string, unknown>[] }) => void;
+  readonly onStyle?: (data: Record<string, unknown>) => void;
+  readonly onCost?: (data: Record<string, unknown>) => void;
+  readonly onDone?: (data: Record<string, unknown>) => void;
+  readonly onError?: (data: { code: string; message: string; retryable: boolean; taskId?: string }) => void;
+  readonly onResync?: (data: Record<string, unknown>) => void;
+}
+
+export interface ExportScopeView {
+  readonly scope: 'all' | 'volume' | 'range';
+  readonly volumeNo?: number;
+  readonly fromChapter?: number;
+  readonly toChapter?: number;
+}
+
+export interface ExportView {
+  readonly id: string;
+  readonly workId: string;
+  readonly format: 'txt' | 'docx' | 'epub';
+  readonly status: 'queued' | 'running' | 'completed' | 'failed';
+  readonly progress: number;
+  readonly fileName: string | null;
+  readonly sizeBytes: number | null;
+  readonly wordCount: number;
+  readonly errorCode: string | null;
 }
 
 export interface OutlineView {
@@ -220,6 +300,55 @@ export const api = {
   },
   getWork(id: string): Promise<WorkItem> {
     return request('GET', `/works/${id}`);
+  },
+  async listAllChapters(workId: string): Promise<readonly ChapterItem[]> {
+    const items: ChapterItem[] = [];
+    let cursor: string | null = null;
+    do {
+      const page: { items: readonly ChapterItem[]; nextCursor: string | null } = await request(
+        'GET',
+        `/works/${workId}/chapters?limit=200${cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`}`,
+      );
+      items.push(...page.items);
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    return items;
+  },
+  getChapter(id: string): Promise<ChapterDetailView> {
+    return request('GET', `/chapters/${id}`);
+  },
+  saveChapterVersion(chapterId: string, body: string): Promise<{ version: ChapterVersionItem; chapter: ChapterItem }> {
+    return request('POST', `/chapters/${chapterId}/versions`, { body, origin: 'human' });
+  },
+  startGeneration(chapterId: string, idempotencyKey: string): Promise<{
+    generationId: string;
+    taskId: string;
+    deduped: boolean;
+  }> {
+    return request('POST', `/chapters/${chapterId}/generations`, { kind: 'chapter' }, {
+      'idempotency-key': idempotencyKey,
+    });
+  },
+  regenerate(chapterId: string): Promise<{ generationId: string; taskId: string; deduped: boolean }> {
+    return request('POST', `/chapters/${chapterId}/regenerate`, {});
+  },
+  adopt(chapterId: string, versionId?: string): Promise<ChapterItem> {
+    return request('POST', `/chapters/${chapterId}/adopt`, versionId === undefined ? {} : { versionId });
+  },
+  getGeneration(id: string): Promise<GenerationView> {
+    return request('GET', `/generations/${id}`);
+  },
+  pauseTask(id: string): Promise<Record<string, unknown>> {
+    return request('POST', `/tasks/${id}/pause`);
+  },
+  createExport(workId: string, input: { format: 'txt' | 'docx' | 'epub'; scope: ExportScopeView }): Promise<{ exportId: string; status: string; progress: number }> {
+    return request('POST', `/works/${workId}/export`, input);
+  },
+  getExport(id: string): Promise<ExportView> {
+    return request('GET', `/exports/${id}`);
+  },
+  exportDownloadUrl(id: string): string {
+    return `${API_BASE}/exports/${id}/download`;
   },
   setArchived(id: string, archived: boolean): Promise<WorkItem> {
     return request('POST', `/works/${id}/${archived ? 'archive' : 'restore'}`);
@@ -367,3 +496,83 @@ export const api = {
     return request('GET', `/works/${workId}/consistency-issues`);
   },
 };
+
+/** 读取生成 SSE；返回最后收到的事件 id（断线可传回重连）。 */
+export async function streamGeneration(
+  generationId: string,
+  handlers: GenerationStreamHandlers,
+  options: { readonly lastEventId?: string; readonly signal?: AbortSignal } = {},
+): Promise<string | undefined> {
+  const response = await fetch(`${API_BASE}/generations/${generationId}/stream`, {
+    headers: {
+      accept: 'text/event-stream',
+      ...(options.lastEventId === undefined ? {} : { 'last-event-id': options.lastEventId }),
+    },
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  if (!response.ok) {
+    const envelope = (await response.json().catch(() => ({}))) as { code?: string; message?: string };
+    throw new ApiError(envelope.code ?? 'E_INTERNAL', envelope.message ?? `HTTP ${String(response.status)}`, response.status);
+  }
+  const reader = response.body?.getReader();
+  if (reader === undefined) throw new Error('SSE 响应没有 body');
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let lastId: string | undefined = options.lastEventId;
+  let stopped = false;
+  try {
+    while (!stopped) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let index = buffer.indexOf('\n\n');
+      while (index >= 0) {
+        const block = buffer.slice(0, index);
+        buffer = buffer.slice(index + 2);
+        let id = '';
+        let event = 'message';
+        const dataLines: string[] = [];
+        for (const line of block.split(/\r?\n/u)) {
+          if (line.startsWith(':')) continue;
+          if (line.startsWith('id:')) id = line.slice(3).trim();
+          else if (line.startsWith('event:')) event = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+        }
+        if (id !== '') lastId = id;
+        if (dataLines.length > 0) {
+          const data = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+          if (event === 'meta') handlers.onMeta?.(data);
+          else if (event === 'token') handlers.onToken?.(String(data.text ?? ''), Number(data.i ?? 0));
+          else if (event === 'consistency') {
+            handlers.onConsistency?.({
+              open: Number(data.open ?? 0),
+              issues: Array.isArray(data.issues) ? (data.issues as Record<string, unknown>[]) : [],
+            });
+          } else if (event === 'style') handlers.onStyle?.(data);
+          else if (event === 'cost') handlers.onCost?.(data);
+          else if (event === 'done') {
+            handlers.onDone?.(data);
+            stopped = true;
+          } else if (event === 'error') {
+            handlers.onError?.({
+              code: String(data.code ?? 'E_MODEL_5XX'),
+              message: String(data.message ?? '生成失败'),
+              retryable: data.retryable === true,
+              ...(typeof data.taskId === 'string' ? { taskId: data.taskId } : {}),
+            });
+            stopped = true;
+          } else if (event === 'resync') {
+            handlers.onResync?.(data);
+            stopped = true;
+          }
+        }
+        if (stopped) break;
+        index = buffer.indexOf('\n\n');
+      }
+      if (stopped) break;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return lastId;
+}

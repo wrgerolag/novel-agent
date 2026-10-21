@@ -326,10 +326,31 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         status: 'completed',
         durationMs: result.durationMs,
       });
+      hub.publish(params.generationId, 'consistency', {
+        open: result.rules.issues.length,
+        issues: result.rules.issues.map((issue, index) => ({
+          id: `${params.generationId}-c${String(index)}`,
+          dimension: issue.dimension,
+          severity: issue.severity,
+          span: issue.span,
+          quote: issue.quote,
+          evidence: issue.evidence,
+        })),
+      });
       hub.publish(params.generationId, 'style', {
         metrics: result.style.metrics,
         hits: result.style.hits.length,
         revision: { available: true, autoReviseOn: false },
+      });
+      const usage = await chapterStore.getGeneration(params.generationId);
+      hub.publish(params.generationId, 'cost', {
+        tokensIn: usage?.usage.tokensIn ?? 0,
+        tokensOut: usage?.usage.tokensOut ?? 0,
+        costMicro: usage?.usage.costMicro ?? '0',
+        byRole: { writer: usage?.usage.costMicro ?? '0' },
+        cache: { hitTokens: 0, missTokens: usage?.usage.tokensIn ?? 0 },
+        cumulativeMicro: usage?.usage.costMicro ?? '0',
+        budgetPct: 0,
       });
       hub.publish(params.generationId, 'done', {
         status: 'completed',
@@ -415,6 +436,9 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       });
     }
     const gateway = gatewayForGeneration();
+
+    // 上一次生成失败后 task 会 paused；ux_active_task 会挡住重试，先清掉同作品 paused 的章任务。
+    await chapterStore.cancelPausedChapterTasks(chapter.workId);
 
     const bucket = Math.floor(Date.now() / 300_000);
     const dedupeKey =

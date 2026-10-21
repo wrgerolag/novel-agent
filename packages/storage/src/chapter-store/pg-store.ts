@@ -467,6 +467,21 @@ export function createChapterStore(pool: Pool): ChapterStore {
       });
     },
 
+    async cancelPausedChapterTasks(workId) {
+      const result = await pool.query(
+        `UPDATE tasks t
+            SET status = 'cancelled', pause_requested = false, finished_at = now(),
+                row_version = row_version + 1, updated_at = now()
+          WHERE t.work_id = $1 AND t.type = 'chapter_write' AND t.status = 'paused'
+            AND NOT EXISTS (
+              SELECT 1 FROM generations g
+               WHERE g.task_id = t.id AND g.status IN ('queued', 'running')
+            )`,
+        [workId],
+      );
+      return result.rowCount ?? 0;
+    },
+
     async createChapterGeneration(input) {
       try {
         return await inTransaction(pool, async (client) => {
