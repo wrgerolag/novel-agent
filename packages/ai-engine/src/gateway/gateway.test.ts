@@ -253,4 +253,27 @@ describe('③ FakeProvider 三次重放完全一致 + 0 次真实网络调用', 
     await fake.streamChat(REQUEST);
     await expect(fake.streamChat(REQUEST)).rejects.toThrow(/剧本已耗尽/);
   });
+
+  it('QA-01：途中截断保留 partialText，且调用次数仍为 1', async () => {
+    const fake = createFakeGateway([{ text: '雨落在瓦上。', truncateAt: 3 }]);
+    const deltas: string[] = [];
+    let caught: unknown;
+    try {
+      await fake.streamChat(REQUEST, (delta) => deltas.push(delta));
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toMatchObject({
+      code: 'E_STREAM_TRUNCATED',
+      partialText: '雨落在',
+    });
+    expect(deltas.join('')).toBe('雨落在');
+    expect(fake.calls()).toBe(1);
+  });
+
+  it('QA-01：超时由剧本错误码表达', async () => {
+    const fake = createFakeGateway([{ text: '', error: 'E_MODEL_TIMEOUT' }]);
+    await expect(fake.streamChat(REQUEST)).rejects.toMatchObject({ code: 'E_MODEL_TIMEOUT' });
+    expect(fake.calls()).toBe(1);
+  });
 });

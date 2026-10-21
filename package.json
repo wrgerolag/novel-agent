@@ -36,6 +36,9 @@
     "fixtures:bench": "tsx ops/fixtures-bench.ts",
     "fixtures:style": "tsx ops/fixtures-style.ts",
     "fixtures:snapshots": "tsx ops/fixtures-snapshots.ts",
+    "test:pg-init": "tsx ops/test-pg-init.ts",
+    "test:redis-init": "tsx ops/test-redis-init.ts",
+    "test:env-up": "tsx ops/test-pg-init.ts && tsx ops/test-redis-init.ts",
     "refs:verify": "tsx ops/refs-acceptance.ts",
     "bench:retrieval": "tsx ops/bench-retrieval.ts"
   },

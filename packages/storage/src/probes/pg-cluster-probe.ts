@@ -29,7 +29,13 @@ const FORBIDDEN_DATA_DIRS = [
 export type ClusterRunner = (exe: string, args: readonly string[]) => { readonly stdout: string };
 
 export const defaultClusterRunner: ClusterRunner = (exe, args) => ({
-  stdout: execFileSync(exe, [...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }),
+  // pg_ctl -w 的就绪探测走 libpq：默认会用 OS 用户 ASUS 连接（角色不存在）而一直等待。
+  // 显式 PGUSER=postgres 让「启动完成」判定与测试集群的 superuser 一致。
+  stdout: execFileSync(exe, [...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, PGUSER: 'postgres', PGPASSWORD: '' },
+  }),
 });
 
 export interface PgClusterConfig {

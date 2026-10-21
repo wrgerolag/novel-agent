@@ -7,71 +7,35 @@
  * 为什么必须真库：这四条口径的对象都是**PG 的行为**——row_version 影响行数、
  * 事务回滚、partial unique、连接池回收。用 mock 测它们等于测自己写的假设。
  */
-import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createPgPool, type PgPool } from './drivers/pg/pool';
+import type { PgPool } from './drivers/pg/pool';
 import { createPgUnitOfWork } from './drivers/pg/unit-of-work';
-import { MIGRATIONS_DIR, runMigrations } from './migrator';
+import { withTestDb } from './testing/index';
 import { FakeDiskProbe } from './probes/fakes';
 import { createRepositories } from './repositories';
 import { ActiveConflictError, DiskFullError, RowVersionConflictError } from './repository/errors';
 import type { RepositorySet } from './repository/ports';
 
 /** 从仓库根 .env 取一个键（vitest 不会自动加载 .env）。 */
-function envFromFile(key: string): string | undefined {
-  for (const candidate of ['.env', '../../.env']) {
-    if (!existsSync(candidate)) continue;
-    const line = readFileSync(candidate, 'utf8')
-      .split(/\r?\n/)
-      .find((l) => l.startsWith(`${key}=`));
-    if (line !== undefined) return line.slice(key.length + 1).trim();
-  }
-  return undefined;
-}
-
-const TEST_URL =
-  process.env.DATABASE_URL_TEST ??
-  envFromFile('DATABASE_URL_TEST') ??
-  'postgres://postgres:1234@127.0.0.1:5432/novel_agent_test';
-
 const DATA_DIR = join(tmpdir(), 'novel-uow-test');
 
 let pool: PgPool;
 let repos: RepositorySet;
 let dbUp = false;
 /** 跨文件引导锁：两个集成文件都会 DROP/CREATE public，必须串行（PG 会话级咨询锁）。 */
-let bootstrapLock: { query(sql: string): Promise<unknown>; release(): void } | null = null;
+let testDb: Awaited<ReturnType<typeof withTestDb>>;
 
 beforeAll(async () => {
-  pool = createPgPool(TEST_URL, 4);
-  try {
-    await pool.query('SELECT 1');
-    dbUp = true;
-  } catch {
-    dbUp = false;
-    return;
-  }
-  bootstrapLock = await pool.connect();
-  // 第二个文件若并发启动会在此阻塞，直到前一个文件跑完释放
-  await bootstrapLock.query('SELECT pg_advisory_lock(20261020)');
-  // 测试库是可丢弃的：先整库置空再迁移（空库不需要升级前备份，§5.4-2）
-  for (const ext of ['vector', 'pg_trgm', 'pgcrypto']) {
-    await pool.query(`DROP EXTENSION IF EXISTS ${ext} CASCADE`);
-  }
-  await pool.query('DROP SCHEMA IF EXISTS public CASCADE');
-  await pool.query('CREATE SCHEMA IF NOT EXISTS public');
-  await runMigrations(pool, MIGRATIONS_DIR, 'test');
+  testDb = await withTestDb();
+  pool = testDb.pool;
+  dbUp = true;
   repos = createRepositories(pool, { dataDir: DATA_DIR });
-  // 清空业务数据（works 级联 chapters/versions/tasks/steps/generations/ledger）
-  await pool.query('TRUNCATE works, model_configs, price_table, app_settings CASCADE');
 });
 
 afterAll(async () => {
-  await bootstrapLock?.query('SELECT pg_advisory_unlock(20261020)').catch(() => undefined);
-  bootstrapLock?.release();
-  await pool?.end().catch(() => undefined);
+  await testDb?.close();
 });
 
 /** 建一套「作品 + 章节 + 运行中任务 + 检查点」。 */

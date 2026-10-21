@@ -24,6 +24,8 @@ export interface FakeTurn {
   readonly error?: ModelErrorCode;
   /** 模拟首字延迟（默认 0，保持确定性）。 */
   readonly ttftMs?: number;
+  /** 在指定字符偏移处截断（模拟流中途断开，抛 E_STREAM_TRUNCATED 并保留 partialText）。 */
+  readonly truncateAt?: number;
 }
 
 export interface FakeGateway extends ChatGateway {
@@ -66,11 +68,21 @@ export function createFakeGateway(
       const startedAt = Date.now();
       let text = '';
       let chunkIndex = 0;
+      const cut = turn.truncateAt;
       for (let offset = 0; offset < turn.text.length; offset += FAKE_CHUNK_SIZE) {
-        const delta = turn.text.slice(offset, offset + FAKE_CHUNK_SIZE);
-        text += delta;
-        onChunk?.(delta, { index: chunkIndex });
-        chunkIndex += 1;
+        const end = Math.min(offset + FAKE_CHUNK_SIZE, turn.text.length);
+        const visibleEnd = cut === undefined ? end : Math.min(end, cut);
+        const delta = turn.text.slice(offset, visibleEnd);
+        if (delta !== '') {
+          text += delta;
+          onChunk?.(delta, { index: chunkIndex });
+          chunkIndex += 1;
+        }
+        if (cut !== undefined && cut < turn.text.length && visibleEnd >= cut) {
+          throw new ModelGatewayError('E_STREAM_TRUNCATED', 'FakeProvider：剧本要求中途截断', {
+            partialText: text,
+          });
+        }
       }
 
       const tokensOut = turn.tokensOut ?? text.length;

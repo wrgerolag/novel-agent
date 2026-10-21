@@ -9,7 +9,8 @@
     ".": "./src/index.ts",
     "./package.json": "./package.json",
     "./probes/fakes": "./src/probes/fakes/index.ts",
-    "./probes/pg-cluster": "./src/probes/pg-cluster-probe.ts"
+    "./probes/pg-cluster": "./src/probes/pg-cluster-probe.ts",
+    "./testing": "./src/testing/index.ts"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json --noEmit",

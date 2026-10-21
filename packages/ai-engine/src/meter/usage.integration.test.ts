@@ -3,38 +3,20 @@
  *
  * 验的是账本真的落库（FK、bigint、token 非空），不是 mock 调用次数。
  */
-import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
-  createPgPool,
   createRepositories,
-  MIGRATIONS_DIR,
-  runMigrations,
   type PgPool,
   type RepositorySet,
   type UsageLedgerRepository,
 } from '@novel/storage';
+import { withTestDb } from '@novel/storage/testing';
 import { createFakeGateway } from '../gateway/fake-provider';
 import type { ChatRequest } from '../gateway/types';
 import { createChatMeter, estimateTokens, UsageRecordError } from './usage';
 
-function envFromFile(key: string): string | undefined {
-  for (const candidate of ['.env', '../../.env', '../../../.env']) {
-    if (!existsSync(candidate)) continue;
-    const line = readFileSync(candidate, 'utf8')
-      .split(/\r?\n/)
-      .find((l) => l.startsWith(`${key}=`));
-    if (line !== undefined) return line.slice(key.length + 1).trim();
-  }
-  return undefined;
-}
-
-const TEST_URL =
-  process.env.DATABASE_URL_TEST ??
-  envFromFile('DATABASE_URL_TEST') ??
-  'postgres://postgres:1234@127.0.0.1:5432/novel_agent_test';
 const DATA_DIR = join(tmpdir(), 'novel-meter-test');
 
 const REQUEST: ChatRequest = {
@@ -43,34 +25,18 @@ const REQUEST: ChatRequest = {
 
 let pool: PgPool;
 let repos: RepositorySet;
-let bootstrapLock: { query(sql: string): Promise<unknown>; release(): void } | null = null;
+let testDb: Awaited<ReturnType<typeof withTestDb>>;
 let dbUp = false;
 
 beforeAll(async () => {
-  pool = createPgPool(TEST_URL, 4);
-  try {
-    await pool.query('SELECT 1');
-    dbUp = true;
-  } catch {
-    dbUp = false;
-    return;
-  }
-  bootstrapLock = await pool.connect();
-  await bootstrapLock.query('SELECT pg_advisory_lock(20261020)');
-
-  for (const ext of ['vector', 'pg_trgm', 'pgcrypto']) {
-    await pool.query(`DROP EXTENSION IF EXISTS ${ext} CASCADE`);
-  }
-  await pool.query('DROP SCHEMA IF EXISTS public CASCADE');
-  await pool.query('CREATE SCHEMA IF NOT EXISTS public');
-  await runMigrations(pool, MIGRATIONS_DIR, 'test');
+  testDb = await withTestDb();
+  pool = testDb.pool;
+  dbUp = true;
   repos = createRepositories(pool, { dataDir: DATA_DIR });
 });
 
 afterAll(async () => {
-  await bootstrapLock?.query('SELECT pg_advisory_unlock(20261020)').catch(() => undefined);
-  bootstrapLock?.release();
-  await pool?.end().catch(() => undefined);
+  await testDb?.close();
 });
 
 describe('用量账本（每次调用一条，token 非空）', () => {

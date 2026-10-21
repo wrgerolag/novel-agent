@@ -7,68 +7,28 @@
  * ③ 章节数变少时多余的旧章与其分块被级联清掉；
  * ④ 单本失败只污染自己那一本（EX-01），且 `refs.error_message` 留了人话原因。
  */
-import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import {
-  createPgPool,
-  createRepositories,
-  MIGRATIONS_DIR,
-  runMigrations,
-  type PgPool,
-  type RepositorySet,
-} from '@novel/storage';
+import { createRepositories, type PgPool, type RepositorySet } from '@novel/storage';
+import { withTestDb } from '@novel/storage/testing';
 
 import { importReferenceBook } from './import-ref';
 import { writeZip } from './zip';
 
-function envFromFile(key: string): string | undefined {
-  for (const candidate of ['.env', '../../.env', '../../../.env']) {
-    if (!existsSync(candidate)) continue;
-    const line = readFileSync(candidate, 'utf8')
-      .split(/\r?\n/)
-      .find((l) => l.startsWith(`${key}=`));
-    if (line !== undefined) return line.slice(key.length + 1).trim();
-  }
-  return undefined;
-}
-
-const TEST_URL =
-  process.env.DATABASE_URL_TEST ??
-  envFromFile('DATABASE_URL_TEST') ??
-  'postgres://postgres:1234@127.0.0.1:5432/novel_agent_test';
-
 let pool: PgPool;
 let repos: RepositorySet;
 let dbUp = false;
-let bootstrapLock: { query(sql: string): Promise<unknown>; release(): void } | null = null;
+let testDb: Awaited<ReturnType<typeof withTestDb>>;
 
 beforeAll(async () => {
-  pool = createPgPool(TEST_URL, 4);
-  try {
-    await pool.query('SELECT 1');
-    dbUp = true;
-  } catch {
-    dbUp = false;
-    return;
-  }
-  bootstrapLock = await pool.connect();
-  // 与其它真库集成文件串行引导（都会 DROP/CREATE public）
-  await bootstrapLock.query('SELECT pg_advisory_lock(20261020)');
-
-  for (const ext of ['vector', 'pg_trgm', 'pgcrypto']) {
-    await pool.query(`DROP EXTENSION IF EXISTS ${ext} CASCADE`);
-  }
-  await pool.query('DROP SCHEMA IF EXISTS public CASCADE');
-  await pool.query('CREATE SCHEMA IF NOT EXISTS public');
-  await runMigrations(pool, MIGRATIONS_DIR, 'integration-test');
+  testDb = await withTestDb();
+  pool = testDb.pool;
+  dbUp = true;
   repos = createRepositories(pool, { dataDir: join(__dirname, '../../../../data') });
 });
 
 afterAll(async () => {
-  await bootstrapLock?.query('SELECT pg_advisory_unlock(20261020)').catch(() => undefined);
-  bootstrapLock?.release();
-  await pool?.end().catch(() => undefined);
+  await testDb?.close();
 });
 
 function count(table: string, where: string, params: unknown[] = []): Promise<number> {
