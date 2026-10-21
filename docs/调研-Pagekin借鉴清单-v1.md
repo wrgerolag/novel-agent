@@ -192,3 +192,8 @@ Pagekin 是一个**已发货 4 个月、1710★、2179 commits** 的成熟产品
 - 交互：`src/stores/navigation/stage-progress.ts`、`src/components/stage/chapter/{ChapterView,ChapterActions,ChapterPlan,MergeView,ReviewSheet,PostProcessSteps,VersionSwitcher}.tsx`、`src/components/editor/{CodeMirrorEditor,prose-tab,paragraph-indent,merge-segments,review-checklist,use-draft-actions,save-feedback}.ts*`、`src/components/stage/run/*`、`src/components/run/*`、`src/components/stage/blueprint/BatchWriteDialog.tsx`
 - AI：`src/services/workflows/commands/generate-draft.command.ts`、`src/services/workflows/chapter-materials.ts`、`src/services/workflows/source-selection.ts`、`src/services/builtin-prompt-templates.ts`、`src/shared/writing-skills.ts`、`src/shared/{draft-status,human-confirmed-review,review-cycle,draft-units}.ts`
 - 数据层：`electron/migrations/{baseline-schema,m01-generation-runs,m02-character-identity,m04-import-effect-ledger}.ts`、`electron/services/{character-proposal-service,current-character-projection,finalization-service,generation-run-service,main-generation-owner}.ts`、`electron/repositories/{generation-run-repository,recovery-candidate-repository,finalized-draft-import-repository,llm-repository,character-roster-repository}.ts`、`electron/{vector-store,knowledge-base,embedding}.ts`
+
+## 7. 实现状态
+
+落地情况见《实现回填-Pagekin对标-v1.md》：A-01~A-05、I-01~I-05/I-07/I-09/I-11、A-11 已实现并验证；A-08 归 S1-AI-04，其余 S2 项有明确归属。
+

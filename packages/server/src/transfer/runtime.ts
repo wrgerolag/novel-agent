@@ -75,6 +75,20 @@ export interface TransferRuntime {
     strategy: string;
   }>;
   updateImportChapters(id: string, chapters: unknown): Promise<ImportRecord>;
+  /** 逐章指纹预览（FR-12 v1.3）：提交前分类 新章/重复/冲突，并给出下一章号与缺口。 */
+  previewImport(id: string): Promise<{
+    importId: string;
+    items: readonly {
+      no: number;
+      title: string;
+      wordCount: number;
+      hash: string;
+      status: 'new' | 'duplicate' | 'conflict';
+    }[];
+    summary: { new: number; duplicate: number; conflict: number };
+    nextChapterNumber: number;
+    firstGap: number | null;
+  }>;
   commitImport(id: string): Promise<{
     importId: string;
     workId: string;
@@ -197,6 +211,27 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
   const repos: RepositorySet | null = pool === null ? null : createRepositories(pool, { dataDir: config.dataDir });
   const executor = pool === null ? null : createPoolExecutor(pool);
   const jobs = new Set<Promise<void>>();
+
+  const hashOf = (text: string): string =>
+    createHash('sha256').update(text.trim(), 'utf8').digest('hex');
+
+  /** 已有章节的当前正文（逐章指纹预览与去重用，PRD FR-12 v1.3）。 */
+  async function readExistingBodies(
+    workId: string,
+  ): Promise<Map<number, { chapterId: string; body: string | null }>> {
+    const map = new Map<number, { chapterId: string; body: string | null }>();
+    if (executor === null) return map;
+    const result = await executor.query<{ chapter_no: number; chapter_id: string; body: string | null }>(
+      `SELECT c.chapter_no, c.id AS chapter_id, v.body
+         FROM chapters c
+         LEFT JOIN chapter_versions v ON v.id = c.current_version_id
+        WHERE c.work_id = $1 AND c.deleted_at IS NULL
+        ORDER BY c.chapter_no`,
+      [workId],
+    );
+    for (const row of result.rows) map.set(row.chapter_no, { chapterId: row.chapter_id, body: row.body });
+    return map;
+  }
 
   function track(job: Promise<void>): void {
     const guarded = job.catch((error: unknown) => {
@@ -413,6 +448,51 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
       return requireTransfers().updateImportChapters(id, chapters);
     },
 
+    async previewImport(id) {
+      const record = await requireTransfers().getImport(id);
+      if (record === null) throw notFoundError(`导入 ${id} 不存在`);
+      if (record.committedAt !== null) throw new ApiError(409, 'E_STATE_CONFLICT', '导入已提交，不能预览');
+      if (record.status !== 'ready') throw new ApiError(409, 'E_STATE_CONFLICT', '导入尚未解析完成');
+      if (record.filePath === null) throw notFoundError(`导入 ${id} 缺少文件`);
+      const parsed = await parseBook({ filePath: record.filePath });
+      const sourceChapters = record.chapters;
+      validateChapters(sourceChapters, parsed.text.length);
+      const existing = await readExistingBodies(record.workId);
+
+      const items = sourceChapters.map((chapter) => {
+        const body = parsed.text.slice(chapter.charStart, chapter.charEnd);
+        const hash = hashOf(body);
+        const prior = existing.get(chapter.no);
+        const status: 'new' | 'duplicate' | 'conflict' =
+          prior === undefined
+            ? 'new'
+            : prior.body !== null && hashOf(prior.body) === hash
+              ? 'duplicate'
+              : 'conflict';
+        return { no: chapter.no, title: chapter.title, wordCount: chapter.wordCount, hash, status };
+      });
+
+      const maxExisting = existing.size === 0 ? 0 : Math.max(...existing.keys());
+      let firstGap: number | null = null;
+      for (let no = 1; no <= maxExisting; no += 1) {
+        if (!existing.has(no)) {
+          firstGap = no;
+          break;
+        }
+      }
+      return {
+        importId: id,
+        items,
+        summary: {
+          new: items.filter((item) => item.status === 'new').length,
+          duplicate: items.filter((item) => item.status === 'duplicate').length,
+          conflict: items.filter((item) => item.status === 'conflict').length,
+        },
+        nextChapterNumber: maxExisting + 1,
+        firstGap,
+      };
+    },
+
     async commitImport(id) {
       const store = requireTransfers();
       const chapterStore = requireChapters();
@@ -426,8 +506,29 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
       const sourceChapters = record.chapters;
       validateChapters(sourceChapters, parsed.text.length);
 
+      // 逐章指纹：重复章跳过、冲突章拒绝提交（PRD FR-12 v1.3）。
+      const existing = await readExistingBodies(record.workId);
+      const duplicateNos = new Set<number>();
+      const conflicts: number[] = [];
+      for (const chapter of sourceChapters) {
+        const body = parsed.text.slice(chapter.charStart, chapter.charEnd);
+        const prior = existing.get(chapter.no);
+        if (prior === undefined) continue;
+        if (prior.body !== null && hashOf(prior.body) === hashOf(body)) duplicateNos.add(chapter.no);
+        else conflicts.push(chapter.no);
+      }
+      if (conflicts.length > 0) {
+        throw new ApiError(
+          409,
+          'E_STATE_CONFLICT',
+          `第 ${conflicts.join('、')} 章与既有正文冲突，请先调整章节号或内容后再提交`,
+          { conflicts },
+        );
+      }
+
       const createdChapters: { chapterId: string; versionId: string; chapterNo: number; body: string }[] = [];
       for (const chapter of sourceChapters) {
+        if (duplicateNos.has(chapter.no)) continue;
         const body = parsed.text.slice(chapter.charStart, chapter.charEnd);
         const created = await chapterStore.createChapter({
           workId: record.workId,

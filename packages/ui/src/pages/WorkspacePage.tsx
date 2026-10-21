@@ -1,12 +1,18 @@
 /**
- * 工作台（S1-UI-04）：章节树（虚拟滚动）/ 编辑器 / 智能体面板 + 检查点 + 导出弹窗。
+ * 工作台（S1-UI-04，PRD v1.3 升级版）：
+ * 章节树（虚拟滚动）/ 编辑器 / 智能体面板 + 检查点 + 导出。
  *
- * 数据全部走 API-02/03：章节列表/详情、手动版本（自动保存 1.5s 防抖）、
- * 生成 SSE（meta/token/consistency/style/cost/done）、采纳/重生成/暂停、导出任务。
+ * v1.3 新增（Pagekin 对标）：
+ * - 源稿冻结：done 帧带 pending=true 时提示「结果存为待合并修订稿」，不覆盖当前正文；
+ * - 修订稿待合并：拉取 pending 列表，逐段 diff 三选一（用原稿/用修订/手动），合并后推进指针；
+ * - 审稿清单不可变快照：勾选/忽略/不修改 + 作者自有意见 + 总体指导，确认后落不可变快照；
+ * - 恢复候选：失败/中断产物可「继续」载入编辑器或「丢弃」；
+ * - 任务列表：运行中任务可取消；编辑器 Tab 插入两个全角缩进；
+ * - 会话级守卫：切换章节后旧流的回调一律丢弃。
  */
 'use strict';
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactElement } from 'react';
 import {
   api,
   ApiError,
@@ -17,11 +23,22 @@ import {
   type ExportView,
   type GenerationStreamHandlers,
   type GenerationView,
+  type PendingRevisionView,
+  type RecoveryCandidateView,
+  type ReviewSnapshotItemView,
+  type ReviewSnapshotView,
+  type TaskView,
   type WorkItem,
 } from '../api/client';
 import { Button, Chip, Dialog, Panel, Skeleton, Tabs, VirtualList } from '../components';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
+import {
+  composeMerged,
+  diffParagraphs,
+  type HunkChoice,
+  type ParagraphOp,
+} from '../lib/revision-diff';
 
 function yuan(micro: string | undefined): string {
   if (micro === undefined) return '¥ 0.0000';
@@ -29,11 +46,29 @@ function yuan(micro: string | undefined): string {
 }
 
 function statusLabel(status: string): string {
-  if (status === 'adopted') return '已采纳';
+  if (status === 'adopted') return '已定稿';
   if (status === 'draft') return '草稿';
   if (status === 'generating') return '生成中';
-  if (status === 'revised') return '已修订';
+  if (status === 'review') return '待审';
+  if (status === 'planned') return '待写';
+  if (status === 'failed') return '失败';
   return status;
+}
+
+function phaseChip(chapter: ChapterItem | null, pendingCount: number, hasDone: boolean): { label: string; tone: 'accent' | 'amber' | 'green' } {
+  if (chapter === null) return { label: '未选择', tone: 'accent' };
+  if (chapter.status === 'generating') return { label: '生成中', tone: 'amber' };
+  if (chapter.status === 'failed') return { label: '生成失败', tone: 'accent' };
+  if (pendingCount > 0) return { label: '待合并', tone: 'amber' };
+  if (hasDone) return { label: '待定稿', tone: 'amber' };
+  if (chapter.status === 'adopted') return { label: '已定稿', tone: 'green' };
+  if (chapter.status === 'review') return { label: '待审稿', tone: 'accent' };
+  if (chapter.currentVersionId !== null) return { label: '待审稿', tone: 'accent' };
+  return { label: '待写', tone: 'accent' };
+}
+
+function issueKey(issue: Record<string, unknown>, index: number): string {
+  return typeof issue.id === 'string' && issue.id !== '' ? issue.id : `issue-${String(index)}`;
 }
 
 export function WorkspacePage({
@@ -76,6 +111,29 @@ export function WorkspacePage({
   const abortStream = useRef<AbortController | null>(null);
   const generatingRef = useRef(false);
   const editorRef = useRef<HTMLTextAreaElement>(null);
+  /** 会话级守卫：切章/切作品后，旧请求与旧流的回调一律丢弃（Pagekin I-11）。 */
+  const epochRef = useRef(0);
+
+  const [pendingRevisions, setPendingRevisions] = useState<readonly PendingRevisionView[]>([]);
+  const [snapshots, setSnapshots] = useState<readonly ReviewSnapshotView[]>([]);
+  const [recovery, setRecovery] = useState<readonly RecoveryCandidateView[]>([]);
+  const [tasks, setTasks] = useState<readonly TaskView[]>([]);
+  const [staleNotice, setStaleNotice] = useState('');
+
+  const [issueDecisions, setIssueDecisions] = useState<Record<string, 'apply' | 'ignore' | 'waive'>>({});
+  const [authorItems, setAuthorItems] = useState<readonly { id: string; text: string }[]>([]);
+  const [authorDraft, setAuthorDraft] = useState('');
+  const [guidance, setGuidance] = useState('');
+  const [snapshotInfo, setSnapshotInfo] = useState<ReviewSnapshotView | null>(null);
+  const [snapshotError, setSnapshotError] = useState('');
+
+  const [mergeOpen, setMergeOpen] = useState(false);
+  const [mergeSource, setMergeSource] = useState<PendingRevisionView | null>(null);
+  const [mergeOps, setMergeOps] = useState<readonly ParagraphOp[]>([]);
+  const [mergeChoices, setMergeChoices] = useState<Record<string, HunkChoice>>({});
+  const [mergeManual, setMergeManual] = useState<Record<string, string>>({});
+  const [merging, setMerging] = useState(false);
+  const [mergeError, setMergeError] = useState('');
 
   const [exportOpen, setExportOpen] = useState(false);
   const [exportFormat, setExportFormat] = useState<'epub' | 'docx' | 'txt'>('epub');
@@ -100,6 +158,8 @@ export function WorkspacePage({
       setChapters(list);
       const preferred = chapterNo === undefined ? undefined : list.find((item) => String(item.chapterNo) === chapterNo);
       setSelectedId((current) => current !== '' ? current : (preferred?.id ?? list[0]?.id ?? ''));
+      void api.listTasks(resolved.id).then((value) => setTasks(value.items)).catch(() => setTasks([]));
+      void api.listRecoveryCandidates(resolved.id).then((value) => setRecovery(value.items)).catch(() => setRecovery([]));
     } catch (catchError) {
       setError(catchError instanceof ApiError ? catchError.message : '工作台加载失败');
     } finally {
@@ -111,23 +171,50 @@ export function WorkspacePage({
     void loadChapters();
   }, [loadChapters]);
 
+  const refreshPending = useCallback(async (chapterId: string): Promise<void> => {
+    try {
+      const value = await api.listPendingRevisions(chapterId);
+      setPendingRevisions(value.items);
+    } catch {
+      setPendingRevisions([]);
+    }
+  }, []);
+
   const loadDetail = useCallback(async (chapterId: string): Promise<void> => {
     if (chapterId === '') return;
+    const epoch = epochRef.current + 1;
+    epochRef.current = epoch;
     setDetailLoading(true);
     try {
-      const value = await api.getChapter(chapterId);
+      const [value, revisions, snapshotList] = await Promise.all([
+        api.getChapter(chapterId),
+        api.listPendingRevisions(chapterId).catch(() => ({ items: [] as readonly PendingRevisionView[] })),
+        api.listReviewSnapshots(chapterId).catch(() => ({ items: [] as readonly ReviewSnapshotView[] })),
+      ]);
+      if (epoch !== epochRef.current) return;
       setDetail(value);
       setEditor(value.currentVersion?.body ?? '');
       setStreamedText('');
       setGenDone(null);
       setIssues([]);
       setCost(null);
+      setPendingRevisions(revisions.items);
+      setSnapshots(snapshotList.items);
+      setSnapshotInfo(null);
+      setSnapshotError('');
+      setIssueDecisions({});
+      setAuthorItems([]);
+      setAuthorDraft('');
+      setGuidance('');
+      setStaleNotice('');
       dirty.current = false;
       setSaveState('');
     } catch (catchError) {
-      setError(catchError instanceof ApiError ? catchError.message : '章节加载失败');
+      if (epoch === epochRef.current) {
+        setError(catchError instanceof ApiError ? catchError.message : '章节加载失败');
+      }
     } finally {
-      setDetailLoading(false);
+      if (epoch === epochRef.current) setDetailLoading(false);
     }
   }, []);
 
@@ -170,6 +257,20 @@ export function WorkspacePage({
     }, 1500);
   };
 
+  const onEditorKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>): void => {
+    if (event.key !== 'Tab' || event.shiftKey) return;
+    event.preventDefault();
+    const target = event.currentTarget;
+    const start = target.selectionStart;
+    const end = target.selectionEnd;
+    const next = `${editorValue.current.slice(0, start)}\u2003\u2003${editorValue.current.slice(end)}`;
+    onEditorChange(next);
+    window.requestAnimationFrame(() => {
+      target.selectionStart = start + 2;
+      target.selectionEnd = start + 2;
+    });
+  };
+
   const flushTokens = useCallback((): void => {
     if (flushTimer.current !== null) {
       window.clearTimeout(flushTimer.current);
@@ -184,8 +285,10 @@ export function WorkspacePage({
     setGenInfo({ generationId, taskId });
     const controller = new AbortController();
     abortStream.current = controller;
+    const epoch = epochRef.current;
     const handlers: GenerationStreamHandlers = {
       onToken: (text) => {
+        if (epoch !== epochRef.current) return;
         tokenBuffer.current += text;
         if (flushTimer.current === null) {
           flushTimer.current = window.setTimeout(() => {
@@ -196,31 +299,53 @@ export function WorkspacePage({
           }, 30);
         }
       },
-      onConsistency: (data) => setIssues(data.issues),
-      onCost: (data) => setCost(data),
+      onConsistency: (data) => {
+        if (epoch !== epochRef.current) return;
+        setIssues(data.issues);
+        const defaults: Record<string, 'apply' | 'ignore' | 'waive'> = {};
+        data.issues.forEach((issue, index) => {
+          defaults[issueKey(issue, index)] = 'apply';
+        });
+        setIssueDecisions(defaults);
+      },
+      onCost: (data) => {
+        if (epoch === epochRef.current) setCost(data);
+      },
       onDone: (data) => {
+        if (epoch !== epochRef.current) return;
         flushTokens();
         setGenDone(data);
         setGenerating(false);
         generatingRef.current = false;
+        if (data.pending === true) {
+          setStaleNotice('源稿在生成期间已变化：本次结果已存为「待合并修订稿」，未覆盖当前正文。');
+          setSaveState('待合并');
+          void refreshPending(selectedId);
+          return;
+        }
         setSaveState('生成完成');
         const versionId = typeof data.versionId === 'string' ? data.versionId : '';
         if (versionId !== '') {
           void api.getChapter(selectedId).then((value) => {
+            if (epoch !== epochRef.current) return;
             setDetail(value);
             setEditor(value.currentVersion?.body ?? '');
             setChapters((current) => current.map((item) => item.id === value.chapter.id ? value.chapter : item));
           });
         }
+        void refreshPending(selectedId);
       },
       onError: (data) => {
+        if (epoch !== epochRef.current) return;
         flushTokens();
         setGenerating(false);
         generatingRef.current = false;
         setGenError(`${data.code}: ${data.message}`);
+        void refreshPending(selectedId);
       },
       onResync: () => {
         void api.getGeneration(generationId).then((value: GenerationView) => {
+          if (epoch !== epochRef.current) return;
           if (value.status === 'completed' && value.version !== null) {
             setGenDone({ versionId: value.version.id, versionNo: value.version.versionNo, words: value.version.wordCount });
           }
@@ -244,7 +369,7 @@ export function WorkspacePage({
         generatingRef.current = false;
       }
     }
-  }, [selectedId, flushTokens]);
+  }, [selectedId, flushTokens, refreshPending]);
 
   const generate = useCallback(async (): Promise<void> => {
     if (detail === null || generatingRef.current) return;
@@ -255,6 +380,7 @@ export function WorkspacePage({
     setStreamedText('');
     setIssues([]);
     setCost(null);
+    setStaleNotice('');
     tokenBuffer.current = '';
     try {
       const started = await api.startGeneration(detail.chapter.id, `ui-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`);
@@ -275,6 +401,7 @@ export function WorkspacePage({
     setStreamedText('');
     setIssues([]);
     setCost(null);
+    setStaleNotice('');
     tokenBuffer.current = '';
     try {
       const started = await api.regenerate(detail.chapter.id);
@@ -310,6 +437,130 @@ export function WorkspacePage({
       notify('已请求暂停', '当前章完成后暂停（≤5 秒不再发起新请求）');
     }
   }, [genInfo, notify]);
+
+  // ── 修订稿合并（逐段 diff，Pagekin I-05） ──────────────────────────────
+  const openMerge = useCallback((revision: PendingRevisionView): void => {
+    const original = detail?.currentVersion?.body ?? '';
+    const ops = diffParagraphs(original, revision.body);
+    const choices: Record<string, HunkChoice> = {};
+    for (const op of ops) if (op.kind === 'hunk') choices[op.key] = 'revised';
+    setMergeSource(revision);
+    setMergeOps(ops);
+    setMergeChoices(choices);
+    setMergeManual({});
+    setMergeError('');
+    setMergeOpen(true);
+  }, [detail]);
+
+  const runMerge = async (): Promise<void> => {
+    if (detail === null || mergeSource === null) return;
+    const body = composeMerged(mergeOps, mergeChoices, mergeManual);
+    if (body.trim() === '') {
+      setMergeError('合并结果不能为空');
+      return;
+    }
+    setMerging(true);
+    setMergeError('');
+    try {
+      const merged = await api.mergeRevision(detail.chapter.id, mergeSource.id, body);
+      setDetail((current) => current === null ? current : { ...current, chapter: merged.chapter, currentVersion: merged.version });
+      setChapters((current) => current.map((item) => item.id === merged.chapter.id ? merged.chapter : item));
+      setEditor(merged.version.body);
+      dirty.current = false;
+      setSaveState('已合并');
+      setPendingRevisions((current) => current.filter((item) => item.id !== mergeSource.id));
+      setMergeOpen(false);
+      notify('合并完成', '当前正文已更新为新版本，旧版本仍在历史中');
+    } catch (catchError) {
+      setMergeError(catchError instanceof ApiError ? catchError.message : '合并失败');
+    } finally {
+      setMerging(false);
+    }
+  };
+
+  const discardRevision = async (revision: PendingRevisionView): Promise<void> => {
+    if (detail === null) return;
+    try {
+      await api.discardRevision(detail.chapter.id, revision.id);
+      setPendingRevisions((current) => current.filter((item) => item.id !== revision.id));
+      notify('已丢弃修订稿', '正文未变化');
+    } catch (catchError) {
+      notify('丢弃失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
+    }
+  };
+
+  // ── 审稿快照（Pagekin I-02） ───────────────────────────────────────────
+  const confirmSnapshot = async (): Promise<void> => {
+    if (detail === null) return;
+    const versionId = detail.chapter.currentVersionId ?? (typeof genDone?.versionId === 'string' ? genDone.versionId : '');
+    if (versionId === '') {
+      setSnapshotError('本章还没有可绑定的版本，请先生成或保存');
+      return;
+    }
+    const items: ReviewSnapshotItemView[] = [
+      ...issues.map((issue, index) => ({
+        ...(typeof issue.id === 'string' && issue.id !== '' ? { issueId: issue.id } : {}),
+        ...(typeof issue.dimension === 'string' ? { dimension: issue.dimension } : {}),
+        ...(typeof issue.severity === 'string' ? { severity: issue.severity } : {}),
+        description: String(issue.quote ?? issue.message ?? issue.dimension ?? '校验问题'),
+        decision: issueDecisions[issueKey(issue, index)] ?? 'apply',
+        origin: 'ai' as const,
+      })),
+      ...authorItems
+        .filter((item) => item.text.trim() !== '')
+        .map((item) => ({ description: item.text.trim(), decision: 'apply' as const, origin: 'author' as const })),
+    ];
+    if (items.length === 0) {
+      setSnapshotError('清单为空：至少保留一条意见或添加自己的意见');
+      return;
+    }
+    setSnapshotError('');
+    try {
+      const snapshot = await api.createReviewSnapshot(detail.chapter.id, {
+        versionId,
+        sourceReviewIds: issues
+          .map((issue) => (typeof issue.id === 'string' ? issue.id : ''))
+          .filter((id) => id !== ''),
+        items,
+        ...(guidance.trim() === '' ? {} : { guidance: guidance.trim() }),
+      });
+      setSnapshotInfo(snapshot);
+      setSnapshots((current) => [snapshot, ...current]);
+      notify('清单已确认', '已生成不可变快照，原始校验记录不会被修改');
+    } catch (catchError) {
+      setSnapshotError(catchError instanceof ApiError ? catchError.message : '确认失败');
+    }
+  };
+
+  const loadRecovery = async (candidate: RecoveryCandidateView): Promise<void> => {
+    try {
+      await api.resolveRecoveryCandidate(candidate.id, 'resume');
+      setRecovery((current) => current.filter((item) => item.id !== candidate.id));
+      onEditorChange(candidate.partialText);
+      notify('已载入恢复候选', '确认后请保存为新版本；未保存前不会影响正文');
+    } catch (catchError) {
+      notify('载入失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
+    }
+  };
+
+  const discardRecovery = async (candidate: RecoveryCandidateView): Promise<void> => {
+    try {
+      await api.resolveRecoveryCandidate(candidate.id, 'discard');
+      setRecovery((current) => current.filter((item) => item.id !== candidate.id));
+    } catch (catchError) {
+      notify('丢弃失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
+    }
+  };
+
+  const cancelTask = async (task: TaskView): Promise<void> => {
+    try {
+      await api.cancelTask(task.id);
+      setTasks((current) => current.map((item) => item.id === task.id ? { ...item, status: 'cancelled' } : item));
+      notify('已取消任务', '已完成章节会保留');
+    } catch (catchError) {
+      notify('取消失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
+    }
+  };
 
   const openExport = (): void => {
     setExportError('');
@@ -377,6 +628,8 @@ export function WorkspacePage({
     );
   }
 
+  const phase = phaseChip(detail?.chapter ?? null, pendingRevisions.length, genDone !== null);
+
   return (
     <div className="page" data-testid="page-workspace">
       <header className="page-header">
@@ -429,14 +682,18 @@ export function WorkspacePage({
               title={detail === null ? '编辑器' : `第 ${String(detail.chapter.chapterNo)} 章 · ${detail.chapter.title ?? '未命名'}`}
               actions={<span className="muted mono">{saveState === '' ? `${String(detail?.chapter.wordCount ?? 0)} 字` : saveState}</span>}
             >
-              {detailLoading ? <Skeleton lines={6} label="正在加载章节" /> : detail === null ? <p>请选择左侧章节。</p> : generating ? (
+              {staleNotice !== '' ? (
+                <p role="status" data-testid="stale-notice" style={{ color: 'var(--accent-ink)' }}>{staleNotice}</p>
+              ) : null}
+              {generating ? (
                 <div className="editor-sheet" aria-live="polite" data-testid="streaming-text">{streamedText}</div>
-              ) : (
+              ) : detailLoading ? <Skeleton lines={6} label="正在加载章节" /> : detail === null ? <p>请选择左侧章节。</p> : (
                 <textarea
                   ref={editorRef}
                   aria-label="章节正文"
                   value={editor}
                   onChange={(event) => onEditorChange(event.target.value)}
+                  onKeyDown={onEditorKeyDown}
                   style={{ width: '100%', minHeight: 520, border: 0, background: 'transparent', fontFamily: 'var(--serif)', fontSize: 16, lineHeight: 2, resize: 'vertical' }}
                 />
               )}
@@ -444,7 +701,7 @@ export function WorkspacePage({
           </section>
 
           <section className="workspace-col" aria-label="智能体面板">
-            <Panel title="智能体" actions={<Chip selected tone={generating ? 'amber' : genDone === null ? 'accent' : 'green'}>{generating ? '生成中' : genDone === null ? '待生成' : '待采纳'}</Chip>}>
+            <Panel title="智能体" actions={<Chip selected tone={phase.tone}>{phase.label}</Chip>}>
               <Tabs
                 label="智能体面板"
                 items={[
@@ -455,13 +712,60 @@ export function WorkspacePage({
                       <div className="stack">
                         {genError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{genError}</p> : null}
                         {genDone === null ? <p className="muted">生成完成后在这里采纳、重生成或暂停。</p> : (
-                          <p className="muted" data-testid="generation-done">第 {String(genDone.versionNo ?? '')} 版 · {String(genDone.words ?? '')} 字</p>
+                          <p className="muted" data-testid="generation-done">
+                            第 {String(genDone.versionNo ?? '')} 版 · {String(genDone.words ?? '')} 字
+                            {genDone.pending === true ? ' · 待合并（未覆盖正文）' : ''}
+                          </p>
                         )}
                         <div className="row">
-                          <Button variant="primary" onClick={() => void adopt()} disabled={detail === null || generating}>采纳并继续</Button>
+                          <Button variant="primary" onClick={() => void adopt()} disabled={detail === null || generating || genDone?.pending === true}>采纳并继续</Button>
                           <Button onClick={() => void regenerate()} disabled={detail === null || generating}>重生成</Button>
                           <Button variant="ghost" onClick={() => void pause()} disabled={!generating}>暂停</Button>
                         </div>
+
+                        <h3>待合并修订稿</h3>
+                        {pendingRevisions.length === 0 ? <p className="muted">没有待合并的修订稿。</p> : (
+                          <ul className="list-plain">
+                            {pendingRevisions.map((revision) => (
+                              <li key={revision.id} data-testid="pending-revision">
+                                <span>v{revision.versionNo} · {revision.wordCount} 字</span>
+                                <span className="row">
+                                  <Button size="sm" onClick={() => openMerge(revision)}>逐段确认</Button>
+                                  <Button size="sm" variant="ghost" onClick={() => void discardRevision(revision)}>丢弃</Button>
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+
+                        <h3>恢复候选</h3>
+                        {recovery.length === 0 ? <p className="muted">没有未处理的恢复候选。</p> : (
+                          <ul className="list-plain">
+                            {recovery.map((candidate) => (
+                              <li key={candidate.id} data-testid="recovery-candidate">
+                                <span>{candidate.partialText.length} 字（{candidate.kind === 'batch' ? '批量' : '单章'}）</span>
+                                <span className="row">
+                                  <Button size="sm" onClick={() => void loadRecovery(candidate)}>继续</Button>
+                                  <Button size="sm" variant="ghost" onClick={() => void discardRecovery(candidate)}>丢弃</Button>
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+
+                        <h3>任务</h3>
+                        {tasks.length === 0 ? <p className="muted">本作品暂无任务。</p> : (
+                          <ul className="list-plain">
+                            {tasks.slice(0, 5).map((task) => (
+                              <li key={task.id}>
+                                <span className="mono">{task.type} · {task.status} · {task.doneUnits}/{task.totalUnits}</span>
+                                {['queued', 'running', 'paused'].includes(task.status) ? (
+                                  <Button size="sm" variant="ghost" onClick={() => void cancelTask(task)}>取消</Button>
+                                ) : null}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
                       </div>
                     ),
                   },
@@ -470,17 +774,80 @@ export function WorkspacePage({
                     label: '校验',
                     content: (
                       <div className="stack">
-                        <p className="muted">只提示不阻断；忽略回流在 S2 接入后开放。</p>
+                        <p className="muted">勾选纳入修稿；「不修改」把决定写进快照。只提示不阻断。</p>
                         {issues.length === 0 ? <p>本章暂无校验问题。</p> : (
                           <ul className="list-plain">
-                            {issues.map((issue, index) => (
-                              <li key={String(issue.id ?? index)}>
-                                <span>{String(issue.dimension ?? '')} · {String(issue.quote ?? '')}</span>
-                                <Button size="sm" variant="ghost" disabled title="忽略回流（S2 接入后可用）">忽略</Button>
+                            {issues.map((issue, index) => {
+                              const key = issueKey(issue, index);
+                              const decision = issueDecisions[key] ?? 'apply';
+                              return (
+                                <li key={key} data-testid="issue-item">
+                                  <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                                    <input
+                                      type="checkbox"
+                                      aria-label={`纳入 ${key}`}
+                                      checked={decision === 'apply'}
+                                      onChange={(event) => setIssueDecisions((current) => ({ ...current, [key]: event.target.checked ? 'apply' : 'ignore' }))}
+                                    />
+                                    <span>{String(issue.dimension ?? '')} · {String(issue.quote ?? '')}</span>
+                                  </label>
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    onClick={() => setIssueDecisions((current) => ({ ...current, [key]: 'waive' }))}
+                                  >
+                                    {decision === 'waive' ? '已选不修改' : '不修改'}
+                                  </Button>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        )}
+
+                        <div className="row">
+                          <input
+                            aria-label="添加我的意见"
+                            placeholder="添加我的意见（作者）"
+                            value={authorDraft}
+                            onChange={(event) => setAuthorDraft(event.target.value)}
+                            style={{ flex: 1 }}
+                          />
+                          <Button
+                            size="sm"
+                            onClick={() => {
+                              if (authorDraft.trim() === '') return;
+                              setAuthorItems((current) => [...current, { id: `author-${String(Date.now())}`, text: authorDraft.trim() }]);
+                              setAuthorDraft('');
+                            }}
+                          >
+                            添加
+                          </Button>
+                        </div>
+                        {authorItems.length > 0 ? (
+                          <ul className="list-plain">
+                            {authorItems.map((item) => (
+                              <li key={item.id}>
+                                <span>{item.text}</span>
+                                <Button size="sm" variant="ghost" onClick={() => setAuthorItems((current) => current.filter((row) => row.id !== item.id))}>移除</Button>
                               </li>
                             ))}
                           </ul>
-                        )}
+                        ) : null}
+
+                        <div className="field">
+                          <label htmlFor="revision-guidance">总体修稿指导</label>
+                          <textarea id="revision-guidance" value={guidance} onChange={(event) => setGuidance(event.target.value)} rows={2} />
+                        </div>
+                        {snapshotError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{snapshotError}</p> : null}
+                        <Button variant="primary" onClick={() => void confirmSnapshot()} disabled={snapshotInfo !== null || issues.length + authorItems.length === 0}>
+                          {snapshotInfo === null ? '确认清单（生成快照）' : '已确认'}
+                        </Button>
+                        {snapshotInfo !== null ? (
+                          <p className="muted" data-testid="snapshot-confirmed">
+                            快照 {snapshotInfo.id.slice(0, 8)} 已生成 · {snapshotInfo.items.length} 项 · 原始校验记录未被修改
+                          </p>
+                        ) : null}
+                        {snapshots.length > 0 ? <p className="muted">本章历史快照 {snapshots.length} 份（不可修改，只能新增）。</p> : null}
                       </div>
                     ),
                   },
@@ -513,6 +880,67 @@ export function WorkspacePage({
         <span className="muted">预算 {String(cost?.budgetPct ?? 0)}%</span>
         <span className="muted">自动保存：停止输入 1.5s</span>
       </footer>
+
+      <Dialog
+        open={mergeOpen}
+        title="逐段确认修稿"
+        onClose={() => setMergeOpen(false)}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setMergeOpen(false)}>稍后</Button>
+            <Button variant="primary" onClick={() => void runMerge()} disabled={merging}>
+              {merging ? '合并中…' : '完成合并'}
+            </Button>
+          </>
+        }
+      >
+        <div className="stack">
+          <p className="muted">
+            {mergeOps.filter((op) => op.kind === 'hunk').length} 处改动；未改段落已折叠。选择后点「完成合并」，正文会生成新版本，原稿仍可在历史中查看。
+          </p>
+          {mergeError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{mergeError}</p> : null}
+          <ul className="list-plain">
+            {mergeOps.map((op, index) => {
+              if (op.kind === 'same') return null;
+              const choice = mergeChoices[op.key] ?? 'revised';
+              return (
+                <li key={op.key} data-testid="merge-hunk" style={{ display: 'block', borderTop: '1px solid var(--line)', paddingTop: 8 }}>
+                  <div className="row">
+                    <span className="mono">改动 {index + 1}</span>
+                    <select
+                      aria-label={`改动 ${String(index + 1)} 的选择`}
+                      value={choice}
+                      onChange={(event) => setMergeChoices((current) => ({ ...current, [op.key]: event.target.value as HunkChoice }))}
+                    >
+                      <option value="original">用原稿</option>
+                      <option value="revised">用修稿</option>
+                      <option value="manual">手动编辑</option>
+                    </select>
+                  </div>
+                  <div className="form-grid" style={{ marginTop: 6 }}>
+                    <div>
+                      <p className="muted">原稿</p>
+                      <p style={{ whiteSpace: 'pre-wrap' }}>{op.original.join('\n\n') || '（无）'}</p>
+                    </div>
+                    <div>
+                      <p className="muted">修稿</p>
+                      <p style={{ whiteSpace: 'pre-wrap' }}>{op.revised.join('\n\n') || '（无）'}</p>
+                    </div>
+                  </div>
+                  {choice === 'manual' ? (
+                    <textarea
+                      aria-label={`改动 ${String(index + 1)} 的手动文本`}
+                      rows={4}
+                      value={mergeManual[op.key] ?? op.revised.join('\n\n')}
+                      onChange={(event) => setMergeManual((current) => ({ ...current, [op.key]: event.target.value }))}
+                    />
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      </Dialog>
 
       <Dialog
         open={exportOpen}

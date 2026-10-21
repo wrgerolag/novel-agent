@@ -159,6 +159,65 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     );
   });
 
+  // ── 修订稿 pending / 合并（FR-08） ─────────────────────────────────────
+  app.get('/chapters/:id/revisions', async (request, reply) => {
+    return send(reply, request, await runtime.listPendingRevisions(params(request).id ?? ''));
+  });
+
+  app.post('/chapters/:id/revisions/:versionId/merge', async (request, reply) => {
+    const body = bodyOf(request);
+    if (typeof body.body !== 'string' || body.body.trim() === '') {
+      throw validationError('body 必传（逐段确认后的合并正文）');
+    }
+    const hasRowVersion = body.row_version !== undefined || body.rowVersion !== undefined;
+    return send(
+      reply,
+      request,
+      await runtime.mergeRevision(params(request).id ?? '', params(request).versionId ?? '', {
+        body: body.body,
+        ...(hasRowVersion ? { rowVersion: rowVersionOf(body) } : {}),
+      }),
+      201,
+    );
+  });
+
+  app.post('/chapters/:id/revisions/:versionId/discard', async (request, reply) => {
+    return send(
+      reply,
+      request,
+      await runtime.discardRevision(params(request).id ?? '', params(request).versionId ?? ''),
+    );
+  });
+
+  // ── 审稿清单不可变快照（FR-07） ────────────────────────────────────────
+  app.post('/chapters/:id/review-snapshots', async (request, reply) => {
+    return send(
+      reply,
+      request,
+      await runtime.createReviewSnapshot(params(request).id ?? '', bodyOf(request)),
+      201,
+    );
+  });
+
+  app.get('/chapters/:id/review-snapshots', async (request, reply) => {
+    return send(reply, request, await runtime.listReviewSnapshots(params(request).id ?? ''));
+  });
+
+  // ── 恢复候选（FR-16） ──────────────────────────────────────────────────
+  app.get('/works/:id/recovery-candidates', async (request, reply) => {
+    return send(reply, request, await runtime.listRecoveryCandidates(params(request).id ?? ''));
+  });
+
+  for (const action of ['resume', 'discard'] as const) {
+    app.post(`/recovery-candidates/:id/${action}`, async (request, reply) => {
+      return send(
+        reply,
+        request,
+        await runtime.resolveRecoveryCandidate(params(request).id ?? '', action),
+      );
+    });
+  }
+
   // ── 生成（#33、#36） ───────────────────────────────────────────────────
   app.post('/chapters/:id/generations', async (request, reply) => {
     const body = bodyOf(request);

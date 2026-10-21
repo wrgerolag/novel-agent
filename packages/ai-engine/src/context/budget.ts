@@ -58,10 +58,40 @@ export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
     maxCount: null,
     trimCounts: [],
   },
+  /** 上一章全文：必需段（Pagekin A-02），不可裁剪；超限显式失败。 */
+  previous_chapter: {
+    kind: 'previous_chapter',
+    priority: 4,
+    ratio: 0.12,
+    minTokens: 2_000,
+    cacheable: false,
+    maxCount: 1,
+    trimCounts: [],
+  },
+  /** 后续计划边界：只作「不得提前」约束（A-03），可裁。 */
+  future_plan: {
+    kind: 'future_plan',
+    priority: 5,
+    ratio: 0.02,
+    minTokens: 200,
+    cacheable: false,
+    maxCount: 1,
+    trimCounts: [1, 0],
+  },
+  /** 活跃叙事线索（伏笔/剧情线，A-04），可裁。 */
+  threads: {
+    kind: 'threads',
+    priority: 6,
+    ratio: 0.02,
+    minTokens: 200,
+    cacheable: false,
+    maxCount: 6,
+    trimCounts: [6, 3, 1],
+  },
   summary: {
     kind: 'summary',
-    priority: 4,
-    ratio: 0.19,
+    priority: 7,
+    ratio: 0.14,
     minTokens: 3_000,
     cacheable: false,
     maxCount: 5,
@@ -69,8 +99,8 @@ export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
   },
   recall: {
     kind: 'recall',
-    priority: 5,
-    ratio: 0.15,
+    priority: 8,
+    ratio: 0.10,
     minTokens: 2_000,
     cacheable: false,
     maxCount: 8,
@@ -78,8 +108,8 @@ export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
   },
   reference: {
     kind: 'reference',
-    priority: 6,
-    ratio: 0.12,
+    priority: 9,
+    ratio: 0.07,
     minTokens: 1_000,
     cacheable: false,
     maxCount: 12,
@@ -87,7 +117,7 @@ export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
   },
   prompt: {
     kind: 'prompt',
-    priority: 7,
+    priority: 10,
     ratio: 0.08,
     minTokens: 3_000,
     cacheable: true,
@@ -96,8 +126,8 @@ export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
   },
   sample: {
     kind: 'sample',
-    priority: 8,
-    ratio: 0.04,
+    priority: 11,
+    ratio: 0.03,
     minTokens: 0,
     cacheable: false,
     maxCount: 3,
@@ -105,7 +135,7 @@ export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
   },
   output_reserve: {
     kind: 'output_reserve',
-    priority: 9,
+    priority: 12,
     ratio: 0.09,
     minTokens: 5_000,
     cacheable: false,
@@ -119,6 +149,9 @@ export const SEGMENT_ORDER: readonly ContextSegmentKind[] = [
   'bible',
   'outline',
   'constraint',
+  'previous_chapter',
+  'future_plan',
+  'threads',
   'summary',
   'recall',
   'reference',
@@ -127,12 +160,23 @@ export const SEGMENT_ORDER: readonly ContextSegmentKind[] = [
   'output_reserve',
 ];
 
-/** 裁剪顺序（严格）：参考书 → 样本 → 召回 → 摘要。 */
+/** 裁剪顺序（严格）：参考书 → 样本 → 召回 → 线索 → 后续计划 → 摘要。 */
 export const TRIM_ORDER: readonly ContextSegmentKind[] = [
   'reference',
   'sample',
   'recall',
+  'threads',
+  'future_plan',
   'summary',
+];
+
+/** 必需段（超限即失败，绝不静默截断；Pagekin A-01）。 */
+export const REQUIRED_SEGMENT_KINDS: readonly ContextSegmentKind[] = [
+  'bible',
+  'outline',
+  'constraint',
+  'previous_chapter',
+  'prompt',
 ];
 
 export interface ScaledBudgetLine {

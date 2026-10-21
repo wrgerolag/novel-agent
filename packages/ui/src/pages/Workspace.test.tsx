@@ -18,6 +18,7 @@ let adopted = 0;
 let currentChapterNo = 1;
 let exported = false;
 let streamRequests = 0;
+let mergedBodies: string[] = [];
 
 const now = new Date().toISOString();
 
@@ -111,6 +112,44 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
       { event: 'done', data: { status: 'completed', versionId: 'vg1', versionNo: 2, words: 2, durationMs: 100 } },
     ]);
   }
+  if (method === 'GET' && path === '/chapters/c1/revisions') {
+    return json({
+      items: [
+        {
+          id: 'r1',
+          versionNo: 2,
+          body: '修订后的第一段。\n\n第二段保持。',
+          wordCount: 16,
+          wordCountUnit: 'cjk-v1',
+          origin: 'ai',
+          generationId: 'g1',
+          createdAt: now,
+          baseVersionId: 'v1',
+        },
+      ],
+    });
+  }
+  if (method === 'GET' && path === '/chapters/c1/review-snapshots') return json({ items: [] });
+  if (method === 'GET' && path === '/works/w1/recovery-candidates') return json({ items: [] });
+  if (method === 'GET' && path === '/tasks') return json({ items: [], nextCursor: null });
+  if (method === 'POST' && path === '/chapters/c1/review-snapshots') {
+    return json({
+      id: 'snap-1',
+      chapterId: 'c1',
+      sourceVersionId: 'v1',
+      sourceReviewIds: ['i1'],
+      items: Array.isArray(body?.items) ? body.items : [],
+      guidance: body?.guidance ?? null,
+      createdAt: now,
+    }, 201);
+  }
+  if (method === 'POST' && path === '/chapters/c1/revisions/r1/merge') {
+    mergedBodies.push(String(body?.body ?? ''));
+    return json({
+      version: { id: 'v9', versionNo: 9, body: String(body?.body ?? ''), wordCount: 5, origin: 'mixed', createdAt: now },
+      chapter: chapter(1),
+    }, 201);
+  }
   if (method === 'POST' && path === '/chapters/c1/adopt') {
     adopted += 1;
     return json({ ...chapter(1), status: 'adopted' });
@@ -201,6 +240,7 @@ beforeEach(() => {
   currentChapterNo = 1;
   exported = false;
   streamRequests = 0;
+  mergedBodies = [];
   vi.stubGlobal('fetch', fetchMock);
   fetchMock.mockClear();
 });
@@ -228,19 +268,41 @@ describe('S1-UI-04 工作台', () => {
     expect(document.body.textContent).toContain('已保存');
   }, 15000);
 
-  it('流式生成：token 上屏、校验高亮/忽略置灰、成本常驻、检查点三动作', async () => {
+  it('流式生成：token 上屏、校验清单可勾选/不修改、成本常驻、检查点三动作', async () => {
     await renderWorkspace();
     await click(buttonByText('生成当前章'));
     await waitFor(() => document.body.textContent?.includes('生成文本') === true, 5000);
     expect(document.body.textContent).toContain('本章 ¥ 2.8600');
     await click(buttonByText('校验'));
     expect(document.body.textContent).toContain('她站在黑暗里');
-    const ignore = buttonByText('忽略');
-    expect(ignore.disabled).toBe(true);
+    const waive = buttonByText('不修改');
+    expect(waive.disabled).toBe(false);
+    await click(waive);
+    expect(buttonByText('已选不修改')).toBeDefined();
+    expect(buttonByText('确认清单（生成快照）').disabled).toBe(false);
     await click(buttonByText('检查点'));
     expect(buttonByText('采纳并继续')).toBeDefined();
     expect(buttonByText('重生成')).toBeDefined();
     expect(buttonByText('暂停')).toBeDefined();
+  }, 15000);
+
+  it('修订稿逐段确认：默认用修稿，可改「用原稿」后合并提交', async () => {
+    await renderWorkspace();
+    await click(buttonByText('检查点'));
+    await waitFor(() => document.body.textContent?.includes('待合并修订稿') === true);
+    await click(buttonByText('逐段确认'));
+    await waitFor(() => document.querySelector('#merge-hunk') !== null || document.querySelectorAll('[data-testid="merge-hunk"]').length > 0);
+    const select = document.querySelector<HTMLSelectElement>('select[aria-label="改动 1 的选择"]') as HTMLSelectElement;
+    expect(select).not.toBeNull();
+    select.value = 'original';
+    await act(async () => {
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      await Promise.resolve();
+    });
+    await flush();
+    await click(buttonByText('完成合并'));
+    await waitFor(() => mergedBodies.length > 0);
+    expect(mergedBodies[0]).toBe('初始正文。');
   }, 15000);
 
   it('⌘K：采纳当前章 + 打开导出（范围/格式/下载链接）', async () => {

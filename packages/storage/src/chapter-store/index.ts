@@ -2,10 +2,19 @@
 
 export { createChapterStore } from './pg-store';
 export type {
+  ChapterBodyByNoRecord,
   ChapterDetailRecord,
   ChapterStore,
   ChapterSummaryRecord,
+  ChapterSummaryTextRecord,
   ChapterVersionBodyRecord,
+  CreateRecoveryCandidateInput,
+  CreateReviewSnapshotInput,
+  MergeRevisionInput,
+  PendingRevisionRecord,
+  RecoveryCandidateRecord,
+  ReviewSnapshotItem,
+  ReviewSnapshotRecord,
   CreateChapterGenerationInput,
   CreateChapterGenerationResult,
   CreateChapterInput,

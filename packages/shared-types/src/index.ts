@@ -30,6 +30,9 @@ export const CONTEXT_SEGMENT_KINDS = [
   'bible',
   'outline',
   'constraint',
+  'previous_chapter',
+  'future_plan',
+  'threads',
   'summary',
   'recall',
   'reference',
@@ -39,3 +42,11 @@ export const CONTEXT_SEGMENT_KINDS = [
 ] as const;
 
 export type ContextSegmentKind = (typeof CONTEXT_SEGMENT_KINDS)[number];
+
+/**
+ * 字数口径版本（PRD FR-09 v1.3）。
+ * 中文按字（CJK 计 1）、英文按词、数字逐码点；口径一旦变更必须升版本号，
+ * 历史章节按写入时的版本解释，不允许静默改口径。
+ */
+export const WORD_COUNT_UNIT_VERSION = 'cjk-v1' as const;
+export type WordCountUnitVersion = typeof WORD_COUNT_UNIT_VERSION;

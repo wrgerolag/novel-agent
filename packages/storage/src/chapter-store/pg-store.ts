@@ -23,6 +23,9 @@ import type {
   CreateChapterInput,
   GenerationDetailRecord,
   ListChaptersInput,
+  RecoveryCandidateRecord,
+  ReviewSnapshotItem,
+  ReviewSnapshotRecord,
   SaveVersionInput,
   TaskDetailRecord,
   TaskSummaryRecord,
@@ -109,6 +112,9 @@ interface VersionRow extends Record<string, unknown> {
   body: string;
   word_count: number;
   origin: string;
+  state?: string;
+  word_count_unit?: string;
+  generation_id?: string | null;
   created_at: Date;
 }
 
@@ -119,6 +125,59 @@ const toVersion = (row: VersionRow): ChapterVersionBodyRecord => ({
   body: row.body,
   wordCount: row.word_count,
   origin: row.origin,
+  ...(row.state === undefined ? {} : { state: row.state }),
+  ...(row.word_count_unit === undefined ? {} : { wordCountUnit: row.word_count_unit }),
+  ...(row.generation_id === undefined ? {} : { generationId: row.generation_id }),
+  createdAt: row.created_at,
+});
+
+interface SnapshotRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  chapter_id: string;
+  source_version_id: string;
+  source_review_ids: unknown;
+  items_json: unknown;
+  guidance: string | null;
+  created_at: Date;
+}
+
+const toSnapshot = (row: SnapshotRow): ReviewSnapshotRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  chapterId: row.chapter_id,
+  sourceVersionId: row.source_version_id,
+  sourceReviewIds: Array.isArray(row.source_review_ids)
+    ? row.source_review_ids.map((value) => String(value))
+    : [],
+  items: Array.isArray(row.items_json) ? (row.items_json as ReviewSnapshotItem[]) : [],
+  guidance: row.guidance,
+  createdAt: row.created_at,
+});
+
+interface RecoveryRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  chapter_id: string;
+  generation_id: string | null;
+  kind: string;
+  partial_text: string;
+  base_version_id: string | null;
+  source_hash: string | null;
+  status: string;
+  created_at: Date;
+}
+
+const toRecoveryCandidate = (row: RecoveryRow): RecoveryCandidateRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  chapterId: row.chapter_id,
+  generationId: row.generation_id,
+  kind: row.kind === 'batch' ? 'batch' : 'draft',
+  partialText: row.partial_text,
+  baseVersionId: row.base_version_id,
+  sourceHash: row.source_hash,
+  status: row.status === 'resumed' || row.status === 'discarded' ? row.status : 'open',
   createdAt: row.created_at,
 });
 
@@ -291,6 +350,42 @@ export function createChapterStore(pool: Pool): ChapterStore {
         currentVersion: version,
         meta: meta.rows[0] ?? null,
       } satisfies ChapterDetailRecord;
+    },
+
+    async getChapterBodyByNo(workId, chapterNo) {
+      const result = await pool.query<{ chapter_id: string; chapter_no: number; version_id: string; body: string; word_count: number }>(
+        `SELECT c.id AS chapter_id, c.chapter_no, v.id AS version_id, v.body, v.word_count
+           FROM chapters c
+           JOIN chapter_versions v ON v.id = c.current_version_id
+          WHERE c.work_id = $1 AND c.chapter_no = $2 AND c.deleted_at IS NULL
+          LIMIT 1`,
+        [workId, chapterNo],
+      );
+      const row = result.rows[0];
+      return row === undefined
+        ? null
+        : {
+            chapterId: row.chapter_id,
+            chapterNo: row.chapter_no,
+            versionId: row.version_id,
+            body: row.body,
+            wordCount: row.word_count,
+          };
+    },
+
+    async getRecentSummaries(workId, beforeChapterNo, limit) {
+      const bounded = Math.min(Math.max(limit, 1), 20);
+      const result = await pool.query<{ chapter_no: number; summary: string }>(
+        `SELECT c.chapter_no, s.summary
+           FROM chapter_summaries s
+           JOIN chapters c ON c.id = s.chapter_id
+          WHERE c.work_id = $1 AND c.chapter_no < $2 AND c.deleted_at IS NULL
+            AND s.level = 'chapter'
+          ORDER BY c.chapter_no DESC
+          LIMIT $3`,
+        [workId, beforeChapterNo, bounded],
+      );
+      return result.rows.map((row) => ({ chapterNo: row.chapter_no, summary: row.summary }));
     },
 
     async createChapter(input: CreateChapterInput) {
@@ -467,6 +562,166 @@ export function createChapterStore(pool: Pool): ChapterStore {
       });
     },
 
+    async listPendingRevisions(chapterId) {
+      const result = await pool.query<VersionRow>(
+        `SELECT * FROM chapter_versions
+          WHERE chapter_id = $1 AND state = 'pending'
+          ORDER BY version_no DESC`,
+        [chapterId],
+      );
+      return result.rows.map((row) => ({
+        id: row.id,
+        chapterId: row.chapter_id,
+        versionNo: row.version_no,
+        body: row.body,
+        wordCount: row.word_count,
+        origin: row.origin,
+        wordCountUnit: row.word_count_unit ?? 'cjk-v1',
+        generationId: row.generation_id ?? null,
+        createdAt: row.created_at,
+      }));
+    },
+
+    async mergeRevision(input) {
+      return inTransaction(pool, async (client) => {
+        const current = await client.query<ChapterRow>(
+          `SELECT ${CHAPTER_COLUMNS} FROM chapters WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+          [input.chapterId],
+        );
+        const chapter = current.rows[0];
+        if (chapter === undefined) throw new StateConflictError('chapters', `章节 ${input.chapterId} 不存在`);
+
+        const source = await client.query<VersionRow>(
+          'SELECT * FROM chapter_versions WHERE id = $1 AND chapter_id = $2',
+          [input.sourceVersionId, input.chapterId],
+        );
+        const sourceRow = source.rows[0];
+        if (sourceRow === undefined) {
+          throw new StateConflictError('chapter_versions', `版本 ${input.sourceVersionId} 不属于章节 ${input.chapterId}`);
+        }
+        if (sourceRow.state !== 'pending') {
+          throw new StateConflictError('chapter_versions', `版本 ${input.sourceVersionId} 不是待合并修订稿（state=${String(sourceRow.state)}）`);
+        }
+
+        const wordCount = countWords(input.body);
+        const inserted = await client.query<VersionRow>(
+          `INSERT INTO chapter_versions
+             (chapter_id, version_no, body, word_count, origin, parent_version_id,
+              generation_id, state, word_count_unit)
+           SELECT $1, COALESCE(MAX(version_no), 0) + 1, $2, $3, 'mixed', $4, $5, 'normal', $6
+             FROM chapter_versions WHERE chapter_id = $1
+           RETURNING *`,
+          [
+            input.chapterId,
+            input.body,
+            wordCount,
+            sourceRow.id,
+            sourceRow.generation_id ?? null,
+            sourceRow.word_count_unit ?? 'cjk-v1',
+          ],
+        );
+        const version = toVersion(inserted.rows[0] as VersionRow);
+        await client.query(`UPDATE chapter_versions SET state = 'merged' WHERE id = $1`, [sourceRow.id]);
+
+        const hasExpected = input.expectedRowVersion !== undefined;
+        const updated = await client.query<ChapterRow>(
+          `UPDATE chapters
+              SET current_version_id = $2, word_count = $3, status = 'draft',
+                  row_version = row_version + 1, updated_at = now()
+            WHERE id = $1${hasExpected ? ' AND row_version = $4' : ''}
+            RETURNING ${CHAPTER_COLUMNS}`,
+          hasExpected
+            ? [input.chapterId, version.id, wordCount, input.expectedRowVersion]
+            : [input.chapterId, version.id, wordCount],
+        );
+        const row = updated.rows[0];
+        if (row === undefined) {
+          throw new RowVersionConflictError('chapters', input.chapterId, input.expectedRowVersion ?? 0);
+        }
+        return { version, chapter: toChapter(row) };
+      });
+    },
+
+    async discardRevision(chapterId, versionId) {
+      const result = await pool.query(
+        `UPDATE chapter_versions SET state = 'discarded', updated_at = now()
+          WHERE id = $1 AND chapter_id = $2 AND state = 'pending'`,
+        [versionId, chapterId],
+      );
+      if ((result.rowCount ?? 0) === 0) {
+        throw new StateConflictError('chapter_versions', `版本 ${versionId} 不是章节 ${chapterId} 的待合并修订稿`);
+      }
+    },
+
+    async createReviewSnapshot(input) {
+      const result = await pool.query<SnapshotRow>(
+        `INSERT INTO review_snapshots
+           (work_id, chapter_id, source_version_id, source_review_ids, items_json, guidance)
+         VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6)
+         RETURNING *`,
+        [
+          input.workId,
+          input.chapterId,
+          input.sourceVersionId,
+          JSON.stringify(input.sourceReviewIds),
+          JSON.stringify(input.items),
+          input.guidance ?? null,
+        ],
+      );
+      return toSnapshot(result.rows[0] as SnapshotRow);
+    },
+
+    async listReviewSnapshots(chapterId) {
+      const result = await pool.query<SnapshotRow>(
+        `SELECT * FROM review_snapshots WHERE chapter_id = $1 ORDER BY created_at DESC, id DESC`,
+        [chapterId],
+      );
+      return result.rows.map((row) => toSnapshot(row));
+    },
+
+    async createRecoveryCandidate(input) {
+      const result = await pool.query<RecoveryRow>(
+        `INSERT INTO recovery_candidates
+           (work_id, chapter_id, generation_id, kind, partial_text, base_version_id, source_hash)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING *`,
+        [
+          input.workId,
+          input.chapterId,
+          input.generationId ?? null,
+          input.kind ?? 'draft',
+          input.partialText,
+          input.baseVersionId ?? null,
+          input.sourceHash ?? null,
+        ],
+      );
+      return toRecoveryCandidate(result.rows[0] as RecoveryRow);
+    },
+
+    async listRecoveryCandidates(workId, status = 'open') {
+      const result = await pool.query<RecoveryRow>(
+        `SELECT * FROM recovery_candidates
+          WHERE work_id = $1 AND status = $2
+          ORDER BY created_at DESC, id DESC`,
+        [workId, status],
+      );
+      return result.rows.map((row) => toRecoveryCandidate(row));
+    },
+
+    async resolveRecoveryCandidate(id, action) {
+      const next = action === 'resume' ? 'resumed' : 'discarded';
+      const result = await pool.query<RecoveryRow>(
+        `UPDATE recovery_candidates
+            SET status = $2, updated_at = now()
+          WHERE id = $1 AND status = 'open'
+          RETURNING *`,
+        [id, next],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('recovery_candidates', `恢复候选 ${id} 不存在或已处理`);
+      return toRecoveryCandidate(row);
+    },
+
     async cancelPausedChapterTasks(workId) {
       const result = await pool.query(
         `UPDATE tasks t
@@ -539,10 +794,18 @@ export function createChapterStore(pool: Pool): ChapterStore {
             [task.id, unitKey],
           );
           const generationResult = await client.query<{ id: string }>(
-            `INSERT INTO generations (work_id, chapter_id, task_id, kind, role, mode, status, dedupe_key)
-             VALUES ($1,$2,$3,'chapter','writer',$4,'queued',$5)
+            `INSERT INTO generations
+               (work_id, chapter_id, task_id, kind, role, mode, status, dedupe_key, base_version_id)
+             VALUES ($1,$2,$3,'chapter','writer',$4,'queued',$5,$6)
              RETURNING id`,
-            [input.workId, input.chapterId, task.id, input.mode ?? 'byok', input.dedupeKey ?? null],
+            [
+              input.workId,
+              input.chapterId,
+              task.id,
+              input.mode ?? 'byok',
+              input.dedupeKey ?? null,
+              input.baseVersionId ?? null,
+            ],
           );
           const generationId = generationResult.rows[0]?.id;
           if (generationId === undefined) throw new StateConflictError('generations', '生成记录插入失败');
@@ -633,6 +896,17 @@ export function createChapterStore(pool: Pool): ChapterStore {
       await pool.query(
         `UPDATE generations SET status = $2, error_code = $3, updated_at = now() WHERE id = $1`,
         [id, status, errorCode ?? null],
+      );
+    },
+
+    async setGenerationResult(id, input) {
+      await pool.query(
+        `UPDATE generations
+            SET result_version_id = COALESCE($2, result_version_id),
+                stale_reason = $3,
+                updated_at = now()
+          WHERE id = $1`,
+        [id, input.resultVersionId ?? null, input.staleReason ?? null],
       );
     },
 

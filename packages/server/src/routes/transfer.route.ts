@@ -151,6 +151,10 @@ export async function transferRoutes(app: FastifyInstance, options: TransferRout
     );
   });
 
+  app.post('/imports/:id/preview', async (request, reply) => {
+    return send(reply, request, await runtime.previewImport(params(request).id ?? ''));
+  });
+
   app.post('/imports/:id/commit', async (request, reply) => {
     return send(reply, request, await runtime.commitImport(params(request).id ?? ''), 201);
   });

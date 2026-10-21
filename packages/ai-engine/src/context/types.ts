@@ -41,6 +41,12 @@ export interface ContextSources {
   /** 当前章纲（六字段）+ 相邻章纲（前 1 后 1）。 */
   readonly outline: readonly ContextItem[];
   readonly constraint?: ConstraintSource | undefined;
+  /** 上一章全文（必需前驱，Pagekin A-02）：超限即 E_CONTEXT_OVERFLOW。 */
+  readonly previousChapter?: readonly ContextItem[] | undefined;
+  /** 后续计划边界（当前章 +1~+5 章纲，仅作「不得提前」约束，A-03）。 */
+  readonly futurePlan?: readonly ContextItem[] | undefined;
+  /** 活跃叙事线索（伏笔/剧情线，≤6 条，A-04）。 */
+  readonly threads?: readonly ContextItem[] | undefined;
   /** 近 5 章细摘要（调用方按新→旧排序）。 */
   readonly summaryDetail: readonly ContextItem[];
   /** 卷级摘要；摘要裁剪时退化到它。 */
@@ -106,6 +112,20 @@ export interface TrimEvent {
   readonly freedTokens: number;
 }
 
+/**
+ * 材料准入收据（Pagekin A-05）：只记可核对编号，不复制正文。
+ * admitted=false 时 `omissionReason` 说明为何没进上下文（max-count / budget / empty）。
+ */
+export interface MaterialReceipt {
+  readonly kind: ContextSegmentKind;
+  readonly itemId: string;
+  readonly units: number;
+  readonly admitted: boolean;
+  readonly omissionReason?: 'max-count' | 'budget' | 'empty';
+  readonly revision?: string;
+  readonly contentHash?: string;
+}
+
 export interface ContextManifest {
   /** payload 版本（架构 §9.6：payload_json 内嵌 v，读取走 migratePayload）。 */
   readonly version: 1;
@@ -123,6 +143,10 @@ export interface ContextManifest {
   readonly trimmed: boolean;
   readonly budget: ContextBudgetReport;
   readonly trimLog: readonly TrimEvent[];
+  /** 材料准入收据（v1.3 新增，向后兼容：旧 manifest 无此字段）。 */
+  readonly materialReceipts?: readonly MaterialReceipt[];
+  /** 必需段清单（v1.3 新增，供 UI 标明「不可裁」）。 */
+  readonly requiredKinds?: readonly ContextSegmentKind[];
 }
 
 export interface ContextPart {

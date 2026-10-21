@@ -381,31 +381,69 @@ export function createPgRepositories(pool: Pool): {
      */
     async commitChapter(tx: TxContext, input: CommitChapterInput): Promise<CommitChapterResult> {
       const wordCount = countWords(input.body);
+      const pending = input.pending === true;
 
-      // ① 版本插入
+      // ① 版本插入（pending = 只落版本、不推进章节指针：PRD FR-08/FR-09）
       const versionResult = await tx.executor.query<{ id: string; version_no: number }>(
-        `INSERT INTO chapter_versions (chapter_id, version_no, body, word_count, origin, generation_id)
-         SELECT $1, COALESCE(MAX(version_no), 0) + 1, $2, $3, $4, $5
+        `INSERT INTO chapter_versions
+           (chapter_id, version_no, body, word_count, origin, generation_id,
+            parent_version_id, state, word_count_unit)
+         SELECT $1, COALESCE(MAX(version_no), 0) + 1, $2, $3, $4, $5, $6, $7, $8
            FROM chapter_versions WHERE chapter_id = $1
          RETURNING id, version_no`,
-        [input.chapterId, input.body, wordCount, input.origin, input.generationId ?? null],
+        [
+          input.chapterId,
+          input.body,
+          wordCount,
+          input.origin,
+          input.generationId ?? null,
+          input.parentVersionId ?? null,
+          pending ? 'pending' : 'normal',
+          input.wordCountUnit ?? 'cjk-v1',
+        ],
       );
       const version = versionResult.rows[0];
       if (version === undefined) throw new StateConflictError('chapter_versions', '版本插入未返回行');
 
-      // ② 磁盘闸门（失败 → 整章回滚，不产生半成品版本）+ 章节更新（乐观锁）
+      // ② 磁盘闸门（失败 → 整章回滚，不产生半成品版本）
       await tx.ensureDiskCapacity(Buffer.byteLength(input.body, 'utf8') * 2);
-      const chapterResult = await tx.executor.query<ChapterRow>(
-        `UPDATE chapters
-            SET status = 'draft', current_version_id = $2, word_count = $3,
-                row_version = row_version + 1, updated_at = now()
-          WHERE id = $1 AND row_version = $4 AND deleted_at IS NULL
-         RETURNING ${CHAPTER_COLUMNS}`,
-        [input.chapterId, version.id, wordCount, input.expectedChapterRowVersion],
-      );
-      const chapterRow = chapterResult.rows[0];
-      if (chapterRow === undefined) {
-        throw new RowVersionConflictError('chapters', input.chapterId, input.expectedChapterRowVersion);
+
+      let chapterRow: ChapterRow | undefined;
+      if (pending) {
+        // pending 版本允许源稿已变（这正是落 pending 的原因）：不做乐观锁更新。
+        const existing = await tx.executor.query<ChapterRow>(
+          `SELECT ${CHAPTER_COLUMNS} FROM chapters WHERE id = $1 AND deleted_at IS NULL`,
+          [input.chapterId],
+        );
+        chapterRow = existing.rows[0];
+        if (chapterRow === undefined) {
+          throw new StateConflictError('chapters', `章节 ${input.chapterId} 不存在`);
+        }
+        // 状态修复：生成期间章节被置 generating；pending 提交后指针未变，需退回可编辑态。
+        if (chapterRow.status === 'generating') {
+          const repaired = await tx.executor.query<ChapterRow>(
+            `UPDATE chapters
+                SET status = CASE WHEN current_version_id IS NULL THEN 'planned' ELSE 'draft' END,
+                    updated_at = now()
+              WHERE id = $1 AND status = 'generating'
+              RETURNING ${CHAPTER_COLUMNS}`,
+            [input.chapterId],
+          );
+          chapterRow = repaired.rows[0] ?? chapterRow;
+        }
+      } else {
+        const chapterResult = await tx.executor.query<ChapterRow>(
+          `UPDATE chapters
+              SET status = 'draft', current_version_id = $2, word_count = $3,
+                  row_version = row_version + 1, updated_at = now()
+            WHERE id = $1 AND row_version = $4 AND deleted_at IS NULL
+           RETURNING ${CHAPTER_COLUMNS}`,
+          [input.chapterId, version.id, wordCount, input.expectedChapterRowVersion],
+        );
+        chapterRow = chapterResult.rows[0];
+        if (chapterRow === undefined) {
+          throw new RowVersionConflictError('chapters', input.chapterId, input.expectedChapterRowVersion);
+        }
       }
 
       // ③ 检查点置 done（必须绑定版本；0 行 = 已完成或不存在 → 拒绝重复扣费）
@@ -460,6 +498,7 @@ export function createPgRepositories(pool: Pool): {
         versionId: version.id,
         versionNo: version.version_no,
         chapter: toChapter(chapterRow),
+        pending,
       };
     },
   };

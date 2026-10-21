@@ -7,10 +7,12 @@
 | `0000_extensions.sql` | `vector` / `pg_trgm` / `pgcrypto`（架构 §5.4-5：扩展必须最先建） | 是 |
 | `0001_schema_v1.sql` | 47 张业务表 + 索引 + 外键 + `schema_meta` 种子（`schema_version=1`、`vector_dim=1024`） | 是 |
 | `0002_align_status_enums.sql` | `works.status` / `chapters.status` 的 CHECK 取值对齐 PRD §9.2–9.3（删 `paused`/`revised`/`archived`，补 `review`/`failed`） | 是 |
+| `0007_exports_imports.sql` | 导出任务表 `exports` + 导入状态列（接口 #49/#50） | 是 |
+| `0008_confirm_layer.sql` | PRD v1.3 确认层：`chapter_versions.state/word_count_unit`、`generations.base_version_id/result_version_id/stale_reason`、`review_snapshots`（禁 UPDATE 触发器）、`recovery_candidates` | 是 |
 
 - 由 `src/migrator.ts` 按文件名排序逐条执行，每条一个事务（PG 的 DDL 可回滚），并把
   `id / checksum / app_version / duration_ms` 写入 `schema_migrations` 账本。
-- 表数口径：**48 = 47 张业务表 + `schema_migrations`**。`schema_migrations` 由迁移器建，
+- 表数口径：**51 = 50 张业务表 + `schema_migrations`**（v1 基线 47 张 + `exports` + `review_snapshots` + `recovery_candidates`）。`schema_migrations` 由迁移器建，
   不写进迁移文件——账本只有一处定义，避免与迁移文件里的 DDL 漂移。
 - 断言表数时排除工具表：`WHERE table_schema = current_schema() AND table_name NOT IN ('__drizzle_migrations')`。
 

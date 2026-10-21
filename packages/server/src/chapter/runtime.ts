@@ -6,6 +6,8 @@
  */
 'use strict';
 
+import { createHash } from 'node:crypto';
+
 import {
   createFakeGateway,
   generateChapter,
@@ -67,6 +69,19 @@ export interface ChapterRuntime {
   getVersion(id: string): Promise<Record<string, unknown>>;
   rollback(chapterId: string, versionId: string): Promise<Record<string, unknown>>;
   adopt(chapterId: string, versionId?: string): Promise<Record<string, unknown>>;
+
+  /** 待合并修订稿（PRD FR-08）。 */
+  listPendingRevisions(chapterId: string): Promise<Record<string, unknown>>;
+  mergeRevision(chapterId: string, versionId: string, input: { body: string; rowVersion?: number }): Promise<Record<string, unknown>>;
+  discardRevision(chapterId: string, versionId: string): Promise<Record<string, unknown>>;
+
+  /** 审稿清单不可变快照（PRD FR-07）。 */
+  createReviewSnapshot(chapterId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  listReviewSnapshots(chapterId: string): Promise<Record<string, unknown>>;
+
+  /** 恢复候选（PRD FR-16）。 */
+  listRecoveryCandidates(workId: string): Promise<Record<string, unknown>>;
+  resolveRecoveryCandidate(id: string, action: 'resume' | 'discard'): Promise<Record<string, unknown>>;
 
   startGeneration(chapterId: string, input: { autonomy?: string; idempotencyKey?: string }): Promise<StartGenerationResult>;
   regenerate(chapterId: string): Promise<StartGenerationResult>;
@@ -199,16 +214,76 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       bibleItems.push({ id: 'bible-empty', content: '（暂无设定圣经，按章纲自由创作）', tokens: 20 });
     }
 
+    // —— v1.3 上下文补强（Pagekin A-01~A-05）——
+    // 上一章全文：必需前驱；第 1 章没有。
+    const previous =
+      chapter.chapterNo > 1
+        ? await chapterStore.getChapterBodyByNo(chapter.workId, chapter.chapterNo - 1)
+        : null;
+    const previousChapterItems =
+      previous === null
+        ? []
+        : [
+            {
+              id: `prev-${previous.versionId}`,
+              content: previous.body,
+              meta: {
+                revision: previous.versionId,
+                contentHash: createHash('sha256').update(previous.body, 'utf8').digest('hex'),
+              },
+            },
+          ];
+
+    // 后续计划边界：当前章 +1~+5 章纲，仅作「不得提前」约束。
+    const futureChapters = (outlineDetail?.chapters ?? []).filter(
+      (item) => item.chapterNo > chapter.chapterNo && item.chapterNo <= chapter.chapterNo + 5,
+    );
+    const futurePlanText = futureChapters
+      .map(
+        (item) =>
+          `第 ${String(item.chapterNo)} 章 ${item.title ?? ''}｜事件：${JSON.stringify(item.events ?? [])}｜钩子：${item.hook ?? ''}`,
+      )
+      .join('\n');
+    const futurePlanItems =
+      futurePlanText === ''
+        ? []
+        : [{ id: `future-${l2.id}-${String(chapter.chapterNo)}`, content: futurePlanText }];
+
+    // 活跃叙事线索：未回收伏笔，≤6 条。
+    const threadItems = (bible?.foreshadows ?? [])
+      .filter((foreshadow) => foreshadow.status === 'open')
+      .slice(0, 6)
+      .map((foreshadow) => ({
+        id: `thread-${foreshadow.id}`,
+        content: `伏笔「${foreshadow.label}」：埋设第 ${String(foreshadow.setChapterNo ?? '?')} 章，计划第 ${String(foreshadow.plannedPayoffChapterNo ?? '?')} 章回收${foreshadow.notes === null ? '' : `；${foreshadow.notes}`}`,
+        meta: { revision: foreshadow.id },
+      }));
+
+    // 近章摘要（新→旧）。
+    const summaries = await chapterStore.getRecentSummaries(chapter.workId, chapter.chapterNo, 5);
+    const summaryItems = summaries.map((summary) => ({
+      id: `summary-${String(summary.chapterNo)}`,
+      content: `第 ${String(summary.chapterNo)} 章摘要：${summary.summary}`,
+    }));
+
     const context: Parameters<typeof generateChapter>[1]['context'] = {
       modelWindow: MODEL_WINDOW,
       bible: bibleItems,
       outline: [{ id: `outline-${String(chapter.chapterNo)}`, content: outlineText, tokens: 160 }],
-      summaryDetail: [],
+      previousChapter: previousChapterItems,
+      futurePlan: futurePlanItems,
+      threads: threadItems,
+      summaryDetail: summaryItems,
       recall: [],
       reference: [],
       samples: [],
       promptCore: [],
-      sourceIds: { bible: bible?.id ?? 'none', outline: l2.id },
+      sourceIds: {
+        bible: bible?.id ?? 'none',
+        outline: l2.id,
+        previous_chapter: previous?.versionId ?? 'none',
+        threads: bible?.id ?? 'none',
+      },
     };
 
     const prompt: Parameters<typeof generateChapter>[1]['prompt'] = {
@@ -252,11 +327,13 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     unitKey: string;
     chapterId: string;
     workId: string;
+    baseVersionId: string | null;
     gateway: ChatGateway;
   }): Promise<void> {
     const chapterStore = requireStore();
     const repository = requireRepos();
     let metaPublished = false;
+    let partial = '';
     try {
       await repository.tasks.start(params.taskId);
       await repository.tasks.startStep(params.taskId, params.unitKey);
@@ -277,7 +354,9 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         mode: 'byok',
         role: 'writer',
         costMicro: 0n,
+        baseVersionId: params.baseVersionId,
         onToken: (delta, meta) => {
+          partial += delta;
           hub.publish(params.generationId, 'token', { i: meta.index, text: delta });
         },
         onGenerationReady: async (info) => {
@@ -319,6 +398,12 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         ttftMs: null,
         usage: { tokensIn: 0, tokensOut: 0, costMicro: 0n },
       });
+      await chapterStore
+        .setGenerationResult(params.generationId, {
+          resultVersionId: result.versionId,
+          staleReason: result.staleReason,
+        })
+        .catch(() => undefined);
       await repository.tasks.complete(params.taskId).catch(() => undefined);
 
       hub.publish(params.generationId, 'phase', {
@@ -359,6 +444,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         words: result.chapter.wordCount,
         durationMs: result.durationMs,
         ttftMs: null,
+        pending: result.stale,
+        staleReason: result.staleReason,
       });
       hub.finish(params.generationId);
     } catch (error) {
@@ -372,6 +459,20 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       });
       await chapterStore.finishGeneration(params.generationId, 'failed', code).catch(() => undefined);
       await chapterStore.resetChapterAfterGeneration(params.chapterId).catch(() => undefined);
+      // 失败/中断产物落恢复候选，不进入草稿（PRD FR-16）。
+      if (partial.trim() !== '') {
+        await chapterStore
+          .createRecoveryCandidate({
+            workId: params.workId,
+            chapterId: params.chapterId,
+            generationId: params.generationId,
+            kind: 'draft',
+            partialText: partial,
+            baseVersionId: params.baseVersionId,
+            sourceHash: createHash('sha256').update(partial, 'utf8').digest('hex'),
+          })
+          .catch(() => undefined);
+      }
       await repository.tasks
         .failStep(params.taskId, params.unitKey, { errorCode: code, message, resumeFrom: params.unitKey })
         .catch(() => undefined);
@@ -452,6 +553,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       ...(input.autonomy === undefined ? {} : { autonomyMode: input.autonomy }),
       mode: 'byok',
       dedupeKey,
+      baseVersionId: chapter.currentVersionId,
     });
     hub.ensure(created.generationId);
     if (!created.deduped) {
@@ -462,6 +564,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           unitKey: created.unitKey,
           chapterId,
           workId: chapter.workId,
+          baseVersionId: chapter.currentVersionId,
           gateway,
         }),
       );
@@ -553,6 +656,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           id: version.id,
           versionNo: version.versionNo,
           wordCount: version.wordCount,
+          wordCountUnit: version.wordCountUnit ?? 'cjk-v1',
+          state: version.state ?? 'normal',
           origin: version.origin,
           createdAt: version.createdAt,
           isCurrent: version.id === chapter.currentVersionId,
@@ -574,6 +679,106 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
 
     async adopt(chapterId, versionId) {
       return requireStore().adopt(chapterId, versionId) as unknown as Record<string, unknown>;
+    },
+
+    async listPendingRevisions(chapterId) {
+      const chapter = await requireStore().getChapter(chapterId);
+      if (chapter === null) throw notFoundError(`章节 ${chapterId} 不存在`);
+      const items = await requireStore().listPendingRevisions(chapterId);
+      return {
+        items: items.map((item) => ({
+          id: item.id,
+          versionNo: item.versionNo,
+          body: item.body,
+          wordCount: item.wordCount,
+          wordCountUnit: item.wordCountUnit,
+          origin: item.origin,
+          generationId: item.generationId,
+          createdAt: item.createdAt,
+          baseVersionId: chapter.currentVersionId,
+        })),
+      };
+    },
+
+    async mergeRevision(chapterId, versionId, input) {
+      if (versionId === '') throw validationError('versionId 必传');
+      if (typeof input.body !== 'string' || input.body.trim() === '') {
+        throw validationError('body 不能为空（合并结果必须含正文）');
+      }
+      const merged = await requireStore().mergeRevision({
+        chapterId,
+        sourceVersionId: versionId,
+        body: input.body,
+        ...(input.rowVersion === undefined ? {} : { expectedRowVersion: input.rowVersion }),
+      });
+      return {
+        version: merged.version,
+        chapter: merged.chapter,
+        wordCountUnit: merged.version.wordCountUnit ?? 'cjk-v1',
+      } as unknown as Record<string, unknown>;
+    },
+
+    async discardRevision(chapterId, versionId) {
+      await requireStore().discardRevision(chapterId, versionId);
+      return { discarded: true, versionId };
+    },
+
+    async createReviewSnapshot(chapterId, input) {
+      const chapter = await requireStore().getChapter(chapterId);
+      if (chapter === null) throw notFoundError(`章节 ${chapterId} 不存在`);
+      const sourceVersionId = String(input.versionId ?? input.version_id ?? chapter.currentVersionId ?? '');
+      if (sourceVersionId === '') throw validationError('versionId 必传（快照必须绑定源稿版本）');
+      const rawItems = input.items;
+      if (!Array.isArray(rawItems) || rawItems.length === 0) {
+        throw validationError('items 必须是非空数组');
+      }
+      const items = rawItems.map((raw, index) => {
+        if (typeof raw !== 'object' || raw === null) throw validationError(`items[${String(index)}] 必须是对象`);
+        const item = raw as Record<string, unknown>;
+        const decision = item.decision;
+        if (decision !== 'apply' && decision !== 'ignore' && decision !== 'waive') {
+          throw validationError(`items[${String(index)}].decision 必须是 apply/ignore/waive`);
+        }
+        const origin = item.origin === 'author' ? 'author' : 'ai';
+        const description = typeof item.description === 'string' ? item.description : '';
+        if (origin === 'author' && description.trim() === '') {
+          throw validationError(`items[${String(index)}] 作者意见不能为空`);
+        }
+        return {
+          ...(typeof item.issueId === 'string' ? { issueId: item.issueId } : {}),
+          ...(typeof item.dimension === 'string' ? { dimension: item.dimension } : {}),
+          ...(typeof item.severity === 'string' ? { severity: item.severity } : {}),
+          description,
+          decision,
+          origin,
+        } as const;
+      });
+      const sourceReviewIds = Array.isArray(input.sourceReviewIds)
+        ? input.sourceReviewIds.filter((id): id is string => typeof id === 'string')
+        : [];
+      const snapshot = await requireStore().createReviewSnapshot({
+        workId: chapter.workId,
+        chapterId,
+        sourceVersionId,
+        sourceReviewIds,
+        items,
+        guidance: typeof input.guidance === 'string' ? input.guidance : null,
+      });
+      return snapshot as unknown as Record<string, unknown>;
+    },
+
+    async listReviewSnapshots(chapterId) {
+      const snapshots = await requireStore().listReviewSnapshots(chapterId);
+      return { items: snapshots };
+    },
+
+    async listRecoveryCandidates(workId) {
+      const items = await requireStore().listRecoveryCandidates(workId);
+      return { items };
+    },
+
+    async resolveRecoveryCandidate(id, action) {
+      return requireStore().resolveRecoveryCandidate(id, action) as unknown as Record<string, unknown>;
     },
 
     startGeneration,

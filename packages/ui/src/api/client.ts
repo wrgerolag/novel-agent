@@ -149,6 +149,8 @@ export interface ChapterVersionItem {
   readonly body: string;
   readonly wordCount: number;
   readonly origin: string;
+  readonly wordCountUnit?: string;
+  readonly state?: string;
   readonly createdAt: string;
 }
 
@@ -241,6 +243,49 @@ export interface TaskView {
 export interface TaskDetailView {
   readonly task: TaskView;
   readonly steps: readonly unknown[];
+}
+
+/** 待合并修订稿（PRD FR-08）。 */
+export interface PendingRevisionView {
+  readonly id: string;
+  readonly versionNo: number;
+  readonly body: string;
+  readonly wordCount: number;
+  readonly wordCountUnit?: string;
+  readonly origin: string;
+  readonly generationId: string | null;
+  readonly createdAt: string;
+  readonly baseVersionId: string | null;
+}
+
+export interface ReviewSnapshotItemView {
+  readonly issueId?: string;
+  readonly dimension?: string;
+  readonly severity?: string;
+  readonly description: string;
+  readonly decision: 'apply' | 'ignore' | 'waive';
+  readonly origin: 'ai' | 'author';
+}
+
+export interface ReviewSnapshotView {
+  readonly id: string;
+  readonly chapterId: string;
+  readonly sourceVersionId: string;
+  readonly sourceReviewIds: readonly string[];
+  readonly items: readonly ReviewSnapshotItemView[];
+  readonly guidance: string | null;
+  readonly createdAt: string;
+}
+
+export interface RecoveryCandidateView {
+  readonly id: string;
+  readonly chapterId: string;
+  readonly generationId: string | null;
+  readonly kind: 'draft' | 'batch';
+  readonly partialText: string;
+  readonly baseVersionId: string | null;
+  readonly status: 'open' | 'resumed' | 'discarded';
+  readonly createdAt: string;
 }
 
 export interface ImportView {
@@ -340,6 +385,47 @@ export const api = {
   },
   pauseTask(id: string): Promise<Record<string, unknown>> {
     return request('POST', `/tasks/${id}/pause`);
+  },
+  listTasks(workId: string): Promise<{ items: readonly TaskView[]; nextCursor: string | null }> {
+    return request('GET', `/tasks?workId=${encodeURIComponent(workId)}&limit=20`);
+  },
+  cancelTask(id: string): Promise<Record<string, unknown>> {
+    return request('POST', `/tasks/${id}/cancel`);
+  },
+
+  // ── 确认层（PRD v1.3） ────────────────────────────────────────────────
+  listPendingRevisions(chapterId: string): Promise<{ items: readonly PendingRevisionView[] }> {
+    return request('GET', `/chapters/${chapterId}/revisions`);
+  },
+  mergeRevision(
+    chapterId: string,
+    versionId: string,
+    body: string,
+  ): Promise<{ version: ChapterVersionItem; chapter: ChapterItem }> {
+    return request('POST', `/chapters/${chapterId}/revisions/${versionId}/merge`, { body });
+  },
+  discardRevision(chapterId: string, versionId: string): Promise<Record<string, unknown>> {
+    return request('POST', `/chapters/${chapterId}/revisions/${versionId}/discard`, {});
+  },
+  createReviewSnapshot(
+    chapterId: string,
+    input: {
+      versionId: string;
+      sourceReviewIds: readonly string[];
+      items: readonly ReviewSnapshotItemView[];
+      guidance?: string;
+    },
+  ): Promise<ReviewSnapshotView> {
+    return request('POST', `/chapters/${chapterId}/review-snapshots`, input);
+  },
+  listReviewSnapshots(chapterId: string): Promise<{ items: readonly ReviewSnapshotView[] }> {
+    return request('GET', `/chapters/${chapterId}/review-snapshots`);
+  },
+  listRecoveryCandidates(workId: string): Promise<{ items: readonly RecoveryCandidateView[] }> {
+    return request('GET', `/works/${workId}/recovery-candidates`);
+  },
+  resolveRecoveryCandidate(id: string, action: 'resume' | 'discard'): Promise<RecoveryCandidateView> {
+    return request('POST', `/recovery-candidates/${id}/${action}`, {});
   },
   createExport(workId: string, input: { format: 'txt' | 'docx' | 'epub'; scope: ExportScopeView }): Promise<{ exportId: string; status: string; progress: number }> {
     return request('POST', `/works/${workId}/export`, input);

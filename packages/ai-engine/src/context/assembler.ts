@@ -15,6 +15,7 @@
 
 import {
   BUDGET_SPECS,
+  REQUIRED_SEGMENT_KINDS,
   scaleBudget,
   SEGMENT_ORDER,
   TRIM_ORDER,
@@ -33,6 +34,7 @@ import type {
   ContextWarning,
   ContextWarningDetails,
   ContextWarningCode,
+  MaterialReceipt,
   SseWarningFrame,
   TrimEvent,
 } from './types';
@@ -72,6 +74,9 @@ const LABELS: Readonly<Record<ContextSegmentKind, string>> = {
   bible: '设定圣经',
   outline: '章纲',
   constraint: '约束包',
+  previous_chapter: '上一章全文',
+  future_plan: '后续计划边界',
+  threads: '活跃叙事线索',
   summary: '前文摘要',
   recall: '召回片段',
   reference: '参考书片段',
@@ -133,6 +138,10 @@ interface State {
   readonly bible: ItemToken[];
   readonly outline: ItemToken[];
   readonly constraint: ItemToken[];
+  readonly previousChapter: ItemToken[];
+  futurePlan: ItemToken[];
+  readonly threadsAll: ItemToken[];
+  threads: ItemToken[];
   readonly prompt: ItemToken[];
   readonly summaryDetailAll: ItemToken[];
   summaryDetail: ItemToken[];
@@ -154,11 +163,21 @@ function prepareState(sources: ContextSources, k: number): State {
   const referenceAll = toItems(sources.reference, k);
   const recallAll = toItems(sources.recall, k);
   const sampleAll = toItems(sources.samples, k);
+  const threadsAll = toItems(sources.threads ?? [], k);
 
   return {
     bible: toItems(sources.bible, k),
     outline: toItems(sources.outline, k),
     constraint: toItems(sources.constraint?.items ?? [], k),
+    previousChapter: toItems(sources.previousChapter ?? [], k),
+    futurePlan: topN(
+      toItems(sources.futurePlan ?? [], k),
+      BUDGET_SPECS.future_plan.maxCount ?? 1,
+      'future_plan',
+      maxEvents,
+    ),
+    threadsAll,
+    threads: topN(threadsAll, BUDGET_SPECS.threads.maxCount ?? 6, 'threads', maxEvents),
     prompt: toItems(sources.promptCore, k),
     summaryDetailAll,
     summaryDetail: topN(summaryDetailAll, BUDGET_SPECS.summary.maxCount ?? 5, 'summary', maxEvents),
@@ -179,11 +198,64 @@ function summaryItems(state: State): ItemToken[] {
     : [...state.summaryDetail, state.summaryVolume];
 }
 
+/** 当前（裁剪后）该段的条目；switch 显式列出，避免段类型扩展时漏改。 */
+function currentItems(state: State, kind: ContextSegmentKind): readonly ItemToken[] {
+  switch (kind) {
+    case 'bible':
+      return state.bible;
+    case 'outline':
+      return state.outline;
+    case 'constraint':
+      return state.constraint;
+    case 'previous_chapter':
+      return state.previousChapter;
+    case 'future_plan':
+      return state.futurePlan;
+    case 'threads':
+      return state.threads;
+    case 'summary':
+      return summaryItems(state);
+    case 'recall':
+      return state.recall;
+    case 'reference':
+      return state.reference;
+    case 'prompt':
+      return state.prompt;
+    case 'sample':
+      return state.sample;
+    default:
+      return [];
+  }
+}
+
+/** 裁剪前的全部候选（用于 manifest 的 originalCount 与收据）。 */
+function originalItems(state: State, kind: ContextSegmentKind): readonly ItemToken[] {
+  switch (kind) {
+    case 'summary':
+      return state.summaryVolume === null
+        ? state.summaryDetailAll
+        : [...state.summaryDetailAll, state.summaryVolume];
+    case 'recall':
+      return state.recallAll;
+    case 'reference':
+      return state.referenceAll;
+    case 'sample':
+      return state.sampleAll;
+    case 'threads':
+      return state.threadsAll;
+    default:
+      return currentItems(state, kind);
+  }
+}
+
 function inputTokensNow(state: State): number {
   return (
     sumTokens(state.bible) +
     sumTokens(state.outline) +
     sumTokens(state.constraint) +
+    sumTokens(state.previousChapter) +
+    sumTokens(state.futurePlan) +
+    sumTokens(state.threads) +
     sumTokens(state.prompt) +
     sumTokens(summaryItems(state)) +
     sumTokens(state.recall) +
@@ -197,6 +269,7 @@ function protectedTokensNow(state: State): number {
     sumTokens(state.bible) +
     sumTokens(state.outline) +
     sumTokens(state.constraint) +
+    sumTokens(state.previousChapter) +
     sumTokens(state.prompt)
   );
 }
@@ -224,38 +297,12 @@ function buildSegments(
       });
       continue;
     }
-    if (kind === 'constraint' && state.constraint.length === 0) continue;
 
-    const current: readonly ItemToken[] =
-      kind === 'summary'
-        ? summaryItems(state)
-        : kind === 'bible'
-          ? state.bible
-          : kind === 'outline'
-            ? state.outline
-            : kind === 'constraint'
-              ? state.constraint
-              : kind === 'prompt'
-                ? state.prompt
-                : kind === 'recall'
-                  ? state.recall
-                  : kind === 'reference'
-                    ? state.reference
-                    : state.sample;
+    const current = currentItems(state, kind);
+    // 空段不写 manifest（约束包与 v1.3 新增段都遵循这一条）。
+    if (current.length === 0) continue;
 
-    const original: readonly ItemToken[] =
-      kind === 'summary'
-        ? state.summaryVolume === null
-          ? state.summaryDetailAll
-          : [...state.summaryDetailAll, state.summaryVolume]
-        : kind === 'recall'
-          ? state.recallAll
-          : kind === 'reference'
-            ? state.referenceAll
-            : kind === 'sample'
-              ? state.sampleAll
-              : current;
-
+    const original = originalItems(state, kind);
     const tokens = sumTokens(current);
     const originalTokens = sumTokens(original);
     const sourceId =
@@ -283,7 +330,7 @@ function buildSegments(
 
 function applyReduction(
   state: State,
-  kind: 'reference' | 'sample' | 'recall' | 'summary',
+  kind: 'reference' | 'sample' | 'recall' | 'threads' | 'future_plan' | 'summary',
   desiredCount: number,
 ): TrimEvent | null {
   if (kind === 'summary') {
@@ -295,7 +342,7 @@ function applyReduction(
     return { kind, reason: 'ladder', fromCount, toCount, freedTokens };
   }
 
-  const current = state[kind];
+  const current = kind === 'threads' ? state.threads : kind === 'future_plan' ? state.futurePlan : state[kind];
   if (current.length <= desiredCount) return null;
   const dropped = current.slice(desiredCount);
   const freedTokens = sumTokens(dropped);
@@ -306,7 +353,9 @@ function applyReduction(
     toCount: desiredCount,
     freedTokens,
   };
-  state[kind] = current.slice(0, desiredCount);
+  if (kind === 'threads') state.threads = current.slice(0, desiredCount);
+  else if (kind === 'future_plan') state.futurePlan = current.slice(0, desiredCount);
+  else state[kind] = current.slice(0, desiredCount);
   return event;
 }
 
@@ -325,8 +374,8 @@ function overflow(
       protectedTokens,
       trimmableTokens: Math.max(0, totalTokens - protectedTokens),
       hints: [
-        '设定圣经/章纲/约束包/提示词核心不可裁剪',
-        '请缩短这些来源，或换用更大的模型窗口',
+        '必需段（设定圣经/章纲/约束包/上一章全文/提示词核心）不可裁剪',
+        '请精简设定、缩短上一章或换用更大的模型窗口',
       ],
     },
   );
@@ -379,22 +428,7 @@ function buildParts(segments: readonly ContextSegment[], state: State): ContextP
   const parts: ContextPart[] = [];
   for (const segment of segments) {
     if (segment.kind === 'output_reserve') continue;
-    const items: readonly ItemToken[] =
-      segment.kind === 'summary'
-        ? summaryItems(state)
-        : segment.kind === 'bible'
-          ? state.bible
-          : segment.kind === 'outline'
-            ? state.outline
-            : segment.kind === 'constraint'
-              ? state.constraint
-              : segment.kind === 'prompt'
-                ? state.prompt
-                : segment.kind === 'recall'
-                  ? state.recall
-                  : segment.kind === 'reference'
-                    ? state.reference
-                    : state.sample;
+    const items = currentItems(state, segment.kind);
     const content = items.map((item) => item.item.content).join('\n\n');
     if (content === '') continue;
     parts.push({
@@ -409,6 +443,39 @@ function buildParts(segments: readonly ContextSegment[], state: State): ContextP
     });
   }
   return parts;
+}
+
+/**
+ * 材料准入收据（A-05）：记录每段候选是否入上下文、删因、来源 revision/hash。
+ * 只记编号，不复制正文；正文仍只在 parts 里。
+ */
+function buildReceipts(state: State): MaterialReceipt[] {
+  const receipts: MaterialReceipt[] = [];
+  for (const kind of SEGMENT_ORDER) {
+    if (kind === 'output_reserve') continue;
+    const all = originalItems(state, kind);
+    if (all.length === 0) continue;
+    const admitted = new Set(currentItems(state, kind).map((entry) => entry.item.id));
+    const max = BUDGET_SPECS[kind].maxCount;
+    all.forEach((entry, index) => {
+      const id = entry.item.id;
+      const isAdmitted = admitted.has(id);
+      const revision = entry.item.meta?.revision;
+      const contentHash = entry.item.meta?.contentHash;
+      receipts.push({
+        kind,
+        itemId: id,
+        units: entry.tokens,
+        admitted: isAdmitted,
+        ...(isAdmitted
+          ? {}
+          : { omissionReason: max !== null && index >= max ? ('max-count' as const) : ('budget' as const) }),
+        ...(typeof revision === 'string' ? { revision } : {}),
+        ...(typeof contentHash === 'string' ? { contentHash } : {}),
+      });
+    });
+  }
+  return receipts;
 }
 
 function buildBudgetLines(
@@ -485,7 +552,11 @@ export function buildContext(
               ? 0
               : 1
             : target;
-        const event = applyReduction(state, kind as 'reference' | 'sample' | 'recall' | 'summary', desired);
+        const event = applyReduction(
+          state,
+          kind as 'reference' | 'sample' | 'recall' | 'threads' | 'future_plan' | 'summary',
+          desired,
+        );
         if (event !== null) trims.push(event);
         if (totalNow() <= usableTokens) break outer;
       }
@@ -524,6 +595,8 @@ export function buildContext(
     trimmed,
     budget,
     trimLog: trims,
+    materialReceipts: buildReceipts(state),
+    requiredKinds: REQUIRED_SEGMENT_KINDS,
     ...(sources.constraint?.hash === undefined
       ? {}
       : { constraintBundleHash: sources.constraint.hash }),

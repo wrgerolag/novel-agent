@@ -147,6 +147,15 @@ export interface CommitChapterInput {
   readonly body: string;
   readonly origin: 'ai' | 'human' | 'mixed' | 'import';
   readonly generationId?: string | null;
+  /** 父版本（修订稿合并时指向被合并的 pending 版本）。 */
+  readonly parentVersionId?: string | null;
+  /**
+   * 只落版本、不推进章节指针（PRD FR-08/FR-09）：
+   * 源稿已变化或修订稿待合并时置 true —— 版本落库但 current_version_id 不变。
+   */
+  readonly pending?: boolean;
+  /** 字数口径版本（PRD FR-09），缺省 cjk-v1。 */
+  readonly wordCountUnit?: string;
   /** 任务与检查点（章边界提交必须属于某个任务的某个 unit）。 */
   readonly taskId: string;
   readonly unitKey: string;
@@ -164,6 +173,8 @@ export interface CommitChapterResult {
   readonly versionId: string;
   readonly versionNo: number;
   readonly chapter: ChapterRecord;
+  /** 本次是否只落 pending 版本（未推进章节指针）。 */
+  readonly pending: boolean;
 }
 
 export interface ChaptersRepository {

@@ -15,6 +15,7 @@
 'use strict';
 
 import type { ChapterRecord, RepositorySet } from '@novel/storage';
+import { WORD_COUNT_UNIT_VERSION } from '@novel/shared-types';
 import { assemblePrompt } from '@novel/prompt-kit';
 import type { PromptAssembleInput, PromptBundle } from '@novel/prompt-kit';
 import { buildContext } from '../context/assembler';
@@ -44,6 +45,11 @@ export interface ChapterGenerationInput {
   readonly onToken?: ChunkHandler;
   /** S1-API-02：由调用方先建 generation（幂等键/SSE meta 需要），本链路不再新建。 */
   readonly generationId?: string;
+  /**
+   * 源稿冻结（PRD FR-09 v1.3）：发起生成时的 current_version_id。
+   * 完成时若章节当前版本已变 → 结果落 pending 版本，不覆盖当前正文。
+   */
+  readonly baseVersionId?: string | null;
   /** 上下文/提示词装配完成后、调用模型前触发（用于 SSE meta 与落元数据）。 */
   readonly onGenerationReady?: (info: GenerationReadyInfo) => void | Promise<void>;
   readonly modelId?: string | null;
@@ -64,6 +70,9 @@ export interface ChapterGenerationResult {
   readonly style: StyleReport;
   readonly rules: RuleReport;
   readonly durationMs: number;
+  /** 源稿在生成期间被修改：版本落 pending，未覆盖当前正文。 */
+  readonly stale: boolean;
+  readonly staleReason: string | null;
 }
 
 function messagesFromBundle(bundle: PromptBundle): ChatMessage[] {
@@ -140,6 +149,11 @@ export async function generateChapter(
     const chapter = await storage.chapters.getById(input.chapterId);
     if (chapter === null) throw new Error(`章节不存在：${input.chapterId}`);
 
+    // 源稿冻结校验（PRD FR-09）：生成开始时的版本 ≠ 当前版本 → 结果只落 pending。
+    const baseVersionId = input.baseVersionId ?? null;
+    const stale = baseVersionId !== null && chapter.currentVersionId !== baseVersionId;
+    const staleReason = stale ? 'E_SOURCE_CHANGED' : null;
+
     const commit = await storage.uow.run((tx) =>
       storage.chapters.commitChapter(tx, {
         workId: input.workId,
@@ -150,6 +164,8 @@ export async function generateChapter(
         generationId,
         taskId: input.taskId,
         unitKey: input.unitKey,
+        pending: stale,
+        wordCountUnit: WORD_COUNT_UNIT_VERSION,
         usage: {
           modelId: input.modelId ?? null,
           mode: input.mode ?? null,
@@ -175,6 +191,8 @@ export async function generateChapter(
       style,
       rules,
       durationMs: Date.now() - startedAt,
+      stale,
+      staleReason,
     };
   } catch (error) {
     if (!committed) {

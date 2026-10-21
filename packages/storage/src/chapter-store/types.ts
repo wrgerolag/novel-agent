@@ -28,6 +28,9 @@ export interface ChapterVersionBodyRecord {
   readonly body: string;
   readonly wordCount: number;
   readonly origin: string;
+  readonly state?: string;
+  readonly wordCountUnit?: string;
+  readonly generationId?: string | null;
   readonly createdAt: Date;
 }
 
@@ -146,6 +149,8 @@ export interface CreateChapterGenerationInput {
   readonly chapterId: string;
   readonly autonomyMode?: string;
   readonly mode?: 'byok' | 'platform';
+  /** 源稿冻结（PRD FR-09）：发起生成时的 current_version_id。 */
+  readonly baseVersionId?: string | null;
   /** 已含 5 分钟时间桶；null = 未使用幂等键。 */
   readonly dedupeKey?: string | null;
 }
@@ -170,10 +175,104 @@ export interface TaskControlResult {
   readonly task: TaskSummaryRecord;
 }
 
+/** 指定章号的当前正文（上一章必需前驱，PRD FR-06 v1.3）。 */
+export interface ChapterBodyByNoRecord {
+  readonly chapterId: string;
+  readonly chapterNo: number;
+  readonly versionId: string;
+  readonly body: string;
+  readonly wordCount: number;
+}
+
+/** 近章摘要（上下文 summaryDetail）。 */
+export interface ChapterSummaryTextRecord {
+  readonly chapterNo: number;
+  readonly summary: string;
+}
+
+/** 待合并修订稿（PRD FR-08）。 */
+export interface PendingRevisionRecord {
+  readonly id: string;
+  readonly chapterId: string;
+  readonly versionNo: number;
+  readonly body: string;
+  readonly wordCount: number;
+  readonly origin: string;
+  readonly wordCountUnit: string;
+  readonly generationId: string | null;
+  readonly createdAt: Date;
+}
+
+export interface MergeRevisionInput {
+  readonly chapterId: string;
+  readonly sourceVersionId: string;
+  /** 用户在逐段 diff 里选定的合并结果正文。 */
+  readonly body: string;
+  readonly expectedRowVersion?: number;
+}
+
+export interface ReviewSnapshotItem {
+  readonly issueId?: string;
+  readonly dimension?: string;
+  readonly severity?: string;
+  readonly description: string;
+  /** apply=纳入修稿 / ignore=忽略 / waive=确认不修改（作者决定） */
+  readonly decision: 'apply' | 'ignore' | 'waive';
+  readonly origin: 'ai' | 'author';
+}
+
+export interface CreateReviewSnapshotInput {
+  readonly workId: string;
+  readonly chapterId: string;
+  readonly sourceVersionId: string;
+  readonly sourceReviewIds: readonly string[];
+  readonly items: readonly ReviewSnapshotItem[];
+  readonly guidance?: string | null;
+}
+
+export interface ReviewSnapshotRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly chapterId: string;
+  readonly sourceVersionId: string;
+  readonly sourceReviewIds: readonly string[];
+  readonly items: readonly ReviewSnapshotItem[];
+  readonly guidance: string | null;
+  readonly createdAt: Date;
+}
+
+/** 恢复候选（PRD FR-16）：失败/中断产物，不进入正式草稿。 */
+export interface RecoveryCandidateRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly chapterId: string;
+  readonly generationId: string | null;
+  readonly kind: 'draft' | 'batch';
+  readonly partialText: string;
+  readonly baseVersionId: string | null;
+  readonly sourceHash: string | null;
+  readonly status: 'open' | 'resumed' | 'discarded';
+  readonly createdAt: Date;
+}
+
+export interface CreateRecoveryCandidateInput {
+  readonly workId: string;
+  readonly chapterId: string;
+  readonly generationId?: string | null;
+  readonly kind?: 'draft' | 'batch';
+  readonly partialText: string;
+  readonly baseVersionId?: string | null;
+  readonly sourceHash?: string | null;
+}
+
 export interface ChapterStore {
   listChapters(workId: string, input?: ListChaptersInput): Promise<{ items: readonly ChapterSummaryRecord[]; nextCursor: string | null }>;
   getChapter(id: string): Promise<ChapterSummaryRecord | null>;
   getChapterDetail(id: string): Promise<ChapterDetailRecord | null>;
+  /** 按章号取当前正文（用于「上一章全文」必需前驱）。 */
+  getChapterBodyByNo(workId: string, chapterNo: number): Promise<ChapterBodyByNoRecord | null>;
+  /** 取指定章号之前最近 N 章的摘要（新→旧）。 */
+  getRecentSummaries(workId: string, beforeChapterNo: number, limit: number): Promise<readonly ChapterSummaryTextRecord[]>;
   createChapter(input: CreateChapterInput): Promise<ChapterSummaryRecord>;
   updateChapter(id: string, expectedRowVersion: number, patch: UpdateChapterPatch): Promise<ChapterSummaryRecord>;
 
@@ -183,6 +282,22 @@ export interface ChapterStore {
   rollback(chapterId: string, targetVersionId: string): Promise<{ version: ChapterVersionBodyRecord; chapter: ChapterSummaryRecord }>;
   adopt(chapterId: string, versionId?: string): Promise<ChapterSummaryRecord>;
 
+  /** 待合并修订稿（state='pending'）。 */
+  listPendingRevisions(chapterId: string): Promise<readonly PendingRevisionRecord[]>;
+  /** 逐段 diff 确认后合并：新建版本并推进章节指针，源 pending 版本标 merged。 */
+  mergeRevision(input: MergeRevisionInput): Promise<{ version: ChapterVersionBodyRecord; chapter: ChapterSummaryRecord }>;
+  /** 丢弃修订稿（只改 state，不删行）。 */
+  discardRevision(chapterId: string, versionId: string): Promise<void>;
+
+  /** 审稿清单不可变快照（FR-07）。 */
+  createReviewSnapshot(input: CreateReviewSnapshotInput): Promise<ReviewSnapshotRecord>;
+  listReviewSnapshots(chapterId: string): Promise<readonly ReviewSnapshotRecord[]>;
+
+  /** 恢复候选（FR-16）。 */
+  createRecoveryCandidate(input: CreateRecoveryCandidateInput): Promise<RecoveryCandidateRecord>;
+  listRecoveryCandidates(workId: string, status?: RecoveryCandidateRecord['status']): Promise<readonly RecoveryCandidateRecord[]>;
+  resolveRecoveryCandidate(id: string, action: 'resume' | 'discard'): Promise<RecoveryCandidateRecord>;
+
   /** 取消同作品 chapter_write 的 paused 任务（重试生成前调用，释放 ux_active_task）。 */
   cancelPausedChapterTasks(workId: string): Promise<number>;
   createChapterGeneration(input: CreateChapterGenerationInput): Promise<CreateChapterGenerationResult>;
@@ -190,6 +305,8 @@ export interface ChapterStore {
   updateGenerationMeta(id: string, input: UpdateGenerationMetaInput): Promise<void>;
   updateGenerationUsage(id: string, input: { durationMs: number; ttftMs: number | null; usage: { tokensIn: number; tokensOut: number; costMicro: bigint } }): Promise<void>;
   finishGeneration(id: string, status: 'completed' | 'failed' | 'aborted', errorCode?: string | null): Promise<void>;
+  /** 回写生成结果版本与 stale 原因（PRD FR-09）。 */
+  setGenerationResult(id: string, input: { resultVersionId?: string | null; staleReason?: string | null }): Promise<void>;
   getGeneration(id: string): Promise<GenerationDetailRecord | null>;
   resetChapterAfterGeneration(chapterId: string): Promise<void>;
 
