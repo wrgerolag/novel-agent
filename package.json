@@ -17,7 +17,7 @@
     "build": "pnpm -r build && tsc -p ops/tsconfig.json --noEmit",
     "test": "vitest run --passWithNoTests",
     "e2e": "vitest run packages/e2e/src/main-flow.e2e.test.ts",
-    "eval": "node scripts/stub.cjs eval S1-QA-03",
+    "eval": "tsx ops/eval.ts",
     "db:init": "tsx ops/db-init.ts",
     "db:migrate": "tsx ops/db-migrate.ts",
     "db:backup": "tsx ops/db-backup.ts",
