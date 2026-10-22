@@ -100,6 +100,21 @@ describe('单章生成端到端', () => {
     expect(request?.messages[1]?.role).toBe('user');
     expect(request?.messages[1]?.content).toContain('写第 1 章');
 
+    // 回归护栏：组装出来的上下文必须真的进请求。
+    // 曾经 parts 只用于 manifest，导致设定/章纲被预算与记录却从未发送——上面的「写第 1 章」断言抓不到它。
+    const userContent = request?.messages[1]?.content ?? '';
+    expect(userContent).toContain('【设定圣经】');
+    expect(userContent).toContain('世界观：长街在雨里。');
+    expect(userContent).toContain('【章纲】');
+    expect(userContent).toContain('本章：沈砚在桥下等人。');
+    // 优先级顺序与 manifest 同源：设定(1) 早于 章纲(2) 早于 任务层。
+    expect(userContent.indexOf('【设定圣经】')).toBeLessThan(userContent.indexOf('【章纲】'));
+    expect(userContent.indexOf('【章纲】')).toBeLessThan(userContent.indexOf('写第 1 章'));
+    // 稳定层仍在 system，上下文接在其后：前缀缓存的稳定前缀不因注入而改变。
+    expect(request?.messages[0]?.content).not.toContain('【设定圣经】');
+    // output_reserve 是预留位，不能作为内容发给模型。
+    expect(userContent).not.toContain('output_reserve');
+
     expect(result.versionNo).toBe(1);
     expect(result.text).toBe(CHAPTER_TEXT);
     expect(result.chapter.status).toBe('draft');
