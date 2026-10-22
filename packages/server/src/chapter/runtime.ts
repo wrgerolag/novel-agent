@@ -49,6 +49,9 @@ import {
   checkPurity,
   negativeListForWorkSetting,
   renderNegativeListByWorkSetting,
+  selectSamplesByStrength,
+  strengthFromWorkSetting,
+  structureInstructionFor,
   type PromptSegmentKey,
 } from '@novel/prompt-kit';
 import { ApiError, notFoundError, validationError } from '../api/errors';
@@ -242,6 +245,24 @@ function errorCodeOf(error: unknown): string {
 
 function errorMessageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * 档案 `archive_style.samples` 是 jsonb（抽取链路写入，形状不完全可控）：只收非空字符串并按序去重。
+ * 坏数据不能让整次生成失败，但也不能把「实际没有可用样本」伪装成「有样本」。
+ */
+function archiveStyleSamples(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const text = entry.trim();
+    if (text === '' || seen.has(text)) continue;
+    seen.add(text);
+    out.push(text);
+  }
+  return out;
 }
 
 function isRetryable(code: string): boolean {
@@ -612,6 +633,21 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       });
     }
 
+    // 作品级创作参数（FR-05）：仿写强度同时决定 L3 样本段数与 L5 清单档，读一次复用。
+    const workSettings = await authoringStore.getWorkSettings(chapter.workId).catch(() => null);
+    const strength = strengthFromWorkSetting(workSettings?.imitationStrength ?? 'medium');
+
+    // L3 样本（FR-05「轻 1–2 / 中 2–3 / 重 3–5」+ P-04 voice anchor + ADR-11「先减样本」）：
+    // 取自参考书档案的文风抽取（S1-AI-04 已约定只出特征与样本、不复述情节）。
+    // 档案缺失或没抽出样本 → 该段为空，空段不写 manifest，不会谎报「用了样本」。
+    const archive = await authoringStore.getLatestArchive(chapter.workId).catch(() => null);
+    const sampleItems = selectSamplesByStrength(archiveStyleSamples(archive?.style?.samples), strength).map(
+      (text, index) => ({
+        id: `sample-${archive?.id ?? 'none'}-${String(index)}`,
+        content: `参考样本 ${String(index + 1)}：${text}`,
+      }),
+    );
+
     const context: Parameters<typeof generateChapter>[1]['context'] = {
       modelWindow: MODEL_WINDOW,
       bible: bibleItems,
@@ -623,13 +659,14 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       material: materialItems,
       recall: [],
       reference: [],
-      samples: [],
+      samples: sampleItems,
       promptCore: [],
       sourceIds: {
         bible: bible?.id ?? 'none',
         outline: l2.id,
         previous_chapter: previous?.versionId ?? 'none',
         threads: bible?.id ?? 'none',
+        sample: archive?.id ?? 'none',
       },
     };
 
@@ -639,11 +676,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       .catch(() => ({}) as Record<string, never>);
     // L5 兜底按作品「仿写强度」选版本（light=basic 8 / medium=standard 12 / heavy=strong 15 条）；
     // 用户自己存过 L5 模板时仍以模板优先，强度只决定兜底档。
-    const l5Strength = await authoringStore
-      .getWorkSettings(chapter.workId)
-      .then((settings) => settings?.imitationStrength ?? 'medium')
-      .catch(() => 'medium' as const);
-    const l5Variant = negativeListForWorkSetting(l5Strength).variant;
+    const l5Variant = negativeListForWorkSetting(strength).variant;
     const pickLayer = async (
       layer: PromptLayerCode,
       fallbackId: string,
@@ -668,13 +701,13 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     const l5WorkTemplate = resolvedLayers.L5?.scope === 'work' ? resolvedLayers.L5 : null;
     let promptL5: { versionId: string; content: string };
     if (l5OverrideId !== undefined) {
-      promptL5 = await pickLayer('L5', `builtin-l5:${l5Variant}`, renderNegativeListByWorkSetting(l5Strength));
+      promptL5 = await pickLayer('L5', `builtin-l5:${l5Variant}`, renderNegativeListByWorkSetting(strength));
     } else if (l5WorkTemplate !== null && l5WorkTemplate !== undefined) {
       promptL5 = { versionId: l5WorkTemplate.versionId, content: l5WorkTemplate.content };
     } else {
       promptL5 = {
         versionId: `builtin-l5:${l5Variant}`,
-        content: renderNegativeListByWorkSetting(l5Strength),
+        content: renderNegativeListByWorkSetting(strength),
       };
     }
     const l4Task = await pickLayer('L4', 'builtin-l4', '任务：写当前章节。');
@@ -684,6 +717,10 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       L4: l4Task.versionId,
       L5: promptL5.versionId,
     };
+    // 「是否注入结构参考」这一腿（PRD 7.4）挂在 L4 动态段上：没有样本时不给指令，
+    // 否则模型会收到一条「参考样本结构」的空引用。
+    const structureInstruction =
+      sampleItems.length === 0 ? '' : `\n${structureInstructionFor(strength)}`;
     const prompt: Parameters<typeof generateChapter>[1]['prompt'] = {
       taskKind: 'chapter_draft',
       layers: {
@@ -694,7 +731,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           versionId: l4Task.versionId,
           content: `${l4Task.content}
 写第 ${String(chapter.chapterNo)} 章《${chapter.title ?? ''}》，目标 ${String(WORD_TARGET)} 字。
-章纲：${outlineText}`,
+章纲：${outlineText}${structureInstruction}`,
         },
       },
       vars: { chapterNo: chapter.chapterNo, wordTarget: WORD_TARGET },

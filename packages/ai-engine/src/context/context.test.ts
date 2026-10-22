@@ -312,7 +312,16 @@ describe('④ token 估算与预算缩放', () => {
     expect(output?.targetTokens).toBe(9_216);
     expect(output?.minTokens).toBe(5_000);
     expect(BUDGET_SPECS.reference.trimCounts).toEqual([12, 6, 3]);
-    expect(BUDGET_SPECS.sample.trimCounts).toEqual([3, 2, 1]);
+    // 首值 5 = 「重」档上限（PRD 7.4：轻 1–2 / 中 2–3 / 重 3–5）；中档可观测阶梯仍是 3→2→1。
+    expect(BUDGET_SPECS.sample.trimCounts).toEqual([5, 3, 2, 1]);
+    expect(BUDGET_SPECS.sample.maxCount).toBe(5);
+  });
+
+  it('L3 样本段内上限 5 条（重档 3–5 段的载体），超出按 max-count 裁', () => {
+    const result = buildContext(baseSources({ samples: items('sample', 8, 500) }));
+    expect(segment(result, 'sample')?.count).toBe(5);
+    expect(segment(result, 'sample')?.originalCount).toBe(8);
+    expect(result.manifest.trimLog.some((t) => t.kind === 'sample' && t.reason === 'max-count')).toBe(true);
   });
 });
 describe('⑤ 灵感素材段（S3-UI-02 / FR-20）', () => {

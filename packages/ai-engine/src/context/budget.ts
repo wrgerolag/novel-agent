@@ -8,7 +8,7 @@
  *
  * L1–L5 的 12% 在本实现拆成：
  * - `prompt`（L1/L2/L4/L5，8%，受保护，min 3k）
- * - `sample`（L3 样本，4%，可裁 3→2→1）
+ * - `sample`（L3 样本，3%，可裁 5→3→2→1，条数上限由仿写强度决定）
  * 这样裁剪阶梯的「样本」才是独立可观测、可发 `E_STYLE_SAMPLES_TRIMMED` 的段。
  */
 'use strict';
@@ -131,8 +131,14 @@ export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
     ratio: 0.03,
     minTokens: 0,
     cacheable: false,
-    maxCount: 3,
-    trimCounts: [3, 2, 1],
+    /**
+     * 上限取「重」档的 5 段（PRD 7.4：轻 1–2 / 中 2–3 / 重 3–5）。
+     * 实际条数由 `prompt-kit.selectSamplesByStrength()` 按作品仿写强度决定，本值只作段内硬上限；
+     * 曾定 3 会让「重」档永远拿不满，FR-05 的段数断言无从观察。
+     */
+    maxCount: 5,
+    /** 阶梯首值 5 对轻/中档是空转（条目不足即跳过），中档可观测到的仍是 3→2→1。 */
+    trimCounts: [5, 3, 2, 1],
   },
   /**
    * 灵感素材（S3-UI-02 / FR-20）：作者手工整理并打标签的片段。
