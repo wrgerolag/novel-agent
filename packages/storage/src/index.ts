@@ -285,3 +285,7 @@ export type {
   ResolvedPromptLayer,
   UpsertCalibrationInput,
 } from './prompt-store';
+
+// ── 备份账本（S2-DATA-01） ──
+export { createBackupStore } from './backup-store';
+export type { BackupRecord, BackupStore } from './backup-store';

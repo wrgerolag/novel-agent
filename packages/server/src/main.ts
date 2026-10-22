@@ -26,6 +26,7 @@ import { createOpsRuntime } from './ops/runtime';
 import { createAuthoringRuntime } from './authoring/runtime';
 import { createChapterRuntime } from './chapter/runtime';
 import { createTransferRuntime } from './transfer/runtime';
+import { createBackupRuntime } from './backup/runtime';
 import { resolveChatModel } from './models/resolver';
 
 /** PG 探测重试参数（§11：≤10 次 × 500ms；单次 2s 超时）。 */
@@ -188,9 +189,10 @@ async function main(): Promise<void> {
     onWorkDeleted: (workId) => chapter.cleanupWorkMemory(workId),
   });
   const transfer = createTransferRuntime({ config, logger, pool: doctor.pool });
+  const backup = createBackupRuntime({ config, logger, pool: doctor.pool });
 
   // 8) listen + /doctor 摘要
-  const app = await createApp({ config, logger, doctor, ops, authoring, chapter, transfer });
+  const app = await createApp({ config, logger, doctor, ops, authoring, chapter, transfer, backup });
   try {
     await app.listen({ host: config.host, port: config.port });
   } catch (error) {

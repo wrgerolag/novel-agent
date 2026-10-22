@@ -15,11 +15,13 @@ import { apiRoutes } from './routes/api.route';
 import { chapterRoutes } from './routes/chapter.route';
 import { transferRoutes } from './routes/transfer.route';
 import { promptRoutes } from './routes/prompt.route';
+import { backupRoutes } from './routes/backup.route';
 import { createOpsRuntime, type OpsRuntime } from './ops/runtime';
 import type { DoctorRuntime } from './doctor/runtime';
 import type { AuthoringRuntime } from './authoring/runtime';
 import type { ChapterRuntime } from './chapter/runtime';
 import type { TransferRuntime } from './transfer/runtime';
+import type { BackupRuntime } from './backup/runtime';
 
 export interface AppOptions {
   readonly config: AppConfig;
@@ -33,6 +35,8 @@ export interface AppOptions {
   readonly chapter?: ChapterRuntime;
   /** 导出/导入运行时（S1-API-03）；传入后挂载 /api/v1。 */
   readonly transfer?: TransferRuntime;
+  /** 备份/恢复运行时（S2-DATA-01）；传入后挂载 /api/v1。 */
+  readonly backup?: BackupRuntime;
 }
 
 /** 构造应用（不 listen；listen 在 main.ts 的启动序末端）。 */
@@ -109,6 +113,13 @@ export async function createApp(options: AppOptions): Promise<FastifyInstance> {
     await app.register(transferRoutes, {
       prefix: '/api/v1',
       runtime: options.transfer,
+      logger,
+    });
+  }
+  if (options.backup !== undefined) {
+    await app.register(backupRoutes, {
+      prefix: '/api/v1',
+      runtime: options.backup,
       logger,
     });
   }
