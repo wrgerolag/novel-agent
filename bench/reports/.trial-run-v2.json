@@ -1,0 +1,42 @@
+{
+  "workId": "00345b40-9a62-417d-b7bb-e7d233af6f65",
+  "completed": 50,
+  "totalWords": 151146,
+  "elapsedMs": 3312,
+  "counters": {
+    "memoryCalls": 50,
+    "memoryDegradedInjected": true,
+    "writerCalls": 50,
+    "auditCalls": 5
+  },
+  "gates": {
+    "fiftyChapters": true,
+    "wordsAtLeast150k": true,
+    "unattended10": true,
+    "memoryPerChapter": true,
+    "memoryDegradedOnce": true,
+    "auditRan": true,
+    "auditDidNotChangeChapters": true,
+    "costByRoleConsistent": true,
+    "ledgerMatchesGenerations": true,
+    "budgetAlerts": true,
+    "exportCompleted": true
+  },
+  "byRole": [
+    {
+      "role": "auditor",
+      "cost": "17000",
+      "calls": 5
+    },
+    {
+      "role": "memory",
+      "cost": "137200",
+      "calls": 50
+    },
+    {
+      "role": "writer",
+      "cost": "650000",
+      "calls": 50
+    }
+  ]
+}
