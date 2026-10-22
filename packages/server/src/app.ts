@@ -14,6 +14,7 @@ import { healthRoutes } from './routes/health.route';
 import { apiRoutes } from './routes/api.route';
 import { chapterRoutes } from './routes/chapter.route';
 import { transferRoutes } from './routes/transfer.route';
+import { promptRoutes } from './routes/prompt.route';
 import { createOpsRuntime, type OpsRuntime } from './ops/runtime';
 import type { DoctorRuntime } from './doctor/runtime';
 import type { AuthoringRuntime } from './authoring/runtime';
@@ -94,6 +95,11 @@ export async function createApp(options: AppOptions): Promise<FastifyInstance> {
   }
   if (options.chapter !== undefined) {
     await app.register(chapterRoutes, {
+      prefix: '/api/v1',
+      runtime: options.chapter,
+      logger,
+    });
+    await app.register(promptRoutes, {
       prefix: '/api/v1',
       runtime: options.chapter,
       logger,

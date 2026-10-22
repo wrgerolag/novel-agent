@@ -268,3 +268,17 @@ export { EncryptedFileVault } from './security/encrypted-file-vault';
 /** 测试替身（生产禁用）：CI 无 DPAPI 时替代 EncryptedFileVault。 */
 export { MemoryVault } from './probes/fakes/memory-vault';
 export type { EncryptedFileVaultOptions } from './security/encrypted-file-vault';
+
+// ── 提示词版本库（S2-AI-02） ──
+export { createPromptStore } from './prompt-store';
+export type {
+  CreatePromptVersionInput,
+  PromptAbTestRecord,
+  PromptCalibrationRecord,
+  PromptLayerCode,
+  PromptStore,
+  PromptTemplateRecord,
+  PromptVersionRecord,
+  ResolvedPromptLayer,
+  UpsertCalibrationInput,
+} from './prompt-store';

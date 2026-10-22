@@ -120,6 +120,8 @@ export interface GenerationSummaryRecord {
   readonly promptBundleHash: string | null;
   readonly cachePrefixHash: string | null;
   readonly contextManifest: Record<string, unknown> | null;
+  /** 本次生成使用的提示词版本（S2-AI-02：L1/L2/L4/L5 → versionId）。 */
+  readonly promptVersions?: Record<string, unknown> | null;
   readonly tokensIn: number;
   readonly tokensOut: number;
   readonly costMicro: string;

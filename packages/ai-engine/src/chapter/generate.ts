@@ -72,6 +72,8 @@ export interface ChapterGenerationInput {
   readonly currentMode?: () => 'byok' | 'platform' | null;
   /** 按模型取价（切换后价格可能不同）；优先于 `price`。 */
   readonly priceResolver?: (modelId: string | null) => PriceRule | null;
+  /** 采样温度（S2-AI-02 按模型校准；不传用网关默认）。 */
+  readonly temperature?: number;
 }
 
 export interface ChapterGenerationResult {
@@ -156,7 +158,10 @@ export async function generateChapter(
       promptBundle,
     });
     const chat = await input.gateway.streamChat(
-      { messages: messagesFromBundle(promptBundle) },
+      {
+        messages: messagesFromBundle(promptBundle),
+        ...(input.temperature === undefined ? {} : { temperature: input.temperature }),
+      },
       input.onToken,
     );
 

@@ -20,17 +20,22 @@ import {
 import {
   createAuthoringStore,
   createChapterStore,
+  createPromptStore,
   createRepositories,
   type AuthoringStore,
   type ChapterStore,
   type GenerationDetailRecord,
   type KeyVault,
   type PgPool,
+  type PromptLayerCode,
+  type PromptStore,
+  type PromptVersionRecord,
   type RepositorySet,
   type TaskSummaryRecord,
 } from '@novel/storage';
 import type { ModelTaskType } from '@novel/shared-types';
 
+import { checkPurity, type PromptSegmentKey } from '@novel/prompt-kit';
 import { ApiError, notFoundError, validationError } from '../api/errors';
 import { budgetView, createBudgetGuard, type BudgetGuard } from '../budget/guard';
 import type { AppConfig } from '../config';
@@ -73,6 +78,8 @@ export interface ChapterRuntimeOptions {
   readonly auditorGatewayFactory?: () => ChatGateway | null;
   /** 记忆文件适配器（厂商 file-id 上传/删除）。 */
   readonly fileAdapter?: MemoryFileAdapter;
+  /** 提示词版本库（S2-AI-02；缺省按 pool 构造）。 */
+  readonly promptStore?: PromptStore;
 }
 
 export interface StartGenerationResult {
@@ -113,7 +120,12 @@ export interface ChapterRuntime {
   listRecoveryCandidates(workId: string): Promise<Record<string, unknown>>;
   resolveRecoveryCandidate(id: string, action: 'resume' | 'discard'): Promise<Record<string, unknown>>;
 
-  startGeneration(chapterId: string, input: { autonomy?: string; idempotencyKey?: string }): Promise<StartGenerationResult>;
+  startGeneration(chapterId: string, input: {
+    autonomy?: string;
+    idempotencyKey?: string;
+    /** A/B 用：覆盖指定层的提示词版本（S2-AI-02）。 */
+    promptOverrides?: Partial<Record<PromptLayerCode, string>>;
+  }): Promise<StartGenerationResult>;
   regenerate(chapterId: string): Promise<StartGenerationResult>;
   getGeneration(id: string): Promise<GenerationDetailRecord>;
   listTasks(input: { workId?: string; status?: string; cursor?: string; limit?: number }): Promise<Record<string, unknown>>;
@@ -150,6 +162,16 @@ export interface ChapterRuntime {
   getAudit(workId: string, auditId: string): Promise<Record<string, unknown>>;
   /** 一致性问题（可按 detector 过滤，`fullbook_llm` = 巡检产出）。 */
   listConsistencyIssues(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+
+  /** 提示词版本库（S2-AI-02）：模板/版本/回滚/校准/A-B。 */
+  listPrompts(workId: string): Promise<Record<string, unknown>>;
+  createPromptVersion(templateId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  rollbackPrompt(templateId: string, versionId: string): Promise<Record<string, unknown>>;
+  listCalibrations(modelId: string): Promise<Record<string, unknown>>;
+  putCalibration(modelId: string, layer: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  startAbTest(chapterId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  getAbTest(id: string): Promise<Record<string, unknown>>;
+  chooseAbTest(id: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
 
   drain(): Promise<void>;
 }
@@ -228,6 +250,15 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       }, 2);
     }
     return repos;
+  }
+
+  let promptStoreCache: PromptStore | null = options.promptStore ?? null;
+
+  function requirePrompt(): PromptStore {
+    if (promptStoreCache !== null) return promptStoreCache;
+    if (pool === null) throw new ApiError(503, 'E_DB_UNAVAILABLE', '数据库未连接：提示词库不可用');
+    promptStoreCache = createPromptStore(pool);
+    return promptStoreCache;
   }
 
   let pipelineCache: PipelineRuntime | null = null;
@@ -377,12 +408,16 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     });
   }
 
-  async function buildGenerationInput(chapterId: string): Promise<{
+  async function buildGenerationInput(
+    chapterId: string,
+    promptOverrides?: Partial<Record<PromptLayerCode, string>>,
+  ): Promise<{
     chapter: Record<string, unknown>;
     workId: string;
     chapterNo: number;
     context: Parameters<typeof generateChapter>[1]['context'];
     prompt: Parameters<typeof generateChapter>[1]['prompt'];
+    promptVersions: Record<string, string>;
     ruleContext: Parameters<typeof generateChapter>[1]['ruleContext'];
   }> {
     const authoringStore = requireAuthoring();
@@ -498,24 +533,46 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       },
     };
 
+    // 提示词版本库（S2-AI-02）：作品模板 > 全局模板；缺配置回落到内置兜底。
+    const resolvedLayers = await requirePrompt()
+      .resolveLayers(chapter.workId)
+      .catch(() => ({}) as Record<string, never>);
+    const pickLayer = async (
+      layer: PromptLayerCode,
+      fallbackId: string,
+      fallbackContent: string,
+    ): Promise<{ versionId: string; content: string }> => {
+      const overrideId = promptOverrides?.[layer];
+      if (overrideId !== undefined) {
+        const version = await requirePrompt().getVersion(overrideId).catch(() => null);
+        if (version !== null) return { versionId: version.id, content: version.content };
+      }
+      const resolved = resolvedLayers[layer];
+      return resolved === undefined
+        ? { versionId: fallbackId, content: fallbackContent }
+        : { versionId: resolved.versionId, content: resolved.content };
+    };
+    const promptL1 = await pickLayer('L1', 'builtin-l1', '你是小说主笔，只写当前章节；保持人物、时间线与世界观一致。');
+    const promptL2 = await pickLayer('L2', 'builtin-l2', '文风：短句为主，少用套话与总结句；对话推进情节。');
+    const promptL5 = await pickLayer('L5', 'builtin-l5', '负面清单：避免“总之”“综上所述”“命运的车轮”“不禁感叹”等套话。');
+    const l4Task = await pickLayer('L4', 'builtin-l4', '任务：写当前章节。');
+    const promptVersions: Record<string, string> = {
+      L1: promptL1.versionId,
+      L2: promptL2.versionId,
+      L4: l4Task.versionId,
+      L5: promptL5.versionId,
+    };
     const prompt: Parameters<typeof generateChapter>[1]['prompt'] = {
       taskKind: 'chapter_draft',
       layers: {
-        L1: {
-          versionId: 'builtin-l1',
-          content: '你是小说主笔，只写当前章节；保持人物、时间线与世界观一致。',
-        },
-        L2: {
-          versionId: 'builtin-l2',
-          content: '文风：短句为主，少用套话与总结句；对话推进情节。',
-        },
-        L5: {
-          versionId: 'builtin-l5',
-          content: '负面清单：避免“总之”“综上所述”“命运的车轮”“不禁感叹”等套话。',
-        },
+        L1: promptL1,
+        L2: promptL2,
+        L5: promptL5,
         L4: {
-          versionId: 'builtin-l4',
-          content: `任务：写第 ${String(chapter.chapterNo)} 章《${chapter.title ?? ''}》，目标 ${String(WORD_TARGET)} 字。\n章纲：${outlineText}`,
+          versionId: l4Task.versionId,
+          content: `${l4Task.content}
+写第 ${String(chapter.chapterNo)} 章《${chapter.title ?? ''}》，目标 ${String(WORD_TARGET)} 字。
+章纲：${outlineText}`,
         },
       },
       vars: { chapterNo: chapter.chapterNo, wordTarget: WORD_TARGET },
@@ -530,7 +587,15 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       outlineEvents: [],
     };
 
-    return { chapter: detail as unknown as Record<string, unknown>, workId: chapter.workId, chapterNo: chapter.chapterNo, context, prompt, ruleContext };
+    return {
+      chapter: detail as unknown as Record<string, unknown>,
+      workId: chapter.workId,
+      chapterNo: chapter.chapterNo,
+      context,
+      prompt,
+      promptVersions,
+      ruleContext,
+    };
   }
 
   async function runGeneration(params: {
@@ -545,6 +610,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     primaryModelId: string | null;
     primaryMode: 'byok' | 'platform';
     primaryModelName: string | null;
+    promptOverrides?: Partial<Record<PromptLayerCode, string>>;
   }): Promise<void> {
     const chapterStore = requireStore();
     const repository = requireRepos();
@@ -609,7 +675,12 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       await repository.tasks.startStep(params.taskId, params.unitKey);
       await chapterStore.markGenerationRunning(params.generationId);
 
-      const prepared = await buildGenerationInput(params.chapterId);
+      const prepared = await buildGenerationInput(params.chapterId, params.promptOverrides);
+      const calibration =
+        params.primaryModelId === null
+          ? null
+          : (await requirePrompt().listCalibrations(params.primaryModelId).catch(() => []))
+              .find((row) => row.layer === 'L4') ?? null;
 
       // ── 记忆官（S2-AI-06）：任何失败都降级，不让本章失败 ──
       const pipelineView = await requirePipeline().getPipeline(params.workId).catch(() => null);
@@ -686,6 +757,9 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         mode: params.primaryMode,
         role: 'writer',
         pricedAt: new Date(),
+        ...(calibration?.temperature === null || calibration?.temperature === undefined
+          ? {}
+          : { temperature: calibration.temperature }),
         priceResolver: (modelId) => (modelId === null ? null : params.prices.get(modelId) ?? null),
         currentModelId: () => failover.lastUsed()?.modelId ?? null,
         currentMode: () => failover.lastUsed()?.mode ?? params.primaryMode,
@@ -701,7 +775,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
             promptBundleHash: info.promptBundle.bundleHash,
             cachePrefixHash: info.promptBundle.cachePrefixHash,
             contextManifest: info.contextManifest as unknown as Record<string, unknown>,
-            promptVersions: null,
+            promptVersions: prepared.promptVersions,
             outlineVersion: null,
           });
           const budgetAtStart = await requireBudget()
@@ -939,7 +1013,11 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
 
   async function startGeneration(
     chapterId: string,
-    input: { autonomy?: string; idempotencyKey?: string },
+    input: {
+      autonomy?: string;
+      idempotencyKey?: string;
+      promptOverrides?: Partial<Record<PromptLayerCode, string>>;
+    },
   ): Promise<StartGenerationResult> {
     const chapterStore = requireStore();
     const authoringStore = requireAuthoring();
@@ -1000,6 +1078,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           primaryModelId: resolvedModel.primaryModelId,
           primaryMode: resolvedModel.primaryMode,
           primaryModelName: resolvedModel.primaryModelName,
+          ...(input.promptOverrides === undefined ? {} : { promptOverrides: input.promptOverrides }),
         }),
       );
     }
@@ -1057,6 +1136,58 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       budget: budgetView(budget),
       cacheSavingsMicro: cacheSavingsMicro.toString(),
     };
+  }
+
+  async function failAbTask(taskId: string, unitKey: string, error: unknown): Promise<void> {
+    const repos = requireRepos();
+    await repos.tasks
+      .failStep(taskId, unitKey, { errorCode: errorCodeOf(error), message: errorMessageOf(error) })
+      .catch(() => undefined);
+    const current = await repos.tasks.getById(taskId).catch(() => null);
+    if (current !== null && current.status !== 'failed' && current.status !== 'completed') {
+      await repos.tasks.updateStatus(taskId, current.rowVersion, 'failed').catch(() => undefined);
+    }
+  }
+
+  /** 等待生成结束（A/B 串行执行用；失败/超时返回 null）。 */
+  async function waitGeneration(id: string, timeoutMs = 180_000): Promise<GenerationDetailRecord | null> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const generation = await requireStore().getGeneration(id).catch(() => null);
+      if (generation === null) return null;
+      if (['completed', 'failed', 'aborted'].includes(generation.status)) return generation;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return null;
+  }
+
+  /** A/B：同一章用两个提示词版本各生成一次（A 先提交，B 随后覆盖为当前版本）。 */
+  async function runAbJob(input: {
+    readonly taskId: string;
+    readonly abTestId: string;
+    readonly chapterId: string;
+    readonly versionA: string;
+    readonly versionB: string;
+  }): Promise<void> {
+    const repos = requireRepos();
+    const prompts = requirePrompt();
+    try {
+      await repos.tasks.start(input.taskId);
+      await repos.tasks.startStep(input.taskId, 'a');
+      const a = await startGeneration(input.chapterId, { promptOverrides: { L4: input.versionA } });
+      const aDone = await waitGeneration(a.generationId);
+      if (aDone === null) throw new Error('A 版本生成超时或失败');
+      await prompts.setAbGenerations(input.abTestId, { a: a.generationId });
+
+      await repos.tasks.startStep(input.taskId, 'b');
+      const b = await startGeneration(input.chapterId, { promptOverrides: { L4: input.versionB } });
+      const bDone = await waitGeneration(b.generationId);
+      if (bDone === null) throw new Error('B 版本生成超时或失败');
+      await prompts.setAbGenerations(input.abTestId, { b: b.generationId });
+      await repos.tasks.complete(input.taskId);
+    } catch (error) {
+      await failAbTask(input.taskId, 'a', error).catch(() => undefined);
+    }
   }
 
   return {
@@ -1332,6 +1463,222 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         },
         byVolume: content.byVolume,
         usage,
+      };
+    },
+
+    // ── 提示词版本库（S2-AI-02） ──────────────────────────────────────
+    async listPrompts(workId) {
+      const prompts = requirePrompt();
+      const { items } = await prompts.listTemplates(workId);
+      const serialize = (version: PromptVersionRecord): Record<string, unknown> => ({
+        id: version.id,
+        templateId: version.templateId,
+        versionNo: version.versionNo,
+        content: version.content,
+        contentHash: version.contentHash,
+        params: version.params,
+        purityResult: version.purityResult,
+        createdBy: version.createdBy,
+        createdAt: version.createdAt.toISOString(),
+      });
+      const result = [];
+      for (const item of items) {
+        const versions = await prompts.listVersions(item.id);
+        result.push({
+          id: item.id,
+          layer: item.layer,
+          key: item.key,
+          name: item.name,
+          scope: item.scope,
+          workId: item.workId,
+          status: item.status,
+          currentVersionId: item.currentVersionId,
+          currentVersion: item.currentVersion === null ? null : serialize(item.currentVersion),
+          versions: versions.map(serialize),
+        });
+      }
+      return { items: result };
+    },
+
+    async createPromptVersion(templateId, input) {
+      const content = typeof input.content === 'string' ? input.content : '';
+      if (content.trim() === '') throw validationError('content 不能为空');
+      const prompts = requirePrompt();
+      const template = await prompts.getTemplate(templateId);
+      if (template === null) throw notFoundError(`模板 ${templateId} 不存在`);
+      // 保存闸门（EX-17）：审核/敏感词/合规类指令一律阻止入库。
+      const purity = checkPurity(content, template.layer as PromptSegmentKey);
+      if (!purity.ok) {
+        throw new ApiError(422, 'E_PROMPT_PURITY', '提示词包含审核/合规类指令，已阻止保存（EX-17）', {
+          violations: purity.violations.map((violation) => ({
+            ruleId: violation.ruleId,
+            message: violation.message,
+            span: violation.span,
+            excerpt: violation.excerpt,
+          })),
+        });
+      }
+      const version = await prompts.createVersion({
+        templateId,
+        content,
+        params:
+          typeof input.params === 'object' && input.params !== null && !Array.isArray(input.params)
+            ? (input.params as Record<string, unknown>)
+            : null,
+        purityResult: { ok: true, violations: [] },
+        createdBy: 'user',
+        ...(input.activate === false ? { activate: false } : {}),
+      });
+      return {
+        templateId,
+        version: {
+          id: version.id,
+          versionNo: version.versionNo,
+          contentHash: version.contentHash,
+          createdAt: version.createdAt.toISOString(),
+        },
+      };
+    },
+
+    async rollbackPrompt(templateId, versionId) {
+      if (versionId === '') throw validationError('versionId 必传');
+      const template = await requirePrompt().setCurrentVersion(templateId, versionId);
+      return {
+        id: template.id,
+        key: template.key,
+        layer: template.layer,
+        currentVersionId: template.currentVersionId,
+      };
+    },
+
+    async listCalibrations(modelId) {
+      const items = await requirePrompt().listCalibrations(modelId);
+      return { items: items.map((item) => ({ ...item, updatedAt: item.updatedAt.toISOString() })) };
+    },
+
+    async putCalibration(modelId, layer, input) {
+      if (!/^L[1-7]$/u.test(layer)) throw validationError('layer 必须是 L1–L7');
+      const temperature =
+        input.temperature === undefined || input.temperature === null ? null : Number(input.temperature);
+      if (temperature !== null && (!Number.isFinite(temperature) || temperature < 0 || temperature > 2)) {
+        throw validationError('temperature 必须在 0–2');
+      }
+      const topP = input.topP === undefined || input.topP === null ? null : Number(input.topP);
+      if (topP !== null && (!Number.isFinite(topP) || topP < 0 || topP > 1)) {
+        throw validationError('topP 必须在 0–1');
+      }
+      const record = await requirePrompt().upsertCalibration({
+        modelId,
+        layer: layer as PromptLayerCode,
+        ...(typeof input.versionId === 'string' ? { versionId: input.versionId } : {}),
+        temperature,
+        topP,
+        ...(typeof input.negativeListVersion === 'string'
+          ? { negativeListVersion: input.negativeListVersion }
+          : {}),
+        ...(input.score === undefined || input.score === null ? {} : { score: Number(input.score) }),
+      });
+      return { ...record, updatedAt: record.updatedAt.toISOString() };
+    },
+
+    async startAbTest(chapterId, input) {
+      const versionA =
+        typeof input.versionA === 'string' ? input.versionA : typeof input.version_a === 'string' ? input.version_a : '';
+      const versionB =
+        typeof input.versionB === 'string' ? input.versionB : typeof input.version_b === 'string' ? input.version_b : '';
+      if (versionA === '' || versionB === '') throw validationError('versionA 与 versionB 必传');
+      if (versionA === versionB) throw validationError('A/B 两个版本必须不同');
+      const chapter = await requireStore().getChapter(chapterId);
+      if (chapter === null) throw notFoundError(`章节 ${chapterId} 不存在`);
+      const prompts = requirePrompt();
+      const [a, b] = await Promise.all([prompts.getVersion(versionA), prompts.getVersion(versionB)]);
+      if (a === null || b === null) throw notFoundError('提示词版本不存在');
+      const abTest = await prompts.createAbTest({ chapterId, versionA, versionB });
+      const repos = requireRepos();
+      const task = await repos.tasks.create({
+        workId: chapter.workId,
+        type: 'prompt_ab',
+        totalUnits: 2,
+        payload: { abTestId: abTest.id },
+      });
+      await repos.tasks.addStep({ taskId: task.id, unitKey: 'a' });
+      await repos.tasks.addStep({ taskId: task.id, unitKey: 'b' });
+      track(runAbJob({ taskId: task.id, abTestId: abTest.id, chapterId, versionA, versionB }));
+      return { abTestId: abTest.id, taskId: task.id };
+    },
+
+    async getAbTest(id) {
+      const ab = await requirePrompt().getAbTest(id);
+      if (ab === null) throw notFoundError(`A/B 记录 ${id} 不存在`);
+      const prompts = requirePrompt();
+      const describe = async (generationId: string | null): Promise<Record<string, unknown> | null> => {
+        if (generationId === null) return null;
+        const generation = await requireStore().getGeneration(generationId).catch(() => null);
+        if (generation === null) return null;
+        const version =
+          generation.version === null ? null : await requireStore().getVersion(generation.version.id);
+        return {
+          generationId,
+          status: generation.status,
+          versionId: generation.version?.id ?? null,
+          versionNo: generation.version?.versionNo ?? null,
+          body: version?.body ?? null,
+          costMicro: generation.usage.costMicro,
+        };
+      };
+      const promptOf = async (versionId: string | null): Promise<Record<string, unknown> | null> => {
+        if (versionId === null) return null;
+        const version = await prompts.getVersion(versionId);
+        return version === null
+          ? null
+          : { id: version.id, versionNo: version.versionNo, content: version.content };
+      };
+      return {
+        abTest: {
+          id: ab.id,
+          chapterId: ab.chapterId,
+          versionA: ab.versionA,
+          versionB: ab.versionB,
+          resultAGenerationId: ab.resultAGenerationId,
+          resultBGenerationId: ab.resultBGenerationId,
+          chosen: ab.chosen,
+          reason: ab.reason,
+          createdAt: ab.createdAt.toISOString(),
+        },
+        a: await describe(ab.resultAGenerationId),
+        b: await describe(ab.resultBGenerationId),
+        promptA: await promptOf(ab.versionA),
+        promptB: await promptOf(ab.versionB),
+      };
+    },
+
+    async chooseAbTest(id, input) {
+      const chosen = input.chosen === 'b' ? 'b' : input.chosen === 'a' ? 'a' : null;
+      if (chosen === null) throw validationError('chosen 必须是 a 或 b');
+      const ab = await requirePrompt().getAbTest(id);
+      if (ab === null) throw notFoundError(`A/B 记录 ${id} 不存在`);
+      const generationId = chosen === 'a' ? ab.resultAGenerationId : ab.resultBGenerationId;
+      if (generationId === null) throw new ApiError(409, 'E_STATE_CONFLICT', '该版本还没有完成生成');
+      const generation = await requireStore().getGeneration(generationId);
+      if (generation === null || generation.version === null) {
+        throw new ApiError(409, 'E_STATE_CONFLICT', '该版本没有可采纳的正文');
+      }
+      const adopt = input.adopt !== false;
+      const chapter = adopt ? await requireStore().adopt(ab.chapterId, generation.version.id) : null;
+      const updated = await requirePrompt().chooseAb(id, {
+        chosen: chosen === 'b',
+        reason:
+          typeof input.reason === 'string' && input.reason.trim() !== '' ? input.reason.trim() : null,
+      });
+      return {
+        abTest: {
+          id: updated.id,
+          chosen: updated.chosen,
+          reason: updated.reason,
+          versionA: updated.versionA,
+          versionB: updated.versionB,
+        },
+        adoptedVersionId: chapter?.currentVersionId ?? null,
       };
     },
 

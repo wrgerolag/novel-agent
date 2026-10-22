@@ -280,6 +280,7 @@ const toTask = (row: TaskRow): TaskSummaryRecord => ({
 });
 
 interface GenerationRow extends Record<string, unknown> {
+  prompt_versions_json?: Record<string, unknown> | null;
   id: string;
   work_id: string;
   chapter_id: string | null;
@@ -318,6 +319,7 @@ const toGeneration = (row: GenerationRow): Omit<GenerationDetailRecord, 'usage' 
   cachePrefixHash: row.cache_prefix_hash,
   constraintBundleHash: row.constraint_bundle_hash ?? null,
   contextManifest: row.context_manifest_json,
+  promptVersions: row.prompt_versions_json ?? null,
   tokensIn: row.tokens_in,
   tokensOut: row.tokens_out,
   costMicro: row.cost_micro,
@@ -1336,6 +1338,7 @@ export function createChapterStore(pool: Pool): ChapterStore {
       const result = await pool.query<GenerationRow>(
         `SELECT id, work_id, chapter_id, task_id, kind, role, status, model_id, mode,
                 prompt_bundle_hash, cache_prefix_hash, constraint_bundle_hash, context_manifest_json,
+                prompt_versions_json,
                 tokens_in, tokens_out, cost_micro::text AS cost_micro, duration_ms, ttft_ms,
                 error_code, created_at, updated_at
            FROM generations WHERE id = $1`,
