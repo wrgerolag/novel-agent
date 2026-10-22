@@ -2,7 +2,7 @@
  * 多模型流水线真库集成测试（S2-AI-06 / FR-22；PG 5433 + FakeProvider，0 真实网络）。
  *
  * 验收：
- * - 记忆官产出约束包 → 落 `chapter_meta` + `generations.constraint_bundle_hash`，并注入主笔任务层；
+ * - 记忆官产出约束包 → 落 `chapter_meta` + `generations.constraint_bundle_hash`，并作为**独立约束包段**进入主笔请求与 manifest；
  * - 记忆官失败 → 主笔照常写完（`warning{E_MEMORY_DEGRADED}`），章节状态不受影响；
  * - 频率：checkpoint 模式未到间隔不调记忆官（复用上次约束包）；
  * - 记忆文件登记写回 `works.memory_file_json`，旧文件进 orphanFileIds；
@@ -13,7 +13,13 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createFakeGateway, type ChatGateway, type FailoverCandidate } from '@novel/ai-engine';
+import {
+  createFakeGateway,
+  type ChatGateway,
+  type ChatRequest,
+  type ChunkHandler,
+  type FailoverCandidate,
+} from '@novel/ai-engine';
 import {
   MemoryVault,
   createAuthoringStore,
@@ -52,6 +58,7 @@ let bundleChapterNo = 1;
 let memoryCalls = 0;
 let auditCalls = 0;
 let uploaded: string[] = [];
+let writerPrompts: string[] = [];
 let deleted: string[] = [];
 
 function bundleJson(): string {
@@ -144,7 +151,16 @@ function writerCandidates(): readonly FailoverCandidate[] {
     model: 'writer-fast',
     provider: 'fake',
   });
-  return [{ gateway, modelId: writerId, modelName: 'writer-fast', mode: 'byok' }];
+  // 记录发给主笔的正文：约束包是否真进请求，只能看 ChatRequest（落库字段不算证据）。
+  const recorder = {
+    provider: gateway.provider,
+    model: gateway.model,
+    streamChat(request: ChatRequest, onChunk?: ChunkHandler) {
+      writerPrompts.push(request.messages.map((message) => message.content).join('\n'));
+      return gateway.streamChat(request, onChunk);
+    },
+  } as const;
+  return [{ gateway: recorder, modelId: writerId, modelName: 'writer-fast', mode: 'byok' }];
 }
 
 function framesOf(generationId: string): { event: string; data: Record<string, unknown> }[] {
@@ -295,7 +311,7 @@ describe('S2-AI-06 多模型流水线', () => {
     expect(view.warnings).toEqual([]);
   });
 
-  it('记忆官产出约束包：落 chapter_meta + generations，注入主笔任务层', async () => {
+  it('记忆官产出约束包：落 chapter_meta + generations，并作为独立段进主笔请求', async () => {
     bundleChapterNo = 1;
     const started = await runtime.startGeneration(chapter1, { idempotencyKey: 'pipeline-1' });
     await runtime.drain();
@@ -307,6 +323,27 @@ describe('S2-AI-06 多模型流水线', () => {
     expect(bundle?.hash).toMatch(/^[0-9a-f]{64}$/u);
     const generation = await chapters.getGeneration(started.generationId);
     expect(generation?.constraintBundleHash).toBe(bundle?.hash);
+
+    // 约束包必须是**独立上下文段**进请求：此前它被拼进 L4 字符串，绕过 80% 预算与溢出判定，
+    // 且 manifest 里没有这一段（违反 §9.5「manifest 即发送清单」的同源要求）。
+    expect(writerPrompts).toHaveLength(1);
+    const prompt = writerPrompts[0] as string;
+    expect(prompt).toContain('【约束包】');
+    expect(prompt).toContain('本章不得揭晓写信人');
+    expect(prompt).toContain('林晚｜档案馆管理员，不轻易相信他人');
+    expect(prompt, '不再以 L4 拼接形式注入').not.toContain('交接约束包（记忆官产出');
+
+    const manifest = (generation?.contextManifest ?? {}) as {
+      segments: { kind: string; count: number; priority: number; trimmed: boolean; sourceId: string | null }[];
+    };
+    const constraint = manifest.segments.find((segment) => segment.kind === 'constraint');
+    expect(constraint?.count, '约束包按分节进条目').toBeGreaterThanOrEqual(5);
+    expect(constraint?.priority).toBe(3);
+    // constraint 是必需段：进预算但不参与裁剪。
+    expect(constraint?.trimmed).toBe(false);
+    expect(constraint?.sourceId).toBe(bundle?.hash);
+    const bible = manifest.segments.find((segment) => segment.kind === 'bible');
+    expect((constraint?.priority ?? 0)).toBeGreaterThan(bible?.priority ?? 0);
 
     const frames = framesOf(started.generationId);
     const meta = frames.find((frame) => frame.event === 'meta')?.data as

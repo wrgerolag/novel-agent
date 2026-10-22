@@ -258,26 +258,41 @@ export function parseConstraintBundleText(
   return parseConstraintBundle(extractJsonObject(text), options);
 }
 
-/** 渲染成给主笔的紧凑文本（不含未来剧情；mustNot 永远完整）。 */
-export function renderConstraintBundle(bundle: ConstraintBundle): string {
-  const lines: string[] = [`【硬约束（必须遵守，违反视为改剧情）】`];
+/**
+ * 约束包分节渲染（唯一渲染点）。
+ *
+ * 分成「一节一条上下文条目」而不是整块文本：`ContextAssembler` 的 manifest 要按条目计数，
+ * 且 `constraint` 是必需段（不裁），分节后「哪一类约束占了多少 token」在清单里可见。
+ */
+export function constraintBundleSections(
+  bundle: ConstraintBundle,
+): { readonly key: string; readonly text: string }[] {
+  const sections: { key: string; text: string }[] = [];
+
+  const mustNot = [`【硬约束（必须遵守，违反视为改剧情）】`];
   for (const item of bundle.mustNot) {
-    lines.push(`- 禁止[${item.kind}] ${item.subject}：${item.rule}（依据第 ${String(item.evidence.chapterNo)} 章）`);
+    mustNot.push(`- 禁止[${item.kind}] ${item.subject}：${item.rule}（依据第 ${String(item.evidence.chapterNo)} 章）`);
   }
+  sections.push({ key: 'mustNot', text: mustNot.join('\n') });
+
   if (bundle.mustKeep.length > 0) {
-    lines.push('【必须保持】');
+    const lines = ['【必须保持】'];
     for (const item of bundle.mustKeep) {
       lines.push(`- ${item.subject}｜${item.fact}（第 ${String(item.evidence.chapterNo)} 章）`);
     }
+    sections.push({ key: 'mustKeep', text: lines.join('\n') });
   }
+
   if (bundle.timeline.length > 0) {
-    lines.push('【时间线（只到当前章）】');
+    const lines = ['【时间线（只到当前章）】'];
     for (const item of bundle.timeline) {
       lines.push(`- 第 ${String(item.chapterNo)} 章：${item.event}`);
     }
+    sections.push({ key: 'timeline', text: lines.join('\n') });
   }
+
   if (bundle.openForeshadows.length > 0) {
-    lines.push('【未回收伏笔（不得提前回收）】');
+    const lines = ['【未回收伏笔（不得提前回收）】'];
     for (const item of bundle.openForeshadows) {
       lines.push(
         `- ${item.label}（埋于第 ${String(item.setChapterNo)} 章，计划 ${
@@ -285,15 +300,28 @@ export function renderConstraintBundle(bundle: ConstraintBundle): string {
         } 回收）`,
       );
     }
+    sections.push({ key: 'openForeshadows', text: lines.join('\n') });
   }
+
   if (bundle.recentEvents.length > 0) {
-    lines.push('【近期事件】');
+    const lines = ['【近期事件】'];
     for (const item of bundle.recentEvents.slice(-6)) {
       lines.push(`- 第 ${String(item.chapterNo)} 章：${item.summary}`);
     }
+    sections.push({ key: 'recentEvents', text: lines.join('\n') });
   }
+
   if (bundle.voice.pov !== undefined || bundle.voice.tone !== undefined) {
-    lines.push(`【叙述声音】${bundle.voice.pov ?? ''}${bundle.voice.tone === undefined ? '' : ` / ${bundle.voice.tone}`}`);
+    sections.push({
+      key: 'voice',
+      text: `【叙述声音】${bundle.voice.pov ?? ''}${bundle.voice.tone === undefined ? '' : ` / ${bundle.voice.tone}`}`,
+    });
   }
-  return lines.join('\n');
+
+  return sections;
+}
+
+/** 渲染成给主笔的紧凑文本（不含未来剧情；mustNot 永远完整）。 */
+export function renderConstraintBundle(bundle: ConstraintBundle): string {
+  return constraintBundleSections(bundle).map((section) => section.text).join('\n');
 }

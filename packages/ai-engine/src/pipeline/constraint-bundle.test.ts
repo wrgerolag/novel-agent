@@ -10,6 +10,7 @@ import {
   ConstraintBundleError,
   canonicalJson,
   constraintBundleHash,
+  constraintBundleSections,
   constraintBundleTokens,
   parseConstraintBundle,
   parseConstraintBundleText,
@@ -143,6 +144,26 @@ describe('parseConstraintBundleText / render', () => {
     expect(rendered).toContain('不得在本章揭晓寄件人身份');
     expect(rendered).toMatch(/计划\s*第 18 章/);
     expect(rendered).not.toContain('未来');
+  });
+
+  it('分节渲染：一组一条，mustNot 恒在，且拼接结果与整段渲染一致', () => {
+    const parsed = parseConstraintBundle(bundle());
+    const sections = constraintBundleSections(parsed.bundle);
+    expect(sections.map((section) => section.key)).toEqual([
+      'mustNot',
+      'mustKeep',
+      'timeline',
+      'openForeshadows',
+      'recentEvents',
+      'voice',
+    ]);
+    expect(sections.map((section) => section.text).join('\n')).toBe(renderConstraintBundle(parsed.bundle));
+
+    // mustNot 为空时标题仍要在（主笔至少要收到「有硬约束这一类」的信号，不能整节消失）
+    const empty = parseConstraintBundle({ ...bundle(), mustNot: [] });
+    const first = constraintBundleSections(empty.bundle)[0];
+    expect(first?.key).toBe('mustNot');
+    expect(first?.text).toContain('【硬约束');
   });
 
   it('token 估算按 1 token≈1.7 字（上界）', () => {

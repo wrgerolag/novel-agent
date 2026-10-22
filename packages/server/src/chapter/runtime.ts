@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import {
   createFakeGateway,
   createFailoverGateway,
+  constraintBundleSections,
   runLlmConsistencyCheck,
   LLM_CHECK_DETECTOR_VERSION,
   runStyleRevision,
@@ -876,19 +877,17 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           });
         }
       }
-      // 约束包注入主笔任务层（降级时为空，主笔沿用本地上下文）。
-      if (memory !== null && memory.rendered !== '') {
-        const layer = prepared.prompt.layers.L4;
-        const bundleText = `\n\n【交接约束包（记忆官产出，必须遵守；违反即视为一致性错误）】\n${memory.rendered}`;
-        prepared.prompt.layers.L4 =
-          layer === undefined
-            ? { versionId: `constraint-${params.generationId}`, content: bundleText }
-            : {
-                versionId: layer.versionId,
-                content: `${layer.content}${bundleText}`,
-                ...(layer.cacheable === undefined ? {} : { cacheable: layer.cacheable }),
-              };
-      }
+      // 约束包走**独立上下文段**（§8.1：priority 3、必需段不裁、进 manifest 与设置页清单），
+      // 不再拼进 L4 字符串——拼进去会让它绕过 80% 窗口预算与溢出判定，
+      // 并使「manifest 即发送清单」（§9.5）出现「实际发了但清单里没有」的破口。
+      // 记忆官降级时 sections 为空：该段不写 manifest，主笔沿用本地上下文。
+      const constraintItems =
+        memory === null || memory.bundle === null
+          ? []
+          : constraintBundleSections(memory.bundle).map((section) => ({
+              id: `constraint-${section.key}`,
+              content: section.text,
+            }));
 
       const result = await generateChapter(repository, {
         workId: params.workId,
@@ -904,7 +903,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
             memory === null
               ? { items: [], hash: 'none', memoryDegraded: true }
               : {
-                  items: [],
+                  items: constraintItems,
                   hash: memory.hash ?? (memory.degraded ? 'memory-degraded' : 'none'),
                   memoryDegraded: memory.degraded,
                   ...(memory.modelName === null ? {} : { memoryModel: memory.modelName }),

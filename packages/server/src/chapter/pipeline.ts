@@ -22,7 +22,6 @@ import {
   priceRuleFromRow,
   memoryInterval,
   normalizePipelineConfig,
-  renderConstraintBundle,
   runFullbookAudit,
   runMemoryStage,
   shouldAudit,
@@ -107,8 +106,6 @@ export interface MemoryRunOutcome {
   readonly detail?: string;
   readonly bundle: ConstraintBundle | null;
   readonly hash: string | null;
-  /** 注入主笔的约束包文本（已渲染；未产出时为空串）。 */
-  readonly rendered: string;
   readonly tokens: number;
   readonly trimmed: boolean;
   readonly modelName: string | null;
@@ -848,7 +845,6 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
       reason: 'not_configured',
       bundle: null,
       hash: null,
-      rendered: '',
       tokens: 0,
       trimmed: false,
       modelName: null,
@@ -944,10 +940,9 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
         .catch((error: unknown) => logger.warn('记忆官用量记账失败', { err: errorMessage(error) }));
     }
 
-    let bundleOutput: Pick<MemoryRunOutcome, 'bundle' | 'hash' | 'rendered' | 'tokens' | 'trimmed'> = {
+    let bundleOutput: Pick<MemoryRunOutcome, 'bundle' | 'hash' | 'tokens' | 'trimmed'> = {
       bundle: null,
       hash: null,
-      rendered: '',
       tokens: 0,
       trimmed: false,
     };
@@ -957,7 +952,6 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
       bundleOutput = {
         bundle: result.bundle,
         hash: result.hash,
-        rendered: renderConstraintBundle(result.bundle),
         tokens,
         trimmed,
       };

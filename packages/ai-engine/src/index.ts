@@ -250,6 +250,7 @@ export {
   canonicalJson,
   constraintBundleHash,
   constraintBundleSchema,
+  constraintBundleSections,
   constraintBundleTokens,
   extractJsonObject,
   parseConstraintBundle,
