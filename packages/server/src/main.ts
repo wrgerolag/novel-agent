@@ -16,7 +16,7 @@
 
 import { join } from 'node:path';
 
-import { EncryptedFileVault } from '@novel/storage';
+import { EncryptedFileVault, createRepositories } from '@novel/storage';
 
 import { createApp } from './app';
 import { applyMigrations, createDoctorRuntime, ensureDataDirs } from './doctor';
@@ -26,6 +26,7 @@ import { createOpsRuntime } from './ops/runtime';
 import { createAuthoringRuntime } from './authoring/runtime';
 import { createChapterRuntime } from './chapter/runtime';
 import { createTransferRuntime } from './transfer/runtime';
+import { resolveChatModel } from './models/resolver';
 
 /** PG 探测重试参数（§11：≤10 次 × 500ms；单次 2s 超时）。 */
 const PG_PROBE_ATTEMPTS = 10;
@@ -152,7 +153,22 @@ async function main(): Promise<void> {
     dir: join(config.dataDir, 'keys'),
     warn: (message) => logger.warn(message),
   });
-  const chapter = createChapterRuntime({ config, logger, pool: doctor.pool, vault });
+  const chapter = createChapterRuntime({
+    config,
+    logger,
+    pool: doctor.pool,
+    vault,
+    // S2-AI-03：单章语义校验走独立任务路由（consistency_check）；无可用模型时自动跳过。
+    llmCheckerGatewayFactory: async () => {
+      if (doctor.pool === null) return null;
+      const repos = createRepositories(doctor.pool, { dataDir: config.dataDir });
+      const resolved = await resolveChatModel(repos, vault, {
+        taskType: 'consistency_check',
+        platformKeys: config.platformKeys,
+      }).catch(() => null);
+      return resolved?.gateway ?? null;
+    },
+  });
   const authoring = createAuthoringRuntime({
     config,
     logger,

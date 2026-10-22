@@ -179,11 +179,16 @@ export interface NewConsistencyIssueInput {
   readonly detectorVersion?: string | null;
   /** 巡检运行 ID（S2-API-03）：手工/规则校验为 NULL。 */
   readonly auditRunId?: string | null;
+  /** 问题指纹（S2-AI-03）：同 work+detector+key 唯一，用于去重与忽略回流。 */
+  readonly issueKey?: string | null;
 }
 
 export interface ConsistencyIssueRecord extends NewConsistencyIssueInput {
   readonly id: string;
   readonly status: 'open' | 'ignored' | 'resolved';
+  readonly ignoreReason?: string | null;
+  readonly ignoredAt?: Date | null;
+  readonly calibrationVerdict?: 'true_positive' | 'false_positive' | null;
   readonly createdAt: Date;
 }
 
@@ -465,8 +470,19 @@ export interface ChapterStore {
   /** 约束包（S2-AI-06）：写 chapter_meta；若给 generationId 同时写 generations.constraint_bundle_hash。 */
   saveConstraintBundle(input: SaveConstraintBundleInput): Promise<void>;
   getConstraintBundle(chapterId: string): Promise<ConstraintBundleRecord | null>;
-  /** 全书巡检问题（只追加；巡检不改变章节状态）。 */
+  /** 全书巡检问题（只追加；巡检不改变章节状态）。同 work+detector+issueKey 去重。 */
   createConsistencyIssues(inputs: readonly NewConsistencyIssueInput[]): Promise<number>;
+  /** 某 detector 下已忽略的问题指纹（LLM 复检时跳过）。 */
+  listIgnoredIssueKeys(workId: string, detector: string): Promise<readonly string[]>;
+  /** 忽略问题（必须给 reason；同键后续不再提示）。 */
+  ignoreConsistencyIssue(id: string, reason: string): Promise<ConsistencyIssueRecord>;
+  /** 撤销忽略（回到 open）。 */
+  reopenConsistencyIssue(id: string): Promise<ConsistencyIssueRecord>;
+  /** 导入人工判定：TP → resolved；FP → ignored（并记录判定结果）。 */
+  applyConsistencyCalibration(
+    workId: string,
+    items: readonly { issueId: string; verdict: 'true_positive' | 'false_positive'; note?: string | null }[],
+  ): Promise<number>;
   listConsistencyIssues(input: {
     workId: string;
     detector?: string;

@@ -208,6 +208,29 @@ interface AuditRunRow extends Record<string, unknown> {
   finished_at: Date | null;
 }
 
+const toConsistencyIssue = (row: Record<string, unknown>): ConsistencyIssueRecord => ({
+  id: String(row.id),
+  workId: String(row.work_id),
+  ...(row.chapter_id === null || row.chapter_id === undefined ? {} : { chapterId: String(row.chapter_id) }),
+  ...(row.version_id === null || row.version_id === undefined ? {} : { versionId: String(row.version_id) }),
+  dimension: row.dimension as 'char' | 'timeline' | 'foreshadow' | 'outline',
+  severity: row.severity as 'hint' | 'warn',
+  quote: (row.quote as string | null) ?? null,
+  evidence: (row.evidence_json as Record<string, unknown> | null) ?? {},
+  status: row.status as 'open' | 'ignored' | 'resolved',
+  detector: row.detector as 'rule' | 'llm' | 'fullbook_llm',
+  detectorVersion: (row.detector_version as string | null) ?? null,
+  ...(row.audit_run_id === null || row.audit_run_id === undefined ? {} : { auditRunId: String(row.audit_run_id) }),
+  ...(row.issue_key === null || row.issue_key === undefined ? {} : { issueKey: String(row.issue_key) }),
+  ignoreReason: (row.ignore_reason as string | null) ?? null,
+  ignoredAt: (row.ignored_at as Date | null) ?? null,
+  calibrationVerdict:
+    row.calibration_verdict === 'true_positive' || row.calibration_verdict === 'false_positive'
+      ? row.calibration_verdict
+      : null,
+  createdAt: row.created_at as Date,
+});
+
 const toAuditRun = (row: AuditRunRow): AuditRunRecord => ({
   id: row.id,
   workId: row.work_id,
@@ -861,7 +884,7 @@ export function createChapterStore(pool: Pool): ChapterStore {
       if (inputs.length === 0) return 0;
       const params: unknown[] = [];
       const tuples = inputs.map((issue, index) => {
-        const base = index * 10;
+        const base = index * 11;
         params.push(
           issue.workId,
           issue.chapterId ?? null,
@@ -873,14 +896,16 @@ export function createChapterStore(pool: Pool): ChapterStore {
           issue.detector ?? 'fullbook_llm',
           issue.detectorVersion ?? null,
           issue.auditRunId ?? null,
+          issue.issueKey ?? null,
         );
-        return `($${String(base + 1)}, $${String(base + 2)}, $${String(base + 3)}, $${String(base + 4)}, $${String(base + 5)}, $${String(base + 6)}, $${String(base + 7)}::jsonb, $${String(base + 8)}, $${String(base + 9)}, $${String(base + 10)})`;
+        return `($${String(base + 1)}, $${String(base + 2)}, $${String(base + 3)}, $${String(base + 4)}, $${String(base + 5)}, $${String(base + 6)}, $${String(base + 7)}::jsonb, $${String(base + 8)}, $${String(base + 9)}, $${String(base + 10)}, $${String(base + 11)})`;
       });
       const result = await pool.query(
         `INSERT INTO consistency_issues
            (work_id, chapter_id, version_id, dimension, severity, quote, evidence_json,
-            detector, detector_version, audit_run_id)
-         VALUES ${tuples.join(', ')}`,
+            detector, detector_version, audit_run_id, issue_key)
+         VALUES ${tuples.join(', ')}
+         ON CONFLICT DO NOTHING`,
         params,
       );
       return result.rowCount ?? 0;
@@ -900,10 +925,15 @@ export function createChapterStore(pool: Pool): ChapterStore {
         detector: 'rule' | 'llm' | 'fullbook_llm';
         detector_version: string | null;
         audit_run_id: string | null;
+        issue_key: string | null;
+        ignore_reason: string | null;
+        ignored_at: Date | null;
+        calibration_verdict: string | null;
         created_at: Date;
       }>(
         `SELECT id, work_id, chapter_id, version_id, dimension, severity, quote, evidence_json,
-                status, detector, detector_version, audit_run_id, created_at
+                status, detector, detector_version, audit_run_id, issue_key,
+                ignore_reason, ignored_at, calibration_verdict, created_at
            FROM consistency_issues
           WHERE work_id = $1
             AND ($2::text IS NULL OR detector = $2)
@@ -926,8 +956,76 @@ export function createChapterStore(pool: Pool): ChapterStore {
         detector: row.detector,
         detectorVersion: row.detector_version,
         ...(row.audit_run_id === null ? {} : { auditRunId: row.audit_run_id }),
+        ...(row.issue_key === null ? {} : { issueKey: row.issue_key }),
+        ignoreReason: row.ignore_reason,
+        ignoredAt: row.ignored_at,
+        calibrationVerdict:
+          row.calibration_verdict === 'true_positive' || row.calibration_verdict === 'false_positive'
+            ? row.calibration_verdict
+            : null,
         createdAt: row.created_at,
       }));
+    },
+
+    async listIgnoredIssueKeys(workId, detector) {
+      const result = await pool.query<{ issue_key: string }>(
+        `SELECT issue_key FROM consistency_issues
+          WHERE work_id = $1 AND detector = $2 AND status = 'ignored' AND issue_key IS NOT NULL`,
+        [workId, detector],
+      );
+      return result.rows.map((row) => row.issue_key);
+    },
+
+    async ignoreConsistencyIssue(id, reason) {
+      const result = await pool.query<Record<string, unknown>>(
+        `UPDATE consistency_issues
+            SET status = 'ignored', ignore_reason = $2, ignored_at = now(), updated_at = now()
+          WHERE id = $1
+          RETURNING *`,
+        [id, reason],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('consistency_issues', `问题 ${id} 不存在`);
+      return toConsistencyIssue(row);
+    },
+
+    async reopenConsistencyIssue(id) {
+      const result = await pool.query<Record<string, unknown>>(
+        `UPDATE consistency_issues
+            SET status = 'open', ignore_reason = NULL, ignored_at = NULL, updated_at = now()
+          WHERE id = $1
+          RETURNING *`,
+        [id],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('consistency_issues', `问题 ${id} 不存在`);
+      return toConsistencyIssue(row);
+    },
+
+    async applyConsistencyCalibration(workId, items) {
+      if (items.length === 0) return 0;
+      let updated = 0;
+      for (const item of items) {
+        const result =
+          item.verdict === 'true_positive'
+            ? await pool.query(
+                `UPDATE consistency_issues
+                    SET status = 'resolved', calibration_verdict = 'true_positive',
+                        ignore_reason = COALESCE($3, ignore_reason), updated_at = now()
+                  WHERE id = $1 AND work_id = $2`,
+                [item.issueId, workId, item.note ?? null],
+              )
+            : await pool.query(
+                `UPDATE consistency_issues
+                    SET status = 'ignored', calibration_verdict = 'false_positive',
+                        ignore_reason = COALESCE($3, '人工判定误报'),
+                        ignored_at = COALESCE(ignored_at, now()), updated_at = now()
+                  WHERE id = $1 AND work_id = $2`,
+                [item.issueId, workId, item.note ?? null],
+              );
+        updated += result.rowCount ?? 0;
+      }
+      return updated;
     },
 
     async createAuditRun(input) {

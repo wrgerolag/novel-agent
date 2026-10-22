@@ -369,6 +369,31 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     );
   });
 
+  // ── 一致性校验（S2-AI-03；FR-07 LLM 层 + 忽略回流 + 校准） ─────────────
+  app.post('/chapters/:id/consistency-checks', async (request, reply) => {
+    return send(reply, request, await runtime.runConsistencyCheck(params(request).id ?? ''));
+  });
+
+  app.post('/consistency-issues/:id/ignore', async (request, reply) => {
+    return send(
+      reply,
+      request,
+      await runtime.ignoreConsistencyIssue(params(request).id ?? '', bodyOf(request)),
+    );
+  });
+
+  app.post('/consistency-issues/:id/reopen', async (request, reply) => {
+    return send(reply, request, await runtime.reopenConsistencyIssue(params(request).id ?? ''));
+  });
+
+  app.post('/works/:id/consistency-issues/calibration', async (request, reply) => {
+    return send(
+      reply,
+      request,
+      await runtime.importConsistencyCalibration(params(request).id ?? '', bodyOf(request)),
+    );
+  });
+
   // ── 多模型流水线（S2-AI-06；FR-22） ──────────────────────────────────
   app.get('/works/:id/pipeline', async (request, reply) => {
     return send(reply, request, await runtime.getPipeline(params(request).id ?? ''));

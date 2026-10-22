@@ -11,6 +11,8 @@ import { createHash } from 'node:crypto';
 import {
   createFakeGateway,
   createFailoverGateway,
+  runLlmConsistencyCheck,
+  LLM_CHECK_DETECTOR_VERSION,
   generateChapter,
   priceRuleFromRow,
   type ChatGateway,
@@ -80,6 +82,8 @@ export interface ChapterRuntimeOptions {
   readonly fileAdapter?: MemoryFileAdapter;
   /** 提示词版本库（S2-AI-02；缺省按 pool 构造）。 */
   readonly promptStore?: PromptStore;
+  /** 单章语义校验网关（S2-AI-03）：不注入 = 不跑 LLM 层（测试默认 0 网络）。 */
+  readonly llmCheckerGatewayFactory?: () => ChatGateway | null | Promise<ChatGateway | null>;
 }
 
 export interface StartGenerationResult {
@@ -160,8 +164,13 @@ export interface ChapterRuntime {
   startAudit(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
   /** 巡检运行详情：问题 + constraintBundleHash + crossChapterRefs。 */
   getAudit(workId: string, auditId: string): Promise<Record<string, unknown>>;
-  /** 一致性问题（可按 detector 过滤，`fullbook_llm` = 巡检产出）。 */
+  /** 一致性问题（可按 detector 过滤，`fullbook_llm` = 巡检产出）。
+   *  S2-AI-03：忽略必须给 reason；支持撤销与人工判定导入。 */
   listConsistencyIssues(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  runConsistencyCheck(chapterId: string): Promise<Record<string, unknown>>;
+  ignoreConsistencyIssue(id: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  reopenConsistencyIssue(id: string): Promise<Record<string, unknown>>;
+  importConsistencyCalibration(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
 
   /** 提示词版本库（S2-AI-02）：模板/版本/回滚/校准/A-B。 */
   listPrompts(workId: string): Promise<Record<string, unknown>>;
@@ -838,16 +847,28 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         status: 'completed',
         durationMs: result.durationMs,
       });
+      // S2-AI-03：LLM 语义层（可选网关；失败/未配置只跳过，不阻断）。
+      const llmLayer = await runLlmLayer({
+        workId: params.workId,
+        chapterId: params.chapterId,
+        chapterNo: prepared.chapterNo,
+        versionId: result.versionId,
+        chapterText: result.text,
+      }).catch((error: unknown) => {
+        logger.warn('LLM 语义校验跳过', { err: errorMessageOf(error) });
+        return null;
+      });
+      const ruleViews = result.rules.issues.map((issue, index) => ({
+        id: `${params.generationId}-c${String(index)}`,
+        dimension: issue.dimension,
+        severity: issue.severity,
+        span: issue.span,
+        quote: issue.quote,
+        evidence: issue.evidence,
+      }));
       hub.publish(params.generationId, 'consistency', {
-        open: result.rules.issues.length,
-        issues: result.rules.issues.map((issue, index) => ({
-          id: `${params.generationId}-c${String(index)}`,
-          dimension: issue.dimension,
-          severity: issue.severity,
-          span: issue.span,
-          quote: issue.quote,
-          evidence: issue.evidence,
-        })),
+        open: ruleViews.length + (llmLayer?.issues.length ?? 0),
+        issues: [...ruleViews, ...(llmLayer?.issues ?? [])],
       });
       hub.publish(params.generationId, 'style', {
         metrics: result.style.metrics,
@@ -1188,6 +1209,124 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     } catch (error) {
       await failAbTask(input.taskId, 'a', error).catch(() => undefined);
     }
+  }
+
+  /** 问题指纹（S2-AI-03）：同维度+原文+双方依据 → 稳定 key，用于去重与忽略回流。 */
+  function issueKeyOf(input: {
+    readonly dimension: string;
+    readonly quote?: string | null;
+    readonly evidence: Record<string, unknown>;
+  }): string {
+    const left = typeof input.evidence.left === 'string' ? input.evidence.left : '';
+    const right = typeof input.evidence.right === 'string' ? input.evidence.right : '';
+    return createHash('sha256')
+      .update(`${input.dimension}|${input.quote ?? ''}|${left}|${right}`, 'utf8')
+      .digest('hex')
+      .slice(0, 32);
+  }
+
+  interface LlmLayerOutcome {
+    readonly status: 'completed' | 'skipped';
+    readonly reason?: string;
+    readonly detected: number;
+    readonly created: number;
+    readonly skippedIgnored: number;
+    readonly issues: readonly Record<string, unknown>[];
+  }
+
+  /**
+   * 单章语义校验（LLM 层）：只报不改；同一问题指纹已忽略时跳过。
+   * 网关缺失 → skipped('not_configured')，不阻断任何流程。
+   */
+  async function runLlmLayer(input: {
+    readonly workId: string;
+    readonly chapterId: string;
+    readonly chapterNo: number;
+    readonly versionId?: string | null;
+    readonly chapterText: string;
+  }): Promise<LlmLayerOutcome> {
+    const gateway =
+      options.llmCheckerGatewayFactory === undefined
+        ? null
+        : await options.llmCheckerGatewayFactory();
+    if (gateway === null) {
+      return { status: 'skipped', reason: 'not_configured', detected: 0, created: 0, skippedIgnored: 0, issues: [] };
+    }
+
+    const authoringStore = requireAuthoring();
+    const chapterStore = requireStore();
+    const bible = await authoringStore.getLatestBible(input.workId).catch(() => null);
+    const digestParts: string[] = [];
+    if (bible !== null) {
+      const characters = bible.characters
+        .slice(0, 30)
+        .map((item) => `${item.name}：${item.role ?? ''}/${item.identity ?? ''}/${item.traits ?? ''}${item.notes === null ? '' : `/${item.notes}`}`);
+      const worlds = bible.world.slice(0, 20).map((item) => `${item.name}：${item.rule ?? ''}${item.taboo === null ? '' : `；禁忌：${item.taboo}`}`);
+      if (characters.length > 0) digestParts.push(`【人物】\n${characters.join('\n')}`);
+      if (worlds.length > 0) digestParts.push(`【世界规则】\n${worlds.join('\n')}`);
+    }
+    const previous =
+      input.chapterNo > 1
+        ? await chapterStore.getChapterBodyByNo(input.workId, input.chapterNo - 1).catch(() => null)
+        : null;
+
+    const result = await runLlmConsistencyCheck({
+      gateway,
+      chapterNo: input.chapterNo,
+      chapterText: input.chapterText,
+      bibleDigest: digestParts.join('\n\n'),
+      previousExcerpt: previous === null ? null : previous.body.slice(-800),
+    });
+    if (result.status === 'skipped') {
+      return {
+        status: 'skipped',
+        reason: result.errorCode ?? 'skipped',
+        detected: 0,
+        created: 0,
+        skippedIgnored: 0,
+        issues: [],
+      };
+    }
+
+    const ignored = new Set(await chapterStore.listIgnoredIssueKeys(input.workId, 'llm'));
+    const mapped = result.issues.map((issue) => {
+      const key = issueKeyOf(issue);
+      return {
+        key,
+        input: {
+          workId: input.workId,
+          chapterId: input.chapterId,
+          versionId: input.versionId ?? null,
+          dimension: issue.dimension,
+          severity: issue.severity,
+          quote: issue.quote,
+          evidence: issue.evidence as unknown as Record<string, unknown>,
+          detector: 'llm' as const,
+          detectorVersion: LLM_CHECK_DETECTOR_VERSION,
+          issueKey: key,
+        },
+      };
+    });
+    const admitted = mapped.filter((item) => !ignored.has(item.key));
+    const created =
+      admitted.length === 0
+        ? 0
+        : await chapterStore.createConsistencyIssues(admitted.map((item) => item.input));
+
+    return {
+      status: 'completed',
+      detected: result.issues.length,
+      created,
+      skippedIgnored: mapped.length - admitted.length,
+      issues: admitted.map((item, index) => ({
+        id: `llm-${String(index)}`,
+        dimension: item.input.dimension,
+        severity: item.input.severity,
+        quote: item.input.quote,
+        evidence: item.input.evidence,
+        issueKey: item.key,
+      })),
+    };
   }
 
   return {
@@ -1754,6 +1893,79 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           createdAt: issue.createdAt.toISOString(),
         })),
       };
+    },
+
+    async runConsistencyCheck(chapterId) {
+      const store = requireStore();
+      const detail = await store.getChapterDetail(chapterId);
+      if (detail === null) throw notFoundError(`章节 ${chapterId} 不存在`);
+      const body = detail.currentVersion?.body ?? '';
+      if (body.trim() === '') {
+        throw new ApiError(409, 'E_STATE_CONFLICT', '本章还没有正文，无法做语义校验');
+      }
+      const outcome = await runLlmLayer({
+        workId: detail.chapter.workId,
+        chapterId,
+        chapterNo: detail.chapter.chapterNo,
+        versionId: detail.currentVersion?.id ?? null,
+        chapterText: body,
+      });
+      return {
+        status: outcome.status,
+        ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+        detected: outcome.detected,
+        created: outcome.created,
+        skippedIgnored: outcome.skippedIgnored,
+        issues: outcome.issues,
+      };
+    },
+
+    async ignoreConsistencyIssue(id, input) {
+      const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
+      if (reason === '') {
+        throw validationError('忽略问题必须填写 reason（学会区分「不采纳」与「确实是误报」）');
+      }
+      const issue = await requireStore().ignoreConsistencyIssue(id, reason);
+      return {
+        id: issue.id,
+        status: issue.status,
+        ignoreReason: issue.ignoreReason ?? null,
+        ignoredAt: issue.ignoredAt === null || issue.ignoredAt === undefined ? null : issue.ignoredAt.toISOString(),
+      };
+    },
+
+    async reopenConsistencyIssue(id) {
+      const issue = await requireStore().reopenConsistencyIssue(id);
+      return { id: issue.id, status: issue.status, ignoreReason: null, ignoredAt: null };
+    },
+
+    async importConsistencyCalibration(workId, input) {
+      const raw = input.items;
+      if (!Array.isArray(raw) || raw.length === 0) {
+        throw validationError('items 必须是非空数组');
+      }
+      const items = raw.map((item, index) => {
+        if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+          throw validationError(`items[${String(index)}] 必须是对象`);
+        }
+        const row = item as Record<string, unknown>;
+        const issueId = typeof row.issueId === 'string' ? row.issueId : '';
+        const verdict: 'true_positive' | 'false_positive' | null =
+          row.verdict === 'true_positive' || row.verdict === 'false_positive' ? row.verdict : null;
+        if (issueId === '') throw validationError(`items[${String(index)}].issueId 必传`);
+        if (verdict === null) {
+          throw validationError(`items[${String(index)}].verdict 必须是 true_positive / false_positive`);
+        }
+        return {
+          issueId,
+          verdict,
+          ...(typeof row.note === 'string' && row.note.trim() !== '' ? { note: row.note.trim() } : {}),
+        };
+      });
+      const work = await requireAuthoring().getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const updated = await requireStore().applyConsistencyCalibration(workId, items);
+      return { updated, total: items.length };
     },
 
     startGeneration,

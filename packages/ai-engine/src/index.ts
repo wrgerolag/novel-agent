@@ -342,3 +342,13 @@ export type {
   ExtractedStyle,
   ExtractedWorld,
 } from './archive/types';
+
+export {
+  DEFAULT_LLM_CHECK_TIMEOUT_MS,
+  LLM_CHECK_DETECTOR_VERSION,
+  llmCheckIssueSchema,
+  llmCheckResultSchema,
+  parseLlmCheckText,
+  runLlmConsistencyCheck,
+} from './check/llm-checker';
+export type { LlmCheckInput, LlmCheckIssue, LlmCheckResult } from './check/llm-checker';
