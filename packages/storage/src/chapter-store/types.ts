@@ -442,7 +442,8 @@ export interface ChapterStore {
   createChapterGeneration(input: CreateChapterGenerationInput): Promise<CreateChapterGenerationResult>;
   markGenerationRunning(id: string): Promise<void>;
   updateGenerationMeta(id: string, input: UpdateGenerationMetaInput): Promise<void>;
-  updateGenerationUsage(id: string, input: { durationMs: number; ttftMs: number | null; usage: { tokensIn: number; tokensOut: number; costMicro: bigint } }): Promise<void>;
+  /** 回填耗时并**从 usage_ledger 重算** token/成本（入参 usage 仅保留兼容，不参与计算）。 */
+  updateGenerationUsage(id: string, input: { durationMs: number; ttftMs: number | null; usage?: { tokensIn: number; tokensOut: number; costMicro: bigint } }): Promise<void>;
   finishGeneration(id: string, status: 'completed' | 'failed' | 'aborted', errorCode?: string | null): Promise<void>;
   /** 回写生成结果版本与 stale 原因（PRD FR-09）。 */
   setGenerationResult(id: string, input: { resultVersionId?: string | null; staleReason?: string | null }): Promise<void>;
@@ -456,6 +457,8 @@ export interface ChapterStore {
   ): Promise<{ readonly text: string; readonly chapterNos: readonly number[]; readonly chars: number }>;
   /** 最近一次成功产出约束包的章号（S2-AI-06 频率判定；无则 null）。 */
   getLastMemoryChapterNo(workId: string): Promise<number | null>;
+  /** 作品累计字数（S2-QA-07：记忆频率按全书字数分档，不是单章字数）。 */
+  getWorkWordCount(workId: string): Promise<number>;
 
   /** 约束包（S2-AI-06）：写 chapter_meta；若给 generationId 同时写 generations.constraint_bundle_hash。 */
   saveConstraintBundle(input: SaveConstraintBundleInput): Promise<void>;

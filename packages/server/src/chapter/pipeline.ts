@@ -41,6 +41,7 @@ import {
   type AuthoringStore,
   type ChapterStore,
   type KeyVault,
+  type MemoryFileState,
   type PgPool,
   type RepositorySet,
 } from '@novel/storage';
@@ -94,6 +95,8 @@ export interface MemoryRunInput {
   readonly generationId?: string | null;
   readonly taskId?: string | null;
   readonly wordCount: number;
+  /** 手动刷新：跳过频率策略（S2-QA-07「手动刷新 = 1 次调用」）。 */
+  readonly force?: boolean;
 }
 
 export interface MemoryRunOutcome {
@@ -129,6 +132,8 @@ export interface AuditRunInput {
   readonly toChapter?: number;
   /** 巡检运行 ID（写入 consistency_issues.audit_run_id）。 */
   readonly auditRunId?: string | null;
+  /** 自动巡检绑定的生成 ID（成本按生成归集；手动巡检为空）。 */
+  readonly generationId?: string | null;
 }
 
 export interface AuditRunOutcome {
@@ -568,11 +573,21 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
     }
     const chapterStore = requireStore();
     const repos = requireRepos();
+    // 记忆官看到的是「当前要写的章之前」的全部正文；刷新与提取必须用同一份内容，
+    // 否则会因 hash 不同而重复上传（S2-QA-07 ⑤ 只允许一次上传）。
     const book = await chapterStore.getBookText(workId, { maxChars: 1_000_000 });
-    if (book.chars === 0) {
+    const latestNo = book.chapterNos[book.chapterNos.length - 1];
+    if (latestNo === undefined) {
       throw new ApiError(409, 'E_STATE_CONFLICT', '还没有可上传的正文（先完成至少一章）');
     }
-    const contentHash = createHash('sha256').update(book.text, 'utf8').digest('hex');
+    const prior =
+      latestNo > 1
+        ? await chapterStore.getBookText(workId, { uptoChapterNo: latestNo - 1, maxChars: 1_000_000 })
+        : { text: '', chapterNos: [] as readonly number[], chars: 0 };
+    if (prior.chars === 0) {
+      throw new ApiError(409, 'E_STATE_CONFLICT', '还没有可上传的前文（至少完成一章；第 1 章的记忆官只用本地摘要）');
+    }
+    const contentHash = createHash('sha256').update(prior.text, 'utf8').digest('hex');
     const recent = await chapterStore.findRecentTask({
       workId,
       type: 'memory_refresh',
@@ -591,7 +606,7 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
     });
     const unitKey = 'memory-refresh';
     await repos.tasks.addStep({ taskId: task.id, unitKey });
-    track(runMemoryRefreshJob({ taskId: task.id, unitKey, workId, contentHash, text: book.text, adapter }));
+    track(runMemoryRefreshJob({ taskId: task.id, unitKey, workId, contentHash, text: prior.text, adapter }));
     return { taskId: task.id, deduped: false, contentHash };
   }
 
@@ -641,6 +656,25 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
         sizeBytes,
         orphans: orphans.length,
       });
+
+      // 上传后立即提取一次约束包（手动刷新 = 1 次记忆调用，跳过频率策略）。
+      const book = await requireStore().getBookText(input.workId).catch(() => null);
+      const latestNo = book === null ? undefined : book.chapterNos[book.chapterNos.length - 1];
+      if (latestNo !== undefined) {
+        const latest = await requireStore().getChapterBodyByNo(input.workId, latestNo);
+        if (latest !== null) {
+          await runMemory({
+            workId: input.workId,
+            chapterId: latest.chapterId,
+            chapterNo: latestNo,
+            wordCount: await requireStore().getWorkWordCount(input.workId).catch(() => 0),
+            force: true,
+          }).catch((error: unknown) =>
+            logger.warn('手动刷新后的记忆提取失败（文件已更新）', { err: errorMessage(error) }),
+          );
+        }
+      }
+
       await repos.tasks.complete(input.taskId);
     } catch (error) {
       const message = errorMessage(error);
@@ -718,10 +752,54 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
     return { deleted: true, orphans: [] };
   }
 
-  /** 删除作品钩子：尽力清远端；失败不抛出（orphan 已登记，可重试）。 */
+  /**
+   * 删除作品钩子：尽力清远端；失败不抛出（orphan 已登记，可重试）。
+   * 注意：作品此时已被软删，`works.getMemoryFile` 会过滤 deleted_at——
+   * 因此这里直接读 `memory_file_json`，否则会「看不到文件」而漏删远端。
+   */
   async function cleanupWorkMemory(workId: string): Promise<void> {
     try {
-      await deleteMemoryFile(workId);
+      const repos = requireRepos();
+      let state = await repos.works.getMemoryFile(workId).catch(() => null);
+      if (state === null && options.pool !== null) {
+        const raw = await options.pool
+          .query<{ memory_file_json: MemoryFileState | null }>(
+            'SELECT memory_file_json FROM works WHERE id = $1',
+            [workId],
+          )
+          .catch(() => null);
+        state = raw?.rows[0]?.memory_file_json ?? null;
+      }
+      if (state === null) return;
+      const cfg = await loadConfig(workId).catch(() => null);
+      const adapter = await resolveFileAdapter(cfg?.roles.memory ?? null).catch(() => null);
+      const ids = [...new Set([state.fileId, ...(state.orphanFileIds ?? [])])].filter(
+        (fileId) => fileId.trim() !== '',
+      );
+      if (adapter !== null) {
+        const failed: string[] = [];
+        for (const fileId of ids) {
+          try {
+            await adapter.deleteFile(fileId);
+          } catch {
+            failed.push(fileId);
+          }
+        }
+        if (failed.length > 0) {
+          await repos.works
+            .updateMemoryFile(workId, { ...state, fileId: '', status: 'stale', lastError: 'delete_failed', orphanFileIds: failed })
+            .catch(() => undefined);
+          logger.warn('删除作品时远端记忆文件清理失败（已登记 orphan）', { workId, failed: failed.length });
+          return;
+        }
+      } else if (ids.length > 0) {
+        await repos.works
+          .updateMemoryFile(workId, { ...state, fileId: '', status: 'stale', lastError: 'adapter_unavailable', orphanFileIds: ids })
+          .catch(() => undefined);
+        logger.warn('删除作品时无文件适配器，已登记 orphan 待重试', { workId, orphans: ids.length });
+        return;
+      }
+      await repos.works.updateMemoryFile(workId, null);
     } catch (error) {
       logger.warn('删除作品时远端记忆文件清理失败（已登记 orphan）', {
         workId,
@@ -829,6 +907,7 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
       ...(options.fileAdapter === undefined ? {} : { adapter: options.fileAdapter }),
       digest,
       estimatedCostMicro: costOf(resolved.price, estimate.tokensIn, estimate.tokensOut),
+      ...(input.force === true ? { force: true } : {}),
     });
 
     // 文件登记（orphan 合并；内容与状态都写回，便于 /doctor 排查）。
@@ -1026,6 +1105,9 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
       .record({
         workId: input.workId,
         ...(input.chapterId === null || input.chapterId === undefined ? {} : { chapterId: input.chapterId }),
+        ...(input.generationId === null || input.generationId === undefined
+          ? {}
+          : { generationId: input.generationId }),
         modelId: resolved.modelId,
         mode: resolved.mode,
         role: 'auditor',

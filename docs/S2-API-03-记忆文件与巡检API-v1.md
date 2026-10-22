@@ -13,7 +13,7 @@
 |---|---|---|
 | GET/PUT | `/works/:id/pipeline`（#57/#61） | PUT **先校验能力位**：记忆官需 `file_reference`+`json_schema`，巡检需 `json_schema`，主笔需 `stream`；不足 → **409 `E_PIPELINE_ROLE_MISSING` 且不落库**。切主笔不动运行中任务 |
 | GET | `/works/:id/memory`（#58） | `{fileId, contentHash, uploadedAt, stale, lastError, orphanFileIds, sizeBytes?}`；**fileId 首尾各 4 位、中间打码** |
-| POST | `/works/:id/memory/refresh`（#58） | 异步上传全书 → 返回 `202 {taskId, deduped, contentHash}`；**同 contentHash 30s 内复用同一 taskId**；成功/失败都写 `audit_log` |
+| POST | `/works/:id/memory/refresh`（#58） | 异步上传「最新章之前的全书正文」（与记忆官实际输入同源）并**强制提取一次约束包** → `202 {taskId, deduped, contentHash}`；**同 contentHash 30s 内复用同一 taskId**；成功/失败都写 `audit_log` |
 | DELETE | `/works/:id/memory/file`（#58） | 尽力删远端（含 orphan）；失败 → **502 `E_MEMORY_FILE_FAILED`**，但**本地 active 登记仍清空**，失败 id 留在 `orphanFileIds` 供重试 |
 | POST | `/works/:id/audits`（#59） | 建任务 + 运行记录 → `202 {auditId, taskId, status}`；`scope` 只支持 `fullbook`；`fromChapter ≤ toChapter` |
 | GET | `/audits/:id?work_id=`（#59） | `{audit:{status,fromChapter,toChapter,issueCount,constraintBundleHash,crossChapterRefs,summary,modelName,costMicro,...}, issues:[...]}` |
@@ -62,7 +62,7 @@
 
 ## 7. 已知限制
 
-1. 记忆刷新是「上传全书」，未做「只上传增量/只更新最近 N 章」的优化；超长书受 `maxChars=1,000,000` 截断（正文超出部分不参与记忆）。
+1. 记忆刷新上传的是「最新章之前」的全书正文（与记忆官输入一致，避免双重上传）；超长书受 `maxChars=1,000,000` 截断（超出部分不参与记忆）。第 1 章没有前文时刷新返回 409（记忆官只用本地摘要）。
 2. 巡检窗口上限 12 万字（沿用 S2-AI-06），全书超长时分段送检尚未实现。
 3. `audit_runs` 只记录**手动 API 巡检**；自动巡检（采纳后触发）仍写 `events(fullbook_audit)`，未建运行记录（S2-UI-04 若需统一列表，可在后续补 auto run）。
 4. file-id 协议与厂商差异待 POC-07 真机核对。

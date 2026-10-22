@@ -162,6 +162,24 @@ beforeAll(async () => {
     pool: db.pool as never,
     vault,
     auditorGatewayFactory: auditorGateway,
+    memoryGatewayFactory: () =>
+      createFakeGateway(
+        Array.from({ length: 4 }, () => ({
+          text: JSON.stringify({
+            schemaVersion: 1,
+            chapterNo: 1,
+            mustKeep: [],
+            mustNot: [],
+            timeline: [],
+            openForeshadows: [],
+            recentEvents: [],
+            voice: { pov: '第三人称', tone: '克制', samples: [] },
+            confidence: 0.8,
+            warnings: [],
+          }),
+        })),
+        { model: 'memory-long', provider: 'fake' },
+      ),
     fileAdapter: {
       uploadFile: async (input) => {
         uploadedHashes.push(input.contentHash);

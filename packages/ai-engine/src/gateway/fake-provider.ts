@@ -19,6 +19,8 @@ export interface FakeTurn {
   readonly text: string;
   readonly tokensIn?: number;
   readonly tokensOut?: number;
+  /** 缓存命中输入 token（用于成本/缓存入账断言；缺省 0）。 */
+  readonly cacheHitInputTokens?: number;
   readonly finishReason?: string | null;
   /** 本次直接抛错（用于「重试/降级」用例）。 */
   readonly error?: ModelErrorCode;
@@ -91,6 +93,7 @@ export function createFakeGateway(
         usage: {
           tokensIn: turn.tokensIn ?? request.messages.reduce((sum, m) => sum + m.content.length, 0),
           tokensOut,
+          ...(turn.cacheHitInputTokens === undefined ? {} : { cacheHitInputTokens: turn.cacheHitInputTokens }),
         },
         finishReason: turn.finishReason ?? 'stop',
         model: options.model ?? 'fake-chat',

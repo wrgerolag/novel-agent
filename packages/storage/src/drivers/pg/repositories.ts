@@ -639,8 +639,8 @@ export function createPgRepositories(pool: Pool): {
       await tx.executor.query(
         `INSERT INTO usage_ledger
            (work_id, chapter_id, task_id, generation_id, model_id, mode, role,
-            tokens_in, tokens_out, cost_micro)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+            tokens_in, tokens_out, cache_hit_input_tokens, cache_miss_input_tokens, cost_micro)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
         [
           input.workId,
           input.chapterId,
@@ -651,6 +651,8 @@ export function createPgRepositories(pool: Pool): {
           input.usage.role ?? null,
           input.usage.tokensIn,
           input.usage.tokensOut,
+          input.usage.cacheHitInputTokens ?? 0,
+          input.usage.cacheMissInputTokens ?? input.usage.tokensIn,
           input.usage.costMicro.toString(),
         ],
       );

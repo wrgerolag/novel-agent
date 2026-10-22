@@ -799,6 +799,14 @@ export function createChapterStore(pool: Pool): ChapterStore {
       return { text: parts.join(''), chapterNos, chars };
     },
 
+    async getWorkWordCount(workId) {
+      const result = await pool.query<{ total: number }>(
+        'SELECT COALESCE(SUM(word_count), 0)::int AS total FROM chapters WHERE work_id = $1 AND deleted_at IS NULL',
+        [workId],
+      );
+      return result.rows[0]?.total ?? 0;
+    },
+
     async getLastMemoryChapterNo(workId): Promise<number | null> {
       const result = await pool.query<{ n: number | null }>(
         `SELECT max(c.chapter_no)::int AS n

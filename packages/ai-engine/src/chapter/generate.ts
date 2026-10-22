@@ -210,6 +210,8 @@ export async function generateChapter(
           role: input.role ?? 'writer',
           tokensIn,
           tokensOut,
+          cacheHitInputTokens: chat.usage.cacheHitInputTokens ?? 0,
+          cacheMissInputTokens: Math.max(0, tokensIn - (chat.usage.cacheHitInputTokens ?? 0)),
           costMicro,
         },
       }),

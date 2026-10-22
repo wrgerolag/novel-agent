@@ -183,6 +183,9 @@ export interface CommitChapterInput {
     readonly role?: 'memory' | 'writer' | 'auditor' | null;
     readonly tokensIn: number;
     readonly tokensOut: number;
+    /** 缓存命中输入 token（S2-QA-07 ④：命中/未命中分列入账）。 */
+    readonly cacheHitInputTokens?: number;
+    readonly cacheMissInputTokens?: number;
     readonly costMicro: bigint;
   };
 }

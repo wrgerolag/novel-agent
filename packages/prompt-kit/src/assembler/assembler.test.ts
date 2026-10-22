@@ -36,6 +36,22 @@ function baseInput(overrides: Partial<PromptAssembleInput> = {}): PromptAssemble
   };
 }
 
+describe('S2-QA-07 ① 缓存前缀稳定性', () => {
+  it('稳定输入连续 10 次 cachePrefixHash 一致', () => {
+    const hashes = Array.from({ length: 10 }, () => assemblePrompt(baseInput()).cachePrefixHash);
+    expect(new Set(hashes).size).toBe(1);
+  });
+
+  it('只改 L5 → cachePrefixHash 必变（L5 属稳定前缀）', () => {
+    const before = assemblePrompt(baseInput());
+    const layers = baseLayers();
+    layers.L5 = { versionId: 'v2-l5', content: 'L5 负面清单：避免套话与总结句。' };
+    const after = assemblePrompt(baseInput({ layers }));
+    expect(after.cachePrefixHash).not.toBe(before.cachePrefixHash);
+    expect(after.bundleHash).not.toBe(before.bundleHash);
+  });
+});
+
 describe('① 确定性哈希', () => {
   it('同输入两次 → bundleHash/cachePrefixHash/text/tokens 完全一致', () => {
     const a = assemblePrompt(baseInput());

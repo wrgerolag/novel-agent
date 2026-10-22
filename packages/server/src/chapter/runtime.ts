@@ -613,6 +613,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
 
       // ── 记忆官（S2-AI-06）：任何失败都降级，不让本章失败 ──
       const pipelineView = await requirePipeline().getPipeline(params.workId).catch(() => null);
+      // 频率按全书累计字数分档（不是单章字数）：20 万字以上才会切到每 5 章。
+      const workWordCount = await chapterStore.getWorkWordCount(params.workId).catch(() => 0);
       const memory = await requirePipeline()
         .runMemory({
           workId: params.workId,
@@ -620,7 +622,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           chapterNo: prepared.chapterNo,
           generationId: params.generationId,
           taskId: params.taskId,
-          wordCount: Number((prepared.chapter as { word_count?: number }).word_count ?? 0),
+          wordCount: workWordCount,
         })
         .catch((error: unknown) => {
           logger.warn('记忆官阶段异常，主笔用本地上下文继续', { err: errorMessageOf(error) });
@@ -665,7 +667,19 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         unitKey: params.unitKey,
         generationId: params.generationId,
         gateway: failover,
-        context: prepared.context,
+        context: {
+          ...prepared.context,
+          // 降级留痕（S2-QA-07）：记忆失败时 manifest.memoryDegraded=true；正常运行只带 hash。
+          constraint:
+            memory === null
+              ? { items: [], hash: 'none', memoryDegraded: true }
+              : {
+                  items: [],
+                  hash: memory.hash ?? (memory.degraded ? 'memory-degraded' : 'none'),
+                  memoryDegraded: memory.degraded,
+                  ...(memory.modelName === null ? {} : { memoryModel: memory.modelName }),
+                },
+        },
         prompt: prepared.prompt,
         ruleContext: prepared.ruleContext,
         modelId: params.primaryModelId,
@@ -774,7 +788,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           chapterId: params.chapterId,
           chapterNo: prepared.chapterNo,
           versionId: result.versionId,
-          wordCount: Number((prepared.chapter as { word_count?: number }).word_count ?? 0),
+          wordCount: workWordCount,
+          generationId: params.generationId,
         })
         .catch((error: unknown) => {
           logger.warn('全书巡检异常（不影响本章结果）', { err: errorMessageOf(error) });
@@ -799,6 +814,13 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           });
         }
       }
+      // 巡检成本已按 generationId 入账：重算一次，让 generations.cost_micro 与账本按角色求和一致（S2-QA-07 ④）。
+      await chapterStore
+        .updateGenerationUsage(params.generationId, {
+          durationMs: result.durationMs,
+          ttftMs: firstTokenAt === null ? null : firstTokenAt - startedAt,
+        })
+        .catch(() => undefined);
       const usage = await chapterStore.getGeneration(params.generationId);
       const byRole = await repository.usage
         .aggregateByRole(params.workId)

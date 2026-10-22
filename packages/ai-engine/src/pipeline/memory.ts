@@ -67,6 +67,8 @@ export interface MemoryStageInput {
   readonly costCapMicro?: bigint;
   /** 本次预估成本（上层按价目表估算；超上限则不发请求）。 */
   readonly estimatedCostMicro?: bigint;
+  /** 手动刷新：跳过频率策略（PRD FR-22「手动刷新永远可用」）。 */
+  readonly force?: boolean;
 }
 
 export interface MemoryStageResult {
@@ -205,7 +207,7 @@ export async function runMemoryStage(input: MemoryStageInput): Promise<MemorySta
     mode: input.config.mode,
     checkpointEvery: input.config.checkpointEvery,
   });
-  if (!decision.call) {
+  if (!decision.call && input.force !== true) {
     return {
       called: false,
       degraded: false,
