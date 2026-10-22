@@ -19,26 +19,50 @@ import {
   streamGeneration,
   type ChapterDetailView,
   type ChapterItem,
+  type ConsistencyIssueView,
   type ExportScopeView,
   type ExportView,
   type GenerationStreamHandlers,
   type GenerationView,
+  type MemoryFileView,
   type PendingRevisionView,
   type RecoveryCandidateView,
   type ReviewSnapshotItemView,
   type ReviewSnapshotView,
   type TaskView,
+  type UsageView,
   type WorkItem,
 } from '../api/client';
 import { Button, Chip, Dialog, Panel, Skeleton, Tabs, VirtualList } from '../components';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
+import { ROLE_LABELS } from '../lib/pipeline-capabilities';
 import {
   composeMerged,
   diffParagraphs,
   type HunkChoice,
   type ParagraphOp,
 } from '../lib/revision-diff';
+
+type PhaseRole = 'memory' | 'writer' | 'auditor';
+type BundleStatus = 'empty' | 'ok' | 'stale' | 'degraded';
+
+interface BundleSummary {
+  readonly hash: string;
+  readonly mustKeep: number;
+  readonly mustNot: number;
+  readonly chapterNo: number;
+}
+
+function phaseLabel(status: string): string {
+  if (status === 'pending') return '等待';
+  if (status === 'started' || status === 'running') return '进行中';
+  if (status === 'completed') return '完成';
+  if (status === 'degraded') return '降级（不阻断）';
+  if (status === 'skipped') return '跳过';
+  if (status === 'failed') return '失败';
+  return '未运行';
+}
 
 function yuan(micro: string | undefined): string {
   if (micro === undefined) return '¥ 0.0000';
@@ -106,6 +130,15 @@ export function WorkspacePage({
   const [genInfo, setGenInfo] = useState<{ generationId: string; taskId: string } | null>(null);
   const [issues, setIssues] = useState<readonly Record<string, unknown>[]>([]);
   const [cost, setCost] = useState<Record<string, unknown> | null>(null);
+  const [phases, setPhases] = useState<Record<PhaseRole, string>>({ memory: 'idle', writer: 'idle', auditor: 'idle' });
+  const [pipelineMeta, setPipelineMeta] = useState<Record<string, unknown> | null>(null);
+  const [bundle, setBundle] = useState<BundleSummary | null>(null);
+  const [bundleStatus, setBundleStatus] = useState<BundleStatus>('empty');
+  const [fullbookIssues, setFullbookIssues] = useState<readonly ConsistencyIssueView[]>([]);
+  const [memoryFile, setMemoryFile] = useState<MemoryFileView | null>(null);
+  const [memoryMsg, setMemoryMsg] = useState('');
+  const [memoryBusy, setMemoryBusy] = useState(false);
+  const [usage, setUsage] = useState<UsageView | null>(null);
   const tokenBuffer = useRef('');
   const flushTimer = useRef<number | null>(null);
   const abortStream = useRef<AbortController | null>(null);
@@ -183,6 +216,54 @@ export function WorkspacePage({
     }
   }, []);
 
+  const applyPipelineFromDetail = useCallback((value: ChapterDetailView): void => {
+    const meta = value.meta ?? {};
+    const raw = meta.constraint_bundle_json;
+    const hash = typeof meta.constraint_bundle_hash === 'string' ? meta.constraint_bundle_hash : '';
+    if (hash === '' || typeof raw !== 'object' || raw === null) {
+      setBundle(null);
+      setBundleStatus((current) => (current === 'degraded' ? current : 'empty'));
+      return;
+    }
+    const payload = raw as Record<string, unknown>;
+    const chapterNo = Number(payload.chapterNo ?? 0);
+    setBundle({
+      hash,
+      mustKeep: Array.isArray(payload.mustKeep) ? payload.mustKeep.length : 0,
+      mustNot: Array.isArray(payload.mustNot) ? payload.mustNot.length : 0,
+      chapterNo,
+    });
+    setBundleStatus(chapterNo > 0 && chapterNo !== value.chapter.chapterNo ? 'stale' : 'ok');
+  }, []);
+
+  const loadFullbookIssues = useCallback(async (): Promise<void> => {
+    if (resolved.id === '') return;
+    try {
+      const value = await api.listConsistencyIssues(resolved.id, { detector: 'fullbook_llm', limit: 50 });
+      setFullbookIssues(value.items);
+    } catch {
+      setFullbookIssues([]);
+    }
+  }, [resolved.id]);
+
+  const loadMemoryFile = useCallback(async (): Promise<void> => {
+    if (resolved.id === '') return;
+    try {
+      setMemoryFile(await api.getMemoryFile(resolved.id));
+    } catch {
+      setMemoryFile(null);
+    }
+  }, [resolved.id]);
+
+  const loadUsage = useCallback(async (): Promise<void> => {
+    if (resolved.id === '') return;
+    try {
+      setUsage(await api.getUsage(resolved.id));
+    } catch {
+      setUsage(null);
+    }
+  }, [resolved.id]);
+
   const loadDetail = useCallback(async (chapterId: string): Promise<void> => {
     if (chapterId === '') return;
     const epoch = epochRef.current + 1;
@@ -211,6 +292,14 @@ export function WorkspacePage({
       setGuidance('');
       setStaleNotice('');
       setPipelineNotice('');
+      setPhases({ memory: 'idle', writer: 'idle', auditor: 'idle' });
+      setPipelineMeta(null);
+      setMemoryMsg('');
+      if (value.meta?.constraint_bundle_hash === undefined) setBundleStatus('empty');
+      applyPipelineFromDetail(value);
+      void loadFullbookIssues();
+      void loadMemoryFile();
+      void loadUsage();
       dirty.current = false;
       setSaveState('');
     } catch (catchError) {
@@ -220,7 +309,7 @@ export function WorkspacePage({
     } finally {
       if (epoch === epochRef.current) setDetailLoading(false);
     }
-  }, []);
+  }, [applyPipelineFromDetail, loadFullbookIssues, loadMemoryFile, loadUsage]);
 
   useEffect(() => {
     if (selectedId !== '') void loadDetail(selectedId);
@@ -312,6 +401,13 @@ export function WorkspacePage({
         });
         setIssueDecisions(defaults);
       },
+      onMeta: (data) => {
+        if (epoch !== epochRef.current) return;
+        const pipeline = data.pipeline;
+        if (typeof pipeline === 'object' && pipeline !== null) {
+          setPipelineMeta(pipeline as Record<string, unknown>);
+        }
+      },
       onCost: (data) => {
         if (epoch === epochRef.current) setCost(data);
       },
@@ -328,10 +424,12 @@ export function WorkspacePage({
       onPhase: (data) => {
         if (epoch !== epochRef.current) return;
         const role = String(data.role ?? '');
-        if (role !== 'memory' && role !== 'auditor') return;
-        const label = role === 'memory' ? '记忆官' : '巡检官';
+        if (role !== 'memory' && role !== 'writer' && role !== 'auditor') return;
         const status = String(data.status ?? '');
+        setPhases((current) => ({ ...current, [role]: status }));
+        if (role === 'memory' && status === 'degraded') setBundleStatus('degraded');
         if (status === 'degraded' || status === 'skipped') return; // 降级另有 warning 帧
+        const label = ROLE_LABELS[role];
         setPipelineNotice(`${label}：${status === 'completed' ? '完成' : status}`);
       },
       onAudit: (data) => {
@@ -376,6 +474,10 @@ export function WorkspacePage({
             setDetail(value);
             setEditor(value.currentVersion?.body ?? '');
             setChapters((current) => current.map((item) => item.id === value.chapter.id ? value.chapter : item));
+            applyPipelineFromDetail(value);
+            void loadFullbookIssues();
+            void loadMemoryFile();
+            void loadUsage();
           });
         }
         void refreshPending(selectedId);
@@ -426,6 +528,10 @@ export function WorkspacePage({
     setIssues([]);
     setCost(null);
     setStaleNotice('');
+    setPhases({ memory: 'idle', writer: 'idle', auditor: 'idle' });
+    setPipelineMeta(null);
+    setBundleStatus('empty');
+    setBundle(null);
     tokenBuffer.current = '';
     try {
       const started = await api.startGeneration(detail.chapter.id, `ui-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`);
@@ -447,6 +553,10 @@ export function WorkspacePage({
     setIssues([]);
     setCost(null);
     setStaleNotice('');
+    setPhases({ memory: 'idle', writer: 'idle', auditor: 'idle' });
+    setPipelineMeta(null);
+    setBundleStatus('empty');
+    setBundle(null);
     tokenBuffer.current = '';
     try {
       const started = await api.regenerate(detail.chapter.id);
@@ -672,6 +782,29 @@ export function WorkspacePage({
       </div>
     );
   }
+
+  const refreshMemory = useCallback(async (): Promise<void> => {
+    if (resolved.id === '') return;
+    setMemoryBusy(true);
+    setMemoryMsg('正在提交刷新…');
+    try {
+      const result = await api.refreshMemoryFile(resolved.id);
+      setMemoryMsg(
+        result.deduped
+          ? `30 秒内已有相同内容的刷新任务（${result.taskId.slice(0, 8)}），已复用`
+          : `刷新任务 ${result.taskId.slice(0, 8)} 已提交`,
+      );
+      await api.waitForTask(result.taskId, { intervalMs: 500, timeoutMs: 90_000 }).catch(() => null);
+      await loadMemoryFile();
+    } catch (catchError) {
+      setMemoryMsg(catchError instanceof ApiError ? catchError.message : '刷新失败');
+    } finally {
+      setMemoryBusy(false);
+    }
+  }, [resolved.id, loadMemoryFile]);
+
+  const chapterRoles = (cost?.byRole ?? {}) as Record<string, { readonly costMicro?: string; readonly tokensIn?: number } | undefined>;
+  const chapterCache = (cost?.cache ?? {}) as { readonly hitTokens?: number; readonly missTokens?: number };
 
   const phase = phaseChip(detail?.chapter ?? null, pendingRevisions.length, genDone !== null);
 
@@ -903,14 +1036,149 @@ export function WorkspacePage({
                     ),
                   },
                   {
+                    id: 'pipeline',
+                    label: '流水线',
+                    content: (
+                      <div className="stack">
+                        <p className="muted">记忆官失败只降级、不阻断采纳；巡检只报不改。</p>
+                        <h3>本章阶段</h3>
+                        <ul className="list-plain" aria-label="本章阶段">
+                          {(['memory', 'writer', 'auditor'] as const).map((role) => (
+                            <li key={role} data-testid={`phase-${role}`}>
+                              <span>{ROLE_LABELS[role]}</span>
+                              <span className="mono">{phaseLabel(phases[role])}</span>
+                            </li>
+                          ))}
+                        </ul>
+                        {pipelineMeta === null ? null : (
+                          <p className="muted" data-testid="pipeline-meta">
+                            记忆 {String(pipelineMeta.memoryModel ?? '—')} · 主笔 {String(pipelineMeta.writerModel ?? '—')} · 巡检{' '}
+                            {String(pipelineMeta.auditorModel ?? '—')}
+                          </p>
+                        )}
+
+                        <h3>约束包</h3>
+                        {bundleStatus === 'empty' ? (
+                          <p className="muted" data-testid="bundle-empty">
+                            本章还没有约束包：记忆官未绑定、未到频率，或本章尚未生成。主笔会使用本地上下文写作。
+                          </p>
+                        ) : null}
+                        {bundleStatus === 'degraded' ? (
+                          <p role="status" data-testid="bundle-degraded" style={{ color: 'var(--amber)' }}>
+                            记忆官已降级：本章用本地上下文写作，没有生成约束包；不影响成稿与采纳。
+                          </p>
+                        ) : null}
+                        {bundle !== null && (bundleStatus === 'ok' || bundleStatus === 'stale') ? (
+                          <div data-testid="bundle-summary">
+                            <p className="mono">
+                              hash {bundle.hash.slice(0, 8)}{' '}
+                              {bundleStatus === 'stale' ? <span className="ui-badge ui-badge--off">已过期</span> : null}
+                            </p>
+                            <p className="muted">
+                              mustKeep {bundle.mustKeep} 条 · mustNot {bundle.mustNot} 条 · 来自第 {bundle.chapterNo} 章
+                            </p>
+                            {bundleStatus === 'stale' ? (
+                              <p style={{ color: 'var(--amber)' }} data-testid="bundle-stale">
+                                约束包来自第 {bundle.chapterNo} 章，当前是第 {String(detail?.chapter.chapterNo ?? '?')} 章 —— 已过期，建议在下方刷新记忆。
+                              </p>
+                            ) : null}
+                          </div>
+                        ) : null}
+
+                        <h3>记忆文件</h3>
+                        {memoryFile === null ? (
+                          <p className="muted" data-testid="memory-empty">
+                            还没有记忆文件：首次生成或手动刷新后出现（未绑定记忆官时不会上传）。
+                          </p>
+                        ) : (
+                          <ul className="list-plain" aria-label="记忆文件">
+                            <li><span>file-id</span><span className="mono">{memoryFile.fileId ?? '—'}</span></li>
+                            <li>
+                              <span>状态</span>
+                              <span>
+                                {memoryFile.stale ? '已过期 / 待重传' : '有效'}
+                                {memoryFile.orphanFileIds.length > 0
+                                  ? ` · 待清理 ${String(memoryFile.orphanFileIds.length)} 个`
+                                  : ''}
+                              </span>
+                            </li>
+                            {memoryFile.lastError === null ? null : (
+                              <li><span>最近错误</span><span className="muted">{memoryFile.lastError}</span></li>
+                            )}
+                          </ul>
+                        )}
+                        <div className="row">
+                          <Button size="sm" onClick={() => void refreshMemory()} disabled={memoryBusy}>
+                            {memoryBusy ? '刷新中…' : '刷新记忆文件'}
+                          </Button>
+                          {memoryMsg === '' ? null : <span className="muted" data-testid="memory-msg">{memoryMsg}</span>}
+                        </div>
+
+                        <h3>巡检问题（跨章）</h3>
+                        {fullbookIssues.length === 0 ? (
+                          <p className="muted" data-testid="audit-empty">
+                            暂无巡检问题：巡检默认每 N 章一次，可在设置里开启「采纳后自动巡检」或手动触发。
+                          </p>
+                        ) : (
+                          <ul className="list-plain" aria-label="巡检问题">
+                            {fullbookIssues.map((issue) => {
+                              const chapter = chapters.find((item) => item.id === issue.chapterId);
+                              const left = typeof issue.evidence.left === 'string' ? issue.evidence.left : '';
+                              const right = typeof issue.evidence.right === 'string' ? issue.evidence.right : '';
+                              return (
+                                <li key={issue.id} data-testid="audit-issue">
+                                  <span>
+                                    {chapter === undefined ? '跨章' : `第 ${String(chapter.chapterNo)} 章`} · {issue.dimension} ·{' '}
+                                    {issue.severity}
+                                  </span>
+                                  {issue.quote === null ? null : <span className="muted">「{issue.quote}」</span>}
+                                  <span className="muted mono">依据：{left} ↔ {right}</span>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        )}
+                        <p className="muted">巡检问题只提示，不阻断采纳与定稿。</p>
+                      </div>
+                    ),
+                  },
+                  {
                     id: 'cost',
                     label: '成本',
                     content: (
-                      <ul className="list-plain">
-                        <li><span>本章</span><span className="mono">{yuan(typeof cost?.costMicro === 'string' ? cost.costMicro : undefined)}</span></li>
-                        <li><span>输入 tokens</span><span className="mono">{String(cost?.tokensIn ?? 0)}</span></li>
-                        <li><span>输出 tokens</span><span className="mono">{String(cost?.tokensOut ?? 0)}</span></li>
-                      </ul>
+                      <div className="stack">
+                        <h3>本章</h3>
+                        <ul className="list-plain" aria-label="本章成本">
+                          <li><span>合计</span><span className="mono">{yuan(typeof cost?.costMicro === 'string' ? cost.costMicro : undefined)}</span></li>
+                          <li><span>输入 / 输出 tokens</span><span className="mono">{String(cost?.tokensIn ?? 0)} / {String(cost?.tokensOut ?? 0)}</span></li>
+                          <li>
+                            <span>缓存命中</span>
+                            <span className="mono">{String(chapterCache.hitTokens ?? 0)} hit / {String(chapterCache.missTokens ?? 0)} miss</span>
+                          </li>
+                          {(['memory', 'writer', 'auditor'] as const).map((role) => (
+                            <li key={role} data-testid={`chapter-cost-${role}`}>
+                              <span>{ROLE_LABELS[role]}</span>
+                              <span className="mono">{yuan(chapterRoles[role]?.costMicro)}</span>
+                            </li>
+                          ))}
+                        </ul>
+                        <h3>作品累计（usage_ledger）</h3>
+                        {usage === null ? (
+                          <p className="muted">暂无累计用量。</p>
+                        ) : (
+                          <ul className="list-plain" aria-label="作品累计成本">
+                            <li><span>总成本</span><span className="mono">{yuan(usage.totals.costMicro)}</span></li>
+                            {usage.byRole.map((row) => (
+                              <li key={row.role}>
+                                <span>{ROLE_LABELS[row.role]}</span>
+                                <span className="mono">{yuan(row.costMicro)} · {String(row.calls)} 次</span>
+                              </li>
+                            ))}
+                            <li><span>缓存命中节省</span><span className="mono">{yuan(usage.cacheSavingsMicro)}</span></li>
+                          </ul>
+                        )}
+                        <Button size="sm" variant="ghost" onClick={() => { window.location.hash = '#/stats'; }}>打开统计看板</Button>
+                      </div>
                     ),
                   },
                   {

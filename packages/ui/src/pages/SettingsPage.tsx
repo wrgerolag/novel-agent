@@ -21,6 +21,13 @@ import {
 import { Button, Chip, Panel, Skeleton, Tabs } from '../components';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
+import {
+  CAPABILITY_BADGES,
+  REQUIRED_CAPABILITIES,
+  ROLE_LABELS,
+  capabilityLabel,
+  missingCapabilities,
+} from '../lib/pipeline-capabilities';
 
 const SEGMENT_LABELS: Record<string, string> = {
   bible: '设定圣经（人物/世界观/时间线/伏笔）',
@@ -531,36 +538,73 @@ export function SettingsPage(): ReactElement {
                   <div className="stack">
                     <div className="form-grid">
                       {(['memory', 'writer', 'auditor'] as const).map((role) => {
-                        const label = role === 'memory' ? '记忆官（长上下文 + 文件引用）' : role === 'writer' ? '主笔（流式写作）' : '巡检官（全书语义巡检）';
+                        const label = ROLE_LABELS[role];
+                        const hint = role === 'memory' ? '长上下文 + 文件引用' : role === 'writer' ? '流式写作' : '全书语义巡检';
                         const view = pipeline.roles[role];
+                        const selected = chatModels.find((item) => item.id === view.modelId);
+                        const selectedMissing = selected === undefined ? [] : missingCapabilities(role, selected.capabilities);
                         return (
-                          <div className="field" key={role}>
-                            <label htmlFor={`pipeline-${role}`}>{label}</label>
-                            <select
-                              id={`pipeline-${role}`}
-                              value={pipeline.config.roles[role] ?? ''}
-                              onChange={(event) =>
-                                setPipeline({
-                                  ...pipeline,
-                                  config: {
-                                    ...pipeline.config,
-                                    roles: { ...pipeline.config.roles, [role]: event.target.value === '' ? null : event.target.value },
-                                  },
-                                })
-                              }
-                            >
-                              <option value="">未绑定（只用主笔）</option>
-                              {chatModels.map((item) => (
-                                <option key={item.id} value={item.id}>{item.modelName}（{item.provider}）</option>
-                              ))}
-                            </select>
-                            <span className="muted">
-                              {view.modelId === null
-                                ? '未绑定'
-                                : view.ready
-                                  ? `已就绪：${view.modelName ?? ''}`
-                                  : `${view.modelName ?? '模型'} 缺少能力：${view.missingCapabilities.join('、')}`}
-                            </span>
+                          <div className="panel" key={role} data-testid={`role-card-${role}`}>
+                            <h3>
+                              {label}
+                              <span className="muted"> · {hint}</span>
+                            </h3>
+                            <div className="field">
+                              <label htmlFor={`pipeline-${role}`}>模型</label>
+                              <select
+                                id={`pipeline-${role}`}
+                                value={pipeline.config.roles[role] ?? ''}
+                                onChange={(event) =>
+                                  setPipeline({
+                                    ...pipeline,
+                                    config: {
+                                      ...pipeline.config,
+                                      roles: { ...pipeline.config.roles, [role]: event.target.value === '' ? null : event.target.value },
+                                    },
+                                  })
+                                }
+                              >
+                                <option value="">未绑定（只用主笔）</option>
+                                {chatModels.map((item) => {
+                                  const missing = missingCapabilities(role, item.capabilities);
+                                  return (
+                                    <option key={item.id} value={item.id} disabled={missing.length > 0}>
+                                      {item.modelName}（{item.provider}）
+                                      {missing.length === 0 ? '' : ` — 缺 ${missing.map(capabilityLabel).join(' / ')}`}
+                                    </option>
+                                  );
+                                })}
+                              </select>
+                            </div>
+                            <div className="row" aria-label={`${label}能力位`}>
+                              {CAPABILITY_BADGES.map((badge) => {
+                                const on = selected?.capabilities?.[badge.key] === true;
+                                const required = REQUIRED_CAPABILITIES[role].includes(badge.key);
+                                return (
+                                  <span
+                                    key={badge.key}
+                                    className={`ui-badge${on ? ' ui-badge--on' : required ? ' ui-badge--off' : ''}`}
+                                  >
+                                    {badge.label}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                            {view.modelId === null ? (
+                              <span className="muted">
+                                {role === 'memory'
+                                  ? '未绑定：记忆官不参与，主笔用本地上下文'
+                                  : role === 'auditor'
+                                    ? '未绑定：不自动巡检'
+                                    : '未绑定：没有主笔无法生成'}
+                              </span>
+                            ) : selectedMissing.length > 0 ? (
+                              <span style={{ color: 'var(--amber)' }}>
+                                缺少必需能力：{selectedMissing.map(capabilityLabel).join('、')}（保存会被拒绝）
+                              </span>
+                            ) : (
+                              <span className="muted">已就绪：{view.modelName ?? ''}</span>
+                            )}
                           </div>
                         );
                       })}
@@ -750,6 +794,27 @@ export function SettingsPage(): ReactElement {
                       ))}
                     </ul>
                     <p className="muted">字段白名单来自 shared-types.CONTEXT_SEGMENT_KINDS，与 manifest.segments 同源。</p>
+                    <h3>会发送到哪些服务商、发送什么</h3>
+                    <ul className="list-plain" aria-label="出域服务商与发送范围">
+                      <li data-testid="exfil-providers">
+                        <span>服务商</span>
+                        <span className="mono">
+                          {[...new Set(chatModels.map((item) => item.provider))].join('、') || '尚未配置模型'}
+                        </span>
+                      </li>
+                      <li>
+                        <span>记忆官</span>
+                        <span className="muted">全书正文文件（file-id 上传）+ 本地摘要</span>
+                      </li>
+                      <li>
+                        <span>主笔</span>
+                        <span className="muted">当前上下文（设定圣经 / 章纲 / 上一章 / 摘要 / 召回片段 / 参考书片段）</span>
+                      </li>
+                      <li>
+                        <span>巡检官</span>
+                        <span className="muted">全书文件 + 最近 N 章当前稿</span>
+                      </li>
+                    </ul>
                     <div className="field">
                       <label htmlFor="exfiltration-ack">
                         <input
