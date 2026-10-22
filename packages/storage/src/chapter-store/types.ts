@@ -175,6 +175,8 @@ export interface NewConsistencyIssueInput {
   readonly evidence: Record<string, unknown>;
   readonly detector?: 'rule' | 'llm' | 'fullbook_llm';
   readonly detectorVersion?: string | null;
+  /** 巡检运行 ID（S2-API-03）：手工/规则校验为 NULL。 */
+  readonly auditRunId?: string | null;
 }
 
 export interface ConsistencyIssueRecord extends NewConsistencyIssueInput {
@@ -306,6 +308,54 @@ export interface CreateRecoveryCandidateInput {
   readonly sourceHash?: string | null;
 }
 
+/** 巡检运行（S2-API-03；架构接口 59）。 */
+export interface AuditRunRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly taskId: string | null;
+  readonly status: 'queued' | 'running' | 'completed' | 'skipped' | 'failed';
+  readonly scope: 'fullbook';
+  readonly fromChapter: number | null;
+  readonly toChapter: number | null;
+  readonly issueCount: number;
+  readonly constraintBundleHash: string | null;
+  readonly crossChapterRefs: readonly number[];
+  readonly summary: string | null;
+  readonly modelName: string | null;
+  readonly costMicro: bigint;
+  readonly durationMs: number | null;
+  readonly errorCode: string | null;
+  readonly createdAt: Date;
+  readonly finishedAt: Date | null;
+}
+
+export interface CreateAuditRunInput {
+  readonly workId: string;
+  readonly taskId?: string | null;
+  readonly scope?: 'fullbook';
+  readonly fromChapter: number;
+  readonly toChapter: number;
+}
+
+export interface FinishAuditRunInput {
+  readonly status: AuditRunRecord['status'];
+  readonly issueCount: number;
+  readonly constraintBundleHash?: string | null;
+  readonly crossChapterRefs?: readonly number[];
+  readonly summary?: string | null;
+  readonly modelName?: string | null;
+  readonly costMicro?: bigint;
+  readonly durationMs?: number | null;
+  readonly errorCode?: string | null;
+}
+
+/** 最近任务引用（记忆刷新幂等：同 contentHash 30s 内复用 taskId）。 */
+export interface RecentTaskRef {
+  readonly id: string;
+  readonly status: string;
+  readonly createdAt: Date;
+}
+
 export interface ChapterStore {
   listChapters(workId: string, input?: ListChaptersInput): Promise<{ items: readonly ChapterSummaryRecord[]; nextCursor: string | null }>;
   getChapter(id: string): Promise<ChapterSummaryRecord | null>;
@@ -369,7 +419,23 @@ export interface ChapterStore {
     detector?: string;
     status?: string;
     limit?: number;
+    /** 只看某次巡检的产出（S2-API-03）。 */
+    auditRunId?: string;
   }): Promise<readonly ConsistencyIssueRecord[]>;
+
+  /** 巡检运行（S2-API-03）：创建 / 结束 / 读取。 */
+  createAuditRun(input: CreateAuditRunInput): Promise<AuditRunRecord>;
+  finishAuditRun(id: string, input: FinishAuditRunInput): Promise<AuditRunRecord>;
+  getAuditRun(id: string): Promise<AuditRunRecord | null>;
+
+  /** 幂等查询：同作品同类型且 payload[key]=value 的最近任务（30s 窗口）。 */
+  findRecentTask(input: {
+    workId: string;
+    type: string;
+    payloadKey: string;
+    payloadValue: string;
+    withinSeconds: number;
+  }): Promise<RecentTaskRef | null>;
   /** 记录实际使用的模型（EX-04：切换后与发起时不同）。 */
   updateGenerationModel(id: string, input: { modelId: string | null; mode?: 'byok' | 'platform' | null }): Promise<void>;
   getGeneration(id: string): Promise<GenerationDetailRecord | null>;

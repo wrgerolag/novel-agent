@@ -32,11 +32,11 @@ describe('withTestDb 隔离', () => {
     expect(proof.rows[0]?.port).toBe(5433);
   });
 
-  it('迁移 54 张表（53 业务 + 账本），新增表由 reset 自动纳入', async () => {
+  it('迁移 55 张表（54 业务 + 账本），新增表由 reset 自动纳入', async () => {
     const tables = await testDb.pool.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'",
     );
-    expect(tables.rows[0]?.n).toBe(54);
+    expect(tables.rows[0]?.n).toBe(55);
   });
 
   // 20 个快速用例：共享 worker schema，但每例使用唯一 work id/标题；

@@ -12,10 +12,12 @@
 | `0009_archive_extraction.sql` | S1-AI-04 档案抽取：`archive_extraction_runs`、`archive_extraction_steps`、`entity_proposals` | 是 |
 | `0010_schema_v2.sql` | S2-AI-06 流水线：`works.memory_file_json` / `work_settings.pipeline_json` 的 JSON 结构约束 + `chapter_meta.constraint_bundle_hash` 索引；**表数不变**，`schema_version` 升 2 | 是 |
 | `0009_archive_extraction.sql` | S1-AI-04：`archive_extraction_runs` / `archive_extraction_steps`（逐章收据）/ `entity_proposals`（待确认→审批入圣经） | 是 |
+| `0010_schema_v2.sql` | S2-AI-06：流水线 JSON 结构约束 + 约束包 hash 索引（表数不变，schema_version→2） | 是 |
+| `0011_audit_runs.sql` | S2-API-03：`audit_runs`（巡检运行）+ `consistency_issues.audit_run_id` | 是 |
 
 - 由 `src/migrator.ts` 按文件名排序逐条执行，每条一个事务（PG 的 DDL 可回滚），并把
   `id / checksum / app_version / duration_ms` 写入 `schema_migrations` 账本。
-- 表数口径：**54 = 53 张业务表 + `schema_migrations`**（v1 基线 47 + `exports` + `review_snapshots` + `recovery_candidates` + 0009 三张）。`schema_migrations` 由迁移器建，
+- 表数口径：**55 = 54 张业务表 + `schema_migrations`**（v1 基线 47 + `exports` + `review_snapshots` + `recovery_candidates` + 0009 三张 + 0011 一张）。`schema_migrations` 由迁移器建，
   不写进迁移文件——账本只有一处定义，避免与迁移文件里的 DDL 漂移。
 - 断言表数时排除工具表：`WHERE table_schema = current_schema() AND table_name NOT IN ('__drizzle_migrations')`。
 

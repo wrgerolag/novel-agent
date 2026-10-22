@@ -89,6 +89,8 @@ export interface AuthoringRuntimeOptions {
   readonly embedding?: EmbeddingProvider;
   /** 删除作品前的自动备份（默认 pg_dump -Fc）；测试可注入。 */
   readonly backup?: (workId: string) => Promise<void>;
+  /** 删除作品后清理外部资源（S2-API-03：远端记忆文件）；失败不阻断删除。 */
+  readonly onWorkDeleted?: (workId: string) => Promise<void>;
   readonly store?: AuthoringStore;
   /** KeyVault（S2-API-01）：无 gatewayFactory 时按 model_configs 选模型并解 Key。 */
   readonly vault?: KeyVault;
@@ -696,6 +698,14 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const result = await store.softDeleteWork(id, rowVersion);
       for (const file of result.refFiles) {
         await unlink(file).catch(() => undefined);
+      }
+      if (options.onWorkDeleted !== undefined) {
+        await options.onWorkDeleted(id).catch((error: unknown) => {
+          logger.warn('删除作品后的外部资源清理失败（已登记待重试）', {
+            workId: id,
+            err: errorMessageOf(error),
+          });
+        });
       }
       return { deleted: true };
     },

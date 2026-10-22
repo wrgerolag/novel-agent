@@ -21,6 +21,8 @@ export { createFakeGateway, FAKE_CHUNK_SIZE } from './gateway/fake-provider';
 export { createGatewayFromConfig } from './gateway/from-config';
 export type { FromConfigOptions } from './gateway/from-config';
 export type { FakeGateway, FakeTurn } from './gateway/fake-provider';
+export { createOpenAiCompatibleFileAdapter } from './gateway/files';
+export type { FileAdapter, OpenAiCompatibleFileAdapterOptions } from './gateway/files';
 export { createOpenAiCompatibleGateway } from './gateway/openai-compatible';
 export type { OpenAiCompatibleOptions } from './gateway/openai-compatible';
 export { parseFrame, parseSse } from './gateway/sse';

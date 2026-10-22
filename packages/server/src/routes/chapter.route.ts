@@ -353,14 +353,34 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     return send(reply, request, await runtime.putPipeline(params(request).id ?? '', bodyOf(request)));
   });
 
-  // 架构 §6 接口 58（GET 部分）：记忆文件登记
+  // 架构 §6 接口 58：记忆文件登记 / 刷新 / 删除（S2-API-03）
   app.get('/works/:id/memory', async (request, reply) => {
     return send(reply, request, await runtime.getMemoryFile(params(request).id ?? ''));
   });
 
-  // 架构 §6 接口 59（POST 部分）：同步巡检（force=true 忽略频率）
+  app.post('/works/:id/memory/refresh', async (request, reply) => {
+    return send(reply, request, await runtime.refreshMemoryFile(params(request).id ?? ''), 202);
+  });
+
+  app.delete('/works/:id/memory/file', async (request, reply) => {
+    return send(reply, request, await runtime.deleteMemoryFile(params(request).id ?? ''));
+  });
+
+  // 架构 §6 接口 59：巡检任务（POST 建任务 → GET /audits/:id 取结果）
   app.post('/works/:id/audits', async (request, reply) => {
-    return send(reply, request, await runtime.runAudit(params(request).id ?? '', bodyOf(request)));
+    return send(reply, request, await runtime.startAudit(params(request).id ?? '', bodyOf(request)), 202);
+  });
+
+  app.get('/audits/:id', async (request, reply) => {
+    const query = queryOf(request);
+    const workId =
+      typeof query.work_id === 'string'
+        ? query.work_id
+        : typeof query.workId === 'string'
+          ? query.workId
+          : '';
+    if (workId === '') throw validationError('work_id 必传');
+    return send(reply, request, await runtime.getAudit(workId, params(request).id ?? ''));
   });
 
   app.get('/tasks', async (request, reply) => {

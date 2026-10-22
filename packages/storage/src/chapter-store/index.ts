@@ -2,6 +2,7 @@
 
 export { createChapterStore } from './pg-store';
 export type {
+  AuditRunRecord,
   ChapterBodyByNoRecord,
   ChapterDetailRecord,
   ChapterStore,
@@ -10,10 +11,13 @@ export type {
   ChapterVersionBodyRecord,
   ConsistencyIssueRecord,
   ConstraintBundleRecord,
+  CreateAuditRunInput,
   CreateRecoveryCandidateInput,
   CreateReviewSnapshotInput,
+  FinishAuditRunInput,
   MergeRevisionInput,
   PendingRevisionRecord,
+  RecentTaskRef,
   RecoveryCandidateRecord,
   ReviewSnapshotItem,
   ReviewSnapshotRecord,

@@ -129,10 +129,20 @@ export interface ChapterRuntime {
   /** 多模型流水线（S2-AI-06；FR-22）：三角色绑定、记忆频率、巡检开关。 */
   getPipeline(workId: string): Promise<Record<string, unknown>>;
   putPipeline(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
-  /** 记忆文件登记（file-id / hash / orphan）。 */
+  /** 记忆文件登记（file-id 脱敏 / hash / stale / orphan）。 */
   getMemoryFile(workId: string): Promise<Record<string, unknown>>;
-  /** 手动触发全书巡检（force=true 忽略频率）。 */
+  /** 刷新记忆文件（S2-API-03）：异步上传全书；同 contentHash 30s 内幂等。 */
+  refreshMemoryFile(workId: string): Promise<Record<string, unknown>>;
+  /** 删除记忆文件：失败 502 E_MEMORY_FILE_FAILED（本地 active 登记仍清空）。 */
+  deleteMemoryFile(workId: string): Promise<Record<string, unknown>>;
+  /** 删除作品钩子：尽力清远端，失败登记 orphan（不抛）。 */
+  cleanupWorkMemory(workId: string): Promise<void>;
+  /** 手动触发全书巡检（force=true 忽略频率；同步返回结果，保留给内部调用）。 */
   runAudit(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** 创建巡检任务（S2-API-03；异步）。 */
+  startAudit(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** 巡检运行详情：问题 + constraintBundleHash + crossChapterRefs。 */
+  getAudit(workId: string, auditId: string): Promise<Record<string, unknown>>;
   /** 一致性问题（可按 detector 过滤，`fullbook_llm` = 巡检产出）。 */
   listConsistencyIssues(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
 
@@ -1242,8 +1252,27 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     },
 
     async getMemoryFile(workId) {
-      const file = await requirePipeline().getMemoryFile(workId);
-      return { file };
+      return requirePipeline().getMemoryFile(workId) as unknown as Record<string, unknown>;
+    },
+
+    async refreshMemoryFile(workId) {
+      return requirePipeline().refreshMemoryFile(workId) as unknown as Record<string, unknown>;
+    },
+
+    async deleteMemoryFile(workId) {
+      return requirePipeline().deleteMemoryFile(workId) as unknown as Record<string, unknown>;
+    },
+
+    async cleanupWorkMemory(workId) {
+      await requirePipeline().cleanupWorkMemory(workId);
+    },
+
+    async startAudit(workId, input) {
+      return requirePipeline().startAudit(workId, input) as unknown as Record<string, unknown>;
+    },
+
+    async getAudit(workId, auditId) {
+      return requirePipeline().getAudit(workId, auditId) as unknown as Record<string, unknown>;
     },
 
     async runAudit(workId, input) {
@@ -1322,6 +1351,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       while (jobs.size > 0) {
         await Promise.allSettled([...jobs]);
       }
+      if (pipelineCache !== null) await pipelineCache.drain();
     },
   };
 }

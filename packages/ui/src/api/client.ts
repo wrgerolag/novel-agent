@@ -219,12 +219,43 @@ export interface PipelineView {
 }
 
 export interface MemoryFileView {
-  readonly fileId: string;
-  readonly contentHash: string;
-  readonly uploadedAt: string;
-  readonly status: 'active' | 'stale';
-  readonly lastError?: string | null;
-  readonly orphanFileIds?: readonly string[];
+  /** 脱敏后的 file-id（首尾各 4 位）；未上传为 null。 */
+  readonly fileId: string | null;
+  readonly contentHash: string | null;
+  readonly uploadedAt: string | null;
+  readonly stale: boolean;
+  readonly lastError: string | null;
+  readonly orphanFileIds: readonly string[];
+  readonly sizeBytes?: number;
+}
+
+export interface AuditStartView {
+  readonly auditId: string;
+  readonly taskId: string;
+  readonly status: string;
+}
+
+export interface AuditDetailView {
+  readonly audit: {
+    readonly id: string;
+    readonly workId: string;
+    readonly taskId: string | null;
+    readonly status: 'queued' | 'running' | 'completed' | 'skipped' | 'failed';
+    readonly scope: 'fullbook';
+    readonly fromChapter: number | null;
+    readonly toChapter: number | null;
+    readonly issueCount: number;
+    readonly constraintBundleHash: string | null;
+    readonly crossChapterRefs: readonly number[];
+    readonly summary: string | null;
+    readonly modelName: string | null;
+    readonly costMicro: string;
+    readonly durationMs: number | null;
+    readonly errorCode: string | null;
+    readonly createdAt: string;
+    readonly finishedAt: string | null;
+  };
+  readonly issues: readonly ConsistencyIssueView[];
 }
 
 export interface AuditRunView {
@@ -678,11 +709,23 @@ export const api = {
   ): Promise<PipelineView> {
     return request('PUT', `/works/${workId}/pipeline`, input);
   },
-  getMemoryFile(workId: string): Promise<{ file: MemoryFileView | null }> {
+  getMemoryFile(workId: string): Promise<MemoryFileView> {
     return request('GET', `/works/${workId}/memory`);
   },
-  runAudit(workId: string, input: { chapterNo: number; chapterId?: string; force?: boolean }): Promise<AuditRunView> {
+  refreshMemoryFile(workId: string): Promise<{ taskId: string; deduped: boolean; contentHash: string }> {
+    return request('POST', `/works/${workId}/memory/refresh`, {});
+  },
+  deleteMemoryFile(workId: string): Promise<{ deleted: true; orphans: readonly string[] }> {
+    return request('DELETE', `/works/${workId}/memory/file`);
+  },
+  startAudit(
+    workId: string,
+    input: { fromChapter: number; toChapter: number; scope?: 'fullbook' },
+  ): Promise<AuditStartView> {
     return request('POST', `/works/${workId}/audits`, input);
+  },
+  getAudit(workId: string, auditId: string): Promise<AuditDetailView> {
+    return request('GET', `/audits/${auditId}?work_id=${encodeURIComponent(workId)}`);
   },
   listConsistencyIssues(
     workId: string,

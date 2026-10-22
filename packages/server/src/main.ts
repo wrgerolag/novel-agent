@@ -152,8 +152,15 @@ async function main(): Promise<void> {
     dir: join(config.dataDir, 'keys'),
     warn: (message) => logger.warn(message),
   });
-  const authoring = createAuthoringRuntime({ config, logger, pool: doctor.pool, vault });
   const chapter = createChapterRuntime({ config, logger, pool: doctor.pool, vault });
+  const authoring = createAuthoringRuntime({
+    config,
+    logger,
+    pool: doctor.pool,
+    vault,
+    // S2-API-03 ④：删除作品时尽力清理远端记忆文件（失败登记 orphan，不阻断删除）。
+    onWorkDeleted: (workId) => chapter.cleanupWorkMemory(workId),
+  });
   const transfer = createTransferRuntime({ config, logger, pool: doctor.pool });
 
   // 8) listen + /doctor 摘要

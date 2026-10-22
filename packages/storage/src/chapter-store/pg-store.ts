@@ -15,6 +15,7 @@ import {
   isUniqueViolation,
 } from '../repository/errors';
 import type {
+  AuditRunRecord,
   ChapterDetailRecord,
   ChapterStore,
   ChapterSummaryRecord,
@@ -183,6 +184,54 @@ const toRecoveryCandidate = (row: RecoveryRow): RecoveryCandidateRecord => ({
   sourceHash: row.source_hash,
   status: row.status === 'resumed' || row.status === 'discarded' ? row.status : 'open',
   createdAt: row.created_at,
+});
+
+interface AuditRunRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  task_id: string | null;
+  status: string;
+  scope: string;
+  from_chapter: number | null;
+  to_chapter: number | null;
+  issue_count: number;
+  constraint_bundle_hash: string | null;
+  cross_chapter_refs_json: unknown;
+  summary: string | null;
+  model_name: string | null;
+  cost_micro: string;
+  duration_ms: number | null;
+  error_code: string | null;
+  created_at: Date;
+  finished_at: Date | null;
+}
+
+const toAuditRun = (row: AuditRunRow): AuditRunRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  taskId: row.task_id,
+  status:
+    row.status === 'running' ||
+    row.status === 'completed' ||
+    row.status === 'skipped' ||
+    row.status === 'failed'
+      ? row.status
+      : 'queued',
+  scope: 'fullbook',
+  fromChapter: row.from_chapter,
+  toChapter: row.to_chapter,
+  issueCount: row.issue_count,
+  constraintBundleHash: row.constraint_bundle_hash,
+  crossChapterRefs: Array.isArray(row.cross_chapter_refs_json)
+    ? row.cross_chapter_refs_json.map((value) => Number(value)).filter((value) => Number.isFinite(value))
+    : [],
+  summary: row.summary,
+  modelName: row.model_name,
+  costMicro: BigInt(row.cost_micro ?? '0'),
+  durationMs: row.duration_ms,
+  errorCode: row.error_code,
+  createdAt: row.created_at,
+  finishedAt: row.finished_at,
 });
 
 interface TaskRow extends Record<string, unknown> {
@@ -766,7 +815,7 @@ export function createChapterStore(pool: Pool): ChapterStore {
       if (inputs.length === 0) return 0;
       const params: unknown[] = [];
       const tuples = inputs.map((issue, index) => {
-        const base = index * 9;
+        const base = index * 10;
         params.push(
           issue.workId,
           issue.chapterId ?? null,
@@ -777,12 +826,14 @@ export function createChapterStore(pool: Pool): ChapterStore {
           JSON.stringify(issue.evidence),
           issue.detector ?? 'fullbook_llm',
           issue.detectorVersion ?? null,
+          issue.auditRunId ?? null,
         );
-        return `($${String(base + 1)}, $${String(base + 2)}, $${String(base + 3)}, $${String(base + 4)}, $${String(base + 5)}, $${String(base + 6)}, $${String(base + 7)}::jsonb, $${String(base + 8)}, $${String(base + 9)})`;
+        return `($${String(base + 1)}, $${String(base + 2)}, $${String(base + 3)}, $${String(base + 4)}, $${String(base + 5)}, $${String(base + 6)}, $${String(base + 7)}::jsonb, $${String(base + 8)}, $${String(base + 9)}, $${String(base + 10)})`;
       });
       const result = await pool.query(
         `INSERT INTO consistency_issues
-           (work_id, chapter_id, version_id, dimension, severity, quote, evidence_json, detector, detector_version)
+           (work_id, chapter_id, version_id, dimension, severity, quote, evidence_json,
+            detector, detector_version, audit_run_id)
          VALUES ${tuples.join(', ')}`,
         params,
       );
@@ -802,23 +853,25 @@ export function createChapterStore(pool: Pool): ChapterStore {
         status: 'open' | 'ignored' | 'resolved';
         detector: 'rule' | 'llm' | 'fullbook_llm';
         detector_version: string | null;
+        audit_run_id: string | null;
         created_at: Date;
       }>(
         `SELECT id, work_id, chapter_id, version_id, dimension, severity, quote, evidence_json,
-                status, detector, detector_version, created_at
+                status, detector, detector_version, audit_run_id, created_at
            FROM consistency_issues
           WHERE work_id = $1
             AND ($2::text IS NULL OR detector = $2)
             AND ($3::text IS NULL OR status = $3)
+            AND ($4::uuid IS NULL OR audit_run_id = $4)
           ORDER BY created_at DESC
-          LIMIT $4`,
-        [input.workId, input.detector ?? null, input.status ?? null, input.limit ?? 50],
+          LIMIT $5`,
+        [input.workId, input.detector ?? null, input.status ?? null, input.auditRunId ?? null, input.limit ?? 50],
       );
       return result.rows.map((row) => ({
         id: row.id,
         workId: row.work_id,
-        chapterId: row.chapter_id,
-        versionId: row.version_id,
+        ...(row.chapter_id === null ? {} : { chapterId: row.chapter_id }),
+        ...(row.version_id === null ? {} : { versionId: row.version_id }),
         dimension: row.dimension,
         severity: row.severity,
         quote: row.quote,
@@ -826,8 +879,69 @@ export function createChapterStore(pool: Pool): ChapterStore {
         status: row.status,
         detector: row.detector,
         detectorVersion: row.detector_version,
+        ...(row.audit_run_id === null ? {} : { auditRunId: row.audit_run_id }),
         createdAt: row.created_at,
       }));
+    },
+
+    async createAuditRun(input) {
+      const result = await pool.query<AuditRunRow>(
+        `INSERT INTO audit_runs (work_id, task_id, scope, from_chapter, to_chapter)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING *`,
+        [input.workId, input.taskId ?? null, input.scope ?? 'fullbook', input.fromChapter, input.toChapter],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('audit_runs', '巡检运行插入失败');
+      return toAuditRun(row);
+    },
+
+    async finishAuditRun(id, input) {
+      const result = await pool.query<AuditRunRow>(
+        `UPDATE audit_runs
+            SET status = $2, issue_count = $3,
+                constraint_bundle_hash = $4, cross_chapter_refs_json = $5::jsonb,
+                summary = $6, model_name = $7, cost_micro = $8, duration_ms = $9,
+                error_code = $10, finished_at = now()
+          WHERE id = $1
+          RETURNING *`,
+        [
+          id,
+          input.status,
+          input.issueCount,
+          input.constraintBundleHash ?? null,
+          input.crossChapterRefs === undefined ? null : JSON.stringify(input.crossChapterRefs),
+          input.summary ?? null,
+          input.modelName ?? null,
+          (input.costMicro ?? 0n).toString(),
+          input.durationMs ?? null,
+          input.errorCode ?? null,
+        ],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('audit_runs', `巡检运行 ${id} 不存在`);
+      return toAuditRun(row);
+    },
+
+    async getAuditRun(id) {
+      const result = await pool.query<AuditRunRow>('SELECT * FROM audit_runs WHERE id = $1', [id]);
+      const row = result.rows[0];
+      return row === undefined ? null : toAuditRun(row);
+    },
+
+    async findRecentTask(input) {
+      // payloadKey 只来自调用方常量（不拼用户输入）。
+      const result = await pool.query<{ id: string; status: string; created_at: Date }>(
+        `SELECT id, status, created_at FROM tasks
+          WHERE work_id = $1 AND type = $2
+            AND payload_json ->> $3 = $4
+            AND created_at > now() - ($5::int * interval '1 second')
+          ORDER BY created_at DESC
+          LIMIT 1`,
+        [input.workId, input.type, input.payloadKey, input.payloadValue, input.withinSeconds],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : { id: row.id, status: row.status, createdAt: row.created_at };
     },
 
     async createRecoveryCandidate(input) {
