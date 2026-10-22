@@ -40,6 +40,7 @@ const DATA_DIR = join(tmpdir(), 'novel-agent-pg-test');
 
 interface Options {
   readonly mode: 'app' | 'db';
+  readonly profile: 'ci' | 'real';
   readonly iterations: number;
   readonly unitMs: number;
   readonly killMinMs: number;
@@ -54,16 +55,23 @@ function parseOptions(argv: readonly string[]): Options {
   };
   const mode = get('mode', 'app');
   if (mode !== 'app' && mode !== 'db') throw new Error(`--mode 只支持 app/db（收到 ${mode}）`);
+  // profile=ci（默认，压缩时间）/ real（3–120s 均匀抽样，贴近真实时点）
+  const profile = get('profile', 'ci');
+  if (profile !== 'ci' && profile !== 'real') throw new Error(`--profile 只支持 ci/real（收到 ${profile}）`);
+  const defaults =
+    profile === 'real'
+      ? { unitMs: '150000', killMin: '3000', killMax: '120000' }
+      : { unitMs: '1500', killMin: '300', killMax: '900' };
   const iterations = Number.parseInt(get('iterations', '20'), 10);
-  const unitMs = Number.parseInt(get('unit-ms', '1500'), 10);
-  const killMinMs = Number.parseInt(get('kill-min', '300'), 10);
-  const killMaxMs = Number.parseInt(get('kill-max', '900'), 10);
+  const unitMs = Number.parseInt(get('unit-ms', defaults.unitMs), 10);
+  const killMinMs = Number.parseInt(get('kill-min', defaults.killMin), 10);
+  const killMaxMs = Number.parseInt(get('kill-max', defaults.killMax), 10);
   const seed = Number.parseInt(get('seed', '20261021'), 10);
   if (iterations < 1) throw new Error('--iterations 必须 ≥1');
   if (unitMs < 100) throw new Error('--unit-ms 必须 ≥100');
   if (killMaxMs <= killMinMs) throw new Error('--kill-max 必须 > --kill-min');
   if (killMinMs < 1) throw new Error('--kill-min 必须 ≥1');
-  return { mode, iterations, unitMs, killMinMs, killMaxMs, seed };
+  return { mode, iterations, unitMs, killMinMs, killMaxMs, seed, profile };
 }
 
 /** mulberry32：固定 seed 的轻量 PRNG（同一 seed 可复现杀点）。 */
@@ -370,6 +378,32 @@ async function runDbIteration(
   }
 }
 
+/** 汇总「重复版本 / 重复计费」两列（每个 iteration 结束后扫描）。 */
+async function scanDuplicates(seeded: Seeded): Promise<{ duplicateVersions: number; duplicateBilling: number }> {
+  const pool = createPgPool(AI08_URL, 2);
+  try {
+    const dupVersions = await pool.query<{ n: number }>(
+      `SELECT COALESCE(SUM(n - 1), 0)::int AS n FROM (
+         SELECT count(*)::int AS n FROM chapter_versions
+          WHERE chapter_id = ANY($1::uuid[])
+          GROUP BY chapter_id, version_no HAVING count(*) > 1) d`,
+      [[...seeded.chapterIds]],
+    );
+    const dupBilling = await pool.query<{ n: number }>(
+      `SELECT COALESCE(SUM(n - 1), 0)::int AS n FROM (
+         SELECT count(*)::int AS n FROM usage_ledger
+          WHERE generation_id IS NOT NULL
+          GROUP BY generation_id HAVING count(*) > 1) d`,
+    );
+    return {
+      duplicateVersions: dupVersions.rows[0]?.n ?? 0,
+      duplicateBilling: dupBilling.rows[0]?.n ?? 0,
+    };
+  } finally {
+    await pool.end().catch(() => undefined);
+  }
+}
+
 async function main(): Promise<void> {
   const opts = parseOptions(process.argv.slice(2));
   if (new URL(PG_ADMIN_URL).port !== '5433' || new URL(AI08_URL).port !== '5433') {
@@ -388,13 +422,15 @@ async function main(): Promise<void> {
   if (wake.degraded) throw new Error('6380 Redis 不可用：先跑 pnpm test:env-up');
 
   console.log(
-    `[ai08-crash] mode=${opts.mode} iterations=${String(opts.iterations)} unitMs=${String(opts.unitMs)} kill=${String(opts.killMinMs)}-${String(opts.killMaxMs)}ms seed=${String(opts.seed)}`,
+    `[ai08-crash] mode=${opts.mode} profile=${opts.profile} iterations=${String(opts.iterations)} unitMs=${String(opts.unitMs)} kill=${String(opts.killMinMs)}-${String(opts.killMaxMs)}ms（均匀抽样） seed=${String(opts.seed)}`,
   );
 
   const random = prng(opts.seed);
   let killed = 0;
   let late = 0;
   let failed = 0;
+  let duplicateVersions = 0;
+  let duplicateBilling = 0;
   const started = Date.now();
 
   for (let iteration = 1; iteration <= opts.iterations; iteration += 1) {
@@ -413,7 +449,12 @@ async function main(): Promise<void> {
           : await runDbIteration(seeded, opts, random);
       if (result === 'late') late += 1;
       else killed += 1;
-      console.log(`[ai08-crash] ${String(iteration)}/${String(opts.iterations)} ${result} ok`);
+      const scan = await scanDuplicates(seeded);
+      duplicateVersions += scan.duplicateVersions;
+      duplicateBilling += scan.duplicateBilling;
+      console.log(
+        `[ai08-crash] ${String(iteration)}/${String(opts.iterations)} ${result} ok（重复版本 ${String(scan.duplicateVersions)} / 重复计费 ${String(scan.duplicateBilling)}）`,
+      );
     } catch (error) {
       failed += 1;
       console.error(`[ai08-crash] ${String(iteration)}/${String(opts.iterations)} FAILED: ${(error as Error).message}`);
@@ -427,13 +468,20 @@ async function main(): Promise<void> {
     }
   }
 
+  const attempts = killed + failed;
   const report = {
     mode: opts.mode,
+    profile: opts.profile,
     iterations: opts.iterations,
+    killWindowMs: [opts.killMinMs, opts.killMaxMs],
+    seed: opts.seed,
     killed,
     late,
     failed,
-    seed: opts.seed,
+    recovered: killed,
+    recoveryRate: attempts === 0 ? 0 : Math.round((killed / attempts) * 10_000) / 10_000,
+    duplicateVersions,
+    duplicateBilling,
     elapsedMs: Date.now() - started,
   };
   console.log(JSON.stringify(report, null, 2));

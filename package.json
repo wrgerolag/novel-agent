@@ -53,7 +53,13 @@
     "bench:ingest": "tsx ops/bench-ingest.ts",
     "bench:chapter": "tsx ops/bench-chapter.ts",
     "trial": "tsx ops/trial-run.ts",
-    "prices:seed": "tsx ops/seed-prices.ts"
+    "prices:seed": "tsx ops/seed-prices.ts",
+    "fault:badfiles": "tsx ops/fault/badfiles.ts",
+    "fault:pg-stop": "tsx ops/fault/pg-stop.ts",
+    "fault:redis-stop": "tsx ops/fault/redis-stop.ts",
+    "fault:proxy": "tsx ops/fault/proxy.ts",
+    "fault:ratelimit": "tsx ops/fault/ratelimit.ts",
+    "fault:crash": "tsx ops/ai08-crash.ts"
   },
   "devDependencies": {
     "@types/node": "^22",

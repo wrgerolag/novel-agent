@@ -45,8 +45,20 @@ describe('故障注入护栏', () => {
       'packages/storage/src/probes/fakes/fake-redis-commands.ts',
     ]);
 
-    const shutdownHits = files.filter((file) => /\bSHUTDOWN\b/.test(stripComments(readFileSync(file, 'utf8'))));
+    // S2-QA-03 起唯一例外：ops/fault/redis-stop.ts 必须显式打 6380 测试实例且经护栏；
+    // 其他任何源码仍禁止出现 SHUTDOWN。
+    const SHUTDOWN_ALLOWED = new Set(['ops/fault/redis-stop.ts', 'ops/fault/guard.ts']);
+    const shutdownHits = files
+      .filter((file) => /\bSHUTDOWN\b/.test(stripComments(readFileSync(file, 'utf8'))))
+      .map((file) => file.split(/[\\/]/).join('/'))
+      .filter((file) => !SHUTDOWN_ALLOWED.has(file));
     expect(shutdownHits).toEqual([]);
+
+    // 例外文件必须自带护栏证据（防止把 SHUTDOWN 挪到别处绕过）
+    const redisStop = readFileSync('ops/fault/redis-stop.ts', 'utf8');
+    expect(redisStop).toContain('assertRedisTestTarget');
+    expect(redisStop).toContain('6380');
+    expect(redisStop).toContain('planLines');
 
     const flushHits = files
       .filter((file) => {
@@ -66,13 +78,24 @@ describe('故障注入护栏', () => {
     expect(source).toMatch(/queue\.rebuildWake\(/);
   });
 
-  it('pg_ctl 只允许出现在 PgProbe 一处（5433 语境）', () => {
-    // 判据只看「谁在发 pg_ctl 命令」，而不是「谁在文案里提到 5432」——
-    // PgProbe 的拒绝消息必须点名 5432 是用户服务，这是护栏的一部分，不算违规。
+  it('pg_ctl 只允许 PgProbe 与带护栏的 ops/fault/pg-stop（仍只打 5433）', () => {
+    // 判据只看「谁在发/组装 pg_ctl 命令」；文案里点名 5432 是护栏的一部分，不算违规。
+    // S2-QA-03 的 pg-stop 允许出现，但必须：① 走 assertSafeCommand；② stop-immediate 经 PgProbe；
+    // guard.ts 只做正则检测（不执行），允许出现。
     const pgCtlFiles = files
       .filter((file) => /\bpg_ctl\b/.test(readFileSync(file, 'utf8')))
       .map((file) => file.split(/[\\/]/).join('/'));
-    expect(pgCtlFiles).toEqual(['packages/storage/src/probes/pg-cluster-probe.ts']);
+    expect(pgCtlFiles.sort()).toEqual(
+      [
+        'ops/fault/guard.ts',
+        'ops/fault/pg-stop.ts',
+        'packages/storage/src/probes/pg-cluster-probe.ts',
+      ].sort(),
+    );
+    const pgStop = readFileSync('ops/fault/pg-stop.ts', 'utf8');
+    expect(pgStop).toContain('assertSafeCommand');
+    expect(pgStop).toContain('new PgProbe');
+    expect(pgStop).toContain('TEST_CLUSTER_PORT');
   });
 
   it('任何源码都不得把 5432 构造为端口参数（-p 5432 / --port=5432）', () => {
