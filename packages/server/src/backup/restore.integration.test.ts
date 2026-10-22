@@ -127,30 +127,55 @@ describe('S2-DATA-01 备份恢复', () => {
     expect(await counts()).toEqual(baseline);
   });
 
-  it('④ 恢复时踢掉目标库活动连接；其他库连接不受影响', async () => {
-    // 持有目标库连接（模拟服务/客户端占锁）
-    const holder = new Client({ connectionString: childUrl });
-    holder.on('error', () => undefined);
-    await holder.connect();
-    await holder.query('SELECT 1');
+  it('④/EX-25 恢复时并发 5 个连接被踢；已完成章/版本/计费不变且无重复', async () => {
+    // 并发 5 个目标库连接（模拟服务/多客户端占锁）
+    const holders: Client[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      const holder = new Client({ connectionString: childUrl });
+      holder.on('error', () => undefined);
+      await holder.connect();
+      await holder.query('SELECT 1');
+      holders.push(holder);
+    }
 
-    // 另一个库（测试主库）的连接，恢复后应仍可用
+    // 另一个库（测试主库）的连接与连接数，恢复后应完全不受影响
     const baseUrl = testBaseUrl();
     const other = new Client({ connectionString: baseUrl });
     await other.connect();
+    const otherConnections = async (): Promise<number> => {
+      const row = await other.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database()',
+      );
+      return row.rows[0]?.n ?? -1;
+    };
+    const otherBefore = await otherConnections();
 
+    const snapshot = await counts();
     await pool.query("UPDATE works SET title = '被破坏'");
     const restored = (await runtime.restore({ backupId })) as { terminatedConnections: number };
-    expect(restored.terminatedConnections).toBeGreaterThanOrEqual(1);
+    expect(restored.terminatedConnections).toBeGreaterThanOrEqual(5);
 
     const row = await pool.query<{ title: string }>('SELECT title FROM works LIMIT 1');
     expect(row.rows[0]?.title).toBe('备份恢复作品');
+    // 非计划终止断言三件套：已完成章数不变、无重复版本、usage_ledger 无重复计费
+    expect(await counts()).toEqual(snapshot);
+    const duplicates = await pool.query<{ versions: number; billing: number }>(
+      `SELECT (SELECT COALESCE(SUM(n - 1), 0)::int FROM (
+                 SELECT count(*)::int AS n FROM chapter_versions GROUP BY chapter_id, version_no HAVING count(*) > 1) v) AS versions,
+              (SELECT COALESCE(SUM(n - 1), 0)::int FROM (
+                 SELECT count(*)::int AS n FROM usage_ledger WHERE generation_id IS NOT NULL
+                  GROUP BY generation_id HAVING count(*) > 1) u) AS billing`,
+    );
+    expect(duplicates.rows[0]).toEqual({ versions: 0, billing: 0 });
 
-    // holder 已被踢 → 查询应失败；other（其他库）仍可查询
-    await expect(holder.query('SELECT 1')).rejects.toThrow();
+    // 5 个 holder 均已被踢 → 查询失败；other（其他库）仍可查询且连接数不变
+    for (const holder of holders) {
+      await expect(holder.query('SELECT 1')).rejects.toThrow();
+      await holder.end().catch(() => undefined);
+    }
     await expect(other.query('SELECT 1')).resolves.toBeDefined();
+    expect(await otherConnections()).toBe(otherBefore);
     await other.end().catch(() => undefined);
-    await holder.end().catch(() => undefined);
   });
 
   it('⑤ 全库清空前自动备份：purge 后可从未加密备份完整恢复', async () => {

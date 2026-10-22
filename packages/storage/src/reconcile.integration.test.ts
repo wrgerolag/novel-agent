@@ -147,8 +147,11 @@ describe('S1-DATA-03 对账与不变式', () => {
 
     redis.flush(); // FLUSHDB
     expect((await queue.wakeLength()).length).toBe(0);
+    const beforeReconcile = await dataSnapshot();
 
     const report = await reconcileTick(executor, queue);
+    // EX-24：Redis 丢的只是队列，业务数据零丢失（章节/版本/计费与对账前一致）
+    expect(await dataSnapshot()).toEqual(beforeReconcile);
     const stepC = report.details.find((d) => d.step === 'c/rebuild_wake');
     expect(stepC?.repaired).toBe(queuedCount);
     expect((await queue.wakeLength()).length).toBe(queuedCount);
