@@ -411,6 +411,34 @@ export interface WorkspaceStatsRecord {
   readonly byVolume: readonly WorkspaceVolumeStats[];
 }
 
+/** 待合并修订稿（AI 修订/仿写优化，S2-AI-04）。 */
+export interface SavePendingVersionInput {
+  readonly chapterId: string;
+  readonly body: string;
+  readonly origin: 'ai' | 'human' | 'mixed';
+  readonly parentVersionId?: string | null;
+  readonly generationId?: string | null;
+}
+
+/** 文风修订记录（style_revisions 表）。 */
+export interface StyleRevisionRecord {
+  readonly id: string;
+  readonly chapterId: string;
+  readonly sourceVersionId: string;
+  readonly resultVersionId: string | null;
+  readonly diff: Record<string, unknown> | null;
+  readonly accepted: boolean | null;
+  readonly rejectReason: string | null;
+  readonly generationId: string | null;
+  readonly createdAt: Date;
+}
+
+export interface CreateStyleRevisionInput {
+  readonly chapterId: string;
+  readonly sourceVersionId: string;
+  readonly generationId?: string | null;
+}
+
 export interface ChapterStore {
   listChapters(workId: string, input?: ListChaptersInput): Promise<{ items: readonly ChapterSummaryRecord[]; nextCursor: string | null }>;
   getChapter(id: string): Promise<ChapterSummaryRecord | null>;
@@ -434,6 +462,21 @@ export interface ChapterStore {
   mergeRevision(input: MergeRevisionInput): Promise<{ version: ChapterVersionBodyRecord; chapter: ChapterSummaryRecord }>;
   /** 丢弃修订稿（只改 state，不删行）。 */
   discardRevision(chapterId: string, versionId: string): Promise<void>;
+  /** 落一个待合并版本（不动章节指针；S2-AI-04 文风修订/仿写优化）。 */
+  savePendingVersion(input: SavePendingVersionInput): Promise<ChapterVersionBodyRecord>;
+
+  /** 文风修订记录（style_revisions）：创建 / 结束 / 列表。 */
+  createStyleRevision(input: CreateStyleRevisionInput): Promise<StyleRevisionRecord>;
+  finishStyleRevision(
+    id: string,
+    input: {
+      resultVersionId?: string | null;
+      diff?: Record<string, unknown> | null;
+      accepted?: boolean | null;
+      rejectReason?: string | null;
+    },
+  ): Promise<StyleRevisionRecord>;
+  listStyleRevisions(chapterId: string, limit?: number): Promise<readonly StyleRevisionRecord[]>;
 
   /** 审稿清单不可变快照（FR-07）。 */
   createReviewSnapshot(input: CreateReviewSnapshotInput): Promise<ReviewSnapshotRecord>;

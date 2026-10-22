@@ -352,3 +352,20 @@ export {
   runLlmConsistencyCheck,
 } from './check/llm-checker';
 export type { LlmCheckInput, LlmCheckIssue, LlmCheckResult } from './check/llm-checker';
+
+// ── 文风自动修订（S2-AI-04；FR-08） ──
+export {
+  checkPlotInvariant,
+  extractPlotFacts,
+  PLOT_INVARIANT_VERSION,
+  runStyleRevision,
+  summarizeRevisionDiff,
+} from './style/revise';
+export type {
+  DiffLine,
+  PlotFacts,
+  PlotInvariantResult,
+  RevisionDiff,
+  StyleRevisionInput,
+  StyleRevisionOutcome,
+} from './style/revise';

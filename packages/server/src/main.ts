@@ -168,6 +168,16 @@ async function main(): Promise<void> {
       }).catch(() => null);
       return resolved?.gateway ?? null;
     },
+    // S2-AI-04：文风修订走独立 `revise` 任务路由；无可用模型时接口返回 503。
+    reviserGatewayFactory: async () => {
+      if (doctor.pool === null) return null;
+      const repos = createRepositories(doctor.pool, { dataDir: config.dataDir });
+      const resolved = await resolveChatModel(repos, vault, {
+        taskType: 'revise',
+        platformKeys: config.platformKeys,
+      }).catch(() => null);
+      return resolved?.gateway ?? null;
+    },
   });
   const authoring = createAuthoringRuntime({
     config,

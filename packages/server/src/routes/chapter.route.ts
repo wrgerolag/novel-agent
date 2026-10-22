@@ -369,6 +369,16 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     );
   });
 
+  // ── 文风修订 / 仿写优化（S2-AI-04；FR-08 / FR-12.5） ───────────────────
+  app.post('/chapters/:id/style-revisions', async (request, reply) => {
+    const body = request.body === undefined ? {} : bodyOf(request);
+    return send(reply, request, await runtime.reviseChapterStyle(params(request).id ?? '', body), 201);
+  });
+
+  app.get('/chapters/:id/style-revisions', async (request, reply) => {
+    return send(reply, request, await runtime.listStyleRevisions(params(request).id ?? ''));
+  });
+
   // ── 一致性校验（S2-AI-03；FR-07 LLM 层 + 忽略回流 + 校准） ─────────────
   app.post('/chapters/:id/consistency-checks', async (request, reply) => {
     return send(reply, request, await runtime.runConsistencyCheck(params(request).id ?? ''));

@@ -34,6 +34,7 @@ import type {
   SaveConstraintBundleInput,
   SaveVersionInput,
   TaskDetailRecord,
+  StyleRevisionRecord,
   TaskSummaryRecord,
   UpdateChapterPatch,
   WorkspaceStatsRecord,
@@ -185,6 +186,30 @@ const toRecoveryCandidate = (row: RecoveryRow): RecoveryCandidateRecord => ({
   baseVersionId: row.base_version_id,
   sourceHash: row.source_hash,
   status: row.status === 'resumed' || row.status === 'discarded' ? row.status : 'open',
+  createdAt: row.created_at,
+});
+
+interface StyleRevisionRow extends Record<string, unknown> {
+  id: string;
+  chapter_id: string;
+  source_version_id: string;
+  result_version_id: string | null;
+  diff_json: Record<string, unknown> | null;
+  accepted: boolean | null;
+  reject_reason: string | null;
+  generation_id: string | null;
+  created_at: Date;
+}
+
+const toStyleRevision = (row: StyleRevisionRow): StyleRevisionRecord => ({
+  id: row.id,
+  chapterId: row.chapter_id,
+  sourceVersionId: row.source_version_id,
+  resultVersionId: row.result_version_id,
+  diff: row.diff_json,
+  accepted: row.accepted,
+  rejectReason: row.reject_reason,
+  generationId: row.generation_id,
   createdAt: row.created_at,
 });
 
@@ -757,6 +782,90 @@ export function createChapterStore(pool: Pool): ChapterStore {
         }
         return { version, chapter: toChapter(row) };
       });
+    },
+
+    async savePendingVersion(input) {
+      return inTransaction(pool, async (client) => {
+        const chapter = await client.query<ChapterRow>(
+          `SELECT ${CHAPTER_COLUMNS} FROM chapters WHERE id = $1 AND deleted_at IS NULL`,
+          [input.chapterId],
+        );
+        const row = chapter.rows[0];
+        if (row === undefined) throw new StateConflictError('chapters', `章节 ${input.chapterId} 不存在`);
+        const parentId = input.parentVersionId ?? row.current_version_id;
+        const parent =
+          parentId === null
+            ? undefined
+            : (
+                await client.query<VersionRow>('SELECT * FROM chapter_versions WHERE id = $1', [
+                  parentId,
+                ])
+              ).rows[0];
+        const diff = computeDiffStats(parent?.body ?? null, input.body);
+        const wordCount = countWords(input.body);
+        const inserted = await client.query<VersionRow>(
+          `INSERT INTO chapter_versions
+             (chapter_id, version_no, body, word_count, origin, parent_version_id, generation_id,
+              state, word_count_unit, ai_char_count, human_edit_chars, human_edit_ratio, diff_stats_json)
+           SELECT $1, COALESCE(MAX(version_no), 0) + 1, $2, $3, $4, $5, $6, 'pending', 'cjk-v1',
+                  $7, $8, $9, $10::jsonb
+             FROM chapter_versions WHERE chapter_id = $1
+           RETURNING *`,
+          [
+            input.chapterId,
+            input.body,
+            wordCount,
+            input.origin,
+            parentId,
+            input.generationId ?? null,
+            diff.aiCharCount,
+            diff.humanEditChars,
+            diff.humanEditRatio,
+            JSON.stringify(diff),
+          ],
+        );
+        return toVersion(inserted.rows[0] as VersionRow);
+      });
+    },
+
+    async createStyleRevision(input) {
+      const result = await pool.query<StyleRevisionRow>(
+        `INSERT INTO style_revisions (chapter_id, source_version_id, generation_id)
+         VALUES ($1, $2, $3) RETURNING *`,
+        [input.chapterId, input.sourceVersionId, input.generationId ?? null],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('style_revisions', '修订记录插入失败');
+      return toStyleRevision(row);
+    },
+
+    async finishStyleRevision(id, input) {
+      const result = await pool.query<StyleRevisionRow>(
+        `UPDATE style_revisions
+            SET result_version_id = COALESCE($2, result_version_id),
+                diff_json = COALESCE($3::jsonb, diff_json),
+                accepted = $4,
+                reject_reason = $5
+          WHERE id = $1 RETURNING *`,
+        [
+          id,
+          input.resultVersionId ?? null,
+          input.diff === undefined || input.diff === null ? null : JSON.stringify(input.diff),
+          input.accepted ?? null,
+          input.rejectReason ?? null,
+        ],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('style_revisions', `修订记录 ${id} 不存在`);
+      return toStyleRevision(row);
+    },
+
+    async listStyleRevisions(chapterId, limit = 20) {
+      const result = await pool.query<StyleRevisionRow>(
+        `SELECT * FROM style_revisions WHERE chapter_id = $1 ORDER BY created_at DESC LIMIT $2`,
+        [chapterId, Math.min(Math.max(limit, 1), 100)],
+      );
+      return result.rows.map(toStyleRevision);
     },
 
     async discardRevision(chapterId, versionId) {

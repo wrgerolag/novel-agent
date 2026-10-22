@@ -13,6 +13,8 @@ import {
   createFailoverGateway,
   runLlmConsistencyCheck,
   LLM_CHECK_DETECTOR_VERSION,
+  runStyleRevision,
+  computeStyleMetrics,
   generateChapter,
   priceRuleFromRow,
   type ChatGateway,
@@ -84,6 +86,8 @@ export interface ChapterRuntimeOptions {
   readonly promptStore?: PromptStore;
   /** 单章语义校验网关（S2-AI-03）：不注入 = 不跑 LLM 层（测试默认 0 网络）。 */
   readonly llmCheckerGatewayFactory?: () => ChatGateway | null | Promise<ChatGateway | null>;
+  /** 文风修订网关（S2-AI-04）：不注入 = 修订接口 503（测试可注入 Fake）。 */
+  readonly reviserGatewayFactory?: () => ChatGateway | null | Promise<ChatGateway | null>;
 }
 
 export interface StartGenerationResult {
@@ -168,6 +172,9 @@ export interface ChapterRuntime {
    *  S2-AI-03：忽略必须给 reason；支持撤销与人工判定导入。 */
   listConsistencyIssues(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
   runConsistencyCheck(chapterId: string): Promise<Record<string, unknown>>;
+  /** 文风自动修订 / 仿写优化（FR-08 / FR-12.5）：产出待合并版本，逐章确认。 */
+  reviseChapterStyle(chapterId: string, input?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  listStyleRevisions(chapterId: string): Promise<Record<string, unknown>>;
   ignoreConsistencyIssue(id: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
   reopenConsistencyIssue(id: string): Promise<Record<string, unknown>>;
   importConsistencyCalibration(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -1891,6 +1898,190 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           detector: issue.detector,
           detectorVersion: issue.detectorVersion,
           createdAt: issue.createdAt.toISOString(),
+        })),
+      };
+    },
+
+    async reviseChapterStyle(chapterId, input) {
+      const store = requireStore();
+      const detail = await store.getChapterDetail(chapterId);
+      if (detail === null) throw notFoundError(`章节 ${chapterId} 不存在`);
+      const sourceVersion = detail.currentVersion;
+      if (sourceVersion === null || sourceVersion.body.trim() === '') {
+        throw new ApiError(409, 'E_STATE_CONFLICT', '本章还没有正文，无法修订');
+      }
+      const gateway =
+        options.reviserGatewayFactory === undefined ? null : await options.reviserGatewayFactory();
+      if (gateway === null) {
+        throw new ApiError(503, 'E_KEY_MISSING', '未配置修订模型（revise 任务路由），无法执行文风修订', {
+          actionUrl: '/settings/models',
+        });
+      }
+
+      const mode = input?.mode === 'imitation' ? 'imitation' : 'auto';
+      const workId = detail.chapter.workId;
+      const bible = await requireAuthoring().getLatestBible(workId).catch(() => null);
+      const characterNames = bible === null ? [] : bible.characters.map((item) => item.name);
+
+      // 负面清单：优先入参；否则从当前 L5 模板的引号短语解析。
+      let negativePhrases: string[] = [];
+      if (Array.isArray(input?.negativePhrases)) {
+        negativePhrases = (input?.negativePhrases as unknown[]).filter(
+          (item): item is string => typeof item === 'string' && item.trim() !== '',
+        );
+      } else {
+        const layers = await requirePrompt()
+          .resolveLayers(workId)
+          .catch(() => ({}) as Record<string, never>);
+        const content = layers.L5?.content ?? '';
+        negativePhrases = [...content.matchAll(/[“"]([^”"]{2,16})[”"]/gu)].map((match) => match[1] as string);
+      }
+      const styleHints =
+        Array.isArray(input?.styleHints)
+          ? (input?.styleHints as unknown[]).filter((item): item is string => typeof item === 'string')
+          : [];
+      const imitationSample =
+        mode === 'imitation'
+          ? typeof input?.styleSample === 'string' && input.styleSample.trim() !== ''
+            ? input.styleSample
+            : null
+          : null;
+
+      const repos = requireRepos();
+      const generation = await repos.generations.create({
+        workId,
+        chapterId,
+        kind: 'revise',
+        role: 'writer',
+        mode: 'byok',
+      });
+      await store.markGenerationRunning(generation.id);
+      const revision = await store.createStyleRevision({
+        chapterId,
+        sourceVersionId: sourceVersion.id,
+        generationId: generation.id,
+      });
+
+      const startedAt = Date.now();
+      const outcome = await runStyleRevision({
+        gateway,
+        text: sourceVersion.body,
+        negativePhrases,
+        styleHints,
+        imitationSample,
+        characterNames,
+      });
+
+      // 单独计量（kind=revise 的生成 + usage_ledger 行）。
+      await repos.usage
+        .record({
+          workId,
+          chapterId,
+          generationId: generation.id,
+          role: 'writer',
+          mode: 'byok',
+          tokensIn: outcome.usage.tokensIn,
+          tokensOut: outcome.usage.tokensOut,
+          costMicro: 0n,
+        })
+        .catch(() => undefined);
+      await store
+        .updateGenerationUsage(generation.id, {
+          durationMs: outcome.durationMs,
+          ttftMs: null,
+        })
+        .catch(() => undefined);
+
+      if (outcome.status === 'skipped') {
+        await store.finishGeneration(generation.id, 'failed', 'E_REVISE_FAILED');
+        await store
+          .finishStyleRevision(revision.id, { accepted: false, rejectReason: 'revise_failed' })
+          .catch(() => undefined);
+        throw new ApiError(502, 'E_REVISE_FAILED', outcome.detail ?? '修订模型调用失败', {
+          mode,
+        });
+      }
+
+      if (outcome.status === 'rejected') {
+        await store.finishGeneration(generation.id, 'failed', 'E_PLOT_CHANGED');
+        await store.finishStyleRevision(revision.id, {
+          accepted: false,
+          rejectReason: 'plot_changed',
+          diff: (outcome.invariant?.changed ?? {}) as unknown as Record<string, unknown>,
+        });
+        await repos.events
+          .record({
+            name: 'style_revision_rejected',
+            workId,
+            chapterId,
+            props: {
+              plot_changed: true,
+              mode,
+              changed: outcome.invariant?.changed ?? null,
+            },
+          })
+          .catch(() => undefined);
+        throw new ApiError(422, 'E_PLOT_CHANGED', '修订改变了剧情（人物/事件/数字集合），已拒绝', {
+          mode,
+          revisionId: revision.id,
+          generationId: generation.id,
+          changed: outcome.invariant?.changed ?? null,
+          invariantVersion: outcome.invariant?.version,
+        });
+      }
+
+      const revisedText = outcome.revisedText ?? '';
+      const pending = await store.savePendingVersion({
+        chapterId,
+        body: revisedText,
+        origin: 'ai',
+        parentVersionId: sourceVersion.id,
+        generationId: generation.id,
+      });
+      await store.finishGeneration(generation.id, 'completed');
+      const finished = await store.finishStyleRevision(revision.id, {
+        resultVersionId: pending.id,
+        diff: (outcome.diff ?? null) as unknown as Record<string, unknown> | null,
+        accepted: null,
+      });
+
+      const before = computeStyleMetrics(sourceVersion.body, { negativePhrases });
+      const after = computeStyleMetrics(revisedText, { negativePhrases });
+      return {
+        mode,
+        generationId: generation.id,
+        revisionId: finished.id,
+        pendingVersionId: pending.id,
+        pendingVersionNo: pending.versionNo,
+        diff: outcome.diff ?? null,
+        style: {
+          before: before.metrics,
+          after: after.metrics,
+          negativeHitsBefore: before.metrics.negativeHits,
+          negativeHitsAfter: after.metrics.negativeHits,
+        },
+        invariant: {
+          ok: outcome.invariant?.ok ?? true,
+          version: outcome.invariant?.version ?? 'plot-invariant-v1',
+          changed: outcome.invariant?.changed ?? {},
+        },
+        durationMs: outcome.durationMs || Date.now() - startedAt,
+        note: '修订稿为「待合并」：请在逐段 diff 中确认后再合并；不会自动覆盖正文。',
+      };
+    },
+
+    async listStyleRevisions(chapterId) {
+      const items = await requireStore().listStyleRevisions(chapterId, 20);
+      return {
+        items: items.map((item) => ({
+          id: item.id,
+          sourceVersionId: item.sourceVersionId,
+          resultVersionId: item.resultVersionId,
+          accepted: item.accepted,
+          rejectReason: item.rejectReason,
+          generationId: item.generationId,
+          diff: item.diff,
+          createdAt: item.createdAt.toISOString(),
         })),
       };
     },
