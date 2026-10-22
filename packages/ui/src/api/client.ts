@@ -195,6 +195,64 @@ export interface GenerationStreamHandlers {
   readonly onResync?: (data: Record<string, unknown>) => void;
 }
 
+
+/** 提示词版本库（S2-AI-02/UI-02）。 */
+export interface PromptVersionView {
+  readonly id: string;
+  readonly templateId: string;
+  readonly versionNo: number;
+  readonly content: string;
+  readonly contentHash: string;
+  readonly purityResult: Record<string, unknown> | null;
+  readonly createdBy: 'user' | 'seed' | 'import';
+  readonly createdAt: string;
+}
+
+export interface PromptTemplateView {
+  readonly id: string;
+  readonly layer: 'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'L6' | 'L7';
+  readonly key: string;
+  readonly name: string | null;
+  readonly scope: 'global' | 'work';
+  readonly workId: string | null;
+  readonly status: 'active' | 'archived';
+  readonly currentVersionId: string | null;
+  readonly currentVersion: PromptVersionView | null;
+  readonly versions: readonly PromptVersionView[];
+}
+
+export interface AbTestView {
+  readonly abTest: {
+    readonly id: string;
+    readonly chapterId: string;
+    readonly versionA: string | null;
+    readonly versionB: string | null;
+    readonly resultAGenerationId: string | null;
+    readonly resultBGenerationId: string | null;
+    readonly chosen: boolean | null;
+    readonly reason: string | null;
+    readonly createdAt: string;
+  };
+  readonly a: {
+    readonly generationId: string;
+    readonly status: string;
+    readonly versionId: string | null;
+    readonly versionNo: number | null;
+    readonly body: string | null;
+    readonly costMicro: string;
+  } | null;
+  readonly b: {
+    readonly generationId: string;
+    readonly status: string;
+    readonly versionId: string | null;
+    readonly versionNo: number | null;
+    readonly body: string | null;
+    readonly costMicro: string;
+  } | null;
+  readonly promptA: { readonly id: string; readonly versionNo: number; readonly content: string } | null;
+  readonly promptB: { readonly id: string; readonly versionNo: number; readonly content: string } | null;
+}
+
 export interface PipelineRoleView {
   readonly modelId: string | null;
   readonly modelName: string | null;
@@ -893,6 +951,41 @@ export const api = {
   clarify(workId: string, messages: readonly { role: 'user' | 'assistant'; content: string }[]): Promise<ClarifyResult> {
     return request('POST', `/works/${workId}/clarify`, { messages });
   },
+
+  // ── 提示词版本库（S2-AI-02 / UI-02） ──────────────────────────────────
+  listPrompts(workId: string): Promise<{ items: readonly PromptTemplateView[] }> {
+    return request('GET', `/works/${workId}/prompts`);
+  },
+  createPromptVersion(
+    templateId: string,
+    content: string,
+  ): Promise<{ templateId: string; version: { id: string; versionNo: number; contentHash: string; createdAt: string } }> {
+    return request('POST', `/prompt-templates/${templateId}/versions`, { content });
+  },
+  rollbackPrompt(templateId: string, versionId: string): Promise<{ currentVersionId: string | null }> {
+    return request('POST', `/prompt-templates/${templateId}/rollback`, { versionId });
+  },
+  listCalibrations(modelId: string): Promise<{
+    items: readonly { layer: string; temperature: number | null; topP: number | null; score: number | null }[];
+  }> {
+    return request('GET', `/models/${modelId}/calibrations`);
+  },
+  startAbTest(
+    chapterId: string,
+    input: { versionA: string; versionB: string },
+  ): Promise<{ abTestId: string; taskId: string }> {
+    return request('POST', `/chapters/${chapterId}/ab-tests`, input);
+  },
+  getAbTest(id: string): Promise<AbTestView> {
+    return request('GET', `/ab-tests/${id}`);
+  },
+  chooseAbTest(
+    id: string,
+    input: { chosen: 'a' | 'b'; reason?: string; adopt?: boolean },
+  ): Promise<{ adoptedVersionId: string | null; abTest: { id: string; chosen: boolean | null; reason: string | null } }> {
+    return request('POST', `/ab-tests/${id}/choose`, input);
+  },
+
   getSettings(): Promise<Record<string, unknown>> {
     return request('GET', '/settings');
   },

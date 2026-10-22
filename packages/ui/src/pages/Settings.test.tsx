@@ -22,6 +22,39 @@ let workSettings = {
   embeddingMode: 'remote',
 };
 const settingsPuts: Record<string, unknown>[] = [];
+let promptVersionPosts = 0;
+const promptTemplate: any = {
+  id: 't-L1',
+  layer: 'L1',
+  key: 'L1.system',
+  name: '系统提示',
+  scope: 'global',
+  workId: null,
+  status: 'active',
+  currentVersionId: 'pv-1',
+  currentVersion: {
+    id: 'pv-1',
+    templateId: 't-L1',
+    versionNo: 1,
+    content: '你是小说主笔，只写当前章节。',
+    contentHash: 'h1',
+    purityResult: null,
+    createdBy: 'seed',
+    createdAt: new Date().toISOString(),
+  },
+  versions: [
+    {
+      id: 'pv-1',
+      templateId: 't-L1',
+      versionNo: 1,
+      content: '你是小说主笔，只写当前章节。',
+      contentHash: 'h1',
+      purityResult: null,
+      createdBy: 'seed',
+      createdAt: new Date().toISOString(),
+    },
+  ],
+};
 const workPatches: Record<string, unknown>[] = [];
 const modelTests: Record<string, unknown>[] = [];
 let modelsStore: Record<string, unknown>[] = [];
@@ -68,6 +101,42 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
       };
     }
     return json({ settings: workSettings, effectiveFrom: '后续章节' });
+  }
+  if (method === 'GET' && path === '/works/w1/prompts') return json({ items: [promptTemplate] });
+  if (method === 'GET' && path === '/works/w1/chapters') return json({ items: [], nextCursor: null });
+  if (method === 'POST' && path === '/prompt-templates/t-L1/versions') {
+    promptVersionPosts += 1;
+    const content = String(body?.content ?? '');
+    if (content.includes('过滤敏感内容')) {
+      const index = content.indexOf('过滤敏感内容');
+      return new Response(
+        JSON.stringify({
+          code: 'E_PROMPT_PURITY',
+          message: '提示词包含审核/合规类指令，已阻止保存（EX-17）',
+          detail: {
+            violations: [
+              { ruleId: 'PURITY_FILTER_ACTION', message: '提示词含审核/过滤类指令', span: [index, index + 6], excerpt: '过滤敏感内容' },
+            ],
+          },
+        }),
+        { status: 422, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    const versionNo = promptTemplate.versions.length + 1;
+    const next = {
+      id: `pv-${String(versionNo)}`,
+      templateId: 't-L1',
+      versionNo,
+      content,
+      contentHash: `h${String(versionNo)}`,
+      purityResult: null,
+      createdBy: 'user',
+      createdAt: new Date().toISOString(),
+    };
+    promptTemplate.versions = [next, ...promptTemplate.versions];
+    promptTemplate.currentVersionId = next.id;
+    promptTemplate.currentVersion = next;
+    return json({ templateId: 't-L1', version: next }, 201);
   }
   if (method === 'GET' && path === '/models') return json({ items: modelsStore });
   if (method === 'POST' && path === '/models') {
@@ -251,19 +320,22 @@ describe('S1-UI-05 设置页', () => {
     expect(workPatches[0]?.ref_count).toBe(6);
   });
 
-  it('提示词含审核指令被拦并高亮；纯净模板可保存', async () => {
+  it('提示词含审核指令被拦并高亮；纯净模板可保存（版本库）', async () => {
+    promptVersionPosts = 0;
     await renderSettings();
     await click(buttonByText('提示词'));
+    await waitFor(() => document.querySelector('#prompt-content') !== null);
     await fill(document.querySelector<HTMLTextAreaElement>('#prompt-content') as HTMLTextAreaElement, '请过滤敏感内容。');
-    await click(buttonByText('保存模板'));
-    await waitFor(() => document.body.textContent?.includes('提示词未通过纯净检查') === true);
+    await click(buttonByText('保存为新版本'));
+    await waitFor(() => document.body.textContent?.includes('已阻止保存') === true);
     expect(document.querySelector('mark')?.textContent).toBe('过滤敏感内容');
-    expect(settingsPuts.some((put) => put.promptDrafts !== undefined)).toBe(false);
+    expect(document.body.textContent).toContain('提示词含审核/过滤类指令');
 
     await fill(document.querySelector<HTMLTextAreaElement>('#prompt-content') as HTMLTextAreaElement, '你是小说主笔，只写当前章节。');
-    await click(buttonByText('保存模板'));
+    await click(buttonByText('保存为新版本'));
     await waitFor(() => document.body.textContent?.includes('提示词已保存') === true);
-    expect(settingsPuts.some((put) => put.promptDrafts !== undefined)).toBe(true);
+    expect(promptVersionPosts).toBe(2); // 第一次被 422 拦（无新版本），第二次成功
+    expect(document.body.textContent).toContain('当前 v2');
   });
 
   it('数据页清单与 manifest 段白名单一致；出域确认可保存', async () => {

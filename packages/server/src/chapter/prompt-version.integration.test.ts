@@ -152,12 +152,12 @@ afterAll(async () => {
 });
 
 describe('S2-AI-02 提示词版本库', () => {
-  it('内置模板已播种：L1/L2/L4/L5 各有 current v1', async () => {
+  it('内置模板已播种：L1–L7 各有 current v1', async () => {
     const view = (await runtime.listPrompts(workId)) as {
       items: { layer: string; currentVersion: { versionNo: number } | null; versions: unknown[] }[];
     };
     const layers = view.items.map((item) => item.layer).sort();
-    expect(layers).toEqual(['L1', 'L2', 'L4', 'L5']);
+    expect(layers).toEqual(['L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'L7']);
     for (const item of view.items) {
       expect(item.currentVersion?.versionNo).toBe(1);
       expect(item.versions.length).toBeGreaterThanOrEqual(1);

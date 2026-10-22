@@ -14,8 +14,11 @@ import { CONTEXT_SEGMENT_KINDS } from '@novel/shared-types';
 import {
   api,
   ApiError,
+  type AbTestView,
+  type ChapterItem,
   type ModelConfigView,
   type PipelineView,
+  type PromptTemplateView,
   type WorkSettingsView,
 } from '../api/client';
 import { Button, Chip, Panel, Skeleton, Tabs } from '../components';
@@ -28,6 +31,7 @@ import {
   capabilityLabel,
   missingCapabilities,
 } from '../lib/pipeline-capabilities';
+import { diffLines, similarityOf } from '../lib/line-diff';
 
 const SEGMENT_LABELS: Record<string, string> = {
   bible: '设定圣经（人物/世界观/时间线/伏笔）',
@@ -150,16 +154,39 @@ export function SettingsPage(): ReactElement {
   const [autoRevise, setAutoRevise] = useState(true);
   const [paramError, setParamError] = useState('');
 
-  const [promptLayer, setPromptLayer] = useState('L1');
-  const [promptContent, setPromptContent] = useState('你是小说主笔，只写当前章节；保持人物、时间线与世界观一致。');
+  const [promptLayer, setPromptLayer] = useState<'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'L6' | 'L7'>('L1');
+  const [prompts, setPrompts] = useState<readonly PromptTemplateView[]>([]);
+  const [promptContent, setPromptContent] = useState('');
   const [violations, setViolations] = useState<readonly { ruleId: string; message: string; span: [number, number]; excerpt: string }[]>([]);
   const [promptError, setPromptError] = useState('');
-  const [promptDrafts, setPromptDrafts] = useState<readonly Record<string, unknown>[]>([]);
+  const [compareA, setCompareA] = useState('');
+  const [compareB, setCompareB] = useState('');
+  const [chapters, setChapters] = useState<readonly ChapterItem[]>([]);
+  const [abChapterId, setAbChapterId] = useState('');
+  const [abVersionA, setAbVersionA] = useState('');
+  const [abVersionB, setAbVersionB] = useState('');
+  const [abRunning, setAbRunning] = useState(false);
+  const [abView, setAbView] = useState<AbTestView | null>(null);
+  const [abMessage, setAbMessage] = useState('');
 
   // ── 多模型流水线（S2-AI-06；FR-22） ──
   const [pipeline, setPipeline] = useState<PipelineView | null>(null);
   const [pipelineError, setPipelineError] = useState('');
   const [chatModels, setChatModels] = useState<readonly ModelConfigView[]>([]);
+
+  const loadPrompts = useCallback(async (workId: string): Promise<void> => {
+    try {
+      const [promptList, chapterList] = await Promise.all([
+        api.listPrompts(workId),
+        api.listAllChapters(workId).catch(() => [] as readonly ChapterItem[]),
+      ]);
+      setPrompts(promptList.items);
+      setChapters(chapterList);
+      setAbChapterId((current) => (current !== '' ? current : (chapterList[0]?.id ?? '')));
+    } catch {
+      setPrompts([]);
+    }
+  }, []);
 
   const loadPipeline = useCallback(async (workId: string): Promise<void> => {
     setPipelineError('');
@@ -232,7 +259,6 @@ export function SettingsPage(): ReactElement {
           status: embeddingSaved.status === 'verified' ? '已验证' : '未验证',
         });
       }
-      setPromptDrafts(Array.isArray(global.promptDrafts) ? (global.promptDrafts as Record<string, unknown>[]) : []);
       if (work.id !== '') {
         const current = await api.getWorkSettings(work.id);
         setWorkSettings(current);
@@ -255,7 +281,8 @@ export function SettingsPage(): ReactElement {
   useEffect(() => {
     if (work.id === '') return;
     void loadPipeline(work.id);
-  }, [loadPipeline, work.id]);
+    void loadPrompts(work.id);
+  }, [loadPipeline, loadPrompts, work.id]);
 
   const testModel = async (kind: 'chat' | 'embedding'): Promise<void> => {
     const draft = kind === 'chat' ? chat : embedding;
@@ -381,27 +408,141 @@ export function SettingsPage(): ReactElement {
     }
   }, [refCount, strength, autonomy, autoRevise, work.id, notify]);
 
+  const selectedTemplate = useMemo(
+    () => prompts.find((item) => item.layer === promptLayer) ?? null,
+    [prompts, promptLayer],
+  );
+
+  useEffect(() => {
+    const current = prompts.find((item) => item.layer === promptLayer);
+    setPromptContent(current?.currentVersion?.content ?? '');
+    setViolations([]);
+    setPromptError('');
+    setCompareA('');
+    setCompareB('');
+  }, [prompts, promptLayer]);
+
+  useEffect(() => {
+    const l4Versions = prompts.find((item) => item.layer === 'L4')?.versions ?? [];
+    setAbVersionA(l4Versions[0]?.id ?? '');
+    setAbVersionB(l4Versions[1]?.id ?? '');
+  }, [prompts]);
+
+  const versionOf = useCallback(
+    (id: string) => selectedTemplate?.versions.find((version) => version.id === id) ?? null,
+    [selectedTemplate],
+  );
+
+  const compareRows = useMemo(
+    () =>
+      compareA === '' || compareB === ''
+        ? []
+        : diffLines(versionOf(compareA)?.content ?? '', versionOf(compareB)?.content ?? ''),
+    [compareA, compareB, versionOf],
+  );
+
+  const toggleCompare = (id: string): void => {
+    if (compareA === id) {
+      setCompareA('');
+      return;
+    }
+    if (compareB === id) {
+      setCompareB('');
+      return;
+    }
+    if (compareA === '') {
+      setCompareA(id);
+      return;
+    }
+    setCompareB(id);
+  };
+
   const savePrompt = useCallback(async (): Promise<void> => {
     setPromptError('');
     setViolations([]);
+    if (selectedTemplate === null) {
+      setPromptError('该层还没有模板，无法保存新版本');
+      return;
+    }
     try {
-      const result = await api.checkPrompt(promptLayer, promptContent);
-      if (!result.ok) {
-        setViolations(result.violations);
-        setPromptError(`提示词未通过纯净检查：命中 ${String(result.violations.length)} 处审核/合规类指令`);
+      await api.createPromptVersion(selectedTemplate.id, promptContent);
+      await loadPrompts(work.id);
+      notify('提示词已保存', `${promptLayer} 新版本已生效；后续章节使用新版本，历史章节仍关联旧版本`);
+    } catch (catchError) {
+      if (catchError instanceof ApiError && catchError.code === 'E_PROMPT_PURITY') {
+        const detail = catchError.detail as
+          | { violations?: { ruleId: string; message: string; span: [number, number]; excerpt?: string }[] }
+          | undefined;
+        setViolations(
+          (detail?.violations ?? []).map((item) => ({
+            ruleId: item.ruleId,
+            message: item.message,
+            span: item.span,
+            excerpt: item.excerpt ?? '',
+          })),
+        );
+        setPromptError(catchError.message);
         return;
       }
-      const next = [
-        ...promptDrafts,
-        { layer: promptLayer, content: promptContent, version: promptDrafts.length + 1, savedAt: new Date().toISOString() },
-      ];
-      await api.updateSettings({ promptDrafts: next });
-      setPromptDrafts(next);
-      notify('提示词已保存', `${promptLayer} 通过纯净检查（本地模板库）`);
-    } catch (catchError) {
       setPromptError(catchError instanceof ApiError ? catchError.message : '提示词保存失败');
     }
-  }, [promptLayer, promptContent, promptDrafts, notify]);
+  }, [selectedTemplate, promptContent, loadPrompts, work.id, notify, promptLayer]);
+
+  const rollbackPromptVersion = async (versionId: string): Promise<void> => {
+    if (selectedTemplate === null) return;
+    try {
+      await api.rollbackPrompt(selectedTemplate.id, versionId);
+      await loadPrompts(work.id);
+      notify('已回滚', `${promptLayer} 当前版本已切换；历史版本仍保留`);
+    } catch (catchError) {
+      setPromptError(catchError instanceof ApiError ? catchError.message : '回滚失败');
+    }
+  };
+
+  const startAb = async (): Promise<void> => {
+    if (abChapterId === '' || abVersionA === '' || abVersionB === '') {
+      setAbMessage('请选择章节与两个 L4 版本');
+      return;
+    }
+    if (abVersionA === abVersionB) {
+      setAbMessage('两个版本必须不同');
+      return;
+    }
+    setAbRunning(true);
+    setAbView(null);
+    setAbMessage('已提交 A/B 生成（两次，可能耗时较长）…');
+    try {
+      const started = await api.startAbTest(abChapterId, { versionA: abVersionA, versionB: abVersionB });
+      const task = await api.waitForTask(started.taskId, { intervalMs: 600, timeoutMs: 240_000 });
+      if (task.status !== 'completed') {
+        throw new Error(task.errorCode ?? `A/B 任务未完成（${task.status}）`);
+      }
+      const view = await api.getAbTest(started.abTestId);
+      setAbView(view);
+      setAbMessage('A/B 生成完成：可并排对比并选用其一');
+    } catch (catchError) {
+      setAbMessage(catchError instanceof ApiError ? catchError.message : 'A/B 生成失败');
+    } finally {
+      setAbRunning(false);
+    }
+  };
+
+  const chooseAb = async (chosen: 'a' | 'b'): Promise<void> => {
+    if (abView === null) return;
+    try {
+      await api.chooseAbTest(abView.abTest.id, { chosen });
+      setAbView({
+        ...abView,
+        abTest: { ...abView.abTest, chosen: chosen === 'b' },
+      });
+      notify(
+        `已选用 ${chosen.toUpperCase()}`,
+        `理由与选择已写入 prompt_ab_tests；所选版本已采纳为章节正文`,
+      );
+    } catch (catchError) {
+      setAbMessage(catchError instanceof ApiError ? catchError.message : '选用失败');
+    }
+  };
 
   const toggleAck = async (next: boolean): Promise<void> => {
     setExfiltrationAck(next);
@@ -750,32 +891,203 @@ export function SettingsPage(): ReactElement {
                 label: '提示词',
                 content: (
                   <div className="stack">
-                    <div className="form-grid">
-                      <div className="field">
-                        <label htmlFor="prompt-layer">层级</label>
-                        <select id="prompt-layer" value={promptLayer} onChange={(event) => setPromptLayer(event.target.value)}>
-                          {['L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'L7'].map((layer) => <option key={layer}>{layer}</option>)}
-                        </select>
-                      </div>
-                    </div>
                     <div className="field">
-                      <label htmlFor="prompt-content">模板内容</label>
-                      <textarea id="prompt-content" rows={6} value={promptContent} onChange={(event) => setPromptContent(event.target.value)} />
+                      <label htmlFor="prompt-layer">层级（L1–L7）</label>
+                      <select
+                        id="prompt-layer"
+                        aria-label="提示词层级"
+                        value={promptLayer}
+                        onChange={(event) =>
+                          setPromptLayer(event.target.value as 'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'L6' | 'L7')
+                        }
+                      >
+                        {(['L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'L7'] as const).map((layer) => {
+                          const template = prompts.find((item) => item.layer === layer);
+                          return (
+                            <option key={layer} value={layer}>
+                              {layer}
+                              {template === undefined
+                                ? ' · 未配置模板'
+                                : ` · 当前 v${String(template.currentVersion?.versionNo ?? '?')}（${String(template.versions.length)} 个版本）`}
+                            </option>
+                          );
+                        })}
+                      </select>
                     </div>
-                    {promptError === '' ? null : <p role="alert" style={{ color: 'var(--accent-ink)' }}>{promptError}</p>}
-                    {violations.length === 0 ? null : (
-                      <div className="stack">
-                        <h3>命中片段</h3>
-                        <HighlightedContent content={promptContent} violations={violations} />
-                        <ul className="list-plain">
-                          {violations.map((violation, index) => (
-                            <li key={`${violation.ruleId}-${String(index)}`}><span>{violation.ruleId}</span><span className="muted">{violation.message}</span></li>
+
+                    {selectedTemplate === null ? (
+                      <p className="muted" data-testid="prompt-empty">
+                        该层还没有模板：新建模板后即可管理版本（L1/L2/L3/L4/L5/L6/L7 默认已播种占位模板）。
+                      </p>
+                    ) : (
+                      <>
+                        <div className="field">
+                          <label htmlFor="prompt-content">
+                            模板内容（当前 v{String(selectedTemplate.currentVersion?.versionNo ?? '?')}，保存即生成新版本）
+                          </label>
+                          <textarea
+                            id="prompt-content"
+                            aria-label="模板内容"
+                            rows={8}
+                            value={promptContent}
+                            onChange={(event) => setPromptContent(event.target.value)}
+                          />
+                        </div>
+                        {violations.length > 0 ? (
+                          <div className="stack" data-testid="purity-block">
+                            <p role="alert" style={{ color: 'var(--accent-ink)' }}>{promptError}</p>
+                            <HighlightedContent content={promptContent} violations={violations} />
+                            <ul className="list-plain">
+                              {violations.map((violation, index) => (
+                                <li key={`${violation.ruleId}-${String(index)}`}>
+                                  <span>{violation.ruleId}</span>
+                                  <span className="muted">
+                                    {violation.message}
+                                    {violation.excerpt === '' ? '' : ` · 「${violation.excerpt}」`}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ) : promptError === '' ? null : (
+                          <p role="alert" style={{ color: 'var(--accent-ink)' }}>{promptError}</p>
+                        )}
+                        <p className="muted">保存前服务端跑同一个纯净检查；审核/合规类指令会被拦截（EX-17）并高亮命中片段。</p>
+                        <div className="row">
+                          <Button variant="primary" onClick={() => void savePrompt()}>保存为新版本</Button>
+                        </div>
+
+                        <h3>版本历史</h3>
+                        <ul className="list-plain" aria-label="版本历史">
+                          {selectedTemplate.versions.map((version) => (
+                            <li key={version.id} data-testid={`prompt-version-${String(version.versionNo)}`}>
+                              <label>
+                                <input
+                                  type="checkbox"
+                                  aria-label={`选择 v${String(version.versionNo)} 对比`}
+                                  checked={compareA === version.id || compareB === version.id}
+                                  onChange={() => toggleCompare(version.id)}
+                                />{' '}
+                                v{String(version.versionNo)}
+                                {version.id === selectedTemplate.currentVersionId ? ' · 当前' : ''}
+                              </label>
+                              <span className="muted">
+                                {new Date(version.createdAt).toLocaleString('zh-CN')} · {version.createdBy}
+                              </span>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => void rollbackPromptVersion(version.id)}
+                                disabled={version.id === selectedTemplate.currentVersionId}
+                              >
+                                回滚到 v{String(version.versionNo)}
+                              </Button>
+                            </li>
                           ))}
                         </ul>
-                      </div>
+                        <p className="muted">
+                          勾选两个版本进行对比（已选 {(compareA === '' ? 0 : 1) + (compareB === '' ? 0 : 1)}/2）；回滚只切换当前版本，历史不删除。
+                        </p>
+
+                        {compareRows.length === 0 ? null : (
+                          <Panel
+                            title={`版本对比 v${String(versionOf(compareA)?.versionNo ?? '?')} ↔ v${String(versionOf(compareB)?.versionNo ?? '?')}（相似度 ${(similarityOf(compareRows) * 100).toFixed(1)}%）`}
+                          >
+                            <div className="grid grid--2">
+                              <div>
+                                <h3>v{String(versionOf(compareA)?.versionNo ?? '?')}</h3>
+                                <pre className="mono" style={{ whiteSpace: 'pre-wrap' }}>{versionOf(compareA)?.content ?? ''}</pre>
+                              </div>
+                              <div>
+                                <h3>v{String(versionOf(compareB)?.versionNo ?? '?')}</h3>
+                                <pre className="mono" style={{ whiteSpace: 'pre-wrap' }}>{versionOf(compareB)?.content ?? ''}</pre>
+                              </div>
+                            </div>
+                            <h3>差异行</h3>
+                            <ul className="list-plain" aria-label="版本差异行">
+                              {compareRows.filter((row) => row.kind === 'change').map((row, index) => (
+                                <li key={`diff-${String(index)}`}>
+                                  <span className="mono">- {row.left === '' ? '（空）' : row.left}</span>
+                                  <span className="mono">+ {row.right === '' ? '（空）' : row.right}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </Panel>
+                        )}
+                      </>
                     )}
-                    <p className="muted">保存前调用与服务端同一个 PromptPurityGuard；审核/合规类指令会被拦截（EX-17）。</p>
-                    {promptDrafts.length === 0 ? null : <p className="muted">已保存模板草稿 {promptDrafts.length} 份（本地设置，后续接入提示词库）。</p>}
+
+                    <h3>A/B 对比（章节 L4 模板）</h3>
+                    <div className="form-grid">
+                      <div className="field">
+                        <label htmlFor="ab-chapter">章节</label>
+                        <select
+                          id="ab-chapter"
+                          aria-label="A/B 章节"
+                          value={abChapterId}
+                          onChange={(event) => setAbChapterId(event.target.value)}
+                        >
+                          {chapters.length === 0 ? <option value="">（暂无章节）</option> : null}
+                          {chapters.map((chapter) => (
+                            <option key={chapter.id} value={chapter.id}>
+                              第 {String(chapter.chapterNo)} 章 {chapter.title ?? ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      {(['a', 'b'] as const).map((side) => {
+                        const versions = prompts.find((item) => item.layer === 'L4')?.versions ?? [];
+                        const value = side === 'a' ? abVersionA : abVersionB;
+                        const setter = side === 'a' ? setAbVersionA : setAbVersionB;
+                        return (
+                          <div className="field" key={side}>
+                            <label htmlFor={`ab-version-${side}`}>版本 {side.toUpperCase()}</label>
+                            <select
+                              id={`ab-version-${side}`}
+                              aria-label={`A/B 版本 ${side.toUpperCase()}`}
+                              value={value}
+                              onChange={(event) => setter(event.target.value)}
+                            >
+                              {versions.length === 0 ? <option value="">（L4 暂无版本）</option> : null}
+                              {versions.map((version) => (
+                                <option key={version.id} value={version.id}>
+                                  v{String(version.versionNo)} {version.id === prompts.find((item) => item.layer === 'L4')?.currentVersionId ? '（当前）' : ''}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div className="row">
+                      <Button onClick={() => void startAb()} disabled={abRunning || abChapterId === ''}>
+                        {abRunning ? 'A/B 生成中…' : '生成 A/B'}
+                      </Button>
+                      {abMessage === '' ? null : <span className="muted" data-testid="ab-message">{abMessage}</span>}
+                    </div>
+                    {abView === null ? null : (
+                      <>
+                        <Panel title="A/B 结果（并排对比）">
+                          <div className="grid grid--2">
+                            <div>
+                              <h3>A · v{String(abView.promptA?.versionNo ?? '?')}</h3>
+                              <pre className="mono" data-testid="ab-body-a" style={{ whiteSpace: 'pre-wrap' }}>{abView.a?.body ?? '（未生成）'}</pre>
+                              <Button size="sm" onClick={() => void chooseAb('a')}>选用 A</Button>
+                            </div>
+                            <div>
+                              <h3>B · v{String(abView.promptB?.versionNo ?? '?')}</h3>
+                              <pre className="mono" data-testid="ab-body-b" style={{ whiteSpace: 'pre-wrap' }}>{abView.b?.body ?? '（未生成）'}</pre>
+                              <Button size="sm" onClick={() => void chooseAb('b')}>选用 B</Button>
+                            </div>
+                          </div>
+                          <p className="muted">
+                            {abView.abTest.chosen === null
+                              ? '尚未选用；选用会写入 prompt_ab_tests 并采纳为章节正文。'
+                              : `已选用 ${abView.abTest.chosen ? 'B' : 'A'}`}
+                          </p>
+                        </Panel>
+                      </>
+                    )}
                   </div>
                 ),
               },
