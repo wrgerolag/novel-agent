@@ -60,7 +60,8 @@
     "fault:proxy": "tsx ops/fault/proxy.ts",
     "fault:ratelimit": "tsx ops/fault/ratelimit.ts",
     "fault:crash": "tsx ops/ai08-crash.ts",
-    "trial2": "tsx ops/trial-run-v2.ts"
+    "trial2": "tsx ops/trial-run-v2.ts",
+    "qa:report": "tsx ops/qa02-report.ts"
   },
   "devDependencies": {
     "@types/node": "^22",

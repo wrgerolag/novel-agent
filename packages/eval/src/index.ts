@@ -39,3 +39,16 @@ export type SuiteId = NovelId;
 
 /** 评测侧复用的 API 结果形状（HTTP 客户端方式，不直连 DB）。 */
 export type EvalApiResult<T> = ApiResult<T>;
+
+// ── QA-02 统计规则（附录 H） ──
+export {
+  cohenKappa,
+  consistencyDensity,
+  consistencySlope,
+  DEFAULT_SEED,
+  judgeMetric,
+  kappaBootstrapCi,
+  METRIC_VERSION,
+  renderQa02Report,
+} from './qa02';
+export type { Ci, MetricJudgement, MetricResult, ProportionInput, Qa02Input, QaConclusion } from './qa02';
