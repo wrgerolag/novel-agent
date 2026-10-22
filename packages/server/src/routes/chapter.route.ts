@@ -473,4 +473,14 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     });
   }
 
+  // S2-AI-05：回退到章检查点（后继章节标 stale，返回数量与清单）。
+  app.post('/tasks/:id/rollback', async (request, reply) => {
+    const body = request.body === undefined ? {} : bodyOf(request);
+    return send(
+      reply,
+      request,
+      await runtime.controlTask(params(request).id ?? '', 'rollback', body),
+    );
+  });
+
 }

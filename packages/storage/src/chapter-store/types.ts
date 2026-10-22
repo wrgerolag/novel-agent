@@ -18,6 +18,9 @@ export interface ChapterSummaryRecord {
   readonly adoptedVersionId: string | null;
   readonly wordCount: number;
   readonly rowVersion: number;
+  /** S2-AI-05：回退导致的上游变更标记。 */
+  readonly staleAt?: Date | null;
+  readonly staleReason?: string | null;
   readonly updatedAt: Date;
 }
 
@@ -223,6 +226,14 @@ export interface UpdateGenerationMetaInput {
 
 export interface TaskControlResult {
   readonly task: TaskSummaryRecord;
+  /** 回退动作：被标记 stale 的后继章节（task rollback 才有）。 */
+  readonly staleChapters?: readonly { readonly id: string; readonly chapterNo: number }[];
+}
+
+/** 回退任务到某个章检查点（S2-AI-05）。 */
+export interface TaskRollbackInput {
+  readonly toChapterNo: number;
+  readonly reason?: string;
 }
 
 /** 指定章号的当前正文（上一章必需前驱，PRD FR-06 v1.3）。 */
@@ -558,5 +569,15 @@ export interface ChapterStore {
 
   listTasks(input: { workId?: string; status?: string; cursor?: string; limit?: number }): Promise<{ items: readonly TaskSummaryRecord[]; nextCursor: string | null }>;
   getTaskDetail(id: string): Promise<TaskDetailRecord | null>;
-  controlTask(id: string, action: 'pause' | 'resume' | 'cancel' | 'retry'): Promise<TaskControlResult>;
+  controlTask(
+    id: string,
+    action: 'pause' | 'resume' | 'cancel' | 'retry' | 'rollback',
+    options?: TaskRollbackInput,
+  ): Promise<TaskControlResult>;
+  /** 回退后把 > chapterNo 的有正文章节标记 stale，返回受影响清单（幂等：重复调用返回同一清单）。 */
+  markChaptersStaleAfter(
+    workId: string,
+    chapterNo: number,
+    reason: string,
+  ): Promise<readonly { readonly id: string; readonly chapterNo: number }[]>;
 }

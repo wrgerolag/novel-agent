@@ -81,6 +81,8 @@ async function inTransaction<T>(pool: Pool, fn: (client: PoolClient) => Promise<
 }
 
 interface ChapterRow extends Record<string, unknown> {
+  stale_at?: Date | null;
+  stale_reason?: string | null;
   id: string;
   work_id: string;
   chapter_no: number;
@@ -96,7 +98,7 @@ interface ChapterRow extends Record<string, unknown> {
 }
 
 const CHAPTER_COLUMNS =
-  'id, work_id, chapter_no, volume_no, title, order_index, status, current_version_id, adopted_version_id, word_count, row_version, updated_at';
+  'id, work_id, chapter_no, volume_no, title, order_index, status, current_version_id, adopted_version_id, word_count, row_version, stale_at, stale_reason, updated_at';
 
 const toChapter = (row: ChapterRow): ChapterSummaryRecord => ({
   id: row.id,
@@ -110,6 +112,8 @@ const toChapter = (row: ChapterRow): ChapterSummaryRecord => ({
   adoptedVersionId: row.adopted_version_id,
   wordCount: row.word_count,
   rowVersion: row.row_version,
+  staleAt: row.stale_at ?? null,
+  staleReason: row.stale_reason ?? null,
   updatedAt: row.updated_at,
 });
 
@@ -402,6 +406,26 @@ async function readTaskDetail(q: Queryable, id: string): Promise<TaskDetailRecor
   };
 }
 
+/** 标记 > chapterNo 的有正文章节为 stale（返回完整受影响清单，重复调用结果一致）。 */
+async function markStale(
+  q: Queryable,
+  workId: string,
+  chapterNo: number,
+  reason: string,
+): Promise<readonly { readonly id: string; readonly chapterNo: number }[]> {
+  const result = await q.query<{ id: string; chapter_no: number }>(
+    `UPDATE chapters
+        SET stale_at = COALESCE(stale_at, now()), stale_reason = $3, updated_at = now()
+      WHERE work_id = $1 AND chapter_no > $2 AND deleted_at IS NULL
+        AND current_version_id IS NOT NULL
+      RETURNING id, chapter_no`,
+    [workId, chapterNo, reason],
+  );
+  return result.rows
+    .map((row) => ({ id: row.id, chapterNo: row.chapter_no }))
+    .sort((a, b) => a.chapterNo - b.chapterNo);
+}
+
 export function createChapterStore(pool: Pool): ChapterStore {
   return {
     async listChapters(workId: string, input: ListChaptersInput = {}) {
@@ -600,6 +624,7 @@ export function createChapterStore(pool: Pool): ChapterStore {
         const updated = await client.query<ChapterRow>(
           `UPDATE chapters
               SET current_version_id = $2, word_count = $3, status = 'draft',
+                  stale_at = NULL, stale_reason = NULL,
                   row_version = row_version + 1, updated_at = now()
             WHERE id = $1 RETURNING ${CHAPTER_COLUMNS}`,
           [input.chapterId, version.id, wordCount],
@@ -652,6 +677,7 @@ export function createChapterStore(pool: Pool): ChapterStore {
         const updated = await client.query<ChapterRow>(
           `UPDATE chapters
               SET current_version_id = $2, word_count = $3, status = 'draft',
+                  stale_at = NULL, stale_reason = NULL,
                   row_version = row_version + 1, updated_at = now()
             WHERE id = $1 RETURNING ${CHAPTER_COLUMNS}`,
           [chapterId, version.id, version.wordCount],
@@ -1637,7 +1663,11 @@ export function createChapterStore(pool: Pool): ChapterStore {
       return readTaskDetail(pool, id);
     },
 
-    async controlTask(id, action) {
+    async markChaptersStaleAfter(workId, chapterNo, reason) {
+      return markStale(pool, workId, chapterNo, reason);
+    },
+
+    async controlTask(id, action, options) {
       return inTransaction(pool, async (client) => {
         const current = await client.query<TaskRow>(
           `SELECT ${TASK_COLUMNS} FROM tasks WHERE id = $1 FOR UPDATE`,
@@ -1686,6 +1716,46 @@ export function createChapterStore(pool: Pool): ChapterStore {
           );
           return { task: toTask(updated.rows[0] as TaskRow) };
         }
+        if (action === 'rollback') {
+          const toChapterNo = options?.toChapterNo;
+          if (!Number.isInteger(toChapterNo) || (toChapterNo as number) < 1) {
+            throw new StateConflictError('tasks', 'rollback 必须提供正整数 toChapterNo');
+          }
+          const target = toChapterNo as number;
+          await client.query(
+            `UPDATE task_steps
+                SET status = 'pending', attempt = 0, checkpoint_json = NULL,
+                    finished_at = NULL, result_version_id = NULL, updated_at = now()
+              WHERE task_id = $1 AND unit_key ~ '^ch-[0-9]+$'
+                AND ((substring(unit_key from 4))::int) > $2`,
+            [id, target],
+          );
+          await client.query(
+            `UPDATE tasks
+                SET status = CASE WHEN status IN ('completed', 'cancelled') THEN status ELSE 'paused' END,
+                    pause_requested = false,
+                    paused_at = CASE WHEN status IN ('completed', 'cancelled') THEN paused_at ELSE COALESCE(paused_at, now()) END,
+                    current_unit = $2,
+                    done_units = (SELECT count(*) FROM task_steps WHERE task_id = $1 AND status = 'done'),
+                    resume_cursor_json = $3::jsonb,
+                    row_version = row_version + 1, updated_at = now()
+              WHERE id = $1
+              RETURNING ${TASK_COLUMNS}`,
+            [id, `ch-${String(target)}`, JSON.stringify({ chapterNo: target })],
+          );
+          const stale = await markStale(
+            client,
+            task.work_id,
+            target,
+            options?.reason ?? 'task_rollback',
+          );
+          const fresh = await client.query<TaskRow>(
+            `SELECT ${TASK_COLUMNS} FROM tasks WHERE id = $1`,
+            [id],
+          );
+          return { task: toTask(fresh.rows[0] as TaskRow), staleChapters: stale };
+        }
+
         // cancel：幂等；已完成/已取消直接返回当前状态
         if (['completed', 'cancelled'].includes(task.status)) return { task: toTask(task) };
         const updated = await client.query<TaskRow>(

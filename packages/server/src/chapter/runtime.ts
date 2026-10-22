@@ -35,7 +35,6 @@ import {
   type PromptStore,
   type PromptVersionRecord,
   type RepositorySet,
-  type TaskSummaryRecord,
 } from '@novel/storage';
 import type { ModelTaskType } from '@novel/shared-types';
 
@@ -138,7 +137,11 @@ export interface ChapterRuntime {
   getGeneration(id: string): Promise<GenerationDetailRecord>;
   listTasks(input: { workId?: string; status?: string; cursor?: string; limit?: number }): Promise<Record<string, unknown>>;
   getTask(id: string): Promise<Record<string, unknown>>;
-  controlTask(id: string, action: 'pause' | 'resume' | 'cancel' | 'retry'): Promise<TaskSummaryRecord>;
+  controlTask(
+    id: string,
+    action: 'pause' | 'resume' | 'cancel' | 'retry' | 'rollback',
+    input?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>>;
 
   /** 预算（S2-API-02）：读写作品预算与当前用量。 */
   getBudget(workId: string): Promise<Record<string, unknown>>;
@@ -1438,7 +1441,19 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
 
     async rollback(chapterId, versionId) {
       if (versionId === '') throw validationError('versionId 必传');
-      return requireStore().rollback(chapterId, versionId) as unknown as Record<string, unknown>;
+      const result = await requireStore().rollback(chapterId, versionId);
+      // S2-AI-05：回退到本章后，后续有正文的章节标 stale 并列出数量。
+      const stale = await requireStore().markChaptersStaleAfter(
+        result.chapter.workId,
+        result.chapter.chapterNo,
+        'chapter_rollback',
+      );
+      return {
+        version: result.version,
+        chapter: result.chapter,
+        staleChapters: stale,
+        staleCount: stale.length,
+      };
     },
 
     async adopt(chapterId, versionId) {
@@ -2181,12 +2196,30 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       return detail as unknown as Record<string, unknown>;
     },
 
-    async controlTask(id, action) {
-      if (!['pause', 'resume', 'cancel', 'retry'].includes(action)) {
-        throw validationError('action 必须是 pause/resume/cancel/retry');
+    async controlTask(id, action, input) {
+      if (!['pause', 'resume', 'cancel', 'retry', 'rollback'].includes(action)) {
+        throw validationError('action 必须是 pause/resume/cancel/retry/rollback');
+      }
+      if (action === 'rollback') {
+        const raw = input?.toChapterNo ?? input?.to_chapter_no;
+        const toChapterNo = Number(raw);
+        if (!Number.isInteger(toChapterNo) || toChapterNo < 1) {
+          throw validationError('rollback 需要 toChapterNo（正整数）');
+        }
+        const result = await requireStore().controlTask(id, 'rollback', {
+          toChapterNo,
+          ...(typeof input?.reason === 'string' && input.reason.trim() !== ''
+            ? { reason: input.reason.trim() }
+            : {}),
+        });
+        return {
+          task: result.task,
+          staleChapters: result.staleChapters ?? [],
+          staleCount: result.staleChapters?.length ?? 0,
+        };
       }
       const result = await requireStore().controlTask(id, action);
-      return result.task;
+      return result.task as unknown as Record<string, unknown>;
     },
 
     async drain() {
