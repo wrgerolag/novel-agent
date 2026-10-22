@@ -4,6 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   ADVERSARIAL_TRANSFORMS,
+  backTranslate,
   computeStyleMetricsSummary,
   correlateStyleScores,
   expectedCalibrationError,
@@ -186,6 +187,34 @@ describe('对抗集（S3-AI-03 ⑤）', () => {
     expect(attacked).not.toContain('五味杂陈');
     expect(attacked).not.toContain('空气仿佛凝固');
     expect(attacked).not.toContain('从这一刻起');
+  });
+
+  it('翻译回译走两跳组合；空结果明确报错而不是静默返回空', async () => {
+    const calls: string[] = [];
+    const translator = {
+      name: 'stub',
+      async toPivot(text: string) {
+        calls.push('to');
+        return `[${text}]`;
+      },
+      async fromPivot(text: string) {
+        calls.push('from');
+        return text.replace('[', '').replace(']', '');
+      },
+    };
+    const restored = await backTranslate('雨停了。', translator);
+    expect(restored).toBe('雨停了。');
+    expect(calls).toEqual(['to', 'from']);
+
+    await expect(backTranslate('雨停了。', {
+      name: 'broken',
+      async toPivot() {
+        return '';
+      },
+      async fromPivot(text: string) {
+        return text;
+      },
+    })).rejects.toThrow(/中介文本为空/u);
   });
 
   it('退化聚合给出均值差、仍 ≥55 比例与掉分数', () => {

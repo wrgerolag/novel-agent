@@ -11,6 +11,7 @@
 'use strict';
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { basename, dirname, resolve } from 'node:path';
 
 import {
@@ -32,8 +33,10 @@ import {
   renderStyleReport,
   summarizeDegradation,
 } from '../packages/eval/src/aistyle';
+import { backTranslate } from '../packages/eval/src/aistyle';
 import type {
   AdversarialCase,
+  BackTranslator,
   StyleCorrelationRow,
   StyleMetrics,
 } from '../packages/eval/src/aistyle';
@@ -264,7 +267,18 @@ function scoreText(text: string, calibration: AiStyleCalibration): { score: numb
   return { score: report.score, band: report.band };
 }
 
-function runAdversarial(): void {
+async function loadTranslator(): Promise<BackTranslator | null> {
+  const path = argOf('translator');
+  if (path === '') return null;
+  const absolute = resolve(process.cwd(), path);
+  if (!existsSync(absolute)) throw new Error(`翻译器模块不存在：${path}`);
+  const module = (await import(pathToFileURL(absolute).href)) as { createTranslator?: () => BackTranslator };
+  const create = module.createTranslator;
+  if (create === undefined) throw new Error(`${path} 必须导出 createTranslator(): { name, toPivot, fromPivot }`);
+  return create();
+}
+
+async function runAdversarial(): Promise<void> {
   const { hash, samples } = loadCorpus();
   const calibration = calibrationPath();
   const targets = samples.filter((sample) => sample.label === 'ai');
@@ -289,11 +303,32 @@ function runAdversarial(): void {
       });
     }
   }
+
+  // 翻译回译：只在显式注入外部翻译器时参与；否则如实标 skipped，不伪造这一族。
+  const translator = await loadTranslator();
+  const skipped: string[] = [];
+  if (translator === null) {
+    skipped.push('back_translation（需 --translator=<导出 createTranslator 的模块>，未注入即跳过，不伪造）');
+  } else {
+    for (const sample of targets) {
+      const before = scoreText(sample.text, calibration);
+      const restored = await backTranslate(sample.text, translator);
+      const after = scoreText(restored, calibration);
+      cases.push({
+        sampleId: sample.id,
+        transform: `back_translation:${translator.name}`,
+        before: before.score,
+        after: after.score,
+        beforeBand: before.band,
+        afterBand: after.band,
+      });
+    }
+  }
+
   const rows = summarizeDegradation(cases);
   const generatedAt = new Date().toISOString();
   const reportPath = resolve(process.cwd(), argOf('out', `bench/reports/${generatedAt.slice(0, 10)}-ai-style-adversarial-v1.md`));
   const jsonPath = resolve(process.cwd(), argOf('json-out', reportPath.replace(/\.md$/u, '.json')));
-  const skipped = ['back_translation（需外部翻译器，未注入即跳过，不伪造）'];
   writeFile(reportPath, renderAdversarialReport({
     corpusHash: hash,
     generatedAt,
@@ -345,6 +380,6 @@ function runCorrelation(): void {
 const selected = mode();
 if (selected === 'check') runCheck();
 else if (selected === 'baseline') runBaseline();
-else if (selected === 'adversarial') runAdversarial();
 else if (selected === 'correlation') runCorrelation();
+else if (selected === 'adversarial') void runAdversarial();
 else runEval();

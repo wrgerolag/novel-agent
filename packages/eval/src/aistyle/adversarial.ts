@@ -157,8 +157,23 @@ export const ADVERSARIAL_TRANSFORMS: Readonly<Record<string, AdversarialTransfor
   style_mimicry: (text, context) => styleMimic(text, context.donor ?? ''),
 };
 
-/** 翻译回译需要外部翻译器，注入后才参与；不注入 = 明确 skipped。 */
-export type BackTranslator = (text: string) => Promise<string>;
+/**
+ * 翻译回译需要外部翻译能力（离线不可确定性复现），因此做成注入项。
+ * 两跳都要走：正向到中介语言，再反向回到中文。
+ */
+export interface BackTranslator {
+  readonly name: string;
+  toPivot(text: string): Promise<string>;
+  fromPivot(text: string): Promise<string>;
+}
+
+export async function backTranslate(text: string, translator: BackTranslator): Promise<string> {
+  const pivot = await translator.toPivot(text);
+  if (pivot.trim() === '') throw new Error(`回译中介文本为空（${translator.name}）`);
+  const restored = await translator.fromPivot(pivot);
+  if (restored.trim() === '') throw new Error(`回译结果为空（${translator.name}）`);
+  return restored;
+}
 
 export interface AdversarialCase {
   readonly sampleId: string;
@@ -229,7 +244,7 @@ export function renderAdversarialReport(input: {
     '',
     ...(input.skipped === undefined || input.skipped.length === 0
       ? []
-      : [`未覆盖的对抗族：${input.skipped.join('、')}（需要外部能力，不注入就不伪造）`, '']),
+      : [`未覆盖的对抗族：${input.skipped.join('、')}`, '']),
     '> 口径：对抗报告只呈现退化幅度，**不设「不掉点」门禁**（ADR-23 / QA-02 §9）。',
     '> `style_mimicry` 是句长层面的近似模仿，不等于真实风格迁移强度，不可据此解读为「已能绕过」。',
   ];
