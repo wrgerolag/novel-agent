@@ -388,6 +388,27 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     return send(reply, request, await runtime.getAiStyleReport(params(request).id ?? ''));
   });
 
+  // ── 文风风险审查项与反馈（S3-AI-03；#63）：只提示不拦截 ────────────────
+  app.get('/works/:id/style-findings', async (request, reply) => {
+    const query = request.query === undefined ? {} : (request.query as Record<string, unknown>);
+    return send(
+      reply,
+      request,
+      await runtime.listStyleFindings(params(request).id ?? '', {
+        ...query,
+        ...(typeof query.chapterId === 'string' ? { chapterId: query.chapterId } : {}),
+      }),
+    );
+  });
+
+  app.get('/works/:id/ai-style-trend', async (request, reply) => {
+    return send(reply, request, await runtime.getStyleFindingTrend(params(request).id ?? ''));
+  });
+
+  app.post('/style-findings/:id/feedback', async (request, reply) => {
+    return send(reply, request, await runtime.updateStyleFinding(params(request).id ?? '', bodyOf(request)));
+  });
+
   // ── 一致性校验（S2-AI-03；FR-07 LLM 层 + 忽略回流 + 校准） ─────────────
   app.post('/chapters/:id/consistency-checks', async (request, reply) => {
     return send(reply, request, await runtime.runConsistencyCheck(params(request).id ?? ''));

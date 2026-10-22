@@ -53,4 +53,17 @@ describe('API 插件组合', () => {
     expect(body.code).toBe('E_NOT_FOUND');
     expect(typeof body.requestId).toBe('string');
   });
+
+  it('#62/#63 文风风险路由已注册（只验挂载，业务由真库测试覆盖）', () => {
+    // 用 hasRoute 而不是匹配 printRoutes 文本：路由树会按前缀折叠，子串断言不稳。
+    for (const [method, url] of [
+      ['POST', '/api/v1/chapters/:id/ai-style'],
+      ['GET', '/api/v1/chapters/:id/ai-style'],
+      ['GET', '/api/v1/works/:id/style-findings'],
+      ['GET', '/api/v1/works/:id/ai-style-trend'],
+      ['POST', '/api/v1/style-findings/:id/feedback'],
+    ] as const) {
+      expect(app.hasRoute({ method: method as 'GET', url })).toBe(true);
+    }
+  });
 });

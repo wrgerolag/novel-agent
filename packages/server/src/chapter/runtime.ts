@@ -190,6 +190,10 @@ export interface ChapterRuntime {
   /** AI 文风风险（S3-AI-02；FR-23）：异步旁路诊断，只提示不拦截。 */
   runAiStyleCheck(chapterId: string): Promise<Record<string, unknown>>;
   getAiStyleReport(chapterId: string): Promise<Record<string, unknown>>;
+  /** 文风风险审查项与反馈（S3-AI-03；#63）：列表 / 趋势 / 忽略 / 判定回流。 */
+  listStyleFindings(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  getStyleFindingTrend(workId: string): Promise<Record<string, unknown>>;
+  updateStyleFinding(id: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
   ignoreConsistencyIssue(id: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
   reopenConsistencyIssue(id: string): Promise<Record<string, unknown>>;
   importConsistencyCalibration(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -1344,6 +1348,22 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       .slice(0, 32);
   }
 
+  /** 文风风险审查项指纹（S3-AI-03；架构 §8.5.1）：同版本同区间同 kind → 同键，忽略后不再重复提示。 */
+  function styleIssueKeyOf(input: {
+    readonly chapterId: string;
+    readonly versionId: string | null;
+    readonly kind: string;
+    readonly span: readonly [number, number];
+  }): string {
+    return createHash('sha256')
+      .update(
+        `${input.chapterId}|${input.versionId ?? ''}|${AI_STYLE_VERSION}|${input.kind}|${String(input.span[0])}|${String(input.span[1])}`,
+        'utf8',
+      )
+      .digest('hex')
+      .slice(0, 32);
+  }
+
   interface LlmLayerOutcome {
     readonly status: 'completed' | 'skipped';
     readonly reason?: string;
@@ -2329,6 +2349,45 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           hitsJson: { hits: metrics.hits },
           detectorVersion: AI_STYLE_VERSION,
         });
+        // S3-AI-03：证据落为审查项（#63 的数据源）。low 不产条目（无可审内容）；
+        // 已忽略的同键不再写回；写失败只丢审查项，不影响风险报告本身。
+        const versionId = detail.currentVersion?.id ?? null;
+        let findingCount: number | null = 0;
+        if (report.band !== 'low') {
+          const ignored = await st
+            .listIgnoredStyleIssueKeys(detail.chapter.workId, AI_STYLE_VERSION)
+            .catch(() => [] as readonly string[]);
+          const inputs = report.evidence
+            .map((item) => ({
+              workId: detail.chapter.workId,
+              chapterId,
+              versionId,
+              kind: item.kind,
+              severity: report.band === 'high' || report.band === 'very_high' ? 'warn' as const : 'hint' as const,
+              spanStart: item.span[0],
+              spanEnd: item.span[1],
+              quote: item.quote,
+              evidence: { label: item.label, suggestion: item.suggestion },
+              metric: { ...item.metric },
+              score: report.score,
+              band: report.band,
+              confidence: report.confidence,
+              detectorVersion: AI_STYLE_VERSION,
+              issueKey: styleIssueKeyOf({ chapterId, versionId, kind: item.kind, span: item.span }),
+            }))
+            .filter((item) => !ignored.includes(item.issueKey));
+          // 审查项写失败不影响风险报告本身，但必须留痕：null 表示「没写成」，
+          // 不能写成 0——那会被读成「本章没有问题」。
+          findingCount = inputs.length === 0 ? 0 : await st
+            .saveStyleFindings(inputs)
+            .catch((error: unknown) => {
+              logger.warn('文风风险审查项写入失败（风险报告仍已落库）', {
+                chapterId,
+                err: error instanceof Error ? error.message : String(error),
+              });
+              return null;
+            });
+        }
         if (repos !== null) {
           await repos.events
             .record({
@@ -2341,6 +2400,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
                 confidence: report.confidence,
                 detectorVersion: AI_STYLE_VERSION,
                 status: 'completed',
+                findings: findingCount,
               },
             })
             .catch(() => undefined);
@@ -2350,6 +2410,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           chapterId,
           versionId: saved.versionId,
           detectorVersion: AI_STYLE_VERSION,
+          findings: findingCount,
           report,
         };
       } catch (error) {
@@ -2378,6 +2439,107 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         chapterId,
         versionId: saved.versionId,
         report: saved.metricsJson.aiStyle ?? null,
+      };
+    },
+
+    async listStyleFindings(workId, input) {
+      const st = requireStore();
+      const rawStatus = input.status === undefined || input.status === null || input.status === ''
+        ? null
+        : String(input.status);
+      if (rawStatus !== null && !['open', 'ignored', 'resolved'].includes(rawStatus)) {
+        throw validationError('status 只能是 open / ignored / resolved');
+      }
+      const status: 'open' | 'ignored' | 'resolved' | null =
+        rawStatus === 'open' || rawStatus === 'ignored' || rawStatus === 'resolved' ? rawStatus : null;
+      const limit = typeof input.limit === 'number' ? Math.max(1, Math.min(200, input.limit)) : 100;
+      const items = await st.listStyleFindings({
+        workId,
+        ...(typeof input.chapterId === 'string' && input.chapterId !== '' ? { chapterId: input.chapterId } : {}),
+        status,
+        detectorVersion: AI_STYLE_VERSION,
+        limit,
+      });
+      return {
+        items: items.map((item) => ({
+          id: item.id,
+          chapterId: item.chapterId,
+          versionId: item.versionId,
+          kind: item.kind,
+          severity: item.severity,
+          span: [item.spanStart, item.spanEnd],
+          quote: item.quote,
+          evidence: item.evidence,
+          metric: item.metric,
+          score: item.score,
+          band: item.band,
+          confidence: item.confidence,
+          status: item.status,
+          ignoreReason: item.ignoreReason ?? null,
+          feedbackLabel: item.feedbackLabel ?? null,
+          detectorVersion: item.detectorVersion,
+          issueKey: item.issueKey,
+          createdAt: item.createdAt.toISOString(),
+        })),
+      };
+    },
+
+    async getStyleFindingTrend(workId) {
+      const st = requireStore();
+      const [rows, calibration] = await Promise.all([
+        st.getStyleFindingTrend(workId, AI_STYLE_VERSION),
+        st.getStyleFindingCalibration(workId, AI_STYLE_VERSION),
+      ]);
+      return {
+        detectorVersion: AI_STYLE_VERSION,
+        // 趋势只列「有检测记录」的章；未算过的章不补零，避免把「没测」读成「低风险」。
+        items: rows.map((row) => ({
+          chapterNo: row.chapterNo,
+          chapterId: row.chapterId,
+          versionId: row.versionId,
+          score: row.score,
+          band: row.band,
+          confidence: row.confidence,
+          findings: row.findings,
+          openFindings: row.openFindings,
+          detectedAt: row.detectedAt === null ? null : row.detectedAt.toISOString(),
+        })),
+        calibration,
+      };
+    },
+
+    /** #63 反馈：状态（忽略/撤销/已解决）与人工判定（tp/fp/unsure）可在一次调用里写。 */
+    async updateStyleFinding(id, input) {
+      const st = requireStore();
+      const status = input.status === undefined || input.status === null ? null : String(input.status);
+      const label = input.label === undefined || input.label === null ? null : String(input.label);
+      if (status === null && label === null) {
+        throw validationError('至少提供 status（ignored/resolved/open）或 label（tp/fp/unsure）');
+      }
+      if (status !== null && !['ignored', 'resolved', 'open'].includes(status)) {
+        throw validationError('status 只能是 ignored / resolved / open');
+      }
+      if (label !== null && !['tp', 'fp', 'unsure'].includes(label)) {
+        throw validationError('label 只能是 tp / fp / unsure');
+      }
+      const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
+      if (status === 'ignored' && reason === '') {
+        throw validationError('忽略审查项必须填写 reason（区分「不采纳」与「确实是误报」）');
+      }
+      let record = null;
+      if (status === 'ignored') record = await st.ignoreStyleFinding(id, reason);
+      else if (status === 'resolved') record = await st.resolveStyleFinding(id);
+      else if (status === 'open') record = await st.reopenStyleFinding(id);
+      if (label !== null) {
+        record = await st.setStyleFindingFeedback(id, label as 'tp' | 'fp' | 'unsure');
+      }
+      if (record === null) throw notFoundError(`审查项 ${id} 不存在`);
+      return {
+        id: record.id,
+        status: record.status,
+        ignoreReason: record.ignoreReason ?? null,
+        feedbackLabel: record.feedbackLabel ?? null,
+        issueKey: record.issueKey,
       };
     },
 

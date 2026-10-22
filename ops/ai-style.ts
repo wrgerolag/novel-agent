@@ -10,7 +10,7 @@
  */
 'use strict';
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 
 import {
@@ -20,14 +20,23 @@ import {
 } from '../packages/ai-engine/src/style/ai-style';
 import type { AiStyleCalibration, AiStyleSample } from '../packages/ai-engine/src/style/ai-style';
 import {
+  ADVERSARIAL_TRANSFORMS,
+  correlateStyleScores,
   computeStyleMetricsSummary,
   computeStyleSlices,
   judgeStyleGates,
   judgeStyleRegressions,
   parseCorpusManifest,
+  renderAdversarialReport,
+  renderStyleCorrelationReport,
   renderStyleReport,
+  summarizeDegradation,
 } from '../packages/eval/src/aistyle';
-import type { StyleMetrics } from '../packages/eval/src/aistyle';
+import type {
+  AdversarialCase,
+  StyleCorrelationRow,
+  StyleMetrics,
+} from '../packages/eval/src/aistyle';
 
 function argOf(name: string, fallback = ''): string {
   const prefix = `--${name}=`;
@@ -35,9 +44,11 @@ function argOf(name: string, fallback = ''): string {
   return found === undefined ? fallback : found.slice(prefix.length);
 }
 
-function mode(): 'check' | 'baseline' | 'eval' {
+function mode(): 'check' | 'baseline' | 'eval' | 'adversarial' | 'correlation' {
   const value = argOf('mode', 'eval');
-  if (value === 'check' || value === 'baseline' || value === 'eval') return value;
+  if (value === 'check' || value === 'baseline' || value === 'eval' || value === 'adversarial' || value === 'correlation') {
+    return value;
+  }
   throw new Error(`未知 mode：${value}`);
 }
 
@@ -141,6 +152,22 @@ function runBaseline(): void {
   );
 }
 
+function previousPath(): string {
+  const explicit = argOf('previous');
+  if (explicit !== '' && explicit !== 'auto') return resolve(process.cwd(), explicit);
+  if (explicit !== 'auto') return '';
+  // nightly：`--previous=auto` 取 bench/reports 里最新一份 *-ai-style-v1.json，
+  // 避免每次手工拼日期、也避免把不存在的路径当「没有上一轮」。
+  const dir = resolve(process.cwd(), 'bench/reports');
+  if (!existsSync(dir)) return '';
+  const candidates = readdirSync(dir)
+    .filter((name) => name.endsWith('-ai-style-v1.json'))
+    .sort()
+    .reverse();
+  const newest = candidates[0];
+  return newest === undefined ? '' : resolve(dir, newest);
+}
+
 function previousMetrics(path: string): { readonly metrics: StyleMetrics; readonly corpusHash: string } | null {
   if (path === '' || !existsSync(resolve(process.cwd(), path))) return null;
   const parsed = JSON.parse(readFileSync(resolve(process.cwd(), path), 'utf8')) as {
@@ -162,7 +189,8 @@ function runEval(): void {
   const metrics = computeStyleMetricsSummary(scored);
   const gates = judgeStyleGates(scored, metrics);
   const slices = computeStyleSlices(scored);
-  const previous = previousMetrics(argOf('previous'));
+  const previousFile = previousPath();
+  const previous = previousMetrics(previousFile);
   const regressions = previous === null
     ? undefined
     : judgeStyleRegressions({
@@ -217,7 +245,11 @@ function runEval(): void {
       `TPR@5%：${String(metrics.tprAt5 ?? '-')}`,
       `人类 high：${String(metrics.humanHighRate ?? '-')}`,
       ...(regressions === undefined
-        ? ['回归门禁：未提供 --previous=，跳过（首轮报告没有可比的上一轮）']
+        ? [
+            argOf('previous') === ''
+              ? '回归门禁：未要求对比（nightly 用 --previous=auto）'
+              : '回归门禁：--previous=auto 在 bench/reports 下没找到上一轮 *-ai-style-v1.json（本轮是首轮）',
+          ]
         : regressions.map((row) => `回归 ${row.metric}：${row.conclusion}（${row.reason}）`)),
       `报告：${reportPath}`,
       '',
@@ -227,7 +259,92 @@ function runEval(): void {
   if (process.argv.includes('--strict') && failed) process.exitCode = 1;
 }
 
+function scoreText(text: string, calibration: AiStyleCalibration): { score: number; band: string } {
+  const report = computeAiStyleReport(text, calibration, computeOptions());
+  return { score: report.score, band: report.band };
+}
+
+function runAdversarial(): void {
+  const { hash, samples } = loadCorpus();
+  const calibration = calibrationPath();
+  const targets = samples.filter((sample) => sample.label === 'ai');
+  const donors = samples.filter((sample) => sample.label === 'human');
+  if (targets.length === 0 || donors.length === 0) {
+    throw new Error('对抗集需要同时具备 ai 与 human 样本（donor 取 human）');
+  }
+  const cases: AdversarialCase[] = [];
+  for (const [index, sample] of targets.entries()) {
+    const before = scoreText(sample.text, calibration);
+    for (const [name, transform] of Object.entries(ADVERSARIAL_TRANSFORMS)) {
+      const attacked = transform(sample.text, { donor: donors[index % donors.length]?.text ?? '', seed: index + 1 });
+      if (attacked.trim() === '') continue;
+      const after = scoreText(attacked, calibration);
+      cases.push({
+        sampleId: sample.id,
+        transform: name,
+        before: before.score,
+        after: after.score,
+        beforeBand: before.band,
+        afterBand: after.band,
+      });
+    }
+  }
+  const rows = summarizeDegradation(cases);
+  const generatedAt = new Date().toISOString();
+  const reportPath = resolve(process.cwd(), argOf('out', `bench/reports/${generatedAt.slice(0, 10)}-ai-style-adversarial-v1.md`));
+  const jsonPath = resolve(process.cwd(), argOf('json-out', reportPath.replace(/\.md$/u, '.json')));
+  const skipped = ['back_translation（需外部翻译器，未注入即跳过，不伪造）'];
+  writeFile(reportPath, renderAdversarialReport({
+    corpusHash: hash,
+    generatedAt,
+    scoringMethod: calibration.activeMethod,
+    rows,
+    skipped,
+  }));
+  writeFileSync(jsonPath, `${JSON.stringify({ corpusHash: hash, generatedAt, scoringMethod: calibration.activeMethod, rows, skipped, cases }, null, 2)}\n`, 'utf8');
+  process.stdout.write(
+    [
+      `对抗样本：${String(targets.length)} 段 × ${String(Object.keys(ADVERSARIAL_TRANSFORMS).length)} 族（实际成案 ${String(cases.length)} 条）`,
+      ...rows.map((row) => `${row.transform}：${String(row.meanBefore)} → ${String(row.meanAfter)}（Δ ${String(row.delta)}，仍 ≥55 占 ${String(row.keptHighRate)}）`),
+      ...skipped,
+      `报告：${reportPath}`,
+      '',
+    ].join('\n'),
+  );
+}
+
+function runCorrelation(): void {
+  const path = argOf('input');
+  if (path === '') throw new Error('关联分析需要 --input=<章节关联数据 json>');
+  const parsed = JSON.parse(readFileSync(resolve(process.cwd(), path), 'utf8')) as {
+    rows?: StyleCorrelationRow[];
+  } | StyleCorrelationRow[];
+  const rows = Array.isArray(parsed) ? parsed : parsed.rows;
+  if (!Array.isArray(rows) || rows.length === 0) throw new Error('input 里没有章节关联数据');
+  const result = correlateStyleScores(rows, { ...(argOf('min-chapters') === '' ? {} : { minChapters: Number(argOf('min-chapters')) }) });
+  const generatedAt = new Date().toISOString();
+  const reportPath = resolve(process.cwd(), argOf('out', `bench/reports/${generatedAt.slice(0, 10)}-ai-style-correlation-v1.md`));
+  writeFile(reportPath, renderStyleCorrelationReport(result, { generatedAt, corpusHash: argOf('corpus-hash', 'n/a') }));
+  writeFile(
+    reportPath.replace(/\.md$/u, '.json'),
+    `${JSON.stringify({ generatedAt, result }, null, 2)}\n`,
+  );
+  process.stdout.write(
+    [
+      `章节：${String(result.chapters)}（修改率可比 ${String(result.withModificationRate)}，盲评可比 ${String(result.withBlindRating)}）`,
+      ...result.pairs.map((pair) => `${pair.metric} ρ=${String(pair.rho ?? '-')} → ${pair.conclusion}（${pair.reason}）`),
+      `代理指标：${result.proxyRisk ? '命中' : '未命中'} — ${result.proxyNote}`,
+      `结论：${result.conclusion}`,
+      `报告：${reportPath}`,
+      '',
+    ].join('\n'),
+  );
+  if (process.argv.includes('--strict') && result.proxyRisk) process.exitCode = 1;
+}
+
 const selected = mode();
 if (selected === 'check') runCheck();
 else if (selected === 'baseline') runBaseline();
+else if (selected === 'adversarial') runAdversarial();
+else if (selected === 'correlation') runCorrelation();
 else runEval();

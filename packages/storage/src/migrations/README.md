@@ -17,7 +17,7 @@
 
 - 由 `src/migrator.ts` 按文件名排序逐条执行，每条一个事务（PG 的 DDL 可回滚），并把
   `id / checksum / app_version / duration_ms` 写入 `schema_migrations` 账本。
-- 表数口径：**55 = 54 张业务表 + `schema_migrations`**（v1 基线 47 + `exports` + `review_snapshots` + `recovery_candidates` + 0009 三张 + 0011 一张）。`schema_migrations` 由迁移器建，
+- 表数口径：**56 = 55 张业务表 + `schema_migrations`**（v1 基线 47 + `exports` + `review_snapshots` + `recovery_candidates` + 0009 三张 + 0011 一张 + 0016 `style_findings`）。`schema_migrations` 由迁移器建，
   不写进迁移文件——账本只有一处定义，避免与迁移文件里的 DDL 漂移。
 - 断言表数时排除工具表：`WHERE table_schema = current_schema() AND table_name NOT IN ('__drizzle_migrations')`。
 

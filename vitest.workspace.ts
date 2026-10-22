@@ -21,6 +21,9 @@ export default defineWorkspace([
       pool: 'forks',
       fileParallelism: false,
       setupFiles: ['vitest.setup.ts'],
+      // 备份/恢复类集成套件的 beforeAll 要建库 + pg_dump + 恢复，实测 12–18s，
+      // 默认 10s hookTimeout 会让它随机判失败（断言本身从不超时，故只放宽钩子）。
+      hookTimeout: 30_000,
       // 单 fork：WorkBuddy fs 垫片下多 fork 并发写 vitest SSR 缓存会 EPERM（2026-10-20 实测）
       poolOptions: { forks: { singleFork: true } },
       include: [

@@ -471,6 +471,57 @@ export interface SaveStyleReportInput {
   readonly detectorVersion: string;
 }
 
+/** AI 文风风险审查项（style_findings 表；S3-AI-03；不复用 consistency_issues）。 */
+export interface NewStyleFindingInput {
+  readonly workId: string;
+  readonly chapterId?: string | null;
+  readonly versionId?: string | null;
+  readonly kind: string;
+  readonly severity: 'hint' | 'warn';
+  readonly spanStart: number;
+  readonly spanEnd: number;
+  readonly quote?: string | null;
+  readonly evidence?: Record<string, unknown>;
+  readonly metric?: Record<string, unknown>;
+  readonly score?: number | null;
+  readonly band?: 'low' | 'watch' | 'high' | 'very_high' | null;
+  readonly confidence?: 'low' | 'medium' | 'high' | null;
+  readonly detectorVersion: string;
+  readonly issueKey: string;
+}
+
+export interface StyleFindingRecord extends NewStyleFindingInput {
+  readonly id: string;
+  readonly status: 'open' | 'ignored' | 'resolved';
+  readonly ignoreReason?: string | null;
+  readonly feedbackLabel?: 'tp' | 'fp' | 'unsure' | null;
+  readonly ignoredAt?: Date | null;
+  readonly createdAt: Date;
+}
+
+export interface StyleFindingTrendRow {
+  readonly chapterNo: number;
+  readonly chapterId: string;
+  readonly versionId: string | null;
+  readonly score: number | null;
+  readonly band: string | null;
+  readonly confidence: string | null;
+  readonly findings: number;
+  readonly openFindings: number;
+  readonly detectedAt: Date | null;
+}
+
+/** 人工判定回流（#63）：TP/FP/unsure 计数 + 忽略原因，供季度重校准。 */
+export interface StyleFindingCalibration {
+  readonly detectorVersion: string;
+  readonly tp: number;
+  readonly fp: number;
+  readonly unsure: number;
+  readonly ignored: number;
+  readonly precision: number | null;
+  readonly reasons: readonly { readonly kind: string; readonly reason: string; readonly count: number }[];
+}
+
 export interface ChapterStore {
   listChapters(workId: string, input?: ListChaptersInput): Promise<{ items: readonly ChapterSummaryRecord[]; nextCursor: string | null }>;
   getChapter(id: string): Promise<ChapterSummaryRecord | null>;
@@ -516,6 +567,31 @@ export interface ChapterStore {
     chapterId: string,
     input?: { versionId?: string | null; detectorVersion?: string | null },
   ): Promise<StyleReportRecord | null>;
+
+  /**
+   * AI 文风风险审查项（S3-AI-03；#63）。
+   * 同 `work_id + detector_version + issue_key` 重复写入只刷新内容快照，
+   * 人工决定（status / ignore_reason / feedback_label）保持不变。
+   */
+  saveStyleFindings(inputs: readonly NewStyleFindingInput[]): Promise<number>;
+  listStyleFindings(input: {
+    workId: string;
+    chapterId?: string | null;
+    status?: 'open' | 'ignored' | 'resolved' | null;
+    detectorVersion?: string | null;
+    limit?: number;
+  }): Promise<readonly StyleFindingRecord[]>;
+  getStyleFinding(id: string): Promise<StyleFindingRecord | null>;
+  /** 忽略：`reason` 必填（#63 口径），空原因由调用方拒绝，不写库。 */
+  ignoreStyleFinding(id: string, reason: string): Promise<StyleFindingRecord>;
+  reopenStyleFinding(id: string): Promise<StyleFindingRecord>;
+  resolveStyleFinding(id: string): Promise<StyleFindingRecord>;
+  setStyleFindingFeedback(id: string, label: 'tp' | 'fp' | 'unsure'): Promise<StyleFindingRecord>;
+  /** 已忽略的问题键：重算时同键不再提示（与 S2-AI-03 同一口径）。 */
+  listIgnoredStyleIssueKeys(workId: string, detectorVersion: string): Promise<readonly string[]>;
+  /** 按章趋势（#63 趋势）：每章一条，取该章最新一次检测。 */
+  getStyleFindingTrend(workId: string, detectorVersion?: string): Promise<readonly StyleFindingTrendRow[]>;
+  getStyleFindingCalibration(workId: string, detectorVersion: string): Promise<StyleFindingCalibration>;
 
   /** 审稿清单不可变快照（FR-07）。 */
   createReviewSnapshot(input: CreateReviewSnapshotInput): Promise<ReviewSnapshotRecord>;

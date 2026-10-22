@@ -103,3 +103,26 @@ export type {
 } from './aistyle/metrics';
 export { corpusWorks, parseCorpusManifest } from './aistyle/corpus';
 export type { CorpusManifest, CorpusSampleManifest } from './aistyle/corpus';
+export {
+  ADVERSARIAL_TRANSFORMS,
+  renderAdversarialReport,
+  summarizeDegradation,
+} from './aistyle/adversarial';
+export type {
+  AdversarialCase,
+  AdversarialContext,
+  AdversarialTransform,
+  BackTranslator,
+  DegradationRow,
+} from './aistyle/adversarial';
+export {
+  correlateStyleScores,
+  renderStyleCorrelationReport,
+  spearman,
+} from './aistyle/correlation';
+export type {
+  StyleCorrelationPair,
+  StyleCorrelationResult,
+  StyleCorrelationRow,
+  StylePromptGroup,
+} from './aistyle/correlation';

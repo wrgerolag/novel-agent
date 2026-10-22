@@ -34,6 +34,8 @@ import type {
   SaveConstraintBundleInput,
   SaveVersionInput,
   SaveStyleReportInput,
+  StyleFindingCalibration,
+  StyleFindingRecord,
   StyleReportRecord,
   TaskDetailRecord,
   StyleRevisionRecord,
@@ -236,6 +238,57 @@ const toStyleReport = (row: StyleReportRow): StyleReportRecord => ({
   metricsJson: row.metrics_json ?? {},
   hitsJson: row.hits_json,
   detectorVersion: row.detector_version,
+  createdAt: row.created_at,
+});
+
+interface StyleFindingRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  chapter_id: string | null;
+  version_id: string | null;
+  kind: string;
+  severity: 'hint' | 'warn';
+  span_start: number;
+  span_end: number;
+  quote: string | null;
+  evidence_json: Record<string, unknown> | null;
+  metric_json: Record<string, unknown> | null;
+  score: string | number | null;
+  band: 'low' | 'watch' | 'high' | 'very_high' | null;
+  confidence: 'low' | 'medium' | 'high' | null;
+  detector_version: string;
+  issue_key: string;
+  status: 'open' | 'ignored' | 'resolved';
+  ignore_reason: string | null;
+  feedback_label: string | null;
+  ignored_at: Date | null;
+  created_at: Date;
+}
+
+const toStyleFinding = (row: StyleFindingRow): StyleFindingRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  chapterId: row.chapter_id,
+  versionId: row.version_id,
+  kind: row.kind,
+  severity: row.severity,
+  spanStart: row.span_start,
+  spanEnd: row.span_end,
+  quote: row.quote,
+  evidence: row.evidence_json ?? {},
+  metric: row.metric_json ?? {},
+  score: row.score === null ? null : Number(row.score),
+  band: row.band,
+  confidence: row.confidence,
+  detectorVersion: row.detector_version,
+  issueKey: row.issue_key,
+  status: row.status,
+  ignoreReason: row.ignore_reason,
+  feedbackLabel:
+    row.feedback_label === 'tp' || row.feedback_label === 'fp' || row.feedback_label === 'unsure'
+      ? row.feedback_label
+      : null,
+  ignoredAt: row.ignored_at,
   createdAt: row.created_at,
 });
 
@@ -955,6 +1008,227 @@ export function createChapterStore(pool: Pool): ChapterStore {
       );
       const row = result.rows[0];
       return row === undefined ? null : toStyleReport(row);
+    },
+
+    async saveStyleFindings(inputs) {
+      if (inputs.length === 0) return 0;
+      const params: unknown[] = [];
+      for (const finding of inputs) {
+        params.push(
+          finding.workId,
+          finding.chapterId ?? null,
+          finding.versionId ?? null,
+          finding.kind,
+          finding.severity,
+          finding.spanStart,
+          finding.spanEnd,
+          finding.quote ?? null,
+          JSON.stringify(finding.evidence ?? {}),
+          JSON.stringify(finding.metric ?? {}),
+          finding.score ?? null,
+          finding.band ?? null,
+          finding.confidence ?? null,
+          finding.detectorVersion,
+          finding.issueKey,
+        );
+      }
+      const columns = inputs
+        .map((_, index) => {
+          const base = index * 15;
+          return `($${String(base + 1)}, $${String(base + 2)}, $${String(base + 3)}, $${String(base + 4)}, $${String(base + 5)}, $${String(base + 6)}, $${String(base + 7)}, $${String(base + 8)}, $${String(base + 9)}::jsonb, $${String(base + 10)}::jsonb, $${String(base + 11)}::numeric, $${String(base + 12)}, $${String(base + 13)}, $${String(base + 14)}, $${String(base + 15)})`;
+        })
+        .join(', ');
+      const result = await pool.query(
+        `INSERT INTO style_findings
+           (work_id, chapter_id, version_id, kind, severity, span_start, span_end, quote,
+            evidence_json, metric_json, score, band, confidence, detector_version, issue_key)
+         VALUES ${columns}
+         ON CONFLICT (work_id, detector_version, issue_key) DO UPDATE
+           SET chapter_id = EXCLUDED.chapter_id,
+               version_id = EXCLUDED.version_id,
+               severity = EXCLUDED.severity,
+               span_start = EXCLUDED.span_start,
+               span_end = EXCLUDED.span_end,
+               quote = EXCLUDED.quote,
+               evidence_json = EXCLUDED.evidence_json,
+               metric_json = EXCLUDED.metric_json,
+               score = EXCLUDED.score,
+               band = EXCLUDED.band,
+               confidence = EXCLUDED.confidence,
+               updated_at = now()
+           -- 只刷新内容快照；status / ignore_reason / feedback_label 是人工决定，保持原值。
+         `,
+        params,
+      );
+      return result.rowCount ?? 0;
+    },
+
+    async listStyleFindings(input) {
+      const result = await pool.query<StyleFindingRow>(
+        `SELECT * FROM style_findings
+          WHERE work_id = $1
+            AND ($2::uuid IS NULL OR chapter_id = $2)
+            AND ($3::text IS NULL OR status = $3)
+            AND ($4::text IS NULL OR detector_version = $4)
+          ORDER BY created_at DESC
+          LIMIT $5`,
+        [input.workId, input.chapterId ?? null, input.status ?? null, input.detectorVersion ?? null, input.limit ?? 100],
+      );
+      return result.rows.map(toStyleFinding);
+    },
+
+    async getStyleFinding(id) {
+      const result = await pool.query<StyleFindingRow>('SELECT * FROM style_findings WHERE id = $1', [id]);
+      const row = result.rows[0];
+      return row === undefined ? null : toStyleFinding(row);
+    },
+
+    async ignoreStyleFinding(id, reason) {
+      const result = await pool.query<StyleFindingRow>(
+        `UPDATE style_findings
+            SET status = 'ignored', ignore_reason = $2, ignored_at = now(), updated_at = now()
+          WHERE id = $1
+          RETURNING *`,
+        [id, reason.trim()],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('style_findings', `审查项 ${id} 不存在`);
+      return toStyleFinding(row);
+    },
+
+    async reopenStyleFinding(id) {
+      const result = await pool.query<StyleFindingRow>(
+        `UPDATE style_findings
+            SET status = 'open', ignore_reason = NULL, ignored_at = NULL, updated_at = now()
+          WHERE id = $1
+          RETURNING *`,
+        [id],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('style_findings', `审查项 ${id} 不存在`);
+      return toStyleFinding(row);
+    },
+
+    async resolveStyleFinding(id) {
+      const result = await pool.query<StyleFindingRow>(
+        `UPDATE style_findings
+            SET status = 'resolved', updated_at = now()
+          WHERE id = $1
+          RETURNING *`,
+        [id],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('style_findings', `审查项 ${id} 不存在`);
+      return toStyleFinding(row);
+    },
+
+    async setStyleFindingFeedback(id, label) {
+      const result = await pool.query<StyleFindingRow>(
+        `UPDATE style_findings
+            SET feedback_label = $2, updated_at = now()
+          WHERE id = $1
+          RETURNING *`,
+        [id, label],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('style_findings', `审查项 ${id} 不存在`);
+      return toStyleFinding(row);
+    },
+
+    async listIgnoredStyleIssueKeys(workId, detectorVersion) {
+      const result = await pool.query<{ issue_key: string }>(
+        `SELECT issue_key FROM style_findings
+          WHERE work_id = $1 AND detector_version = $2 AND status = 'ignored'`,
+        [workId, detectorVersion],
+      );
+      return result.rows.map((row) => row.issue_key);
+    },
+
+    async getStyleFindingTrend(workId, detectorVersion) {
+      const result = await pool.query<{
+        chapter_no: number;
+        chapter_id: string;
+        version_id: string | null;
+        score: string | number | null;
+        band: string | null;
+        confidence: string | null;
+        findings: string;
+        open_findings: string;
+        detected_at: Date | null;
+      }>(
+        `WITH latest AS (
+           SELECT DISTINCT ON (sr.chapter_id)
+                  sr.chapter_id, sr.version_id, sr.created_at,
+                  (sr.metrics_json -> 'aiStyle' ->> 'score')::numeric AS score,
+                  sr.metrics_json -> 'aiStyle' ->> 'band' AS band,
+                  sr.metrics_json -> 'aiStyle' ->> 'confidence' AS confidence
+             FROM style_reports sr
+             JOIN chapters c ON c.id = sr.chapter_id
+            WHERE c.work_id = $1
+              AND ($2::text IS NULL OR sr.detector_version = $2)
+              AND sr.metrics_json ? 'aiStyle'
+            ORDER BY sr.chapter_id, sr.created_at DESC
+         )
+         SELECT c.chapter_no, c.id AS chapter_id, l.version_id, l.score, l.band, l.confidence,
+                count(f.id)::int AS findings,
+                count(f.id) FILTER (WHERE f.status = 'open')::int AS open_findings,
+                l.created_at AS detected_at
+           FROM latest l
+           JOIN chapters c ON c.id = l.chapter_id
+           LEFT JOIN style_findings f ON f.version_id = l.version_id
+          GROUP BY c.chapter_no, c.id, l.version_id, l.score, l.band, l.confidence, l.created_at
+          ORDER BY c.chapter_no`,
+        [workId, detectorVersion ?? null],
+      );
+      return result.rows.map((row) => ({
+        chapterNo: row.chapter_no,
+        chapterId: row.chapter_id,
+        versionId: row.version_id,
+        score: row.score === null ? null : Number(row.score),
+        band: row.band,
+        confidence: row.confidence,
+        findings: Number(row.findings),
+        openFindings: Number(row.open_findings),
+        detectedAt: row.detected_at,
+      }));
+    },
+
+    async getStyleFindingCalibration(workId, detectorVersion): Promise<StyleFindingCalibration> {
+      const counts = await pool.query<{ label: string | null; status: string; n: string }>(
+        `SELECT feedback_label AS label, status, count(*)::text AS n
+           FROM style_findings
+          WHERE work_id = $1 AND detector_version = $2
+          GROUP BY feedback_label, status`,
+        [workId, detectorVersion],
+      );
+      let tp = 0;
+      let fp = 0;
+      let unsure = 0;
+      let ignored = 0;
+      for (const row of counts.rows) {
+        if (row.label === 'tp') tp += Number(row.n);
+        else if (row.label === 'fp') fp += Number(row.n);
+        else if (row.label === 'unsure') unsure += Number(row.n);
+        if (row.status === 'ignored') ignored += Number(row.n);
+      }
+      const reasons = await pool.query<{ kind: string; reason: string; n: string }>(
+        `SELECT kind, ignore_reason AS reason, count(*)::text AS n
+           FROM style_findings
+          WHERE work_id = $1 AND detector_version = $2 AND status = 'ignored' AND ignore_reason IS NOT NULL
+          GROUP BY kind, ignore_reason
+          ORDER BY count(*) DESC, kind
+          LIMIT 20`,
+        [workId, detectorVersion],
+      );
+      return {
+        detectorVersion,
+        tp,
+        fp,
+        unsure,
+        ignored,
+        precision: tp + fp === 0 ? null : Math.round((tp / (tp + fp)) * 10_000) / 10_000,
+        reasons: reasons.rows.map((row) => ({ kind: row.kind, reason: row.reason, count: Number(row.n) })),
+      };
     },
 
     async discardRevision(chapterId, versionId) {

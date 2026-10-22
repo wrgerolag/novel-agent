@@ -3,15 +3,21 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  ADVERSARIAL_TRANSFORMS,
   computeStyleMetricsSummary,
+  correlateStyleScores,
   expectedCalibrationError,
   judgeStyleGates,
   judgeStyleRegressions,
+  renderAdversarialReport,
+  renderStyleCorrelationReport,
   renderStyleReport,
+  spearman,
   styleAuc,
   styleTprAtFpr,
-} from './aistyle/metrics';
-import type { ScoredStyleSample } from './aistyle/metrics';
+  summarizeDegradation,
+} from './aistyle';
+import type { ScoredStyleSample, StyleCorrelationRow } from './aistyle';
 import { corpusWorks, parseCorpusManifest } from './aistyle/corpus';
 
 function sample(id: string, label: ScoredStyleSample['label'], score: number, workId = 'w1'): ScoredStyleSample {
@@ -156,6 +162,148 @@ describe('P1 回归门禁（相对上一轮，不设绝对分数门槛）', () =
     expect(markdown).toContain('P1 回归门禁');
     expect(markdown).toContain('打分方法：ai-style-band-v1');
     expect(markdown).toContain('保留 F0');
+  });
+});
+
+describe('对抗集（S3-AI-03 ⑤）', () => {
+  const AI_TEXT = `她看见雨落在青石板上。她看见风吹过长巷里。她看见灯影落在桌边。
+
+就在这时，她心中五味杂陈。空气仿佛凝固了。她知道，从这一刻起，一切都不同了。`;
+  const DONOR = '老周把信推到桌边，指尖沿着潮湿的木面滑了半寸。\n\n沈砚数着檐下的水，碗底剩一层冷茶。';
+
+  it('每个变换都是确定性纯函数：同输入同输出', () => {
+    for (const [name, transform] of Object.entries(ADVERSARIAL_TRANSFORMS)) {
+      const first = transform(AI_TEXT, { donor: DONOR, seed: 3 });
+      const second = transform(AI_TEXT, { donor: DONOR, seed: 3 });
+      expect(first, name).toBe(second);
+    }
+  });
+
+  it('humanizer 确实把套话摘掉（否则对抗集只是自娱自乐）', () => {
+    const attacked = ADVERSARIAL_TRANSFORMS.humanizer?.(AI_TEXT, {});
+    expect(attacked).toBeDefined();
+    expect(attacked).not.toContain('就在这时');
+    expect(attacked).not.toContain('五味杂陈');
+    expect(attacked).not.toContain('空气仿佛凝固');
+    expect(attacked).not.toContain('从这一刻起');
+  });
+
+  it('退化聚合给出均值差、仍 ≥55 比例与掉分数', () => {
+    const rows = summarizeDegradation([
+      { sampleId: 'a1', transform: 'synonyms', before: 90, after: 70, beforeBand: 'very_high', afterBand: 'high' },
+      { sampleId: 'a2', transform: 'synonyms', before: 80, after: 82, beforeBand: 'very_high', afterBand: 'very_high' },
+      { sampleId: 'a3', transform: 'rewrite', before: 60, after: 40, beforeBand: 'high', afterBand: 'low' },
+    ]);
+    const synonyms = rows.find((row) => row.transform === 'synonyms');
+    expect(synonyms?.meanBefore).toBe(85);
+    expect(synonyms?.meanAfter).toBe(76);
+    expect(synonyms?.delta).toBe(-9);
+    expect(synonyms?.keptHighRate).toBe(1);
+    expect(synonyms?.downgraded).toBe(1);
+    const rewrite = rows.find((row) => row.transform === 'rewrite');
+    expect(rewrite?.keptHighRate).toBe(0);
+  });
+
+  it('报告声明「不设掉点门禁」并标注风格模仿只是近似', () => {
+    const markdown = renderAdversarialReport({
+      corpusHash: 'sha256:adv',
+      generatedAt: '2026-10-22T00:00:00.000Z',
+      scoringMethod: 'ai-style-band-v1',
+      rows: summarizeDegradation([
+        { sampleId: 'a1', transform: 'synonyms', before: 90, after: 70, beforeBand: 'very_high', afterBand: 'high' },
+      ]),
+      skipped: ['back_translation（需外部翻译器）'],
+    });
+    expect(markdown).toContain('对抗退化报告');
+    expect(markdown).toContain('不设「不掉点」门禁');
+    expect(markdown).toContain('不可据此解读为「已能绕过」');
+    expect(markdown).toContain('back_translation');
+  });
+});
+
+describe('风险分与修改率/盲评关联（S3-AI-03 ⑥）', () => {
+  function row(chapterNo: number, score: number, overrides: Partial<StyleCorrelationRow> = {}): StyleCorrelationRow {
+    return {
+      chapterNo,
+      workId: 'w1',
+      score,
+      band: score >= 55 ? 'high' : 'low',
+      modificationRate: null,
+      blindRating: null,
+      ...overrides,
+    };
+  }
+
+  it('Spearman：同序为 1、逆序为 -1、样本不足为 null', () => {
+    expect(spearman([1, 2, 3, 4], [10, 20, 30, 40])).toBe(1);
+    expect(spearman([1, 2, 3, 4], [40, 30, 20, 10])).toBe(-1);
+    expect(spearman([1, 2], [1, 2])).toBeNull();
+    // 一侧无变化 → 秩方差为 0，不给假相关。
+    expect(spearman([1, 2, 3], [5, 5, 5])).toBeNull();
+  });
+
+  it('章节不足最低线一律 observe（不给 pass）', () => {
+    const result = correlateStyleScores([
+      row(1, 30, { modificationRate: 0.1, blindRating: 4 }),
+      row(2, 60, { modificationRate: 0.3, blindRating: 3 }),
+      row(3, 90, { modificationRate: 0.5, blindRating: 2 }),
+    ]);
+    expect(result.conclusion).toBe('observe');
+    expect(result.pairs[0]?.conclusion).toBe('observe');
+    expect(result.pairs[0]?.reason).toContain('只观察');
+  });
+
+  it('够样本时分数与修改率同序 → 该对照 pass', () => {
+    const rows = Array.from({ length: 100 }, (_, index) =>
+      row(index + 1, 20 + index * 0.7, { modificationRate: 0.05 + index * 0.009 }),
+    );
+    const result = correlateStyleScores(rows);
+    expect(result.conclusion).toBe('pass');
+    const pair = result.pairs.find((item) => item.metric === 'modificationRate');
+    expect(pair?.rho).toBe(1);
+    expect(pair?.conclusion).toBe('pass');
+  });
+
+  it('高分版本盲评反而更低 → 命中代理指标，必须停', () => {
+    const rows = [
+      ...Array.from({ length: 50 }, (_, index) => row(index + 1, 70 + index * 0.2, {
+        blindRating: 2,
+        promptVersion: 'prompt-high-score',
+      })),
+      ...Array.from({ length: 50 }, (_, index) => row(index + 51, 30 + index * 0.2, {
+        blindRating: 4,
+        promptVersion: 'prompt-low-score',
+      })),
+    ];
+    const result = correlateStyleScores(rows);
+    expect(result.proxyRisk).toBe(true);
+    expect(result.proxyNote).toContain('停止用分数驱动 prompt 优化');
+    expect(result.byPrompt).toHaveLength(2);
+  });
+
+  it('分数与盲评同向时不报代理风险', () => {
+    const rows = [
+      ...Array.from({ length: 50 }, (_, index) => row(index + 1, 70 + index * 0.2, {
+        blindRating: 4.5,
+        promptVersion: 'prompt-good',
+      })),
+      ...Array.from({ length: 50 }, (_, index) => row(index + 51, 30 + index * 0.2, {
+        blindRating: 2.5,
+        promptVersion: 'prompt-bad',
+      })),
+    ];
+    expect(correlateStyleScores(rows).proxyRisk).toBe(false);
+  });
+
+  it('关联报告带口径声明（修改率 = segment-lcs-v1，盲评 = 真人 1–5）', () => {
+    const markdown = renderStyleCorrelationReport(
+      correlateStyleScores([row(1, 60, { modificationRate: 0.2, promptVersion: 'p1' })]),
+      { generatedAt: '2026-10-22T00:00:00.000Z', corpusHash: 'sha256:corr' },
+    );
+    expect(markdown).toContain('关联分析');
+    expect(markdown).toContain('segment-lcs-v1');
+    expect(markdown).toContain('不作验收门槛');
+    expect(markdown).toContain('prompt 版本对照');
   });
 });
 
