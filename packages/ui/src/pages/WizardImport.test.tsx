@@ -52,6 +52,7 @@ let refs: MockRef[] = [];
 let importRecord: MockImport | null = null;
 let failParseOnce = false;
 let exfiltrationAck = true;
+let settingsPatches: Record<string, unknown>[] = [];
 let root: Root | null = null;
 let container: HTMLElement;
 
@@ -113,6 +114,10 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     });
     works = [...works, created];
     return json({ work: created, settings: {} }, 201);
+  }
+  if (method === 'PATCH' && path === '/works/w-new/settings') {
+    settingsPatches.push(body ?? {});
+    return json({ settings: { imitationStrength: body?.imitationStrength ?? 'medium' }, effectiveFrom: 'next_chapter' });
   }
   const archiveMatch = /^\/works\/([^/]+)\/(archive|restore)$/u.exec(path);
   if (method === 'POST' && archiveMatch !== null) {
@@ -302,6 +307,15 @@ async function fill(input: HTMLInputElement | HTMLTextAreaElement, value: string
   });
 }
 
+async function fillSelect(select: HTMLSelectElement, value: string): Promise<void> {
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+  setter?.call(select, value);
+  await act(async () => {
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    await Promise.resolve();
+  });
+}
+
 async function chooseFile(input: HTMLInputElement, file: File): Promise<void> {
   Object.defineProperty(input, 'files', { configurable: true, value: [file] });
   await act(async () => {
@@ -328,6 +342,7 @@ async function renderApp(hash: string): Promise<void> {
 }
 
 beforeEach(() => {
+  settingsPatches = [];
   document.body.innerHTML = '<div id="root"></div>';
   document.title = '小说创作智能体';
   document.documentElement.lang = 'zh-CN';
@@ -395,6 +410,46 @@ describe('S1-UI-02 作品库 / 向导 / 导入页', () => {
     await click(buttonByExactText('完成'));
     expect(window.location.hash).toBe('#/works');
     await waitFor(() => document.body.textContent?.includes('作品已创建') === true);
+  });
+
+  it('S3-UI-03 选题材模板：预填题材/篇幅/L5 版本，第 4 步澄清文本已填好', async () => {
+    await renderApp('#/works/new');
+    await fillSelect(document.querySelector<HTMLSelectElement>('#wizard-template') as HTMLSelectElement, 'scifi');
+    await waitFor(() => document.body.textContent?.includes('L5 负面清单 强化版') === true);
+    expect((document.querySelector<HTMLSelectElement>('#wizard-genre') as HTMLSelectElement).value).toBe('科幻');
+    expect((document.querySelector<HTMLInputElement>('#wizard-length') as HTMLInputElement).value).toBe('600000');
+    expect(document.body.textContent).toContain('雷区：技术设定不越界成魔法');
+
+    await fill(document.querySelector<HTMLInputElement>('#wizard-title') as HTMLInputElement, '科幻模板作品');
+    await click(buttonByText('下一步'));
+    await waitFor(() => document.body.textContent?.includes('2. 上传参考书') === true);
+    // 模板决定的 L5 档写进作品设置（生成时按强度取对应负面清单版本）。
+    expect(settingsPatches).toEqual([{ imitationStrength: 'heavy' }]);
+
+    const fileInput = document.querySelector<HTMLInputElement>('[data-testid="ref-file-input"]') as HTMLInputElement;
+    await chooseFile(fileInput, new File(['第一章正文'], 'scifi.txt', { type: 'text/plain' }));
+    await waitFor(() => document.body.textContent?.includes('解析完成') === true, 5000);
+    await click(buttonByText('下一步'));
+    await waitFor(() => document.body.textContent?.includes('档案 v1') === true, 5000);
+    await click(buttonByText('下一步'));
+
+    const message = document.querySelector<HTMLTextAreaElement>('#wizard-message') as HTMLTextAreaElement;
+    expect(message.value).toContain('题材：科幻');
+    expect(message.value).toContain('视角：第三人称全知');
+    expect(message.value).toContain('目标篇幅：600000 字');
+  });
+
+  it('S3-UI-03 跳过模板：不强制，也不写仿写强度', async () => {
+    await renderApp('#/works/new');
+    const select = document.querySelector<HTMLSelectElement>('#wizard-template') as HTMLSelectElement;
+    await fillSelect(select, 'mystery');
+    await click(buttonByText('跳过模板'));
+    await waitFor(() => document.body.textContent?.includes('已跳过模板') === true);
+
+    await fill(document.querySelector<HTMLInputElement>('#wizard-title') as HTMLInputElement, '无模板作品');
+    await click(buttonByText('下一步'));
+    await waitFor(() => document.body.textContent?.includes('2. 上传参考书') === true);
+    expect(settingsPatches).toEqual([]);
   });
 
   it('出域未确认：向导要求勾选确认后再抽取档案', async () => {

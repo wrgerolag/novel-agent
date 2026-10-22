@@ -241,6 +241,7 @@ export function createPromptStore(pool: Pool): PromptStore {
           versionNo: row.version_no,
           content: row.content,
           params: row.params_json,
+          scope: row.scope,
         };
       }
       return layers;

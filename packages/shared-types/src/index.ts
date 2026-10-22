@@ -45,6 +45,76 @@ export const CONTEXT_SEGMENT_KINDS = [
 export type ContextSegmentKind = (typeof CONTEXT_SEGMENT_KINDS)[number];
 
 /**
+ * 题材模板（S3-UI-03 / FR-03·FR-05 增强）。
+ *
+ * 只做**预填**，不做强制：向导里可跳过模板。放在 shared-types 是因为 UI 只能依赖本包
+ * （架构 §3.2 规则①），而 L5 负面清单的**条数**仍只在 prompt-kit 一处定义——
+ * 这里只存仿写强度，版本由 `imitationStrength` 推出，避免两处口径。
+ */
+export type ImitationStrengthKind = 'light' | 'medium' | 'heavy';
+
+export interface GenreTemplate {
+  readonly id: string;
+  readonly label: string;
+  readonly genre: string;
+  /** FR-03 澄清五问里可预填的四项：视角 / 篇幅 / 目标读者 / 雷区。 */
+  readonly pov: string;
+  readonly lengthTarget: number;
+  readonly audience: string;
+  readonly taboos: string;
+  readonly imitationStrength: ImitationStrengthKind;
+}
+
+export const GENRE_TEMPLATES: readonly GenreTemplate[] = [
+  {
+    id: 'mystery',
+    label: '悬疑 · 档案馆',
+    genre: '悬疑',
+    pov: '第三人称限知',
+    lengthTarget: 800_000,
+    audience: '偏好强情节与线索推演的成年读者',
+    taboos: '不写超自然解释收尾；不让侦探凭空知道信息',
+    imitationStrength: 'medium',
+  },
+  {
+    id: 'urban',
+    label: '都市 · 现实向',
+    genre: '都市',
+    pov: '第一人称',
+    lengthTarget: 400_000,
+    audience: '职场与情感双线读者',
+    taboos: '不写成功学式说教；不用行业术语堆专业感',
+    imitationStrength: 'light',
+  },
+  {
+    id: 'scifi',
+    label: '科幻 · 近未来',
+    genre: '科幻',
+    pov: '第三人称全知',
+    lengthTarget: 600_000,
+    audience: '设定党与硬科幻读者',
+    taboos: '技术设定不越界成魔法；不用大段解说交代世界观',
+    imitationStrength: 'heavy',
+  },
+  {
+    id: 'history',
+    label: '历史 · 考据向',
+    genre: '历史',
+    pov: '第三人称限知',
+    lengthTarget: 1_000_000,
+    audience: '重视时代质感与礼制细节的读者',
+    taboos: '不混用后世词汇；不拿现代价值观直接评判古人',
+    imitationStrength: 'medium',
+  },
+] as const;
+
+/** 由模板生成澄清环节的预填文本（FR-03 的五问里可确定的四项）。 */
+export function genreTemplatePrompt(template: GenreTemplate): string {
+  return `题材：${template.genre}；视角：${template.pov}；目标篇幅：${String(template.lengthTarget)} 字；`
+    + `目标读者：${template.audience}。雷区：${template.taboos}。`;
+}
+
+/**
  * 字数口径版本（PRD FR-09 v1.3）。
  * 中文按字（CJK 计 1）、英文按词、数字逐码点；口径一旦变更必须升版本号，
  * 历史章节按写入时的版本解释，不允许静默改口径。

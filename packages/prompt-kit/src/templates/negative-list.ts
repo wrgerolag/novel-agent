@@ -6,7 +6,7 @@
  */
 'use strict';
 
-import { STRENGTH_PROFILES, type ImitationStrength, type NegativeListVariant } from './strength';
+import { STRENGTH_PROFILES, strengthFromWorkSetting, type ImitationStrength, type NegativeListVariant } from './strength';
 
 export const L5_NEGATIVE_ITEMS: readonly string[] = [
   '避免“命运的齿轮开始转动”这类套话。',
@@ -40,6 +40,20 @@ export function renderNegativeListByStrength(strength: ImitationStrength): strin
     '负面清单（只约束文学表达层）：',
     ...items.map((item, index) => `${String(index + 1)}. ${item}`),
   ].join('\n');
+}
+
+/** 作品设置（light/medium/heavy）→ 该强度实际生效的 L5 清单版本与条数。 */
+export function negativeListForWorkSetting(raw: string): {
+  readonly variant: NegativeListVariant;
+  readonly itemCount: number;
+} {
+  const variant = STRENGTH_PROFILES[strengthFromWorkSetting(raw)].negativeListVariant;
+  return { variant, itemCount: L5_VARIANT_COUNTS[variant] };
+}
+
+/** 按作品设置的仿写强度渲染 L5（生成链路用这一条，别让强度停在设置页）。 */
+export function renderNegativeListByWorkSetting(raw: string): string {
+  return renderNegativeListByStrength(strengthFromWorkSetting(raw));
 }
 
 export type { ImitationStrength, NegativeListVariant };

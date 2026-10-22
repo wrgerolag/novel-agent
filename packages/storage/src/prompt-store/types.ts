@@ -52,6 +52,8 @@ export interface ResolvedPromptLayer {
   readonly versionNo: number;
   readonly content: string;
   readonly params: Record<string, unknown> | null;
+  /** 'work' 表示该作品自己的模板；'global' 是全站默认。L5 需要区分二者（仿写强度只让位于作品级模板）。 */
+  readonly scope: 'work' | 'global';
 }
 
 export interface PromptCalibrationRecord {

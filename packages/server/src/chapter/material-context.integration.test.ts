@@ -180,6 +180,36 @@ describe('S3-UI-02 素材注入链路', () => {
     expect((material?.priority ?? 0)).toBeGreaterThan(bible?.priority ?? 0);
   });
 
+  it('仿写强度决定 L5 内置兜底条数（light=8 / heavy=15），不再是停在设置页的死字段', async () => {
+    const l5Items = (prompt: string): number => {
+      const start = prompt.indexOf('负面清单（只约束文学表达层）：');
+      if (start < 0) return -1;
+      return prompt.slice(start).split('\n').filter((line) => /^\d+\. /u.test(line)).length;
+    };
+
+    for (const [strength, expected] of [['light', 8], ['heavy', 15]] as const) {
+      await authoring.updateWorkSettings(workId, { imitationStrength: strength });
+      const no = strength === 'light' ? 3 : 4;
+      const chapter = await chapters.createChapter({ workId, chapterNo: no, title: `强度章 ${no}` });
+      const outline = await authoring.createOutline({
+        workId,
+        level: 'L2',
+        parentId: null,
+        chapters: [{ chapterNo: no, title: `强度章 ${no}` }],
+      });
+      await authoring.confirmOutline(outline.id);
+      prompts.length = 0;
+      const started = await runtime.startGeneration(chapter.id, { idempotencyKey: `l5-${strength}` });
+      await runtime.drain();
+      const generation = await chapters.getGeneration(started.generationId);
+      expect(generation?.status, `${strength} 档应完成生成`).toBe('completed');
+      expect(l5Items(prompts[0] ?? ''), strength).toBe(expected);
+      // 生成记录要能回溯到具体是哪一档 L5（版本 id 带变体名）。
+      const versions = (generation?.promptVersions ?? {}) as Record<string, string>;
+      expect(versions.L5).toBe(strength === 'light' ? 'builtin-l5:basic' : 'builtin-l5:strong');
+    }
+  });
+
   it('没有素材时请求里不出现素材段（不给模型添噪声）', async () => {
     const secondChapter = await chapters.createChapter({ workId, chapterNo: 2, title: '空素材章' });
     const second = await authoring.createOutline({

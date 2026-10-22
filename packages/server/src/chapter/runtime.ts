@@ -45,7 +45,12 @@ import {
 } from '@novel/storage';
 import type { ModelTaskType } from '@novel/shared-types';
 
-import { checkPurity, type PromptSegmentKey } from '@novel/prompt-kit';
+import {
+  checkPurity,
+  negativeListForWorkSetting,
+  renderNegativeListByWorkSetting,
+  type PromptSegmentKey,
+} from '@novel/prompt-kit';
 import { ApiError, notFoundError, validationError } from '../api/errors';
 import { budgetView, createBudgetGuard, type BudgetGuard } from '../budget/guard';
 import type { AppConfig } from '../config';
@@ -632,6 +637,13 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     const resolvedLayers = await requirePrompt()
       .resolveLayers(chapter.workId)
       .catch(() => ({}) as Record<string, never>);
+    // L5 兜底按作品「仿写强度」选版本（light=basic 8 / medium=standard 12 / heavy=strong 15 条）；
+    // 用户自己存过 L5 模板时仍以模板优先，强度只决定兜底档。
+    const l5Strength = await authoringStore
+      .getWorkSettings(chapter.workId)
+      .then((settings) => settings?.imitationStrength ?? 'medium')
+      .catch(() => 'medium' as const);
+    const l5Variant = negativeListForWorkSetting(l5Strength).variant;
     const pickLayer = async (
       layer: PromptLayerCode,
       fallbackId: string,
@@ -649,7 +661,22 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     };
     const promptL1 = await pickLayer('L1', 'builtin-l1', '你是小说主笔，只写当前章节；保持人物、时间线与世界观一致。');
     const promptL2 = await pickLayer('L2', 'builtin-l2', '文风：短句为主，少用套话与总结句；对话推进情节。');
-    const promptL5 = await pickLayer('L5', 'builtin-l5', '负面清单：避免“总之”“综上所述”“命运的车轮”“不禁感叹”等套话。');
+    // L5 的优先级（PRD 7.4「轻/中/重 = 基础/标准/强化清单」要真的生效）：
+    // A/B 覆盖 > 本作品自己的 L5 模板 > 仿写强度决定的清单 > 全局 L5 模板（0012/0013 播种的通用档）。
+    // 全局模板不得压过作品级创作参数，否则 imitationStrength 会退化成设置页上的死字段。
+    const l5OverrideId = promptOverrides?.L5;
+    const l5WorkTemplate = resolvedLayers.L5?.scope === 'work' ? resolvedLayers.L5 : null;
+    let promptL5: { versionId: string; content: string };
+    if (l5OverrideId !== undefined) {
+      promptL5 = await pickLayer('L5', `builtin-l5:${l5Variant}`, renderNegativeListByWorkSetting(l5Strength));
+    } else if (l5WorkTemplate !== null && l5WorkTemplate !== undefined) {
+      promptL5 = { versionId: l5WorkTemplate.versionId, content: l5WorkTemplate.content };
+    } else {
+      promptL5 = {
+        versionId: `builtin-l5:${l5Variant}`,
+        content: renderNegativeListByWorkSetting(l5Strength),
+      };
+    }
     const l4Task = await pickLayer('L4', 'builtin-l4', '任务：写当前章节。');
     const promptVersions: Record<string, string> = {
       L1: promptL1.versionId,

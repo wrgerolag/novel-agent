@@ -16,7 +16,9 @@ import {
   L4_CHAPTER_TEMPLATE,
   L5_NEGATIVE_ITEMS,
   L5_VARIANT_COUNTS,
+  negativeListForWorkSetting,
   renderNegativeListByStrength,
+  renderNegativeListByWorkSetting,
   renderTemplate,
   resolveStrengthProfile,
   selectSamplesByStrength,
@@ -203,6 +205,27 @@ describe('内置模板装配', () => {
     const layers = builtInLayers();
     for (const [layer, input] of Object.entries(layers)) {
       expect(checkPurity(input.content, layer as PromptSegmentKey).ok).toBe(true);
+    }
+  });
+});
+
+describe('作品设置仿写强度 → L5 版本（S3-UI-03）', () => {
+  it('light/medium/heavy 分别落到 basic/standard/strong 的 8/12/15 条', () => {
+    expect(negativeListForWorkSetting('light')).toEqual({ variant: 'basic', itemCount: L5_VARIANT_COUNTS.basic });
+    expect(negativeListForWorkSetting('medium')).toEqual({ variant: 'standard', itemCount: L5_VARIANT_COUNTS.standard });
+    expect(negativeListForWorkSetting('heavy')).toEqual({ variant: 'strong', itemCount: L5_VARIANT_COUNTS.strong });
+    // 本包内部档位名仍是 mid，两种拼写都收。
+    expect(negativeListForWorkSetting('mid').variant).toBe('standard');
+  });
+
+  it('未知强度直接抛错，不静默按默认档渲染', () => {
+    expect(() => negativeListForWorkSetting('ultra')).toThrow(/未知仿写强度/u);
+  });
+
+  it('渲染条数与映射条数一致（防两处各写一份数字）', () => {
+    for (const raw of ['light', 'medium', 'heavy'] as const) {
+      const rendered = renderNegativeListByWorkSetting(raw).split('\n').filter((line) => /^\d+\./u.test(line));
+      expect(rendered).toHaveLength(negativeListForWorkSetting(raw).itemCount);
     }
   });
 });

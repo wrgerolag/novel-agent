@@ -4,12 +4,23 @@
  */
 'use strict';
 
-import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { GENRE_TEMPLATES, genreTemplatePrompt, type GenreTemplate } from '@novel/shared-types';
 import { api, ApiError, type ArchiveView, type RefItem } from '../api/client';
 import { Button, Chip, Panel, Skeleton } from '../components';
 import { useToast } from '../context';
 
 const STEPS = ['基本信息', '上传参考书', '档案确认', '需求澄清'] as const;
+
+/**
+ * L5 清单版本的中文名。只给版本名、不给条数：条数由 prompt-kit 的
+ * `L5_VARIANT_COUNTS` 单点定义，抄一份到 UI 迟早对不上。
+ */
+const L5_LABEL: Record<GenreTemplate['imitationStrength'], string> = {
+  light: '基础版',
+  medium: '标准版',
+  heavy: '强化版',
+};
 
 function messageOf(error: unknown, fallback: string): string {
   return error instanceof ApiError ? error.message : fallback;
@@ -25,6 +36,8 @@ export function NewWorkWizardPage(): ReactElement {
   const [title, setTitle] = useState('');
   const [genre, setGenre] = useState('悬疑');
   const [targetLength, setTargetLength] = useState('800000');
+  const [templateId, setTemplateId] = useState('');
+  const [templateSkipped, setTemplateSkipped] = useState(false);
 
   const [refs, setRefs] = useState<readonly RefItem[]>([]);
   const [refBusy, setRefBusy] = useState(false);
@@ -43,6 +56,27 @@ export function NewWorkWizardPage(): ReactElement {
   const [clarifyError, setClarifyError] = useState('');
   const [questions, setQuestions] = useState<readonly string[]>([]);
   const [proposal, setProposal] = useState<Record<string, unknown> | null>(null);
+
+  const template = useMemo(
+    (): GenreTemplate | null => GENRE_TEMPLATES.find((item) => item.id === templateId) ?? null,
+    [templateId],
+  );
+
+  /** 选模板只做预填，用户之后改任何字段都不受影响；不选就是跳过（不强制）。 */
+  const applyTemplate = (id: string): void => {
+    setTemplateId(id);
+    const picked = GENRE_TEMPLATES.find((item) => item.id === id);
+    if (picked === undefined) return;
+    setGenre(picked.genre);
+    setTargetLength(String(picked.lengthTarget));
+    setMessage((current) => (current.trim() === '' ? genreTemplatePrompt(picked) : current));
+    setTemplateSkipped(false);
+  };
+
+  const skipTemplate = (): void => {
+    setTemplateId('');
+    setTemplateSkipped(true);
+  };
 
   const goStep1 = async (): Promise<void> => {
     setError('');
@@ -63,6 +97,10 @@ export function NewWorkWizardPage(): ReactElement {
         ...(parsedLength === undefined ? {} : { targetLength: parsedLength }),
       });
       setWorkId(created.work.id);
+      // 模板决定的 L5 版本要落到作品设置里，生成时才会按强度取对应负面清单档。
+      if (template !== null) {
+        await api.updateWorkSettings(created.work.id, { imitationStrength: template.imitationStrength });
+      }
       setStep(2);
     } catch (catchError) {
       setError(messageOf(catchError, '创建作品失败'));
@@ -242,6 +280,32 @@ export function NewWorkWizardPage(): ReactElement {
 
       {step === 1 ? (
         <Panel title="1. 基本信息" actions={<Button variant="primary" onClick={() => void goStep1()} disabled={busy}>{busy ? '创建中…' : '下一步'}</Button>}>
+          <div className="field">
+            <label htmlFor="wizard-template">题材模板（可跳过，只作预填）</label>
+            <div className="row">
+              <select
+                id="wizard-template"
+                value={templateId}
+                onChange={(event) => applyTemplate(event.target.value)}
+              >
+                <option value="">不使用模板</option>
+                {GENRE_TEMPLATES.map((item) => (
+                  <option key={item.id} value={item.id}>{item.label}</option>
+                ))}
+              </select>
+              <Button variant="ghost" onClick={skipTemplate} disabled={templateId === ''}>跳过模板</Button>
+            </div>
+            {template === null ? (
+              <p className="muted" data-testid="template-state">
+                {templateSkipped ? '已跳过模板：题材、视角、篇幅与 L5 负面清单版本都按你填的来。' : '未选模板：可直接填下面三项，或在第 4 步自己描述。'}
+              </p>
+            ) : (
+              <p className="muted" data-testid="template-state">
+                预填：{template.genre} · {template.pov} · {String(template.lengthTarget)} 字 ·
+                L5 负面清单 {L5_LABEL[template.imitationStrength]}；雷区：{template.taboos}
+              </p>
+            )}
+          </div>
           <div className="form-grid">
             <div className="field">
               <label htmlFor="wizard-title">作品标题</label>

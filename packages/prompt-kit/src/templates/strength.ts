@@ -47,6 +47,16 @@ export function resolveStrengthProfile(strength: string): StrengthProfile {
   throw new Error(`未知仿写强度：${strength}（允许 light/mid/heavy）`);
 }
 
+/**
+ * 作品设置里的仿写强度用 `light|medium|heavy`（storage/server/UI 三处已定名），
+ * 本包的历史档位名用 `mid`。这一层是唯一允许的翻译点，禁止在各调用处各写一份三元判断。
+ */
+export function strengthFromWorkSetting(raw: string): ImitationStrength {
+  if (raw === 'light' || raw === 'heavy') return raw;
+  if (raw === 'medium' || raw === 'mid') return 'mid';
+  throw new Error(`未知仿写强度：${raw}（作品设置允许 light/medium/heavy）`);
+}
+
 export function selectSamplesByStrength<T>(
   samples: readonly T[],
   strength: ImitationStrength,
