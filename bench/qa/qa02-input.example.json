@@ -1,16 +1,141 @@
 {
-  "title": "S2 测量汇总（示例输入）",
+  "_note": "格式示例：所有 value=null 表示尚未执行，报告只会写 observe。QA-04/05/06 执行后用 pnpm qa:collect 生成真实输入。",
+  "title": "S2 测量汇总（格式示例，非实测）",
   "metricVersion": "H-v1",
   "seed": 20261022,
   "generatedAt": "2026-10-22",
   "items": [
-    { "id": "blind-review", "label": "真人感盲评通过率", "value": null, "threshold": 0.6, "direction": "min", "successes": 0, "n": 0, "minN": 100, "note": "QA-04 执行；取 AI 50 段 + 本人 50 段，随机隐去来源" },
-    { "id": "consistency-density", "label": "一致性密度（处/万字）", "value": null, "threshold": 1.0, "direction": "max", "minN": 30, "note": "QA-05 执行；30 章覆盖开头/中段/后段" },
-    { "id": "consistency-slope", "label": "一致性斜率（第50章÷第10章）", "value": null, "threshold": 2.0, "direction": "max", "note": "QA-05；需覆盖第 10 与第 50 章" },
-    { "id": "retest-kappa", "label": "重测 κ", "value": null, "threshold": 0.6, "direction": "min", "minN": 30, "note": "间隔 ≥2 周复判 30 段；CI 宽度 >0.20 → observe" },
-    { "id": "archive-accuracy", "label": "档案实体准确率", "value": 0.9, "threshold": 0.75, "direction": "min", "successes": 27, "n": 30, "minN": 30, "note": "QA-06；主要人物三项全对" },
-    { "id": "outline-usability", "label": "大纲一次可用率", "value": 0.6, "threshold": 0.6, "direction": "min", "successes": 18, "n": 30, "minN": 30, "note": "QA-06；样本 ≥30 章" },
-    { "id": "crash-recovery", "label": "非计划终止恢复率", "value": 1.0, "threshold": 1.0, "direction": "min", "exact": true, "note": "S2-QA-01 实测 20×2" },
-    { "id": "budget-alerts", "label": "预算告警 80/100 各一次", "value": 0, "threshold": 0, "direction": "max", "exact": true, "note": "S2-DLV-01 实测" }
+    {
+      "id": "blind-review",
+      "label": "真人感盲评通过率",
+      "value": null,
+      "threshold": 0.6,
+      "ciFloor": 0.5,
+      "direction": "min",
+      "successes": 0,
+      "n": 0,
+      "minN": 50,
+      "note": "QA-04 执行；AI 50 段为分母，本人 50 段作对照"
+    },
+    {
+      "id": "retest-kappa",
+      "label": "重测 κ（间隔 ≥14 天）",
+      "value": null,
+      "threshold": 0.6,
+      "direction": "min",
+      "n": 0,
+      "minN": 30,
+      "maxCiWidth": 0.2,
+      "note": "QA-04；间隔 ≥14 天复判 30 段；CI 宽度 >0.20 → observe"
+    },
+    {
+      "id": "consistency-density",
+      "label": "一致性密度（处/万字）",
+      "value": null,
+      "threshold": 1.0,
+      "direction": "max",
+      "n": 0,
+      "minN": 30,
+      "note": "QA-05；30 章覆盖开头/中段/后段"
+    },
+    {
+      "id": "consistency-slope",
+      "label": "一致性斜率（第50章÷第10章）",
+      "value": null,
+      "threshold": 2.0,
+      "direction": "max",
+      "n": 0,
+      "minN": 2,
+      "requireCi": false,
+      "note": "QA-05；必须覆盖第 10 与第 50 章，否则 observe"
+    },
+    {
+      "id": "validator-agreement",
+      "label": "校验器与人工一致率",
+      "value": null,
+      "threshold": 0.7,
+      "ciFloor": 0.55,
+      "direction": "min",
+      "successes": 0,
+      "n": 0,
+      "minN": 100,
+      "note": "QA-05；人工标注 100–300 条"
+    },
+    {
+      "id": "validator-kappa",
+      "label": "校验器校准 κ（总体）",
+      "value": null,
+      "threshold": 0.6,
+      "direction": "min",
+      "n": 0,
+      "minN": 100,
+      "maxCiWidth": 0.2,
+      "note": "QA-05；评审模型不得与生成模型同族"
+    },
+    {
+      "id": "validator-kappa-min-category",
+      "label": "校验器校准 κ（最低类别）",
+      "value": null,
+      "threshold": 0.4,
+      "direction": "min",
+      "n": 0,
+      "minN": 100,
+      "requireCi": false,
+      "note": "QA-05；四类中最低者 ≥0.40"
+    },
+    {
+      "id": "archive-accuracy",
+      "label": "档案实体准确率（主要人物）",
+      "value": null,
+      "threshold": 0.9,
+      "ciFloor": 0.75,
+      "direction": "min",
+      "successes": 0,
+      "n": 0,
+      "minN": 30,
+      "note": "QA-06；三项全对才计对；n=30 需 ≥28/30"
+    },
+    {
+      "id": "relation-accuracy",
+      "label": "关系抽取准确率",
+      "value": null,
+      "threshold": 0.85,
+      "ciFloor": 0.7,
+      "direction": "min",
+      "successes": 0,
+      "n": 0,
+      "minN": 50,
+      "note": "QA-06；方向与称谓都对才计对"
+    },
+    {
+      "id": "outline-usability",
+      "label": "大纲一次可用率（L2 章纲）",
+      "value": null,
+      "threshold": 0.6,
+      "ciFloor": 0.45,
+      "direction": "min",
+      "successes": 0,
+      "n": 0,
+      "minN": 30,
+      "note": "QA-06；无需改纲即可进入创作"
+    },
+    {
+      "id": "crash-recovery",
+      "label": "非计划终止恢复率",
+      "value": null,
+      "threshold": 1.0,
+      "direction": "min",
+      "exact": true,
+      "note": "引用 S2-QA-01 实测 20×2"
+    },
+    {
+      "id": "budget-alerts",
+      "label": "预算告警缺漏数（80/100 各一次）",
+      "value": null,
+      "threshold": 0,
+      "direction": "max",
+      "exact": true,
+      "note": "引用 S2-DLV-01 实测"
+    }
   ]
 }

@@ -49,3 +49,7 @@ bench/reports/.trial-run.json
 
 # 故障注入坏文件（oversize 稀疏文件等，不入库）
 fixtures/bad/
+
+# QA-04 盲评原文与片段（个人作品，只留本机；工作表/答案键/汇总输入是证据，可入库）
+bench/qa/raw/
+bench/qa/qa04-segments/

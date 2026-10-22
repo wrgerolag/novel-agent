@@ -3,7 +3,8 @@
  *
  * 核心规则（H.2）：
  * - 比例类用 Wilson 95% CI；**点估计达标但 CI 下限未达最低可接受线 → 只能写 observe**；
- * - 样本不足（n < 要求）→ observe；
+ * - 最低可接受线由 `ciFloor` 给出（缺省 = 目标值）；比例类按任务分解 §5 取「目标 −15pp」；
+ * - κ 的 CI 宽度 >0.20 → observe（`maxCiWidth`）；样本不足（n < 要求）→ observe；
  * - 工程型（exact=true）可直接 pass/fail，不需要 CI；
  * - 口径版本 / seed 必须随报告记录（`METRIC_VERSION`）。
  */
@@ -100,6 +101,15 @@ export interface MetricResult {
   readonly ci?: Ci;
   /** 最小样本量（不足 → observe）。 */
   readonly minN?: number;
+  /**
+   * 最低可接受线（H.2 的「CI 下限 ≥ 最低可接受线」）。
+   * 未设置时：无 maxCiWidth → 取 threshold；仅设 maxCiWidth（κ 口径）→ 不做下限判定。
+   */
+  readonly ciFloor?: number;
+  /** CI 宽度上限；超过视为样本不足 → observe（κ 用，H.2 定 0.20）。 */
+  readonly maxCiWidth?: number;
+  /** 是否要求 CI 才能判 pass；默认 true，斜率等 G4 口径可显式关闭。 */
+  readonly requireCi?: boolean;
   /** 工程型：可直接 pass/fail（不需要 CI）。 */
   readonly exact?: boolean;
   readonly note?: string;
@@ -155,23 +165,54 @@ export function judgeMetric(metric: MetricResult): MetricJudgement {
       reason: `点估计未达标（${metric.value.toFixed(2)} vs ${String(metric.threshold)}）`,
     };
   }
-  if (ci === null) {
-    return { metric, ci, conclusion: 'observe', reason: '点估计达标但缺少 95% CI，只能观察' };
+  if (metric.maxCiWidth !== undefined) {
+    if (ci === null) {
+      return { metric, ci, conclusion: 'observe', reason: '点估计达标但缺少 95% CI，无法判断稳定性' };
+    }
+    const width = Math.round((ci.upper - ci.lower) * 10_000) / 10_000;
+    if (width > metric.maxCiWidth) {
+      return {
+        metric,
+        ci,
+        conclusion: 'observe',
+        reason: `点估计达标但 95% CI 宽度 ${width.toFixed(2)} > ${String(metric.maxCiWidth)}，按 H.2 视为样本不足`,
+      };
+    }
   }
-  const ciMeets = metric.direction === 'min' ? ci.lower >= metric.threshold : ci.upper <= metric.threshold;
-  if (!ciMeets) {
+  if (metric.requireCi === false) {
     return {
       metric,
       ci,
-      conclusion: 'observe',
-      reason: `点估计达标但 95% CI [${ci.lower.toFixed(2)}, ${ci.upper.toFixed(2)}] 未越过阈值，按 H.2 只能写 observe`,
+      conclusion: 'pass',
+      reason: `点估计达标（${metric.value.toFixed(2)} vs ${String(metric.threshold)}；该指标只看点估计）`,
+    };
+  }
+  if (ci === null) {
+    return { metric, ci, conclusion: 'observe', reason: '点估计达标但缺少 95% CI，只能观察' };
+  }
+  const floor = metric.ciFloor ?? (metric.maxCiWidth === undefined ? metric.threshold : undefined);
+  if (floor !== undefined) {
+    const ciMeets = metric.direction === 'min' ? ci.lower >= floor : ci.upper <= floor;
+    if (!ciMeets) {
+      return {
+        metric,
+        ci,
+        conclusion: 'observe',
+        reason: `点估计达标但 95% CI [${ci.lower.toFixed(2)}, ${ci.upper.toFixed(2)}] 未越过最低可接受线 ${String(floor)}，按 H.2 只能写 observe`,
+      };
+    }
+    return {
+      metric,
+      ci,
+      conclusion: 'pass',
+      reason: `点估计与 95% CI [${ci.lower.toFixed(2)}, ${ci.upper.toFixed(2)}] 均达标（最低可接受线 ${String(floor)}）`,
     };
   }
   return {
     metric,
     ci,
     conclusion: 'pass',
-    reason: `点估计与 95% CI [${ci.lower.toFixed(2)}, ${ci.upper.toFixed(2)}] 均达标`,
+    reason: '点估计与 95% CI 宽度均达标（该指标只判定点估计与稳定性）',
   };
 }
 
@@ -191,15 +232,20 @@ export function renderQa02Report(input: Qa02Input): string {
     '',
     `- 口径版本：${input.metricVersion ?? METRIC_VERSION}`,
     `- 随机 seed：${String(input.seed ?? DEFAULT_SEED)}（抽样与 bootstrap 必须复现此 seed）`,
-    `- 判定规则：达标 = 点估计达标 **且** 95% CI 越过阈值；样本不足/CI 缺失 → observe（H.2）`,
+    `- 判定规则：达标 = 点估计达标 **且** 95% CI 越过最低可接受线；比例类最低线默认取「目标 −15pp」；样本不足/CI 缺失 → observe（H.2）`,
     '',
-    '| 指标 | 点估计 | 95% CI | 阈值 | 结论 | 理由 |',
+    '| 指标 | 点估计 | 95% CI | 目标 / 判定条件 | 结论 | 理由 |',
     '|---|---|---|---|---|---|',
     ...judged.map((item) => {
       const ci = item.ci === null ? '-' : `[${item.ci.lower.toFixed(2)}, ${item.ci.upper.toFixed(2)}]`;
       const value = item.metric.value === null ? '—' : String(item.metric.value);
-      const threshold = `${item.metric.direction === 'min' ? '≥' : '≤'} ${String(item.metric.threshold)}`;
-      return `| ${item.metric.label} | ${value}${item.metric.n === undefined ? '' : `（n=${String(item.metric.n)}）`} | ${ci} | ${threshold} | **${item.conclusion}** | ${item.reason} |`;
+      const conditions = [`${item.metric.direction === 'min' ? '≥' : '≤'} ${String(item.metric.threshold)}`];
+      if (item.metric.ciFloor !== undefined && item.metric.ciFloor !== item.metric.threshold) {
+        conditions.push(`CI ${item.metric.direction === 'min' ? '下限' : '上限'} ${String(item.metric.ciFloor)}`);
+      }
+      if (item.metric.maxCiWidth !== undefined) conditions.push(`CI 宽度 ≤${String(item.metric.maxCiWidth)}`);
+      if (item.metric.requireCi === false) conditions.push('只看点估计');
+      return `| ${item.metric.label} | ${value}${item.metric.n === undefined ? '' : `（n=${String(item.metric.n)}）`} | ${ci} | ${conditions.join('；')} | **${item.conclusion}** | ${item.reason} |`;
     }),
     '',
     '## 汇总',

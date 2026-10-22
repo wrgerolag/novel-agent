@@ -73,6 +73,109 @@ describe('结论判定（点估计 + CI 双条件）', () => {
       judgeMetric({ id: 'crash', label: '恢复率', value: 0.95, threshold: 1, direction: 'min', exact: true }).conclusion,
     ).toBe('fail');
   });
+
+  it('最低可接受线独立于目标：档案 n=30、28/30 → pass（CI 下限 0.79 ≥ 0.75）', () => {
+    const result = judgeMetric({
+      id: 'archive',
+      label: '档案实体准确率',
+      value: 28 / 30,
+      threshold: 0.9,
+      ciFloor: 0.75,
+      direction: 'min',
+      successes: 28,
+      n: 30,
+      minN: 30,
+    });
+    expect(result.ci?.lower).toBeGreaterThanOrEqual(0.75);
+    expect(result.conclusion).toBe('pass');
+    expect(result.reason).toContain('最低可接受线 0.75');
+  });
+
+  it('27/30 点估计仍达标但 CI 下限 <0.75 → observe（不得写 pass）', () => {
+    const result = judgeMetric({
+      id: 'archive',
+      label: '档案实体准确率',
+      value: 27 / 30,
+      threshold: 0.9,
+      ciFloor: 0.75,
+      direction: 'min',
+      successes: 27,
+      n: 30,
+      minN: 30,
+    });
+    expect(result.ci?.lower).toBeLessThan(0.75);
+    expect(result.conclusion).toBe('observe');
+  });
+
+  it('κ CI 宽度 >0.20 → observe；宽度达标 → pass', () => {
+    const wide = judgeMetric({
+      id: 'kappa',
+      label: '重测 κ',
+      value: 0.72,
+      threshold: 0.6,
+      direction: 'min',
+      ci: { lower: 0.45, upper: 0.88 },
+      n: 30,
+      minN: 30,
+      maxCiWidth: 0.2,
+    });
+    expect(wide.conclusion).toBe('observe');
+    expect(wide.reason).toContain('宽度');
+
+    const narrow = judgeMetric({
+      id: 'kappa',
+      label: '重测 κ',
+      value: 0.72,
+      threshold: 0.6,
+      direction: 'min',
+      ci: { lower: 0.62, upper: 0.8 },
+      n: 30,
+      minN: 30,
+      maxCiWidth: 0.2,
+    });
+    expect(narrow.conclusion).toBe('pass');
+
+    // κ 口径只要求「点估计 + CI 宽度」，不额外要求 CI 下限 ≥0.6
+    const widthOnly = judgeMetric({
+      id: 'kappa',
+      label: '重测 κ',
+      value: 0.65,
+      threshold: 0.6,
+      direction: 'min',
+      ci: { lower: 0.55, upper: 0.75 },
+      n: 30,
+      minN: 30,
+      maxCiWidth: 0.2,
+    });
+    expect(widthOnly.conclusion).toBe('pass');
+  });
+
+  it('requireCi=false：斜率只看点估计（G4 口径）', () => {
+    expect(
+      judgeMetric({
+        id: 'slope',
+        label: '一致性斜率',
+        value: 1.4,
+        threshold: 2,
+        direction: 'max',
+        n: 2,
+        minN: 2,
+        requireCi: false,
+      }).conclusion,
+    ).toBe('pass');
+    expect(
+      judgeMetric({
+        id: 'slope',
+        label: '一致性斜率',
+        value: 2.4,
+        threshold: 2,
+        direction: 'max',
+        n: 2,
+        minN: 2,
+        requireCi: false,
+      }).conclusion,
+    ).toBe('fail');
+  });
 });
 
 describe('κ / 密度 / 斜率', () => {

@@ -1,0 +1,32 @@
+{
+  "_note": "工程型指标模板：value 从 QA-01（崩溃恢复）/ QA-07 / DLV-01 报告抄入，不要手算。value=null 表示未填，报告只会写 observe。",
+  "items": [
+    {
+      "id": "crash-recovery",
+      "label": "非计划终止恢复率",
+      "value": null,
+      "threshold": 1,
+      "direction": "min",
+      "exact": true,
+      "note": "QA-01 实测 20×2；填 recoveryRate"
+    },
+    {
+      "id": "duplicate-billing",
+      "label": "重复计费条数",
+      "value": null,
+      "threshold": 0,
+      "direction": "max",
+      "exact": true,
+      "note": "QA-01 实测；填 duplicateBilling"
+    },
+    {
+      "id": "budget-alerts",
+      "label": "预算 80/100 告警缺漏数",
+      "value": null,
+      "threshold": 0,
+      "direction": "max",
+      "exact": true,
+      "note": "DLV-01 实测；缺一次记 1"
+    }
+  ]
+}

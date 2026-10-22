@@ -52,3 +52,29 @@ export {
   renderQa02Report,
 } from './qa02';
 export type { Ci, MetricJudgement, MetricResult, ProportionInput, Qa02Input, QaConclusion } from './qa02';
+
+// ── QA-02 结果收集器（QA-04/05/06 工作表 → 汇总输入） ──
+export {
+  buildArchiveMetrics,
+  buildBlindReviewMetric,
+  buildCalibrationMetrics,
+  buildConsistencyMetrics,
+  buildRetestKappaMetric,
+  collectQa02Input,
+  parseAnswerKey,
+  parseConsistencyRows,
+  parseCsvRows,
+  parseCsvTable,
+  parseEngineeringJson,
+} from './qa02-collect';
+export type {
+  AnswerKey,
+  AnswerKeySegment,
+  ChapterConsistency,
+  CollectOptions,
+  Qa02Sources,
+} from './qa02-collect';
+
+// ── QA-04 盲评抽样准备 ──
+export { countChars, DEFAULT_SEED_QA04, prepareQa04 } from './qa04-prepare';
+export type { PrepareQa04Options, PreparedQa04, PreparedSegment, RawSegment, SegmentSource } from './qa04-prepare';

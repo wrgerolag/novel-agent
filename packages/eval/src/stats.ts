@@ -110,7 +110,7 @@ export interface BootstrapResult extends Interval {
 }
 
 /** Mulberry32：小而确定的 PRNG（同一 seed 跨平台一致）。 */
-function mulberry32(seed: number): () => number {
+export function mulberry32(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
     state = (state + 0x6d2b79f5) >>> 0;
