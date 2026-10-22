@@ -89,6 +89,8 @@ describe('故障注入护栏', () => {
       [
         'ops/fault/guard.ts',
         'ops/fault/pg-stop.ts',
+        'ops/desktop-preflight.ts',
+        'ops/lib/desktop-bundle.ts',
         'packages/storage/src/probes/pg-cluster-probe.ts',
       ].sort(),
     );
@@ -96,6 +98,19 @@ describe('故障注入护栏', () => {
     expect(pgStop).toContain('assertSafeCommand');
     expect(pgStop).toContain('new PgProbe');
     expect(pgStop).toContain('TEST_CLUSTER_PORT');
+
+    // 随包验证新增的两个文件按「不同性质的允许」收进白名单，并各带一条可机检的约束：
+    // - desktop-bundle.ts 只是清单/配置文本（含 pg_ctl.exe 这一条目名），**不得含任何执行能力**；
+    // - desktop-preflight.ts 真起 postgres，但只允许在 %TEMP% 新建的一次性数据目录上操作，
+    //   且绝不引用系统 PG 的数据目录（随包实测见 docs/S3-INF-01-随包可行性验证-v1.md §2.4）。
+    const bundleSource = readFileSync('ops/lib/desktop-bundle.ts', 'utf8');
+    expect(bundleSource).not.toMatch(/child_process|execFileSync|execFile\(|spawn\(/);
+    const preflightSource = readFileSync('ops/desktop-preflight.ts', 'utf8');
+    expect(preflightSource).toMatch(/mkdtemp\(join\(tmpdir\(\)/);
+    expect(preflightSource).not.toMatch(/PostgreSQL\/16\/data/);
+    // 一次性实例不许抢默认端口（否则用户装正式版时会看到「端口已被占用」）
+    expect(preflightSource).toMatch(/sparePort\('pg'/);
+    expect(preflightSource).toMatch(/sparePort\('redis'/);
   });
 
   it('任何源码都不得把 5432 构造为端口参数（-p 5432 / --port=5432）', () => {

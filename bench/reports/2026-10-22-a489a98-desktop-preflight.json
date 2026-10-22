@@ -1,0 +1,190 @@
+{
+  "generatedAt": "2026-10-22T14:48:43.404Z",
+  "gitSha": "a489a98",
+  "pgRoot": "C:/Program Files/PostgreSQL/16",
+  "redisRoot": "D:/RedisGo/Redis-8.6.3-Windows-x64-cygwin/Redis-8.6.3-Windows-x64-cygwin",
+  "dataDirLayout": {
+    "pgData": "%LOCALAPPDATA%/novel-agent/pgdata",
+    "redisData": "%LOCALAPPDATA%/novel-agent/redis",
+    "backups": "%LOCALAPPDATA%/novel-agent/backups",
+    "logs": "%LOCALAPPDATA%/novel-agent/logs",
+    "runtime": "%LOCALAPPDATA%/novel-agent/runtime.json"
+  },
+  "bundle": {
+    "totalMB": 86.5,
+    "pgMB": 66.8,
+    "redisMB": 19.8,
+    "missing": [],
+    "entries": [
+      {
+        "label": "pg/bin/initdb.exe",
+        "mb": 0.2
+      },
+      {
+        "label": "pg/bin/postgres.exe",
+        "mb": 8.7
+      },
+      {
+        "label": "pg/bin/pg_ctl.exe",
+        "mb": 0.1
+      },
+      {
+        "label": "pg/bin/pg_isready.exe",
+        "mb": 0.1
+      },
+      {
+        "label": "pg/bin/psql.exe",
+        "mb": 0.6
+      },
+      {
+        "label": "pg/bin/pg_dump.exe",
+        "mb": 0.5
+      },
+      {
+        "label": "pg/bin/pg_dumpall.exe",
+        "mb": 0.2
+      },
+      {
+        "label": "pg/bin/pg_restore.exe",
+        "mb": 0.3
+      },
+      {
+        "label": "pg/lib/**",
+        "mb": 26.8
+      },
+      {
+        "label": "pg/share/**",
+        "mb": 29.2
+      },
+      {
+        "label": "redis/redis-server.exe",
+        "mb": 5.5
+      },
+      {
+        "label": "redis/redis-cli.exe",
+        "mb": 1.1
+      },
+      {
+        "label": "redis/cygwin1.dll",
+        "mb": 3.2
+      },
+      {
+        "label": "redis/cygcrypto-3.dll",
+        "mb": 5.3
+      },
+      {
+        "label": "redis/cygssl-3.dll",
+        "mb": 1
+      },
+      {
+        "label": "redis/cygstdc++-6.dll",
+        "mb": 2.2
+      },
+      {
+        "label": "redis/cygiconv-2.dll",
+        "mb": 1.1
+      },
+      {
+        "label": "redis/cygintl-8.dll",
+        "mb": 0.1
+      },
+      {
+        "label": "redis/cygz.dll",
+        "mb": 0.1
+      },
+      {
+        "label": "redis/cyggcc_s-seh-1.dll",
+        "mb": 0.1
+      }
+    ]
+  },
+  "native": {
+    "packages": 99,
+    "withNodeFiles": [],
+    "withInstallScript": [],
+    "unresolved": [],
+    "focus": [
+      "pg",
+      "pg-pool",
+      "pg-protocol",
+      "ioredis",
+      "fastify"
+    ],
+    "conclusion": "生产依赖闭包内未发现 .node 原生产物"
+  },
+  "ports": {
+    "probed": [
+      5432,
+      5433,
+      6379,
+      6380
+    ],
+    "busy": [
+      5432,
+      5433,
+      6379,
+      6380
+    ],
+    "plan": {
+      "pg": 5434,
+      "redis": 6381,
+      "degraded": [
+        {
+          "service": "pg",
+          "from": 5432,
+          "to": 5434
+        },
+        {
+          "service": "redis",
+          "from": 6379,
+          "to": 6381
+        }
+      ],
+      "blocked": []
+    },
+    "notice": "本地服务端口已自动调整：PostgreSQL 5432 已被占用，改用 5434；Redis 6379 已被占用，改用 6381。端口会写入运行时配置，下次启动沿用。"
+  },
+  "portable": {
+    "copiedBytes": 66767108,
+    "port": 5434,
+    "started": true,
+    "version": "PostgreSQL 16.10, compiled by Visual C++ build 1944, 64-bit",
+    "extensions": [
+      {
+        "name": "pg_trgm",
+        "ok": true
+      },
+      {
+        "name": "pgcrypto",
+        "ok": true
+      },
+      {
+        "name": "vector",
+        "ok": true
+      }
+    ],
+    "stoppedAndCleaned": true,
+    "copiedMB": 66.8,
+    "allExtensions": true,
+    "note": "一次性目录在 %TEMP%，起停都走 pg_ctl 子进程；未注册 Windows 服务，未触碰 5432/5433"
+  },
+  "portableRedis": {
+    "copiedBytes": 19752744,
+    "port": 6381,
+    "booted": true,
+    "ping": "PONG",
+    "appendonly": "appendonly yes",
+    "aofEnabled": "aof_enabled:1",
+    "stoppedAndCleaned": true,
+    "copiedMB": 19.8,
+    "aofOn": true,
+    "note": "随包 Redis 子集独立目录启动；干净机器上的 cygwin 行为仍需另测（见报告未测项）"
+  },
+  "initdb": {
+    "seconds": 7.5,
+    "pgVersion": "16",
+    "cleaned": true,
+    "withinTarget": true,
+    "verdict": "达标（≤60s，与 ADR-21 的 30–60s 预期同区间）"
+  }
+}
