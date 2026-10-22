@@ -14,6 +14,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@novel/ai-engine": "workspace:*",
     "@novel/server": "workspace:*",
     "@novel/shared-types": "workspace:*"
   },

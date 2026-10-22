@@ -18,6 +18,8 @@
     "test": "vitest run --passWithNoTests",
     "e2e": "vitest run packages/e2e/src/main-flow.e2e.test.ts",
     "eval": "tsx ops/eval.ts",
+    "style:check": "tsx ops/ai-style.ts --mode=check",
+    "eval:style": "tsx ops/ai-style.ts --mode=eval",
     "db:init": "tsx ops/db-init.ts",
     "db:migrate": "tsx ops/db-migrate.ts",
     "db:backup": "tsx ops/db-backup.ts",

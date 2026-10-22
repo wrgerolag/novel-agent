@@ -274,6 +274,9 @@ importers:
 
   packages/eval:
     dependencies:
+      '@novel/ai-engine':
+        specifier: workspace:*
+        version: link:../ai-engine
       '@novel/server':
         specifier: workspace:*
         version: link:../server

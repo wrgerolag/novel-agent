@@ -112,6 +112,9 @@ module.exports = {
           `^packages${S}ai-engine${S}`,
           `^packages${S}core-domain${S}`,
         ],
+        // ADR-21 约束的是生产模块。集成测试需要直接驱动 PG 错误、连接池与踢连接，
+        // 这类基础设施断言无法仅靠 storage 抽象复现；`.test.ts` 不进入生产包。
+        pathNot: ['\\.test\\.tsx?$'],
       },
       to: {
         path: [

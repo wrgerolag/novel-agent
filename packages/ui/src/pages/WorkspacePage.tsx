@@ -17,6 +17,8 @@ import {
   api,
   ApiError,
   streamGeneration,
+  type AiStyleReportView,
+  type AiStyleResponse,
   type ChapterDetailView,
   type ChapterItem,
   type ConsistencyIssueView,
@@ -95,6 +97,36 @@ function issueKey(issue: Record<string, unknown>, index: number): string {
   return typeof issue.id === 'string' && issue.id !== '' ? issue.id : `issue-${String(index)}`;
 }
 
+// FR-23：风险分是「相对作者人类基线」的诊断档位，文案不得写成概率或判定。
+const AI_STYLE_BAND_LABELS: Record<AiStyleReportView['band'], string> = {
+  low: '低',
+  watch: '观察',
+  high: '偏高',
+  very_high: '很高',
+};
+
+const AI_STYLE_CONFIDENCE_LABELS: Record<AiStyleReportView['confidence'], string> = {
+  low: '低',
+  medium: '中',
+  high: '高',
+};
+
+const AI_STYLE_METHOD_LABELS: Record<string, string> = {
+  'ai-style-band-v1': 'F0 基线分档',
+  'f1-logistic-v1': 'F1 校准模型',
+};
+
+const AI_STYLE_SKIP_REASONS: Record<string, string> = {
+  calibration_missing: '缺少作者人类基线校准文件',
+  compute_failed: '本次计算失败',
+};
+
+const AI_STYLE_WARNING_LABELS: Record<string, string> = {
+  text_short: '正文偏短，结论仅供参考',
+  baseline_small: '人类基线样本偏少',
+  confidence_low: '置信度低',
+};
+
 export function WorkspacePage({
   workId,
   chapterNo,
@@ -130,6 +162,10 @@ export function WorkspacePage({
   const [genInfo, setGenInfo] = useState<{ generationId: string; taskId: string } | null>(null);
   const [issues, setIssues] = useState<readonly Record<string, unknown>[]>([]);
   const [cost, setCost] = useState<Record<string, unknown> | null>(null);
+  /** S3-AI-02 ⑥：只读文风风险审查卡；风险分高低不参与采纳的可用性判断（FR-23 只提示不拦截）。 */
+  const [aiStyle, setAiStyle] = useState<AiStyleResponse | null>(null);
+  const [aiStyleBusy, setAiStyleBusy] = useState(false);
+  const [aiStyleError, setAiStyleError] = useState('');
   const [phases, setPhases] = useState<Record<PhaseRole, string>>({ memory: 'idle', writer: 'idle', auditor: 'idle' });
   const [pipelineMeta, setPipelineMeta] = useState<Record<string, unknown> | null>(null);
   const [bundle, setBundle] = useState<BundleSummary | null>(null);
@@ -270,10 +306,12 @@ export function WorkspacePage({
     epochRef.current = epoch;
     setDetailLoading(true);
     try {
-      const [value, revisions, snapshotList] = await Promise.all([
+      const [value, revisions, snapshotList, styleResponse] = await Promise.all([
         api.getChapter(chapterId),
         api.listPendingRevisions(chapterId).catch(() => ({ items: [] as readonly PendingRevisionView[] })),
         api.listReviewSnapshots(chapterId).catch(() => ({ items: [] as readonly ReviewSnapshotView[] })),
+        // 文风风险只是旁证，没算过/404 也不能影响章节详情加载。
+        api.getChapterAiStyle(chapterId).catch(() => null),
       ]);
       if (epoch !== epochRef.current) return;
       setDetail(value);
@@ -282,6 +320,9 @@ export function WorkspacePage({
       setGenDone(null);
       setIssues([]);
       setCost(null);
+      setAiStyle(styleResponse);
+      setAiStyleError('');
+      setAiStyleBusy(false);
       setPendingRevisions(revisions.items);
       setSnapshots(snapshotList.items);
       setSnapshotInfo(null);
@@ -320,6 +361,24 @@ export function WorkspacePage({
     if (flushTimer.current !== null) window.clearTimeout(flushTimer.current);
     abortStream.current?.abort();
   }, []);
+
+  const rerunAiStyle = useCallback(async (): Promise<void> => {
+    if (selectedId === '') return;
+    const epoch = epochRef.current;
+    setAiStyleBusy(true);
+    setAiStyleError('');
+    try {
+      const value = await api.runChapterAiStyle(selectedId);
+      if (epoch !== epochRef.current) return;
+      setAiStyle(value);
+    } catch (catchError) {
+      if (epoch === epochRef.current) {
+        setAiStyleError(catchError instanceof ApiError ? catchError.message : '文风风险检测失败');
+      }
+    } finally {
+      if (epoch === epochRef.current) setAiStyleBusy(false);
+    }
+  }, [selectedId]);
 
   const saveNow = useCallback(async (): Promise<void> => {
     if (detail === null || !dirty.current) return;
@@ -460,6 +519,13 @@ export function WorkspacePage({
         setGenDone(data);
         setGenerating(false);
         generatingRef.current = false;
+        // 架构 §1401：风险是 done 后的旁路，未算完时由前端补拉，不阻塞采纳。
+        void api
+          .getChapterAiStyle(selectedId)
+          .then((value) => {
+            if (epoch === epochRef.current) setAiStyle(value);
+          })
+          .catch(() => undefined);
         if (data.pending === true) {
           setStaleNotice('源稿在生成期间已变化：本次结果已存为「待合并修订稿」，未覆盖当前正文。');
           setSaveState('待合并');
@@ -527,6 +593,8 @@ export function WorkspacePage({
     setStreamedText('');
     setIssues([]);
     setCost(null);
+    setAiStyle(null);
+    setAiStyleError('');
     setStaleNotice('');
     setPhases({ memory: 'idle', writer: 'idle', auditor: 'idle' });
     setPipelineMeta(null);
@@ -552,6 +620,8 @@ export function WorkspacePage({
     setStreamedText('');
     setIssues([]);
     setCost(null);
+    setAiStyle(null);
+    setAiStyleError('');
     setStaleNotice('');
     setPhases({ memory: 'idle', writer: 'idle', auditor: 'idle' });
     setPipelineMeta(null);
@@ -807,6 +877,7 @@ export function WorkspacePage({
   const chapterCache = (cost?.cache ?? {}) as { readonly hitTokens?: number; readonly missTokens?: number };
 
   const phase = phaseChip(detail?.chapter ?? null, pendingRevisions.length, genDone !== null);
+  const styleReport = aiStyle?.status === 'completed' ? aiStyle.report ?? null : null;
 
   return (
     <div className="page" data-testid="page-workspace">
@@ -1032,6 +1103,78 @@ export function WorkspacePage({
                           </p>
                         ) : null}
                         {snapshots.length > 0 ? <p className="muted">本章历史快照 {snapshots.length} 份（不可修改，只能新增）。</p> : null}
+                      </div>
+                    ),
+                  },
+                  {
+                    id: 'style-risk',
+                    label: '文风风险',
+                    content: (
+                      <div className="stack" data-testid="style-risk-card">
+                        {/* 只读卡片：风险分只提示不拦截，任何档位都不改变采纳可用性（FR-23）。 */}
+                        <p data-testid="style-risk-note" style={{ color: 'var(--accent-ink)' }}>
+                          AI 文风风险分只提示不拦截，不是 AI 概率，也不作为验收门槛。
+                        </p>
+                        <div className="row">
+                          <Button size="sm" onClick={() => void rerunAiStyle()} disabled={aiStyleBusy || generating || detail === null}>
+                            {aiStyleBusy ? '检测中…' : '重新检测'}
+                          </Button>
+                          {aiStyleError === '' ? null : (
+                            <span role="alert" data-testid="style-risk-error" style={{ color: 'var(--accent-ink)' }}>{aiStyleError}</span>
+                          )}
+                        </div>
+                        {aiStyle === null || aiStyle.status === 'not_computed' ? (
+                          <p className="muted" data-testid="style-risk-empty">本章还没有文风风险诊断，可点「重新检测」。</p>
+                        ) : null}
+                        {aiStyle?.status === 'skipped' ? (
+                          <p role="status" data-testid="style-risk-skipped" style={{ color: 'var(--amber)' }}>
+                            文风风险已跳过：{AI_STYLE_SKIP_REASONS[aiStyle.reason ?? ''] ?? aiStyle.reason ?? '未知原因'}；不影响本章采纳。
+                          </p>
+                        ) : null}
+                        {styleReport === null ? null : (
+                          <div data-testid="style-risk-report">
+                            <p>
+                              风险分{' '}
+                              <span className="mono" data-testid="style-risk-score">{String(styleReport.score)}</span>
+                              <span className="muted">/100 · 分档 </span>
+                              {AI_STYLE_BAND_LABELS[styleReport.band]}
+                              <span className="muted"> · 置信度 </span>
+                              {AI_STYLE_CONFIDENCE_LABELS[styleReport.confidence]}
+                            </p>
+                            <p className="muted">
+                              校准方式：
+                              {styleReport.calibration === undefined
+                                ? '—'
+                                : (AI_STYLE_METHOD_LABELS[styleReport.calibration.method] ?? styleReport.calibration.method)}
+                              {styleReport.calibration === undefined ? '' : ` · 人类基线 ${String(styleReport.calibration.sampleCount)} 段`}
+                            </p>
+                            {styleReport.warnings.length === 0 ? null : (
+                              <ul className="list-plain" aria-label="文风风险口径提示">
+                                {styleReport.warnings.map((warning) => (
+                                  <li key={warning} className="muted" data-testid="style-risk-warning">
+                                    {AI_STYLE_WARNING_LABELS[warning] ?? warning}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                            <h3>证据与建议</h3>
+                            {styleReport.evidence.length === 0 ? (
+                              <p className="muted">没有可指出的具体证据段落。</p>
+                            ) : (
+                              <ul className="list-plain" aria-label="文风风险证据">
+                                {styleReport.evidence.slice(0, 3).map((item, index) => (
+                                  <li key={`${item.kind}-${String(index)}`} data-testid="style-risk-evidence" style={{ display: 'block' }}>
+                                    <span>{item.label}</span>
+                                    <span className="muted">「{item.quote}」</span>
+                                    <span className="muted mono"> 人类基线分位 {String(Math.round(item.metric.percentile * 100))}%</span>
+                                    <div>建议：{item.suggestion}</div>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        )}
+                        <p className="muted">本卡只读：不改正文、不拦截采纳与定稿。</p>
                       </div>
                     ),
                   },

@@ -19,6 +19,10 @@ let currentChapterNo = 1;
 let exported = false;
 let streamRequests = 0;
 let mergedBodies: string[] = [];
+let aiStyleView: Record<string, unknown> = { status: 'not_computed', report: null };
+let aiStyleRunView: Record<string, unknown> = { status: 'not_computed', report: null };
+let aiStyleRuns = 0;
+let aiStyleGets = 0;
 
 const now = new Date().toISOString();
 
@@ -44,6 +48,47 @@ function json(data: unknown, status = 200): Response {
     status,
     headers: { 'content-type': 'application/json' },
   });
+}
+
+/** S3-AI-02 ⑥：#62 的 completed 响应样例（证据按后端 top3 口径）。 */
+function aiStyleCompleted(score: number, band: string, label: string, suggestion: string): Record<string, unknown> {
+  return {
+    status: 'completed',
+    chapterId: 'c1',
+    versionId: 'v1',
+    detectorVersion: 'ai-style-v1',
+    report: {
+      version: 'ai-style-v1',
+      score,
+      band,
+      confidence: 'medium',
+      calibration: {
+        version: 'ai-style-calibration-v1',
+        humanBaseline: 'baseline-hash',
+        method: 'ai-style-band-v1',
+        corpusHash: 'corpus-hash',
+        sampleCount: 412,
+      },
+      profile: { rhythm: 0.6, lexicon: 0.4, structure: 0.5, narrative: 0.3, fingerprint: 0.2, voiceDrift: 0.45 },
+      evidence: [
+        {
+          kind: 'sentence_uniformity',
+          label,
+          quote: '她站在黑暗里，风从窗缝钻进来。',
+          suggestion,
+          metric: { observed: 0.31, baselineMedian: 0.52, percentile: 0.92, contribution: 0.31 },
+        },
+        {
+          kind: 'cliche_density',
+          label: '套话密度',
+          quote: '空气仿佛凝固了。',
+          suggestion: '换成角色特有的感官写法',
+          metric: { observed: 0.05, baselineMedian: 0.01, percentile: 0.88, contribution: 0.22 },
+        },
+      ],
+      warnings: ['text_short', 'confidence_low'],
+    },
+  };
 }
 
 function sseResponse(frames: readonly { event: string; data: unknown }[]): Response {
@@ -130,6 +175,14 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     });
   }
   if (method === 'GET' && path === '/chapters/c1/review-snapshots') return json({ items: [] });
+  if (method === 'GET' && path === '/chapters/c1/ai-style') {
+    aiStyleGets += 1;
+    return json(aiStyleView);
+  }
+  if (method === 'POST' && path === '/chapters/c1/ai-style') {
+    aiStyleRuns += 1;
+    return json(aiStyleRunView);
+  }
   if (method === 'GET' && path === '/works/w1/recovery-candidates') return json({ items: [] });
   if (method === 'GET' && path === '/tasks') return json({ items: [], nextCursor: null });
   if (method === 'POST' && path === '/chapters/c1/review-snapshots') {
@@ -241,6 +294,10 @@ beforeEach(() => {
   exported = false;
   streamRequests = 0;
   mergedBodies = [];
+  aiStyleView = { status: 'not_computed', report: null };
+  aiStyleRunView = { status: 'not_computed', report: null };
+  aiStyleRuns = 0;
+  aiStyleGets = 0;
   vi.stubGlobal('fetch', fetchMock);
   fetchMock.mockClear();
 });
@@ -303,6 +360,75 @@ describe('S1-UI-04 工作台', () => {
     await click(buttonByText('完成合并'));
     await waitFor(() => mergedBodies.length > 0);
     expect(mergedBodies[0]).toBe('初始正文。');
+  }, 15000);
+
+  it('S3-AI-02 ⑥/§1401：生成结束后补拉 GET /ai-style，不依赖流内 risk', async () => {
+    aiStyleView = aiStyleCompleted(58, 'high', '过渡词偏密', '删掉显式过渡词，用动作承接场景');
+    await renderWorkspace();
+    // 进章节时拉一次（loadDetail）。
+    expect(aiStyleGets).toBe(1);
+    await click(buttonByText('生成当前章'));
+    await waitFor(() => document.querySelector('[data-testid="generation-done"]') !== null);
+    // done 之后再补拉一次：风险是 done 后的旁路，前端不阻塞采纳。
+    await waitFor(() => aiStyleGets >= 2);
+    await click(buttonByText('文风风险'));
+    await waitFor(() => document.querySelector('[data-testid="style-risk-score"]')?.textContent === '58');
+    await click(buttonByText('检查点'));
+    expect(buttonByText('采纳并继续').disabled).toBe(false);
+  }, 15000);
+
+  it('S3-AI-02 ⑥ 文风风险只读卡：分数/分档/置信度/校准/top 证据与建议', async () => {
+    aiStyleView = aiStyleCompleted(62, 'high', '句长过于均匀', '拆长句，加入短句与口语停顿');
+    await renderWorkspace();
+    await click(buttonByText('文风风险'));
+    await waitFor(() => document.querySelector('[data-testid="style-risk-report"]') !== null);
+    expect(document.body.textContent).toContain('AI 文风风险分只提示不拦截，不是 AI 概率，也不作为验收门槛。');
+    expect(document.querySelector('[data-testid="style-risk-score"]')?.textContent).toBe('62');
+    expect(document.body.textContent).toContain('分档 偏高');
+    expect(document.body.textContent).toContain('置信度 中');
+    expect(document.body.textContent).toContain('F0 基线分档');
+    expect(document.querySelectorAll('[data-testid="style-risk-evidence"]').length).toBe(2);
+    expect(document.body.textContent).toContain('句长过于均匀');
+    expect(document.body.textContent).toContain('她站在黑暗里，风从窗缝钻进来。');
+    expect(document.body.textContent).toContain('建议：拆长句，加入短句与口语停顿');
+    expect(document.body.textContent).toContain('人类基线分位 92%');
+    expect(document.body.textContent).toContain('正文偏短，结论仅供参考');
+    expect(document.body.textContent).toContain('置信度低');
+    // 只读：卡内不得出现可编辑控件
+    const card = document.querySelector('[data-testid="style-risk-card"]') as HTMLElement;
+    expect(card.querySelector('textarea')).toBeNull();
+    expect(card.querySelector('input')).toBeNull();
+  }, 15000);
+
+  it('S3-AI-02 ⑥/⑦ skipped（缺基线校准）给中文原因，且不拦截「采纳并继续」', async () => {
+    aiStyleView = { status: 'skipped', reason: 'calibration_missing', report: null };
+    await renderWorkspace();
+    await click(buttonByText('文风风险'));
+    await waitFor(() => document.querySelector('[data-testid="style-risk-skipped"]') !== null);
+    expect(document.body.textContent).toContain('缺少作者人类基线校准文件');
+    expect(document.body.textContent).toContain('不影响本章采纳');
+    expect(document.querySelector('[data-testid="style-risk-report"]')).toBeNull();
+    await click(buttonByText('检查点'));
+    expect(buttonByText('采纳并继续').disabled).toBe(false);
+  }, 15000);
+
+  it('S3-AI-02 ⑥ 重新检测：POST /chapters/c1/ai-style 后渲染新报告', async () => {
+    aiStyleView = { status: 'not_computed', report: null };
+    aiStyleRunView = aiStyleCompleted(81, 'very_high', '段尾总结味', '删掉总结句，让场景自己收尾');
+    await renderWorkspace();
+    await click(buttonByText('文风风险'));
+    await waitFor(() => document.querySelector('[data-testid="style-risk-empty"]') !== null);
+    expect(document.body.textContent).toContain('本章还没有文风风险诊断，可点「重新检测」。');
+    await click(buttonByText('重新检测'));
+    await waitFor(() => document.querySelector('[data-testid="style-risk-score"]')?.textContent === '81');
+    expect(document.body.textContent).toContain('分档 很高');
+    expect(document.body.textContent).toContain('建议：删掉总结句，让场景自己收尾');
+    expect(aiStyleRuns).toBe(1);
+    const posted = fetchMock.mock.calls.some(
+      ([input, init]) => String(input).endsWith('/api/v1/chapters/c1/ai-style') && (init?.method ?? 'GET') === 'POST',
+    );
+    expect(posted).toBe(true);
+    expect(buttonByText('重新检测').disabled).toBe(false);
   }, 15000);
 
   it('⌘K：采纳当前章 + 打开导出（范围/格式/下载链接）', async () => {

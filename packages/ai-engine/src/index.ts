@@ -369,3 +369,42 @@ export type {
   StyleRevisionInput,
   StyleRevisionOutcome,
 } from './style/revise';
+
+// ── AI 文风风险诊断（S3-AI-01；FR-23） ──
+export {
+  AI_STYLE_CALIBRATION_VERSION,
+  AI_STYLE_F1_FEATURE_IDS,
+  AI_STYLE_F1_METHOD,
+  AI_STYLE_F1_MIN_GAIN,
+  AI_STYLE_FEATURE_SPECS,
+  AI_STYLE_VERSION,
+  buildAiStyleBaseline,
+  buildAiStyleCalibration,
+  computeAiStyleRawFeatures,
+  computeAiStyleReport,
+  f1FeatureVector,
+  f1Index,
+  rankAuc,
+  rawRiskFromFeatures,
+  scoreAiStyleSamples,
+  scoreFromIndex,
+  splitParagraphs,
+  thresholdsFromIndices,
+} from './style/ai-style';
+export type {
+  AiStyleBaseline,
+  AiStyleCalibration,
+  AiStyleComputeOptions,
+  AiStyleCrossValidation,
+  AiStyleEvidence,
+  AiStyleF1Model,
+  AiStyleFeatureValue,
+  AiStyleLabel,
+  AiStyleProfile,
+  AiStyleRawFeatures,
+  AiStyleReport,
+  AiStyleSample,
+  AiStyleScoreThresholds,
+  AiStyleScoredSample,
+  AiStyleScoringMethod,
+} from './style/ai-style';

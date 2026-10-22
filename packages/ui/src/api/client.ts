@@ -343,6 +343,40 @@ export interface ConsistencyIssueView {
   readonly createdAt: string;
 }
 
+export interface AiStyleEvidenceView {
+  readonly kind: string;
+  readonly label: string;
+  readonly quote: string;
+  readonly suggestion: string;
+  readonly metric: {
+    readonly observed: number;
+    readonly baselineMedian: number;
+    readonly percentile: number;
+    readonly contribution: number;
+  };
+}
+
+export interface AiStyleReportView {
+  readonly version: string;
+  readonly score: number;
+  readonly band: 'low' | 'watch' | 'high' | 'very_high';
+  readonly confidence: 'low' | 'medium' | 'high';
+  readonly calibration?: {
+    readonly method: string;
+    readonly corpusHash: string;
+    readonly sampleCount: number;
+  };
+  readonly profile: Record<string, number>;
+  readonly evidence: readonly AiStyleEvidenceView[];
+  readonly warnings: readonly string[];
+}
+
+export interface AiStyleResponse {
+  readonly status: 'completed' | 'skipped' | 'not_computed';
+  readonly reason?: string;
+  readonly report?: AiStyleReportView | null;
+}
+
 export interface ExportScopeView {
   readonly scope: 'all' | 'volume' | 'range';
   readonly volumeNo?: number;
@@ -1052,6 +1086,12 @@ export const api = {
     consistency: { issues: number; detected: number; taskStatus: string };
   }> {
     return request('POST', `/imports/${id}/commit`);
+  },
+  getChapterAiStyle(chapterId: string): Promise<AiStyleResponse> {
+    return request('GET', `/chapters/${chapterId}/ai-style`);
+  },
+  runChapterAiStyle(chapterId: string): Promise<AiStyleResponse> {
+    return request('POST', `/chapters/${chapterId}/ai-style`);
   },
   listIssues(workId: string): Promise<{ items: readonly ConsistencyIssue[] }> {
     return request('GET', `/works/${workId}/consistency-issues`);

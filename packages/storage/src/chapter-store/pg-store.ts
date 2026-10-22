@@ -33,6 +33,8 @@ import type {
   ReviewSnapshotRecord,
   SaveConstraintBundleInput,
   SaveVersionInput,
+  SaveStyleReportInput,
+  StyleReportRecord,
   TaskDetailRecord,
   StyleRevisionRecord,
   TaskSummaryRecord,
@@ -214,6 +216,26 @@ const toStyleRevision = (row: StyleRevisionRow): StyleRevisionRecord => ({
   accepted: row.accepted,
   rejectReason: row.reject_reason,
   generationId: row.generation_id,
+  createdAt: row.created_at,
+});
+
+interface StyleReportRow extends Record<string, unknown> {
+  id: string;
+  chapter_id: string;
+  version_id: string | null;
+  metrics_json: Record<string, unknown> | null;
+  hits_json: Record<string, unknown> | null;
+  detector_version: string | null;
+  created_at: Date;
+}
+
+const toStyleReport = (row: StyleReportRow): StyleReportRecord => ({
+  id: row.id,
+  chapterId: row.chapter_id,
+  versionId: row.version_id,
+  metricsJson: row.metrics_json ?? {},
+  hitsJson: row.hits_json,
+  detectorVersion: row.detector_version,
   createdAt: row.created_at,
 });
 
@@ -894,6 +916,45 @@ export function createChapterStore(pool: Pool): ChapterStore {
         [chapterId, Math.min(Math.max(limit, 1), 100)],
       );
       return result.rows.map(toStyleRevision);
+    },
+
+    async saveStyleReport(input: SaveStyleReportInput) {
+      const existing = await pool.query<StyleReportRow>(
+        `SELECT * FROM style_reports
+          WHERE chapter_id = $1
+            AND (($2::uuid IS NULL AND version_id IS NULL) OR version_id = $2)
+            AND detector_version = $3
+          ORDER BY created_at DESC LIMIT 1`,
+        [input.chapterId, input.versionId ?? null, input.detectorVersion],
+      );
+      if (existing.rows[0] !== undefined) return toStyleReport(existing.rows[0]);
+      const result = await pool.query<StyleReportRow>(
+        `INSERT INTO style_reports (chapter_id, version_id, metrics_json, hits_json, detector_version)
+         VALUES ($1, $2, $3::jsonb, $4::jsonb, $5) RETURNING *`,
+        [
+          input.chapterId,
+          input.versionId ?? null,
+          JSON.stringify(input.metricsJson),
+          input.hitsJson === undefined || input.hitsJson === null ? null : JSON.stringify(input.hitsJson),
+          input.detectorVersion,
+        ],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('style_reports', '文风报告插入失败');
+      return toStyleReport(row);
+    },
+
+    async getLatestStyleReport(chapterId, input = {}) {
+      const result = await pool.query<StyleReportRow>(
+        `SELECT * FROM style_reports
+          WHERE chapter_id = $1
+            AND ($2::uuid IS NULL OR version_id = $2)
+            AND ($3::text IS NULL OR detector_version = $3)
+          ORDER BY created_at DESC LIMIT 1`,
+        [chapterId, input.versionId ?? null, input.detectorVersion ?? null],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toStyleReport(row);
     },
 
     async discardRevision(chapterId, versionId) {

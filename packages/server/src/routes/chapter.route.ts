@@ -379,6 +379,15 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     return send(reply, request, await runtime.listStyleRevisions(params(request).id ?? ''));
   });
 
+  // ── AI 文风风险（S3-AI-02；FR-23，只提示不拦截） ─────────────────────
+  app.post('/chapters/:id/ai-style', async (request, reply) => {
+    return send(reply, request, await runtime.runAiStyleCheck(params(request).id ?? ''));
+  });
+
+  app.get('/chapters/:id/ai-style', async (request, reply) => {
+    return send(reply, request, await runtime.getAiStyleReport(params(request).id ?? ''));
+  });
+
   // ── 一致性校验（S2-AI-03；FR-07 LLM 层 + 忽略回流 + 校准） ─────────────
   app.post('/chapters/:id/consistency-checks', async (request, reply) => {
     return send(reply, request, await runtime.runConsistencyCheck(params(request).id ?? ''));

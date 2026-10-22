@@ -452,6 +452,25 @@ export interface CreateStyleRevisionInput {
   readonly generationId?: string | null;
 }
 
+/** 文风检测报告（style_reports 表；S3-AI-02 复用 metrics_json.aiStyle）。 */
+export interface StyleReportRecord {
+  readonly id: string;
+  readonly chapterId: string;
+  readonly versionId: string | null;
+  readonly metricsJson: Record<string, unknown>;
+  readonly hitsJson: Record<string, unknown> | null;
+  readonly detectorVersion: string | null;
+  readonly createdAt: Date;
+}
+
+export interface SaveStyleReportInput {
+  readonly chapterId: string;
+  readonly versionId?: string | null;
+  readonly metricsJson: Record<string, unknown>;
+  readonly hitsJson?: Record<string, unknown> | null;
+  readonly detectorVersion: string;
+}
+
 export interface ChapterStore {
   listChapters(workId: string, input?: ListChaptersInput): Promise<{ items: readonly ChapterSummaryRecord[]; nextCursor: string | null }>;
   getChapter(id: string): Promise<ChapterSummaryRecord | null>;
@@ -490,6 +509,13 @@ export interface ChapterStore {
     },
   ): Promise<StyleRevisionRecord>;
   listStyleRevisions(chapterId: string, limit?: number): Promise<readonly StyleRevisionRecord[]>;
+
+  /** 文风检测报告（S3-AI-02；按 chapter + version + detector 幂等）。 */
+  saveStyleReport(input: SaveStyleReportInput): Promise<StyleReportRecord>;
+  getLatestStyleReport(
+    chapterId: string,
+    input?: { versionId?: string | null; detectorVersion?: string | null },
+  ): Promise<StyleReportRecord | null>;
 
   /** 审稿清单不可变快照（FR-07）。 */
   createReviewSnapshot(input: CreateReviewSnapshotInput): Promise<ReviewSnapshotRecord>;

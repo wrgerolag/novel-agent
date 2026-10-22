@@ -7,6 +7,8 @@
 'use strict';
 
 import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 import {
   createFakeGateway,
@@ -14,9 +16,13 @@ import {
   runLlmConsistencyCheck,
   LLM_CHECK_DETECTOR_VERSION,
   runStyleRevision,
+  AI_STYLE_VERSION,
+  computeAiStyleReport,
   computeStyleMetrics,
   generateChapter,
   priceRuleFromRow,
+  type AiStyleCalibration,
+  type AiStyleReport,
   type ChatGateway,
   type FailoverCandidate,
   type PriceRule,
@@ -88,6 +94,8 @@ export interface ChapterRuntimeOptions {
   readonly llmCheckerGatewayFactory?: () => ChatGateway | null | Promise<ChatGateway | null>;
   /** 文风修订网关（S2-AI-04）：不注入 = 修订接口 503（测试可注入 Fake）。 */
   readonly reviserGatewayFactory?: () => ChatGateway | null | Promise<ChatGateway | null>;
+  /** AI 文风风险校准包（S3-AI-02）：缺省读 `dataDir/style/calibration-v1.json`。 */
+  readonly aiStyleCalibrationProvider?: () => AiStyleCalibration | null;
 }
 
 export interface StartGenerationResult {
@@ -179,6 +187,9 @@ export interface ChapterRuntime {
   /** 文风自动修订 / 仿写优化（FR-08 / FR-12.5）：产出待合并版本，逐章确认。 */
   reviseChapterStyle(chapterId: string, input?: Record<string, unknown>): Promise<Record<string, unknown>>;
   listStyleRevisions(chapterId: string): Promise<Record<string, unknown>>;
+  /** AI 文风风险（S3-AI-02；FR-23）：异步旁路诊断，只提示不拦截。 */
+  runAiStyleCheck(chapterId: string): Promise<Record<string, unknown>>;
+  getAiStyleReport(chapterId: string): Promise<Record<string, unknown>>;
   ignoreConsistencyIssue(id: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
   reopenConsistencyIssue(id: string): Promise<Record<string, unknown>>;
   importConsistencyCalibration(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -279,6 +290,47 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     if (pool === null) throw new ApiError(503, 'E_DB_UNAVAILABLE', '数据库未连接：提示词库不可用');
     promptStoreCache = createPromptStore(pool);
     return promptStoreCache;
+  }
+
+  function readAiStyleCalibrationFile(): AiStyleCalibration | null {
+    const file = join(config.dataDir, 'style', 'calibration-v1.json');
+    if (!existsSync(file)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<AiStyleCalibration>;
+      if (
+        parsed.version !== 'ai-style-calibration-v1' ||
+        typeof parsed.corpusHash !== 'string' ||
+        typeof parsed.sampleCount !== 'number' ||
+        parsed.band === undefined ||
+        parsed.activeMethod === undefined ||
+        parsed.cv === undefined
+      ) {
+        return null;
+      }
+      return parsed as AiStyleCalibration;
+    } catch {
+      return null;
+    }
+  }
+
+  const aiStyleCalibrationProvider = options.aiStyleCalibrationProvider ?? readAiStyleCalibrationFile;
+
+  async function styleNegativePhrases(
+    workId: string,
+    input: Record<string, unknown> | undefined,
+  ): Promise<string[]> {
+    if (Array.isArray(input?.negativePhrases)) {
+      return (input.negativePhrases as unknown[]).filter(
+        (item): item is string => typeof item === 'string' && item.trim() !== '',
+      );
+    }
+    try {
+      const layers = await requirePrompt().resolveLayers(workId);
+      const content = layers.L5?.content ?? '';
+      return [...content.matchAll(/[“"]([^”"]{2,16})[”"]/gu)].map((match) => match[1] as string);
+    } catch {
+      return [];
+    }
   }
 
   let pipelineCache: PipelineRuntime | null = null;
@@ -881,11 +933,67 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         open: ruleViews.length + (llmLayer?.issues.length ?? 0),
         issues: [...ruleViews, ...(llmLayer?.issues ?? [])],
       });
+      // ── AI 文风风险旁路（S3-AI-02；FR-23 / ADR-23）──
+      // 只提示不拦截：任何异常都转成 skipped + E_STYLE_RISK_SKIPPED，不改章节状态、不影响 done。
+      const settings = await requireAuthoring().getWorkSettings(params.workId).catch(() => null);
+      const autoReviseOn = settings?.autoRevise ?? false;
+      const riskOutcome = await runtime.runAiStyleCheck(params.chapterId).catch((error: unknown) => {
+        logger.warn('AI 文风风险旁路异常（章节状态不变）', { err: errorMessageOf(error) });
+        return { status: 'skipped', reason: 'compute_failed' } as Record<string, unknown>;
+      });
+      const riskReport = riskOutcome.status === 'completed' ? (riskOutcome.report as AiStyleReport) : null;
+      if (riskReport === null) {
+        hub.publish(params.generationId, 'warning', {
+          code: 'E_STYLE_RISK_SKIPPED',
+          message: '本次未生成 AI 文风风险诊断（校准缺失或计算失败）；本章仍可正常采纳。',
+          reason: String(riskOutcome.reason ?? 'compute_failed'),
+        });
+      }
+
+      // ⑤ 只有 high/very_high + 具体证据才触发定向修订；产物仍是待合并稿，
+      // 必须过 plot-invariant-v1 与作者逐段确认，绝不自动覆盖正文。
+      // 开关未开时只把证据留在审查卡（只读），不消耗模型额度。
+      let revisionOutcome: { readonly ok: true; readonly pendingVersionId: string | null } | { readonly ok: false; readonly code: string; readonly message: string } | null = null;
+      if (riskReport !== null
+        && (riskReport.band === 'high' || riskReport.band === 'very_high')
+        && riskReport.evidence.length > 0
+        && autoReviseOn) {
+        const styleHints = riskReport.evidence.map((item) => item.suggestion);
+        revisionOutcome = await runtime
+          .reviseChapterStyle(params.chapterId, { mode: 'auto', styleHints })
+          .then(
+            (revision) => ({
+              ok: true as const,
+              pendingVersionId: typeof revision.pendingVersionId === 'string' ? revision.pendingVersionId : null,
+            }),
+            (error: unknown) => ({
+              ok: false as const,
+              code: errorCodeOf(error),
+              message: errorMessageOf(error),
+            }),
+          );
+      }
+
+      // `style` 帧契约是 0..1 次（§6.4）：风险与修订结果合并进同一帧，不分两次发。
+      const pendingRevisionId = revisionOutcome !== null && revisionOutcome.ok ? revisionOutcome.pendingVersionId : null;
       hub.publish(params.generationId, 'style', {
         metrics: result.style.metrics,
         hits: result.style.hits.length,
-        revision: { available: true, autoReviseOn: false },
+        revision: {
+          available: true,
+          autoReviseOn,
+          ...(pendingRevisionId === null
+            ? {}
+            : { triggeredBy: riskReport?.band ?? null, pendingVersionId: pendingRevisionId }),
+        },
+        ...(riskReport === null ? {} : { risk: riskReport }),
       });
+      if (revisionOutcome !== null && !revisionOutcome.ok) {
+        hub.publish(params.generationId, 'warning', {
+          code: revisionOutcome.code,
+          message: `自动文风修订未产出（${revisionOutcome.message}）；成稿与采纳不受影响。`,
+        });
+      }
 
       // ── 巡检官（S2-AI-06）：低频全书巡检，只报不改 ──
       const audit = await requirePipeline()
@@ -1427,7 +1535,9 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     };
   }
 
-  return {
+  // 生成链路需要在章节 done 之前回调本对象上的旁路方法（文风风险 / 定向修订），
+  // 因此先具名，再返回；调用发生在异步任务里，此时 runtime 已初始化。
+  const runtime: ChapterRuntime = {
     store,
     hub,
 
@@ -2189,6 +2299,88 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       };
     },
 
+    async runAiStyleCheck(chapterId) {
+      const st = requireStore();
+      const detail = await st.getChapterDetail(chapterId);
+      if (detail === null) throw notFoundError(`章节 ${chapterId} 不存在`);
+      const body = detail.currentVersion?.body ?? '';
+      if (body.trim() === '') {
+        throw new ApiError(409, 'E_STATE_CONFLICT', '本章还没有正文，无法计算文风风险');
+      }
+      const calibration = aiStyleCalibrationProvider();
+      if (calibration === null) {
+        logger.warn('AI 文风风险跳过：缺少校准文件（calibration-v1.json）', { chapterId });
+        return {
+          status: 'skipped',
+          reason: 'calibration_missing',
+          chapterId,
+          versionId: detail.currentVersion?.id ?? null,
+          detectorVersion: AI_STYLE_VERSION,
+        };
+      }
+      try {
+        const negativePhrases = await styleNegativePhrases(detail.chapter.workId, undefined);
+        const report = computeAiStyleReport(body, calibration, { negativePhrases });
+        const metrics = computeStyleMetrics(body, { negativePhrases });
+        const saved = await st.saveStyleReport({
+          chapterId,
+          versionId: detail.currentVersion?.id ?? null,
+          metricsJson: { ...metrics.metrics, aiStyle: report },
+          hitsJson: { hits: metrics.hits },
+          detectorVersion: AI_STYLE_VERSION,
+        });
+        if (repos !== null) {
+          await repos.events
+            .record({
+              name: 'style_risk_computed',
+              workId: detail.chapter.workId,
+              chapterId,
+              props: {
+                score: report.score,
+                band: report.band,
+                confidence: report.confidence,
+                detectorVersion: AI_STYLE_VERSION,
+                status: 'completed',
+              },
+            })
+            .catch(() => undefined);
+        }
+        return {
+          status: 'completed',
+          chapterId,
+          versionId: saved.versionId,
+          detectorVersion: AI_STYLE_VERSION,
+          report,
+        };
+      } catch (error) {
+        logger.warn('AI 文风风险计算失败，章节状态保持不变', { chapterId, err: errorMessageOf(error) });
+        return {
+          status: 'skipped',
+          reason: 'compute_failed',
+          chapterId,
+          versionId: detail.currentVersion?.id ?? null,
+          detectorVersion: AI_STYLE_VERSION,
+        };
+      }
+    },
+
+    async getAiStyleReport(chapterId) {
+      const st = requireStore();
+      const detail = await st.getChapterDetail(chapterId);
+      if (detail === null) throw notFoundError(`章节 ${chapterId} 不存在`);
+      const saved = await st.getLatestStyleReport(chapterId, {
+        versionId: detail.currentVersion?.id ?? null,
+        detectorVersion: AI_STYLE_VERSION,
+      });
+      if (saved === null) return { status: 'not_computed', chapterId, report: null };
+      return {
+        status: 'completed',
+        chapterId,
+        versionId: saved.versionId,
+        report: saved.metricsJson.aiStyle ?? null,
+      };
+    },
+
     async runConsistencyCheck(chapterId) {
       const store = requireStore();
       const detail = await store.getChapterDetail(chapterId);
@@ -2319,4 +2511,5 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       if (pipelineCache !== null) await pipelineCache.drain();
     },
   };
+  return runtime;
 }

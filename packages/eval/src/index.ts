@@ -78,3 +78,28 @@ export type {
 // ── QA-04 盲评抽样准备 ──
 export { countChars, DEFAULT_SEED_QA04, prepareQa04 } from './qa04-prepare';
 export type { PrepareQa04Options, PreparedQa04, PreparedSegment, RawSegment, SegmentSource } from './qa04-prepare';
+
+// ── S3-AI-01 AI 文风风险离线统计 ──
+export {
+  computeStyleMetricsSummary,
+  computeStyleSlices,
+  expectedCalibrationError,
+  humanConfidenceInterval,
+  judgeStyleGate,
+  judgeStyleGates,
+  judgeStyleRegressions,
+  renderStyleReport,
+  styleAuc,
+  styleAucCi,
+  styleTprAtFpr,
+} from './aistyle/metrics';
+export type {
+  ScoredStyleSample,
+  StyleGate,
+  StyleMetrics,
+  StyleRegression,
+  StyleRegressionInput,
+  StyleSlice,
+} from './aistyle/metrics';
+export { corpusWorks, parseCorpusManifest } from './aistyle/corpus';
+export type { CorpusManifest, CorpusSampleManifest } from './aistyle/corpus';
