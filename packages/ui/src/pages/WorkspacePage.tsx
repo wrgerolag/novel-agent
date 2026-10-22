@@ -36,6 +36,7 @@ import {
   type WorkItem,
 } from '../api/client';
 import { Button, Chip, Dialog, Panel, Skeleton, Tabs, VirtualList } from '../components';
+import { QuickSearchDrawer } from '../features/QuickSearchDrawer';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
 import { ROLE_LABELS } from '../lib/pipeline-capabilities';
@@ -166,6 +167,8 @@ export function WorkspacePage({
   const [aiStyle, setAiStyle] = useState<AiStyleResponse | null>(null);
   const [aiStyleBusy, setAiStyleBusy] = useState(false);
   const [aiStyleError, setAiStyleError] = useState('');
+  const [quickSearchOpen, setQuickSearchOpen] = useState(false);
+  const [quickSearchSeed, setQuickSearchSeed] = useState('');
   const [phases, setPhases] = useState<Record<PhaseRole, string>>({ memory: 'idle', writer: 'idle', auditor: 'idle' });
   const [pipelineMeta, setPipelineMeta] = useState<Record<string, unknown> | null>(null);
   const [bundle, setBundle] = useState<BundleSummary | null>(null);
@@ -422,6 +425,35 @@ export function WorkspacePage({
       target.selectionEnd = start + 2;
     });
   };
+
+  // S3-UI-01：取编辑器选区作为检索词；没选中就开空抽屉让人自己输。
+  const openQuickSearch = useCallback((): void => {
+    const target = editorRef.current;
+    if (target === null) {
+      setQuickSearchSeed('');
+      setQuickSearchOpen(true);
+      return;
+    }
+    const selected = target.value.slice(target.selectionStart, target.selectionEnd).trim().slice(0, 40);
+    setQuickSearchSeed(selected);
+    setQuickSearchOpen(true);
+  }, []);
+
+  // 插入引用时保留来源标注：抄了要能回溯到哪本书哪一章。
+  const insertAtCursor = useCallback((text: string): void => {
+    const target = editorRef.current;
+    const current = editorValue.current;
+    const start = target === null ? current.length : target.selectionStart;
+    const end = target === null ? current.length : target.selectionEnd;
+    const next = `${current.slice(0, start)}${text}${current.slice(end)}`;
+    onEditorChange(next);
+    window.requestAnimationFrame(() => {
+      if (target === null) return;
+      target.focus();
+      target.selectionStart = start + text.length;
+      target.selectionEnd = start + text.length;
+    });
+  }, [onEditorChange]);
 
   const flushTokens = useCallback((): void => {
     if (flushTimer.current !== null) {
@@ -929,7 +961,14 @@ export function WorkspacePage({
           <section className="workspace-col" aria-label="编辑器">
             <Panel
               title={detail === null ? '编辑器' : `第 ${String(detail.chapter.chapterNo)} 章 · ${detail.chapter.title ?? '未命名'}`}
-              actions={<span className="muted mono">{saveState === '' ? `${String(detail?.chapter.wordCount ?? 0)} 字` : saveState}</span>}
+              actions={
+                <div className="row">
+                  <Button size="sm" variant="ghost" onClick={openQuickSearch} disabled={detail === null || generating}>
+                    检索选中词
+                  </Button>
+                  <span className="muted mono">{saveState === '' ? `${String(detail?.chapter.wordCount ?? 0)} 字` : saveState}</span>
+                </div>
+              }
             >
               {staleNotice !== '' ? (
                 <p role="status" data-testid="stale-notice" style={{ color: 'var(--accent-ink)' }}>{staleNotice}</p>
@@ -949,6 +988,8 @@ export function WorkspacePage({
                   value={editor}
                   onChange={(event) => onEditorChange(event.target.value)}
                   onKeyDown={onEditorKeyDown}
+                  onDoubleClick={openQuickSearch}
+                  data-testid="editor"
                   style={{ width: '100%', minHeight: 520, border: 0, background: 'transparent', fontFamily: 'var(--serif)', fontSize: 16, lineHeight: 2, resize: 'vertical' }}
                 />
               )}
@@ -1469,6 +1510,14 @@ export function WorkspacePage({
           {exportError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{exportError}</p> : null}
         </div>
       </Dialog>
+
+      <QuickSearchDrawer
+        open={quickSearchOpen}
+        seedQuery={quickSearchSeed}
+        workId={resolved.id}
+        onClose={() => { setQuickSearchOpen(false); }}
+        onInsert={insertAtCursor}
+      />
     </div>
   );
 }

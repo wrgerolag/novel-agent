@@ -377,6 +377,52 @@ export interface AiStyleResponse {
   readonly report?: AiStyleReportView | null;
 }
 
+/** 混合检索（#51）命中的单条结果：参考片段 / 设定条目 / 素材。 */
+export interface SearchItemView {
+  readonly kind: 'ref' | 'bible' | 'material' | string;
+  readonly id: string;
+  readonly title: string;
+  readonly snippet: string;
+  readonly score: number | null;
+  readonly source: Record<string, unknown>;
+}
+
+export interface SearchResponse {
+  readonly items: readonly SearchItemView[];
+  readonly degraded: boolean;
+  readonly routes: Record<string, unknown>;
+}
+
+export interface BibleCharacterView {
+  readonly id: string;
+  readonly name: string;
+  readonly role: string | null;
+  readonly identity: string | null;
+  readonly appearance: string | null;
+  readonly speech: string | null;
+  readonly relations: unknown;
+  readonly notes: string | null;
+}
+
+export interface BibleWorldView {
+  readonly id: string;
+  readonly name: string;
+  readonly rule: string | null;
+  readonly taboo: string | null;
+}
+
+export interface BibleView {
+  readonly id: string;
+  readonly workId: string;
+  readonly version: number;
+  readonly characters: readonly BibleCharacterView[];
+  readonly world: readonly BibleWorldView[];
+  readonly timeline: readonly { readonly id: string; readonly label: string; readonly event: string | null }[];
+  readonly foreshadows: readonly { readonly id: string; readonly label: string; readonly status: string }[];
+}
+
+export type BibleEntityKind = 'characters' | 'world' | 'timeline' | 'foreshadows';
+
 export interface ExportScopeView {
   readonly scope: 'all' | 'volume' | 'range';
   readonly volumeNo?: number;
@@ -1092,6 +1138,35 @@ export const api = {
   },
   runChapterAiStyle(chapterId: string): Promise<AiStyleResponse> {
     return request('POST', `/chapters/${chapterId}/ai-style`);
+  },
+  /** #51 混合检索：一次拿参考片段 + 设定条目 + 素材（S3-UI-01 抽屉的数据源）。 */
+  searchWork(
+    workId: string,
+    q: string,
+    input: { readonly kinds?: readonly string[]; readonly k?: number } = {},
+  ): Promise<SearchResponse> {
+    const params = new URLSearchParams({ work_id: workId, q });
+    if (input.kinds !== undefined) params.set('kinds', input.kinds.join(','));
+    if (input.k !== undefined) params.set('k', String(input.k));
+    return request('GET', `/search?${params.toString()}`);
+  },
+  /** #17 设定圣经：无圣经时后端 404，速查卡按「尚无设定」处理。 */
+  async getBible(workId: string): Promise<BibleView | null> {
+    try {
+      return await request<BibleView>('GET', `/works/${workId}/bible`);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+  },
+  /** #18 编辑设定条目：服务端复制新圣经版本，只对后续生成生效。 */
+  updateBibleEntity(
+    workId: string,
+    entity: BibleEntityKind,
+    entityId: string,
+    patch: Record<string, unknown>,
+  ): Promise<BibleView> {
+    return request('PATCH', `/works/${workId}/bible/${entity}/${entityId}`, patch);
   },
   listIssues(workId: string): Promise<{ items: readonly ConsistencyIssue[] }> {
     return request('GET', `/works/${workId}/consistency-issues`);

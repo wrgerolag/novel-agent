@@ -23,6 +23,9 @@ let aiStyleView: Record<string, unknown> = { status: 'not_computed', report: nul
 let aiStyleRunView: Record<string, unknown> = { status: 'not_computed', report: null };
 let aiStyleRuns = 0;
 let aiStyleGets = 0;
+let searchGets = 0;
+let lastSearchQuery = '';
+let biblePatches: Record<string, unknown>[] = [];
 
 const now = new Date().toISOString();
 
@@ -217,6 +220,36 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
   if (method === 'GET' && path === '/exports/e1') {
     return json({ id: 'e1', workId: 'w1', format: 'epub', status: exported ? 'completed' : 'queued', progress: exported ? 100 : 0, fileName: 'test.epub', sizeBytes: 10, wordCount: 1000000, errorCode: null });
   }
+  if (method === 'GET' && path === '/search') {
+    searchGets += 1;
+    lastSearchQuery = url.searchParams.get('q') ?? '';
+    return json({
+      items: [
+        {
+          kind: 'ref',
+          id: 'chunk-1',
+          title: '第七封信',
+          snippet: '玉佩内侧刻着一枚编号，被人用指甲磨过。',
+          score: 0.82,
+          source: { refId: 'r1', chapterId: 'rc1', chunkIdx: 3, chapterIdx: 6, routes: ['vector', 'trgm'] },
+        },
+        {
+          kind: 'bible',
+          id: 'char-1',
+          title: '林晚',
+          snippet: '档案员 执拗，不肯认账',
+          score: null,
+          source: { knowledgeKind: 'bible_character' },
+        },
+      ],
+      degraded: false,
+      routes: { refs: ['vector', 'trgm'] },
+    });
+  }
+  if (method === 'PATCH' && /^\/works\/w1\/bible\/characters\/[\w-]+$/u.test(path)) {
+    biblePatches.push(body as Record<string, unknown>);
+    return json({ id: 'b1', workId: 'w1', version: 3, characters: [], world: [], timeline: [], foreshadows: [] });
+  }
   return new Response(JSON.stringify({ code: 'E_NOT_FOUND', data: null, message: `未覆盖：${method} ${path}` }), { status: 404, headers: { 'content-type': 'application/json' } });
 });
 
@@ -234,8 +267,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void
   }
 }
 
-function buttonByText(text: string): HTMLButtonElement {
-  const button = [...document.querySelectorAll<HTMLButtonElement>('button')].find((item) => (item.textContent ?? '').trim() === text);
+function buttonByText(text: string, root: ParentNode = document): HTMLButtonElement {
+  const button = [...root.querySelectorAll<HTMLButtonElement>('button')].find((item) => (item.textContent ?? '').trim() === text);
   if (button === undefined) throw new Error(`找不到按钮：${text}`);
   return button;
 }
@@ -298,6 +331,9 @@ beforeEach(() => {
   aiStyleRunView = { status: 'not_computed', report: null };
   aiStyleRuns = 0;
   aiStyleGets = 0;
+  searchGets = 0;
+  lastSearchQuery = '';
+  biblePatches = [];
   vi.stubGlobal('fetch', fetchMock);
   fetchMock.mockClear();
 });
@@ -430,6 +466,79 @@ describe('S1-UI-04 工作台', () => {
     expect(posted).toBe(true);
     expect(buttonByText('重新检测').disabled).toBe(false);
   }, 15000);
+
+  it('S3-UI-01 选中词 → 快捷检索抽屉给出参考片段与设定条目', async () => {
+    await renderWorkspace();
+    const editor = document.querySelector<HTMLTextAreaElement>('[data-testid="editor"]') as HTMLTextAreaElement;
+    await act(async () => {
+      editor.focus();
+      editor.selectionStart = 0;
+      editor.selectionEnd = 2;
+    });
+    await act(async () => {
+      editor.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    });
+    await waitFor(() => document.querySelector('[data-testid="search-item"]') !== null);
+    expect(lastSearchQuery).toBe('初始');
+    expect(searchGets).toBe(1);
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('玉佩内侧刻着一枚编号');
+    expect(text).toContain('参考书片段');
+    expect(text).toContain('设定条目');
+    // 来源标注必须落到具体章：参考书第 7 章（chapterIdx 从 0 计）。
+    expect(text).toContain('参考书《第七封信》第 7 章');
+  }, 15000);
+
+  it('S3-UI-01 插入引用带来源标注，且不覆盖既有正文', async () => {
+    await renderWorkspace();
+    const editor = document.querySelector<HTMLTextAreaElement>('[data-testid="editor"]') as HTMLTextAreaElement;
+    // 先选中一个真实区间作为检索词（折叠选区不应触发检索）。
+    await act(async () => {
+      editor.focus();
+      editor.selectionStart = 0;
+      editor.selectionEnd = 2;
+    });
+    await click(buttonByText('检索选中词'));
+    await waitFor(() => document.querySelector('[data-testid="search-item"]') !== null);
+    // 插入位置改到文末，验证是追加而不是覆盖。
+    await act(async () => {
+      editor.focus();
+      editor.selectionStart = editor.value.length;
+      editor.selectionEnd = editor.value.length;
+    });
+    const items = [...document.querySelectorAll<HTMLElement>('[data-testid="search-item"]')];
+    const refItem = items.find((item) => (item.textContent ?? '').includes('玉佩内侧')) as HTMLElement;
+    await click(buttonByText('插入并标注来源', refItem));
+    await waitFor(() => (document.querySelector<HTMLTextAreaElement>('[data-testid="editor"]')?.value ?? '').includes('来源：参考书'));
+    const value = (document.querySelector<HTMLTextAreaElement>('[data-testid="editor"]') as HTMLTextAreaElement).value;
+    expect(value.startsWith('初始正文。')).toBe(true);
+    expect(value).toContain('玉佩内侧刻着一枚编号，被人用指甲磨过。');
+    expect(value).toContain('（来源：参考书《第七封信》第 7 章）');
+    // 插入即触发自动保存链路（未保存 → 落库）。
+    await waitFor(() => savedBodies.length > 0);
+    expect(savedBodies[savedBodies.length - 1]).toContain('来源：参考书');
+  }, 20000);
+
+  it('S3-UI-01 设定速查保存：PATCH #18，并提示「仅对后续章节生效」', async () => {
+    await renderWorkspace();
+    await click(buttonByText('检索选中词'));
+    await fill(document.querySelector<HTMLInputElement>('[aria-label="检索词"]') as HTMLInputElement, '玉佩');
+    await click(buttonByText('检索'));
+    await waitFor(() => document.querySelector('[data-testid="search-item"]') !== null);
+    const items = [...document.querySelectorAll<HTMLElement>('[data-testid="search-item"]')];
+    const bibleItem = items.find((item) => (item.textContent ?? '').includes('林晚')) as HTMLElement;
+    await click(buttonByText('编辑人物特质', bibleItem));
+    const input = document.querySelector<HTMLInputElement>('[aria-label="人物特质编辑"]') as HTMLInputElement;
+    await fill(input, '执拗，不肯认账，随身带玉佩');
+    await click(buttonByText('保存设定', bibleItem));
+    await waitFor(() => biblePatches.length === 1);
+    expect(biblePatches[0]).toEqual({ traits: '执拗，不肯认账，随身带玉佩' });
+    await waitFor(() => document.body.textContent?.includes('仅对后续章节生效') === true);
+    expect(document.body.textContent).toContain('已写过的章节不会回改');
+    // 保存后重新检索取服务端结果，不在本地拼字符串。
+    expect(searchGets).toBe(2);
+  }, 20000);
 
   it('⌘K：采纳当前章 + 打开导出（范围/格式/下载链接）', async () => {
     await renderWorkspace();
