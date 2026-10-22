@@ -11,6 +11,7 @@ import './styles/global.css';
 import { Button, type ToastMessage } from './components';
 import { AppProviders, type PageCommand } from './context';
 import { CommandPalette, type PaletteCommand } from './features/CommandPalette';
+import { TaskCenterDrawer } from './features/TaskCenterDrawer';
 import { NAV_PAGES, parseRoute, routeFor, titleFor } from './navigation';
 import { ArchivePage, OutlinePage } from './pages/ArchiveOutlinePages';
 import { ComponentsPage, ComponentDemoPage } from './pages/ComponentsPages';
@@ -30,6 +31,7 @@ function currentRoute(): AppRoute {
 export default function App(): ReactElement {
   const [route, setRoute] = useState(currentRoute);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [taskCenterOpen, setTaskCenterOpen] = useState(false);
   const [paletteCommands, setPaletteCommands] = useState<readonly PaletteCommand[]>([]);
   const [toasts, setToasts] = useState<readonly ToastMessage[]>([]);
   const pageProvider = useRef<() => readonly PageCommand[]>(() => []);
@@ -66,12 +68,19 @@ export default function App(): ReactElement {
   }, []);
 
   const navCommands = useMemo<readonly PaletteCommand[]>(
-    () =>
-      NAV_PAGES.map((page) => ({
+    () => [
+      {
+        id: 'nav.tasks',
+        label: '打开任务中心',
+        hint: '任务/断点恢复',
+        group: '导航' as const,
+        run: () => setTaskCenterOpen(true),
+      },
+      ...NAV_PAGES.map((page) => ({
         id: `nav.${page.id}`,
         label: `前往：${page.label}`,
         hint: page.id,
-        group: '导航',
+        group: '导航' as const,
         run: () => {
           if (page.id === 'workspace') {
             const last = localStorage.getItem('novel:lastWorkId');
@@ -83,6 +92,7 @@ export default function App(): ReactElement {
           navigate(page.id);
         },
       })),
+    ],
     [navigate],
   );
 
@@ -175,6 +185,9 @@ export default function App(): ReactElement {
           <header className="topbar">
             <div className="topbar__title">{titleFor(route)}</div>
             <div className="topbar__hint">
+              <Button size="sm" variant="ghost" onClick={() => setTaskCenterOpen(true)} aria-label="打开任务中心">
+                任务中心
+              </Button>
               <Button size="sm" variant="ghost" onClick={openPalette} aria-label="打开命令面板（Ctrl+K）">
                 命令面板 <span className="kbd" aria-hidden="true">Ctrl K</span>
               </Button>
@@ -185,6 +198,8 @@ export default function App(): ReactElement {
           </main>
         </div>
       </div>
+
+      <TaskCenterDrawer open={taskCenterOpen} onClose={() => setTaskCenterOpen(false)} />
 
       <CommandPalette
         open={paletteOpen}

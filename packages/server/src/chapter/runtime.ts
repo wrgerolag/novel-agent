@@ -35,6 +35,7 @@ import {
   type PromptStore,
   type PromptVersionRecord,
   type RepositorySet,
+  type TaskSummaryRecord,
 } from '@novel/storage';
 import type { ModelTaskType } from '@novel/shared-types';
 
@@ -1339,6 +1340,93 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     };
   }
 
+  /**
+   * 任务卡视图（S2-UI-03）：当前章 / 已完成字数 / ETA。
+   * ETA = 剩余章数 × 近 3 章平均 duration_ms；样本不足或最大偏差 >50% → etaReliable=false（前端显示「计算中」）。
+   */
+  async function taskViewOf(item: TaskSummaryRecord): Promise<Record<string, unknown>> {
+    let currentChapterNo: number | null = null;
+    const matched = item.currentUnit?.match(/^ch-(\d+)$/u);
+    if (matched !== null && matched !== undefined) {
+      currentChapterNo = Number(matched[1]);
+    } else if (typeof item.payload?.chapterNo === 'number') {
+      currentChapterNo = item.payload.chapterNo;
+    }
+
+    if (pool === null) {
+      return {
+        id: item.id,
+        workId: item.workId,
+        type: item.type,
+        status: item.status,
+        doneUnits: item.doneUnits,
+        totalUnits: item.totalUnits,
+        currentUnit: item.currentUnit,
+        currentChapterNo,
+        wordsDone: 0,
+        remainingUnits: Math.max(0, item.totalUnits - item.doneUnits),
+        etaMs: null,
+        etaReliable: false,
+        errorCode: item.errorCode,
+        errorMessageJson: item.errorMessageJson,
+        startedAt: item.startedAt,
+        pausedAt: item.pausedAt,
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+      };
+    }
+    const executor = pool;
+    const words = await executor
+      .query<{ total: number }>(
+        `SELECT COALESCE(SUM(v.word_count), 0)::int AS total
+           FROM task_steps s JOIN chapter_versions v ON v.id = s.result_version_id
+          WHERE s.task_id = $1 AND s.status = 'done'`,
+        [item.id],
+      )
+      .catch(() => ({ rows: [{ total: 0 }] }));
+
+    const durations = await executor
+      .query<{ duration_ms: number }>(
+        `SELECT duration_ms FROM generations
+          WHERE work_id = $1 AND kind = 'chapter' AND status = 'completed' AND duration_ms IS NOT NULL
+          ORDER BY created_at DESC LIMIT 3`,
+        [item.workId],
+      )
+      .catch(() => ({ rows: [] as { duration_ms: number }[] }));
+
+    const remaining = Math.max(0, item.totalUnits - item.doneUnits);
+    const samples = durations.rows.map((row) => row.duration_ms);
+    let etaMs: number | null = null;
+    let etaReliable = false;
+    if (samples.length >= 3 && remaining > 0) {
+      const avg = samples.reduce((sum, value) => sum + value, 0) / samples.length;
+      const maxDeviation = Math.max(...samples.map((value) => Math.abs(value - avg)));
+      etaReliable = avg > 0 && maxDeviation / avg <= 0.5;
+      etaMs = Math.round(remaining * avg);
+    }
+
+    return {
+      id: item.id,
+      workId: item.workId,
+      type: item.type,
+      status: item.status,
+      doneUnits: item.doneUnits,
+      totalUnits: item.totalUnits,
+      currentUnit: item.currentUnit,
+      currentChapterNo,
+      wordsDone: words.rows[0]?.total ?? 0,
+      remainingUnits: remaining,
+      etaMs,
+      etaReliable,
+      errorCode: item.errorCode,
+      errorMessageJson: item.errorMessageJson,
+      startedAt: item.startedAt,
+      pausedAt: item.pausedAt,
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+    };
+  }
+
   return {
     store,
     hub,
@@ -2187,13 +2275,15 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     },
 
     async listTasks(input) {
-      return requireStore().listTasks(input) as unknown as Record<string, unknown>;
+      const result = await requireStore().listTasks(input);
+      const items = await Promise.all(result.items.map((item) => taskViewOf(item)));
+      return { items, nextCursor: result.nextCursor };
     },
 
     async getTask(id) {
       const detail = await requireStore().getTaskDetail(id);
       if (detail === null) throw notFoundError(`任务 ${id} 不存在`);
-      return detail as unknown as Record<string, unknown>;
+      return { task: await taskViewOf(detail.task), steps: detail.steps };
     },
 
     async controlTask(id, action, input) {

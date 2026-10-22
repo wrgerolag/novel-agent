@@ -289,6 +289,7 @@ const toAuditRun = (row: AuditRunRow): AuditRunRecord => ({
 });
 
 interface TaskRow extends Record<string, unknown> {
+  payload_json?: Record<string, unknown> | null;
   id: string;
   work_id: string;
   type: string;
@@ -309,7 +310,7 @@ interface TaskRow extends Record<string, unknown> {
 }
 
 const TASK_COLUMNS =
-  'id, work_id, type, status, autonomy_mode, done_units, total_units, current_unit, row_version, error_code, error_message_json, heartbeat_at, started_at, paused_at, finished_at, created_at, updated_at';
+  'id, work_id, type, status, autonomy_mode, done_units, total_units, current_unit, payload_json, row_version, error_code, error_message_json, heartbeat_at, started_at, paused_at, finished_at, created_at, updated_at';
 
 const toTask = (row: TaskRow): TaskSummaryRecord => ({
   id: row.id,
@@ -320,6 +321,7 @@ const toTask = (row: TaskRow): TaskSummaryRecord => ({
   doneUnits: row.done_units,
   totalUnits: row.total_units,
   currentUnit: row.current_unit,
+  payload: row.payload_json ?? null,
   rowVersion: row.row_version,
   errorCode: row.error_code,
   errorMessageJson: row.error_message_json,

@@ -83,6 +83,8 @@ export interface TaskSummaryRecord {
   readonly doneUnits: number;
   readonly totalUnits: number;
   readonly currentUnit: string | null;
+  /** 任务入参（含 chapterNo/auditRunId 等；S2-UI-03 任务卡展示用）。 */
+  readonly payload?: Record<string, unknown> | null;
   readonly rowVersion: number;
   readonly errorCode: string | null;
   readonly errorMessageJson: Record<string, unknown> | null;

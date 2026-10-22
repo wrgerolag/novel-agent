@@ -392,8 +392,17 @@ export interface TaskView {
   readonly status: string;
   readonly doneUnits: number;
   readonly totalUnits: number;
+  readonly currentUnit?: string | null;
+  /** S2-UI-03：任务卡展示（当前章/已完成字数/ETA）。 */
+  readonly currentChapterNo?: number | null;
+  readonly wordsDone?: number;
+  readonly remainingUnits?: number;
+  readonly etaMs?: number | null;
+  readonly etaReliable?: boolean;
   readonly errorCode: string | null;
   readonly errorMessageJson: Record<string, unknown> | null;
+  readonly startedAt?: string | null;
+  readonly pausedAt?: string | null;
 }
 
 export interface TaskDetailView {
@@ -684,6 +693,12 @@ export const api = {
   },
   pauseTask(id: string): Promise<Record<string, unknown>> {
     return request('POST', `/tasks/${id}/pause`);
+  },
+  resumeTask(id: string): Promise<Record<string, unknown>> {
+    return request('POST', `/tasks/${id}/resume`);
+  },
+  controlTask(id: string, action: 'pause' | 'resume' | 'cancel' | 'retry' | 'rollback', body: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    return request('POST', `/tasks/${id}/${action}`, body);
   },
   listTasks(workId: string): Promise<{ items: readonly TaskView[]; nextCursor: string | null }> {
     return request('GET', `/tasks?workId=${encodeURIComponent(workId)}&limit=20`);
