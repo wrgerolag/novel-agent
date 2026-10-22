@@ -423,6 +423,27 @@ export interface BibleView {
 
 export type BibleEntityKind = 'characters' | 'world' | 'timeline' | 'foreshadows';
 
+/** 灵感素材（#48；S3-UI-02 / FR-20）。 */
+export interface MaterialView {
+  readonly id: string;
+  readonly workId: string;
+  readonly kind: 'snippet' | 'synopsis' | 'idea' | 'excerpt';
+  readonly title: string | null;
+  readonly content: string;
+  readonly tags: readonly string[];
+  readonly source: { readonly from?: string; readonly refId?: string } | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface MaterialInput {
+  readonly kind: MaterialView['kind'];
+  readonly content: string;
+  readonly title?: string;
+  readonly tags?: readonly string[];
+  readonly source?: Record<string, unknown>;
+}
+
 export interface ExportScopeView {
   readonly scope: 'all' | 'volume' | 'range';
   readonly volumeNo?: number;
@@ -1167,6 +1188,23 @@ export const api = {
     patch: Record<string, unknown>,
   ): Promise<BibleView> {
     return request('PATCH', `/works/${workId}/bible/${entity}/${entityId}`, patch);
+  },
+  /** #48 素材库：按标签检索（tags 逗号分隔由服务端解析）。 */
+  listMaterials(workId: string, input: { readonly tags?: readonly string[]; readonly kind?: string } = {}): Promise<{ items: readonly MaterialView[]; nextCursor: string | null }> {
+    const params = new URLSearchParams();
+    if (input.tags !== undefined && input.tags.length > 0) params.set('tags', input.tags.join(','));
+    if (input.kind !== undefined) params.set('kind', input.kind);
+    const query = params.toString();
+    return request('GET', `/works/${workId}/materials${query === '' ? '' : `?${query}`}`);
+  },
+  createMaterial(workId: string, input: MaterialInput): Promise<MaterialView> {
+    return request('POST', `/works/${workId}/materials`, input);
+  },
+  updateMaterial(id: string, input: Partial<MaterialInput>): Promise<MaterialView> {
+    return request('PATCH', `/materials/${id}`, input);
+  },
+  deleteMaterial(id: string): Promise<{ deleted: boolean }> {
+    return request('DELETE', `/materials/${id}`);
   },
   listIssues(workId: string): Promise<{ items: readonly ConsistencyIssue[] }> {
     return request('GET', `/works/${workId}/consistency-issues`);

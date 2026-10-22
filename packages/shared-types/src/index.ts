@@ -38,6 +38,7 @@ export const CONTEXT_SEGMENT_KINDS = [
   'reference',
   'prompt',
   'sample',
+  'material',
   'output_reserve',
 ] as const;
 

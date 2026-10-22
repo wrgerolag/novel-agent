@@ -19,6 +19,7 @@ export const NAV_PAGES: readonly NavPage[] = [
   { id: 'archive', label: '档案', icon: '档' },
   { id: 'outline', label: '大纲', icon: '纲' },
   { id: 'workspace', label: '工作台', icon: '写' },
+  { id: 'materials', label: '素材库', icon: '素' },
   { id: 'stats', label: '统计', icon: '计' },
   { id: 'transfer', label: '导入导出', icon: '传' },
   { id: 'settings', label: '设置', icon: '设' },

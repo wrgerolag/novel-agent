@@ -70,7 +70,8 @@ export class ContextAssemblerError extends Error {
   }
 }
 
-const LABELS: Readonly<Record<ContextSegmentKind, string>> = {
+/** 段类型的中文标题：裁剪提示与「会发送哪些内容」清单共用这一份，禁止各处再写一份。 */
+export const CONTEXT_SECTION_LABELS: Readonly<Record<ContextSegmentKind, string>> = {
   bible: '设定圣经',
   outline: '章纲',
   constraint: '约束包',
@@ -82,6 +83,7 @@ const LABELS: Readonly<Record<ContextSegmentKind, string>> = {
   reference: '参考书片段',
   prompt: '提示词核心',
   sample: 'L3 样本',
+  material: '灵感素材',
   output_reserve: '输出预留',
 };
 
@@ -152,6 +154,8 @@ interface State {
   reference: ItemToken[];
   readonly sampleAll: ItemToken[];
   sample: ItemToken[];
+  readonly materialAll: ItemToken[];
+  material: ItemToken[];
   readonly maxEvents: TrimEvent[];
 }
 
@@ -163,6 +167,7 @@ function prepareState(sources: ContextSources, k: number): State {
   const referenceAll = toItems(sources.reference, k);
   const recallAll = toItems(sources.recall, k);
   const sampleAll = toItems(sources.samples, k);
+  const materialAll = toItems(sources.material ?? [], k);
   const threadsAll = toItems(sources.threads ?? [], k);
 
   return {
@@ -188,6 +193,8 @@ function prepareState(sources: ContextSources, k: number): State {
     reference: topN(referenceAll, BUDGET_SPECS.reference.maxCount ?? 12, 'reference', maxEvents),
     sampleAll,
     sample: topN(sampleAll, BUDGET_SPECS.sample.maxCount ?? 3, 'sample', maxEvents),
+    materialAll,
+    material: topN(materialAll, BUDGET_SPECS.material.maxCount ?? 6, 'material', maxEvents),
     maxEvents,
   };
 }
@@ -223,6 +230,8 @@ function currentItems(state: State, kind: ContextSegmentKind): readonly ItemToke
       return state.prompt;
     case 'sample':
       return state.sample;
+    case 'material':
+      return state.material;
     default:
       return [];
   }
@@ -241,6 +250,8 @@ function originalItems(state: State, kind: ContextSegmentKind): readonly ItemTok
       return state.referenceAll;
     case 'sample':
       return state.sampleAll;
+    case 'material':
+      return state.materialAll;
     case 'threads':
       return state.threadsAll;
     default:
@@ -330,7 +341,7 @@ function buildSegments(
 
 function applyReduction(
   state: State,
-  kind: 'reference' | 'sample' | 'recall' | 'threads' | 'future_plan' | 'summary',
+  kind: 'reference' | 'sample' | 'recall' | 'material' | 'threads' | 'future_plan' | 'summary',
   desiredCount: number,
 ): TrimEvent | null {
   if (kind === 'summary') {
@@ -398,7 +409,7 @@ function buildWarnings(
   for (const kind of TRIM_ORDER) {
     const segment = segments.find((candidate) => candidate.kind === kind);
     if (segment !== undefined && segment.trimmed) {
-      summaryParts.push(`${LABELS[kind]} ${String(segment.originalCount)}→${String(segment.count)}`);
+      summaryParts.push(`${CONTEXT_SECTION_LABELS[kind]} ${String(segment.originalCount)}→${String(segment.count)}`);
     }
   }
   const warnings: ContextWarning[] = [

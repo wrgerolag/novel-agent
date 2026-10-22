@@ -589,6 +589,24 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       content: `第 ${String(summary.chapterNo)} 章摘要：${summary.summary}`,
     }));
 
+    // 灵感素材（S3-UI-02 / FR-20）：作者手工精选，注入优先级低于作品档案（bible priority 1 < material 12）。
+    const materialItems: { id: string; content: string; tokens?: number }[] = [];
+    const materials = await authoringStore
+      .listMaterials({ workId: chapter.workId, limit: 6 })
+      .catch(() => null);
+    for (const material of materials?.items ?? []) {
+      const source =
+        typeof material.source === 'object' && material.source !== null
+          ? (material.source as Record<string, unknown>)
+          : {};
+      const from = typeof source.from === 'string' ? source.from : null;
+      materialItems.push({
+        id: `material-${material.id}`,
+        content: `素材「${material.title ?? material.content.slice(0, 20)}」${material.tags.length > 0 ? `（标签：${material.tags.join('、')}）` : ''}：${material.content}${from === null ? '' : `［来源：${from}］`}`,
+        tokens: 80,
+      });
+    }
+
     const context: Parameters<typeof generateChapter>[1]['context'] = {
       modelWindow: MODEL_WINDOW,
       bible: bibleItems,
@@ -597,6 +615,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       futurePlan: futurePlanItems,
       threads: threadItems,
       summaryDetail: summaryItems,
+      material: materialItems,
       recall: [],
       reference: [],
       samples: [],

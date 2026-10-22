@@ -17,6 +17,7 @@ import { ArchivePage, OutlinePage } from './pages/ArchiveOutlinePages';
 import { ComponentsPage, ComponentDemoPage } from './pages/ComponentsPages';
 import { ImportPage } from './pages/ImportPage';
 import { LibraryPage } from './pages/LibraryPage';
+import { MaterialsPage } from './pages/MaterialsPage';
 import { NewWorkWizardPage } from './pages/NewWorkWizardPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { TransferPage } from './pages/SettingsTransferPages';
@@ -130,6 +131,9 @@ export default function App(): ReactElement {
           {...(route.segments[2] === undefined ? {} : { chapterNo: route.segments[2] })}
         />
       );
+    }
+    if (route.page === 'materials') {
+      return <MaterialsPage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;
     }
     if (route.page === 'import') return <ImportPage />;
     if (route.page === 'components') {

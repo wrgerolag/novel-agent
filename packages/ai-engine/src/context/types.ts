@@ -57,6 +57,8 @@ export interface ContextSources {
   readonly reference: readonly ContextItem[];
   /** L3 原句样本（最多取 3）。 */
   readonly samples: readonly ContextItem[];
+  /** 灵感素材（S3-UI-02 / FR-20；最多取 6，优先级低于作品档案，预算吃紧时先裁）。 */
+  readonly material?: readonly ContextItem[] | undefined;
   /** L1/L2/L4/L5 提示词核心（受保护）。 */
   readonly promptCore: readonly ContextItem[];
   /** 输出预留；缺省按 usable×9% 且不低于缩放后的 5k 保护值。 */

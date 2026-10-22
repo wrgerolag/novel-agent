@@ -18,8 +18,8 @@ import type { ChapterRecord, RepositorySet } from '@novel/storage';
 import { WORD_COUNT_UNIT_VERSION } from '@novel/shared-types';
 import { assemblePrompt } from '@novel/prompt-kit';
 import type { PromptAssembleInput, PromptBundle } from '@novel/prompt-kit';
-import { buildContext } from '../context/assembler';
-import type { ContextManifest, ContextPart, ContextSegmentKind, ContextSources, ContextWarning } from '../context/types';
+import { buildContext, CONTEXT_SECTION_LABELS } from '../context/assembler';
+import type { ContextManifest, ContextPart, ContextSources, ContextWarning } from '../context/types';
 import { checkChapterRules } from '../check/rule-checker';
 import type { ChapterRuleContext, RuleReport } from '../check/types';
 import type { ChatGateway, ChatMessage, ChunkHandler } from '../gateway/types';
@@ -96,32 +96,19 @@ export interface ChapterGenerationResult {
   readonly staleReason: string | null;
 }
 
-/** 上下文段标题（发送清单与 UI-05「会发送哪些内容」同源，不新造一套命名）。 */
-const CONTEXT_SECTION_LABEL: Partial<Record<ContextSegmentKind, string>> = {
-  bible: '设定圣经',
-  outline: '章纲',
-  constraint: '全书约束包',
-  previous_chapter: '上一章全文',
-  future_plan: '后续规划',
-  threads: '未回收线索',
-  summary: '近章摘要',
-  recall: '记忆召回',
-  reference: '参考书片段',
-  sample: '文风样本',
-};
-
 /**
  * 上下文段 → 发送正文。
  *
  * `output_reserve` 是预留位不是内容，跳过；其余按组装器给定的 priority 排序，
- * 保证高优先级（设定/章纲）在低优先级（参考/样本）之前，与 manifest 顺序一致。
+ * 保证高优先级（设定/章纲）在低优先级（参考/样本/素材）之前，与 manifest 顺序一致。
+ * 段标题复用组装器的同一份映射，避免「清单说的」和「实际发的」两套命名。
  */
 function contextBlock(parts: readonly ContextPart[]): string {
   return parts
     .filter((part) => part.kind !== 'output_reserve' && part.content.trim() !== '')
     .slice()
     .sort((a, b) => a.priority - b.priority)
-    .map((part) => `【${CONTEXT_SECTION_LABEL[part.kind] ?? part.kind}】\n${part.content}`)
+    .map((part) => `【${CONTEXT_SECTION_LABELS[part.kind] ?? part.kind}】\n${part.content}`)
     .join('\n\n');
 }
 

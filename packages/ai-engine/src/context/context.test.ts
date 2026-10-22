@@ -315,3 +315,40 @@ describe('④ token 估算与预算缩放', () => {
     expect(BUDGET_SPECS.sample.trimCounts).toEqual([3, 2, 1]);
   });
 });
+describe('⑤ 灵感素材段（S3-UI-02 / FR-20）', () => {
+  it('素材入 manifest，优先级低于作品档案（bible=1 < material=12）', () => {
+    const result = buildContext(baseSources({ material: items('material', 3, 800) }));
+    const material = segment(result, 'material');
+    expect(material?.count).toBe(3);
+    expect(material?.trimmed).toBe(false);
+    expect(BUDGET_SPECS.bible.priority).toBeLessThan(BUDGET_SPECS.material.priority);
+    // parts 顺序按优先级：素材排在参考书/样本之后，绝不排在圣经之前。
+    const partKinds = result.parts.map((part) => part.kind);
+    expect(partKinds.indexOf('material')).toBeGreaterThan(partKinds.indexOf('bible'));
+    expect(partKinds[partKinds.length - 1]).toBe('material');
+  });
+
+  it('没有素材时 manifest 不出现该段（空段不写，避免 UI 误报「用了素材」）', () => {
+    const result = buildContext(baseSources());
+    expect(segment(result, 'material')).toBeUndefined();
+    expect(result.parts.some((part) => part.kind === 'material')).toBe(false);
+  });
+
+  it('超过段内上限 6 条时按 max-count 裁剪', () => {
+    const result = buildContext(baseSources({ material: items('material', 10, 500) }));
+    expect(segment(result, 'material')?.count).toBe(6);
+    expect(result.manifest.trimLog.some((event) => event.kind === 'material' && event.reason === 'max-count')).toBe(true);
+  });
+
+  it('预算吃紧时素材是第一个被裁的段（裁剪顺序 = 优先级从低到高）', () => {
+    const result = buildContext(baseSources({
+      reference: items('reference', 12, 3_000),
+      material: items('material', 6, 3_000),
+    }));
+    expect(result.manifest.trimmed).toBe(true);
+    expect(result.manifest.trimLog[0]?.kind).toBe('material');
+    // 参考书排在素材之后才被动：作者精选的内容优先让路。
+    const firstReferenceTrim = result.manifest.trimLog.findIndex((event) => event.kind === 'reference');
+    expect(firstReferenceTrim).toBeGreaterThan(0);
+  });
+});

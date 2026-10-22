@@ -37,11 +37,15 @@ const SEGMENT_LABELS: Record<string, string> = {
   bible: '设定圣经（人物/世界观/时间线/伏笔）',
   outline: '当前章纲与相邻章纲',
   constraint: '记忆约束包（mustKeep / mustNot / 时间线）',
+  previous_chapter: '上一章全文',
+  future_plan: '后续计划边界（只作「不得提前」约束）',
+  threads: '活跃叙事线索（伏笔/剧情线 ≤6）',
   summary: '近章摘要 / 卷级摘要',
   recall: '召回片段（混合检索）',
   reference: '参考书片段（≤12 条）',
   prompt: 'L1/L2/L4/L5 提示词核心',
   sample: 'L3 文风样本（2–5 段）',
+  material: '灵感素材（作者精选，≤6 条，预算吃紧时先裁）',
   output_reserve: '输出预留（不发送给模型）',
 };
 

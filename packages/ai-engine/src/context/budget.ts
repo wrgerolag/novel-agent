@@ -109,7 +109,8 @@ export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
   reference: {
     kind: 'reference',
     priority: 9,
-    ratio: 0.07,
+    /** v1.7：0.07 → 0.04，让出 0.03 给素材段（素材是作者手工精选并标来源，比自动检索更可信）。 */
+    ratio: 0.04,
     minTokens: 1_000,
     cacheable: false,
     maxCount: 12,
@@ -133,9 +134,22 @@ export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
     maxCount: 3,
     trimCounts: [3, 2, 1],
   },
+  /**
+   * 灵感素材（S3-UI-02 / FR-20）：作者手工整理并打标签的片段。
+   * 优先级低于作品档案（bible=1），且是内容段里最低的一档——预算吃紧时先裁它。
+   */
+  material: {
+    kind: 'material',
+    priority: 12,
+    ratio: 0.03,
+    minTokens: 0,
+    cacheable: false,
+    maxCount: 6,
+    trimCounts: [6, 3, 1],
+  },
   output_reserve: {
     kind: 'output_reserve',
-    priority: 12,
+    priority: 13,
     ratio: 0.09,
     minTokens: 5_000,
     cacheable: false,
@@ -157,11 +171,13 @@ export const SEGMENT_ORDER: readonly ContextSegmentKind[] = [
   'reference',
   'prompt',
   'sample',
+  'material',
   'output_reserve',
 ];
 
-/** 裁剪顺序（严格）：参考书 → 样本 → 召回 → 线索 → 后续计划 → 摘要。 */
+/** 裁剪顺序（严格）：素材 → 参考书 → 样本 → 召回 → 线索 → 后续计划 → 摘要。 */
 export const TRIM_ORDER: readonly ContextSegmentKind[] = [
+  'material',
   'reference',
   'sample',
   'recall',
