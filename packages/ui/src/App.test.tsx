@@ -59,11 +59,36 @@ beforeEach(async () => {
         headers: { 'content-type': 'application/json' },
       });
     }
-    const data = url.includes('/refs')
-      ? { items: [], count: 0, limit: 10 }
-      : url.includes('/outlines')
-        ? { items: [] }
-        : { items: [], nextCursor: null };
+    const data = url.includes('/stats')
+      ? {
+          range: { from: null, to: null, volumeNo: null },
+          content: { chapterCount: 0, wordCount: 0, aiCharCount: 0, humanEditChars: 0, humanEditRatio: 0 },
+          duration: { generations: 0, avgDurationMs: null },
+          style: { clicheDensityAvg: 0, trend: [] },
+          byVolume: [],
+          usage: {
+            totals: { tokensIn: 0, tokensOut: 0, cacheHitTokens: 0, cacheMissTokens: 0, costMicro: '0', calls: 0 },
+            byRole: [],
+            byModel: [],
+            budget: {
+              hasBudget: false,
+              limitMicro: '0',
+              usedMicro: '0',
+              pct: 0,
+              level: 'ok',
+              action: 'warn',
+              blockNew: false,
+              alert80Sent: false,
+              alert100Sent: false,
+            },
+            cacheSavingsMicro: '0',
+          },
+        }
+      : url.includes('/refs')
+        ? { items: [], count: 0, limit: 10 }
+        : url.includes('/outlines')
+          ? { items: [] }
+          : { items: [], nextCursor: null };
     return new Response(JSON.stringify({ code: 0, data, message: '' }), {
       status: 200,
       headers: { 'content-type': 'application/json' },

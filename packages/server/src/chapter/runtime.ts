@@ -125,6 +125,11 @@ export interface ChapterRuntime {
   putBudget(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
   /** 用量聚合（成本看板数据源；按角色/模型拆分，与预算同一算法）。 */
   getUsage(workId: string, range?: { from?: Date; to?: Date }): Promise<Record<string, unknown>>;
+  /** 统计看板（S2-UI-01）：7 项指标 = 内容/耗时/文风 + 用量快照（同源）。 */
+  getStats(
+    workId: string,
+    input: { volumeNo?: number; from?: Date; to?: Date },
+  ): Promise<Record<string, unknown>>;
 
   /** 多模型流水线（S2-AI-06；FR-22）：三角色绑定、记忆频率、巡检开关。 */
   getPipeline(workId: string): Promise<Record<string, unknown>>;
@@ -979,6 +984,59 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     return { generationId: created.generationId, taskId: created.taskId, deduped: created.deduped };
   }
 
+  /** 用量快照（成本看板唯一算法：getUsage 与 getStats 共用，禁止两套）。 */
+  async function usageSnapshot(
+    workId: string,
+    range?: { from?: Date; to?: Date },
+  ): Promise<Record<string, unknown>> {
+    const repo = requireRepos();
+    const [totals, byRole, byModel, budget] = await Promise.all([
+      repo.usage.aggregate(workId, range),
+      repo.usage.aggregateByRole(workId, range),
+      repo.usage.aggregateByModel(workId, range),
+      requireBudget().snapshot(workId),
+    ]);
+    const view = (item: {
+      tokensIn: number;
+      tokensOut: number;
+      cacheHitTokens: number;
+      cacheMissTokens: number;
+      costMicro: bigint;
+      calls: number;
+    }): Record<string, unknown> => ({
+      tokensIn: item.tokensIn,
+      tokensOut: item.tokensOut,
+      cacheHitTokens: item.cacheHitTokens,
+      cacheMissTokens: item.cacheMissTokens,
+      costMicro: item.costMicro.toString(),
+      calls: item.calls,
+    });
+
+    // 缓存节省 = Σ 命中 token ×（未命中价 − 命中价）/ 1e6（按当前价目表，单模型单独算）。
+    let cacheSavingsMicro = 0n;
+    for (const item of byModel) {
+      if (item.cacheHitTokens <= 0 || item.modelName === null) continue;
+      const price = await repo.prices.resolve(item.modelName, new Date()).catch(() => null);
+      if (price === null || price.cacheHitInputPer1mMicro === null) continue;
+      const delta = price.inputPer1mMicro - price.cacheHitInputPer1mMicro;
+      if (delta > 0n) {
+        cacheSavingsMicro += (BigInt(item.cacheHitTokens) * delta) / 1_000_000n;
+      }
+    }
+
+    return {
+      totals: view(totals),
+      byRole: byRole.map((item) => ({ role: item.role, ...view(item) })),
+      byModel: byModel.map((item) => ({
+        modelId: item.modelId,
+        modelName: item.modelName,
+        ...view(item),
+      })),
+      budget: budgetView(budget),
+      cacheSavingsMicro: cacheSavingsMicro.toString(),
+    };
+  }
+
   return {
     store,
     hub,
@@ -1209,37 +1267,49 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     async getUsage(workId, range) {
       const work = await requireAuthoring().getWork(workId);
       if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
-      const reposUsage = requireRepos();
-      const [totals, byRole, byModel, budget] = await Promise.all([
-        reposUsage.usage.aggregate(workId, range),
-        reposUsage.usage.aggregateByRole(workId, range),
-        reposUsage.usage.aggregateByModel(workId, range),
-        requireBudget().snapshot(workId),
+      return usageSnapshot(workId, range);
+    },
+
+    async getStats(workId, input) {
+      const work = await requireAuthoring().getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const range =
+        input.from === undefined && input.to === undefined
+          ? undefined
+          : { ...(input.from === undefined ? {} : { from: input.from }), ...(input.to === undefined ? {} : { to: input.to }) };
+      const [content, usage] = await Promise.all([
+        requireStore().getWorkspaceStats({
+          workId,
+          ...(input.volumeNo === undefined ? {} : { volumeNo: input.volumeNo }),
+          ...(input.from === undefined ? {} : { from: input.from }),
+          ...(input.to === undefined ? {} : { to: input.to }),
+        }),
+        usageSnapshot(workId, range),
       ]);
-      const view = (item: {
-        tokensIn: number;
-        tokensOut: number;
-        cacheHitTokens: number;
-        cacheMissTokens: number;
-        costMicro: bigint;
-        calls: number;
-      }): Record<string, unknown> => ({
-        tokensIn: item.tokensIn,
-        tokensOut: item.tokensOut,
-        cacheHitTokens: item.cacheHitTokens,
-        cacheMissTokens: item.cacheMissTokens,
-        costMicro: item.costMicro.toString(),
-        calls: item.calls,
-      });
+      const densityValues = content.styleTrend.map((point) => point.clicheDensity);
       return {
-        totals: view(totals),
-        byRole: byRole.map((item) => ({ role: item.role, ...view(item) })),
-        byModel: byModel.map((item) => ({
-          modelId: item.modelId,
-          modelName: item.modelName,
-          ...view(item),
-        })),
-        budget: budgetView(budget),
+        range: {
+          from: input.from?.toISOString() ?? null,
+          to: input.to?.toISOString() ?? null,
+          volumeNo: input.volumeNo ?? null,
+        },
+        content: content.content,
+        duration: content.duration,
+        style: {
+          clicheDensityAvg:
+            densityValues.length === 0
+              ? 0
+              : Math.round((densityValues.reduce((sum, value) => sum + value, 0) / densityValues.length) * 10_000) / 10_000,
+          trend: content.styleTrend.map((point) => ({
+            chapterNo: point.chapterNo,
+            charCount: point.charCount,
+            negativeHits: point.negativeHits,
+            clicheDensity: point.clicheDensity,
+            createdAt: point.createdAt,
+          })),
+        },
+        byVolume: content.byVolume,
+        usage,
       };
     },
 

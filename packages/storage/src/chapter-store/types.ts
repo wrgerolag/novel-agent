@@ -356,6 +356,54 @@ export interface RecentTaskRef {
   readonly createdAt: Date;
 }
 
+/** 统计看板筛选（S2-UI-01）：按卷 + 时间窗（对内容用 chapters.updated_at、对生成用 created_at）。 */
+export interface WorkspaceStatsInput {
+  readonly workId: string;
+  readonly volumeNo?: number;
+  readonly from?: Date;
+  readonly to?: Date;
+}
+
+export interface WorkspaceContentStats {
+  readonly chapterCount: number;
+  readonly wordCount: number;
+  /** 当前版本中来自 AI 的字符数（chapter_versions.ai_char_count 聚合）。 */
+  readonly aiCharCount: number;
+  /** 当前版本中人工新写的字符数。 */
+  readonly humanEditChars: number;
+  /** humanEditChars / (aiCharCount + humanEditChars)；无内容为 0。 */
+  readonly humanEditRatio: number;
+}
+
+export interface WorkspaceDurationStats {
+  readonly generations: number;
+  /** 已完成的 chapter 生成平均耗时（ms，整数）；无样本为 null。 */
+  readonly avgDurationMs: number | null;
+}
+
+/** 套话密度点（style_reports.metrics_json：negativeHits / charCount × 1000）。 */
+export interface WorkspaceStylePoint {
+  readonly chapterNo: number;
+  readonly charCount: number;
+  readonly negativeHits: number;
+  /** 每千字套话命中数（4 位小数）。 */
+  readonly clicheDensity: number;
+  readonly createdAt: Date;
+}
+
+export interface WorkspaceVolumeStats {
+  readonly volumeNo: number;
+  readonly chapterCount: number;
+  readonly wordCount: number;
+}
+
+export interface WorkspaceStatsRecord {
+  readonly content: WorkspaceContentStats;
+  readonly duration: WorkspaceDurationStats;
+  readonly styleTrend: readonly WorkspaceStylePoint[];
+  readonly byVolume: readonly WorkspaceVolumeStats[];
+}
+
 export interface ChapterStore {
   listChapters(workId: string, input?: ListChaptersInput): Promise<{ items: readonly ChapterSummaryRecord[]; nextCursor: string | null }>;
   getChapter(id: string): Promise<ChapterSummaryRecord | null>;
@@ -436,6 +484,9 @@ export interface ChapterStore {
     payloadValue: string;
     withinSeconds: number;
   }): Promise<RecentTaskRef | null>;
+
+  /** 统计看板（S2-UI-01）：7 项指标的内容/耗时/文风部分（成本由 usage 仓储同源提供）。 */
+  getWorkspaceStats(input: WorkspaceStatsInput): Promise<WorkspaceStatsRecord>;
   /** 记录实际使用的模型（EX-04：切换后与发起时不同）。 */
   updateGenerationModel(id: string, input: { modelId: string | null; mode?: 'byok' | 'platform' | null }): Promise<void>;
   getGeneration(id: string): Promise<GenerationDetailRecord | null>;

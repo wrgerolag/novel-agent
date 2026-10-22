@@ -543,8 +543,10 @@ export function createPgRepositories(pool: Pool): {
       const versionResult = await tx.executor.query<{ id: string; version_no: number }>(
         `INSERT INTO chapter_versions
            (chapter_id, version_no, body, word_count, origin, generation_id,
-            parent_version_id, state, word_count_unit)
-         SELECT $1, COALESCE(MAX(version_no), 0) + 1, $2, $3, $4, $5, $6, $7, $8
+            parent_version_id, state, word_count_unit, ai_char_count, human_edit_chars,
+            human_edit_ratio, diff_stats_json)
+         SELECT $1, COALESCE(MAX(version_no), 0) + 1, $2, $3, $4, $5, $6, $7, $8,
+                $9, 0, 0, $10::jsonb
            FROM chapter_versions WHERE chapter_id = $1
          RETURNING id, version_no`,
         [
@@ -556,6 +558,9 @@ export function createPgRepositories(pool: Pool): {
           input.parentVersionId ?? null,
           pending ? 'pending' : 'normal',
           input.wordCountUnit ?? 'cjk-v1',
+          // AI 生成稿：全部字符记为 AI 血统（人工编辑会在 saveVersion 重新计算）。
+          wordCount,
+          JSON.stringify({ algorithm: 'segment-lcs-v1', aiCharCount: wordCount, humanEditChars: 0, humanEditRatio: 0, insertedChars: 0, deletedChars: 0, segmentCount: 0 }),
         ],
       );
       const version = versionResult.rows[0];

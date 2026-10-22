@@ -60,3 +60,6 @@ export type {
 } from './state-machines';
 
 export type { NovelId, Result };
+// ── 修改率统计（S2-UI-01 / FR-09） ──
+export { computeDiffStats, DIFF_STATS_ALGORITHM, originForRatio, splitSegments } from './diff-stats';
+export type { DiffStats } from './diff-stats';

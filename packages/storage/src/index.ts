@@ -176,6 +176,12 @@ export type {
   TaskSummaryRecord,
   UpdateChapterPatch,
   UpdateGenerationMetaInput,
+  WorkspaceContentStats,
+  WorkspaceDurationStats,
+  WorkspaceStatsInput,
+  WorkspaceStatsRecord,
+  WorkspaceStylePoint,
+  WorkspaceVolumeStats,
 } from './chapter-store';
 
 // ── 导出/导入（S1-API-03） ──

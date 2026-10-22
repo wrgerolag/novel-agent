@@ -7,6 +7,7 @@
  */
 'use strict';
 
+import { computeDiffStats, originForRatio } from '@novel/core-domain';
 import type { Pool, PoolClient } from 'pg';
 import {
   ActiveConflictError,
@@ -35,6 +36,7 @@ import type {
   TaskDetailRecord,
   TaskSummaryRecord,
   UpdateChapterPatch,
+  WorkspaceStatsRecord,
 } from './types';
 
 interface Queryable {
@@ -510,20 +512,38 @@ export function createChapterStore(pool: Pool): ChapterStore {
           throw new RowVersionConflictError('chapters', input.chapterId, input.expectedRowVersion);
         }
         const wordCount = countWords(input.body);
+        const parentId = input.parentVersionId ?? chapter.current_version_id;
+        // 修改率（FR-09）：以父版本为基准做句段级 LCS；与看板同一算法（core-domain）。
+        const parentRow =
+          parentId === null
+            ? undefined
+            : (
+                await client.query<VersionRow>('SELECT * FROM chapter_versions WHERE id = $1', [
+                  parentId,
+                ])
+              ).rows[0];
+        const diff = computeDiffStats(parentRow?.body ?? null, input.body);
+        const origin = originForRatio(diff.humanEditRatio, input.origin ?? 'human');
         const inserted = await client.query<VersionRow>(
-          `INSERT INTO chapter_versions (chapter_id, version_no, body, word_count, origin, parent_version_id, generation_id)
+          `INSERT INTO chapter_versions
+             (chapter_id, version_no, body, word_count, origin, parent_version_id, generation_id,
+              ai_char_count, human_edit_chars, human_edit_ratio, diff_stats_json)
            SELECT $1::uuid, COALESCE(MAX(version_no), 0) + 1, $2::text, $3::int, $4::text,
-                  COALESCE($5::uuid, $6::uuid), $7::uuid
+                  COALESCE($5::uuid, $6::uuid), $7::uuid, $8::int, $9::int, $10::numeric, $11::jsonb
              FROM chapter_versions WHERE chapter_id = $1
            RETURNING *`,
           [
             input.chapterId,
             input.body,
             wordCount,
-            input.origin ?? 'human',
+            origin,
             input.parentVersionId ?? null,
             chapter.current_version_id,
             input.generationId ?? null,
+            diff.aiCharCount,
+            diff.humanEditChars,
+            diff.humanEditRatio,
+            JSON.stringify(diff),
           ],
         );
         const version = toVersion(inserted.rows[0] as VersionRow);
@@ -660,11 +680,23 @@ export function createChapterStore(pool: Pool): ChapterStore {
         }
 
         const wordCount = countWords(input.body);
+        // 合并结果的修改率：以「合并前当前版本」为基准（用户逐段取舍后的实际改动量）。
+        const baseRow =
+          chapter.current_version_id === null
+            ? undefined
+            : (
+                await client.query<VersionRow>('SELECT * FROM chapter_versions WHERE id = $1', [
+                  chapter.current_version_id,
+                ])
+              ).rows[0];
+        const diff = computeDiffStats(baseRow?.body ?? sourceRow.body, input.body);
         const inserted = await client.query<VersionRow>(
           `INSERT INTO chapter_versions
              (chapter_id, version_no, body, word_count, origin, parent_version_id,
-              generation_id, state, word_count_unit)
-           SELECT $1, COALESCE(MAX(version_no), 0) + 1, $2, $3, 'mixed', $4, $5, 'normal', $6
+              generation_id, state, word_count_unit, ai_char_count, human_edit_chars,
+              human_edit_ratio, diff_stats_json)
+           SELECT $1, COALESCE(MAX(version_no), 0) + 1, $2, $3, 'mixed', $4, $5, 'normal', $6,
+                  $7, $8, $9, $10::jsonb
              FROM chapter_versions WHERE chapter_id = $1
            RETURNING *`,
           [
@@ -674,6 +706,10 @@ export function createChapterStore(pool: Pool): ChapterStore {
             sourceRow.id,
             sourceRow.generation_id ?? null,
             sourceRow.word_count_unit ?? 'cjk-v1',
+            diff.aiCharCount,
+            diff.humanEditChars,
+            diff.humanEditRatio,
+            JSON.stringify(diff),
           ],
         );
         const version = toVersion(inserted.rows[0] as VersionRow);
@@ -942,6 +978,111 @@ export function createChapterStore(pool: Pool): ChapterStore {
       );
       const row = result.rows[0];
       return row === undefined ? null : { id: row.id, status: row.status, createdAt: row.created_at };
+    },
+
+    async getWorkspaceStats(input) {
+      const params = [
+        input.workId,
+        input.volumeNo ?? null,
+        input.from ?? null,
+        input.to ?? null,
+      ];
+
+      const content = await pool.query<{
+        chapter_count: number;
+        word_count: number;
+        ai_char_count: number;
+        human_edit_chars: number;
+      }>(
+        `SELECT count(*)::int AS chapter_count,
+                COALESCE(SUM(c.word_count), 0)::int AS word_count,
+                COALESCE(SUM(v.ai_char_count), 0)::int AS ai_char_count,
+                COALESCE(SUM(v.human_edit_chars), 0)::int AS human_edit_chars
+           FROM chapters c
+           LEFT JOIN chapter_versions v ON v.id = c.current_version_id
+          WHERE c.work_id = $1 AND c.deleted_at IS NULL
+            AND ($2::int IS NULL OR c.volume_no = $2)
+            AND ($3::timestamptz IS NULL OR c.updated_at >= $3)
+            AND ($4::timestamptz IS NULL OR c.updated_at < $4)`,
+        params,
+      );
+
+      const duration = await pool.query<{ generations: number; avg_duration_ms: number | null }>(
+        `SELECT count(*)::int AS generations,
+                AVG(g.duration_ms)::int AS avg_duration_ms
+           FROM generations g
+           JOIN chapters c ON c.id = g.chapter_id
+          WHERE g.work_id = $1 AND g.kind = 'chapter' AND g.status = 'completed'
+            AND g.duration_ms IS NOT NULL
+            AND ($2::int IS NULL OR c.volume_no = $2)
+            AND ($3::timestamptz IS NULL OR g.created_at >= $3)
+            AND ($4::timestamptz IS NULL OR g.created_at < $4)`,
+        params,
+      );
+
+      const style = await pool.query<{
+        chapter_no: number;
+        metrics_json: Record<string, unknown> | null;
+        created_at: Date;
+      }>(
+        `SELECT DISTINCT ON (c.chapter_no) c.chapter_no, s.metrics_json, s.created_at
+           FROM style_reports s
+           JOIN chapters c ON c.id = s.chapter_id
+          WHERE c.work_id = $1 AND c.deleted_at IS NULL
+            AND ($2::int IS NULL OR c.volume_no = $2)
+            AND ($3::timestamptz IS NULL OR s.created_at >= $3)
+            AND ($4::timestamptz IS NULL OR s.created_at < $4)
+          ORDER BY c.chapter_no, s.created_at DESC`,
+        params,
+      );
+
+      const volumes = await pool.query<{ volume_no: number; chapter_count: number; word_count: number }>(
+        `SELECT c.volume_no,
+                count(*)::int AS chapter_count,
+                COALESCE(SUM(c.word_count), 0)::int AS word_count
+           FROM chapters c
+          WHERE c.work_id = $1 AND c.deleted_at IS NULL
+            AND ($2::int IS NULL OR c.volume_no = $2)
+            AND ($3::timestamptz IS NULL OR c.updated_at >= $3)
+            AND ($4::timestamptz IS NULL OR c.updated_at < $4)
+          GROUP BY c.volume_no ORDER BY c.volume_no`,
+        params,
+      );
+
+      const row = content.rows[0];
+      const aiCharCount = row?.ai_char_count ?? 0;
+      const humanEditChars = row?.human_edit_chars ?? 0;
+      const denom = aiCharCount + humanEditChars;
+      return {
+        content: {
+          chapterCount: row?.chapter_count ?? 0,
+          wordCount: row?.word_count ?? 0,
+          aiCharCount,
+          humanEditChars,
+          humanEditRatio: denom === 0 ? 0 : Math.round((humanEditChars / denom) * 10_000) / 10_000,
+        },
+        duration: {
+          generations: duration.rows[0]?.generations ?? 0,
+          avgDurationMs: duration.rows[0]?.avg_duration_ms ?? null,
+        },
+        styleTrend: style.rows.map((item) => {
+          const charCount = Number(item.metrics_json?.charCount ?? 0);
+          const negativeHits = Number(item.metrics_json?.negativeHits ?? 0);
+          return {
+            chapterNo: item.chapter_no,
+            charCount,
+            negativeHits,
+            clicheDensity:
+              charCount === 0 ? 0 : Math.round(((negativeHits * 1000) / charCount) * 10_000) / 10_000,
+            createdAt: item.created_at,
+          };
+        }),
+        byVolume: volumes.rows.map((item) => ({
+          volumeNo: item.volume_no,
+          chapterCount: item.chapter_count,
+          wordCount: item.word_count,
+        })),
+      } satisfies WorkspaceStatsRecord;
     },
 
     async createRecoveryCandidate(input) {

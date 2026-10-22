@@ -406,6 +406,33 @@ export interface UsageView {
     readonly modelName: string | null;
   })[];
   readonly budget: BudgetView;
+  /** 缓存命中节省（微元，字符串；与 byModel 同源计算）。 */
+  readonly cacheSavingsMicro?: string;
+}
+
+/** 统计看板（S2-UI-01）：7 项指标 + 用量快照（与 getUsage 同一算法）。 */
+export interface StatsView {
+  readonly range: { readonly from: string | null; readonly to: string | null; readonly volumeNo: number | null };
+  readonly content: {
+    readonly chapterCount: number;
+    readonly wordCount: number;
+    readonly aiCharCount: number;
+    readonly humanEditChars: number;
+    readonly humanEditRatio: number;
+  };
+  readonly duration: { readonly generations: number; readonly avgDurationMs: number | null };
+  readonly style: {
+    readonly clicheDensityAvg: number;
+    readonly trend: readonly {
+      readonly chapterNo: number;
+      readonly charCount: number;
+      readonly negativeHits: number;
+      readonly clicheDensity: number;
+      readonly createdAt: string;
+    }[];
+  };
+  readonly byVolume: readonly { readonly volumeNo: number; readonly chapterCount: number; readonly wordCount: number }[];
+  readonly usage: UsageView;
 }
 
 /** 9 类任务路由（S2-API-02）。 */
@@ -672,6 +699,12 @@ export const api = {
     input: { limitMicro?: string; limitYuan?: number; action: 'warn' | 'pause' },
   ): Promise<BudgetView> {
     return request('PUT', `/works/${workId}/budget`, input);
+  },
+  getStats(
+    workId: string,
+    params: { volumeNo?: number; from?: string; to?: string } = {},
+  ): Promise<StatsView> {
+    return request('GET', `/works/${workId}/stats${query(params)}`);
   },
   getUsage(workId: string, range?: { from?: string; to?: string }): Promise<UsageView> {
     const query = range === undefined

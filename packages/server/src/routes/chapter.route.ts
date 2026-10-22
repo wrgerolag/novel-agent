@@ -344,6 +344,31 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     );
   });
 
+  app.get('/works/:id/stats', async (request, reply) => {
+    const query = queryOf(request);
+    const parse = (key: string): Date | undefined => {
+      const raw = query[key];
+      if (raw === undefined || raw === '') return undefined;
+      const date = new Date(String(raw));
+      if (Number.isNaN(date.getTime())) throw validationError(`${key} 必须是合法时间`);
+      return date;
+    };
+    const from = parse('from');
+    const to = parse('to');
+    const volumeRaw = query.volumeNo ?? query.volume_no;
+    const volumeNo =
+      volumeRaw === undefined || volumeRaw === '' ? undefined : intQuery(volumeRaw, 'volumeNo');
+    return send(
+      reply,
+      request,
+      await runtime.getStats(params(request).id ?? '', {
+        ...(volumeNo === undefined ? {} : { volumeNo }),
+        ...(from === undefined ? {} : { from }),
+        ...(to === undefined ? {} : { to }),
+      }),
+    );
+  });
+
   // ── 多模型流水线（S2-AI-06；FR-22） ──────────────────────────────────
   app.get('/works/:id/pipeline', async (request, reply) => {
     return send(reply, request, await runtime.getPipeline(params(request).id ?? ''));

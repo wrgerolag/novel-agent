@@ -36,4 +36,10 @@ export type {
   TaskSummaryRecord,
   UpdateChapterPatch,
   UpdateGenerationMetaInput,
+  WorkspaceContentStats,
+  WorkspaceDurationStats,
+  WorkspaceStatsInput,
+  WorkspaceStatsRecord,
+  WorkspaceStylePoint,
+  WorkspaceVolumeStats,
 } from './types';
