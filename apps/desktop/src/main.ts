@@ -300,7 +300,18 @@ async function report(windowLoaded: boolean, memory: { residentMb: number; proce
   };
 }
 
+/**
+ * spike 收尾**只允许一次**：`did-finish-load` 会因「状态页 → 真实 UI」触发两次，
+ * 若两次都走收尾，第二次会在第一次的 `pg_ctl stop` 还在飞行中时 `app.quit()`，
+ * Electron 进程带着 spawn 的子进程一起结束 → postmaster 成孤儿（实测 5434 残留）。
+ */
+let finishPromise: Promise<void> | null = null;
+/** 同一窗口只允许排一次就绪轮询（第二个 `did-finish-load` 不得再排）。 */
+let spikeArmed = false;
+
 async function finish(window: BrowserWindow | null, memory: { residentMb: number; processCount: number }): Promise<void> {
+  if (finishPromise !== null) return finishPromise;
+  finishPromise = (async () => {
   const payload = await report(tWindowLoadedMs !== null, memory);
   const out = process.env.NOVEL_SPIKE_OUT ?? join(tmpdir(), 'novel-desktop-spike.json');
   writeFileSync(out, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
@@ -316,6 +327,8 @@ async function finish(window: BrowserWindow | null, memory: { residentMb: number
   await stoppingRuntime?.stop().catch(() => undefined);
   if (window !== null) window.destroy();
   app.quit();
+  })();
+  return finishPromise;
 }
 
 void app.whenReady().then(() => {
@@ -413,6 +426,8 @@ void app.whenReady().then(() => {
         });
     }
     if (spike) {
+      if (spikeArmed) return;
+      spikeArmed = true;
       // 等子进程就绪或 8s 超时，再留 1.5s 让内存采样稳定（冷启动口径是「到首帧」，已单独记录）。
       // 带运行时的时候要把 initdb（首启 7–8s，干净机器可能 30s+）等进来，
       // 否则 spike 会在运行时还没就绪时退出，把 initdb/pg_ctl 留成孤儿进程。

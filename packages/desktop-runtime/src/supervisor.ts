@@ -269,9 +269,29 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
     // 若第二次立刻返回，调用方会以为「已停完」而 app.exit，把 pg_ctl stop 掐断（实测发生过）。
     const stop = (): Promise<void> => {
       stopPromise ??= (async () => {
-        await shutdownRedis(portPlan.redis);
+        const failures: string[] = [];
+        // 分步容错：Redis 停不掉绝不能成为「不去停止 PG」的理由——串行的 await 链一旦在前一步
+        // 抛出，后一步就不会执行，实测会留下孤儿 postmaster（端口占用 + 数据目录被锁）。
+        await shutdownRedis(portPlan.redis).catch((error: unknown) => {
+          failures.push(`redis: ${(error as Error).message}`);
+        });
         if (redisChild !== null && redisChild.exitCode === null) redisChild.kill();
-        await runPgCtl(join(pgRoot, 'bin', 'pg_ctl.exe'), ['-D', dirs.pgData, '-m', 'fast', '-w', 'stop']);
+        const stopArgs = (mode: string): string[] => ['-D', dirs.pgData, '-m', mode, '-w', 'stop'];
+        try {
+          await runPgCtl(join(pgRoot, 'bin', 'pg_ctl.exe'), stopArgs('fast'));
+        } catch (fastError) {
+          failures.push(`pg-fast: ${(fastError as Error).message}`);
+          await runPgCtl(join(pgRoot, 'bin', 'pg_ctl.exe'), stopArgs('immediate')).catch((immediateError: unknown) => {
+            failures.push(`pg-immediate: ${(immediateError as Error).message}`);
+          });
+        }
+        // 最终校验而不是「调用了就算停过」：ADR-15 的「退出无残留」要的是端口真的释放。
+        if (!(await probe(portPlan.pg))) {
+          throw new Error(
+            `pg_ctl stop 之后端口 ${String(portPlan.pg)} 仍被占用，postmaster 未退出${failures.length === 0 ? '' : `（${failures.join(' ｜ ')}）`}`,
+          );
+        }
+        if (failures.length > 0) log(`停止过程走了降级路径：${failures.join(' ｜ ')}`);
       })();
       return stopPromise;
     };

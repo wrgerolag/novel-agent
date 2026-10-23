@@ -1,9 +1,9 @@
-# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.10
+# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.11
 
 | 项目 | 内容 |
 |---|---|
 | 文档名称 | S3-INF-01-随包可行性验证-v1.md（文件名固定，文内版本递增） |
-| 版本 | v1.10 |
+| 版本 | v1.11 |
 | 日期 | 2026-10-23 |
 | 上游 | 《任务分解与分工》**v1.12** 的 `S3-INF-01`（验收 ①~⑥）；《架构设计》**v1.12** 的 ADR-15（壳）、ADR-20（Redis 角色边界）、ADR-21 路径 A（随包捆绑）、§11 部署前提；《PRD》v1.4 FR-21 |
 | 复现 | 存储侧：`pnpm desktop:preflight`（全项）；壳与安装包：`apps/desktop` 的 `pnpm --filter @novel/desktop spike` / `pnpm bundle:runtime --out=…` / `npx electron-builder --win nsis --config <临时配置>`；机器可读结果落 `bench/reports/` |
@@ -243,7 +243,22 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 **⑧ 取证**：`pnpm verify` 的 depcruise 范围本就含 `apps`（359→363 模块 0 违规），加上打包产物侧的扫描——`asar list` 得 29 个条目，**`.node` 文件 0 个**，`drizzle`/`pg`/`ioredis`/`better-sqlite3` 的模块路径 0 处（服务是 esbuild 单文件，驱动只出现在 `@novel/storage` 的驱动层被内联，业务层无从直接引用）。这比「安装包模式再跑一次 depcruise」更可执行：产物是打平的单文件，模块图已不存在，能验的是「包里没有原生模块可加载」这一条实质风险。
 
+### 2.13 打包态退出留下孤儿 PostgreSQL：一次「已验过」被复现推翻（本机实测，2026-10-23）
+
+复跑 ② 时顺手查退出后的端口，**`127.0.0.1:5434` 仍在监听**，`Get-CimInstance` 给出命令行 `...resources/runtime/pg/bin/postgres.exe -D C:/Users/…/novel-secondstart-data/pgdata`——是随包集群，不是用户的 5432 实例。此前多份记录写的「退出无残留」在打包态并不成立。
+
+**根因（两处叠加，都被日志证实）**：
+1. **收尾竞态**：`did-finish-load` 在带运行时的路径上会触发两次（状态页 → `loadURL(服务 origin)` 的真实界面），每次都会排一轮就绪轮询并调用 `finish()`。日志里 `spike report` 出现 **2 次**即为证据。第一次 `finish()` 正在 `await runtime.stop()`（`pg_ctl -m fast -w stop` 的子进程还在跑），第二次看到 `service/runtime` 已被置 null，直接 `window.destroy()` + `app.quit()`——Electron 进程退出时把仍在飞行的 `pg_ctl` 一起带走，postmaster 因此存活。这与此前修的「停止被 `app.exit` 掐断」是同一类，只是入口换成了重复的 `finish()`。
+2. **停止链无分步容错**：`stop()` 是 `await shutdownRedis() → kill → await pg_ctl stop` 的串行链，前一步抛出就不会执行 PG 停止；`finish()` 又用 `.catch(() => undefined)` 吞掉，于是「调用过 stop」与「PG 真停了」被混为一谈。
+
+**修复**：①`finish()` 改为单飞（共享同一 Promise，第二次调用直接返回），`waitReady()` 只排一次；②`stop()` 分步容错——Redis 失败不影响 PG 停止，`-m fast` 失败降级 `-m immediate`，**最后以「端口真的释放」为验收**（仍占用就抛错，不再靠调用过就算成功）。
+
+**修复后复现验证**：重建包连跑两轮，`spike report` 各 **1 次**，退出后 `netstat` 只剩 QA 的 5433/6380，**5434/6379 无残留**。② 的读数同时复测：次轮界面载入 **2.65 s**（门槛 ≤15 s，与修复前 2.47 s 同量级）。
+
+**顺带的负载观察（不作结论）**：本轮机器负载高，首轮 initdb 实测 **17.16 s**（修复前同路径 10.79 s），首轮总就绪 22.24 s；ADR-21 认下的 30–60 s 上界仍成立，但**冷启动数字必须在报告里带负载条件**。同一负载下全量套件出现两条集成用例以 `Test timed out in 5000ms` 失败（`with-test-db` 的 `reset` 两条，单跑仅 1.29 s / 1.36 s）——`hookTimeout` 早已放宽到 30 s 而 `testTimeout` 仍是默认 5 s，这解释了此前无法复现的「恢复类用例偶发整文件失败」；已在 `vitest.workspace.ts` 把 `testTimeout` 设为 30 s 并留证据注释，放宽后全量 **819 通过 / 0 失败**。
+
 ## 3. 随包启动必须处理的 cygwin Redis 路径口径
+
 
 **已知前提**：`ops/lib/redis-dev.ts` 里已留有一条 2026-10-20 的实测注释——cygwin 程序传 Windows 绝对路径会被拼成
 `/cygdrive/d/code/book/D:/code/book/ops/redis-dev.conf` 而打不开，当时的规避是「`cwd` = 仓库根 + **相对** conf 路径」。
@@ -290,6 +305,7 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v1.11 | 2026-10-23 | **新增 §2.13：打包态退出留孤儿 PostgreSQL，「退出无残留」被复现推翻并修复**：根因是 `did-finish-load` 触发两次导致 `finish()` 重复执行（第二次在前一次的 `pg_ctl stop` 飞行中就 `app.quit()`）叠加 `stop()` 串行无分步容错；修复为收尾单飞 + 分步容错 + **以端口释放为验收**。修复后连跑两轮：`spike report` 各 1 次、5434/6379 无残留、② 次轮 2.65 s。同轮负载观察：首轮 initdb 17.16 s（修复前 10.79 s），并据此把 `vitest` 的 `testTimeout` 从默认 5 s 放宽到 30 s（两条 `with-test-db` 集成用例单跑 1.3 s、满载时 >5 s 被判超时），放宽后全量 819 通过 / 0 失败 |
 | v1.10 | 2026-10-23 | **新增 §2.12：`S3-APP-01` 的 ②④⑧ 取证**：②打包态连跑同一全新数据目录——首轮 14.95 s（含 initdb 10.79 s）、**次轮 2.47 s 且不再 initdb**（≤15 s 达标），两轮端口一致 5434/6379，常驻 358.1/351.8 MB；④三类首启故障改为分类给「文案 + 可恢复路径」，磁盘不足在 initdb **之前**用 `fs.statfs` 拦截（下限 512 MB，为本报告拍板假设），端口类因需占用用户 5432 实服务而不做真失败演练；⑧打包产物扫描 `app.asar` 29 条目、`.node` 0 个、驱动模块路径 0 处。上游指针仍为《任务分解》v1.12 定义的验收 ①~⑥（该文档现已到 v1.23，`S3-INF-01` 条目未变） |
 | v1.9 | 2026-10-23 | **首屏多接口同源探针**：真实窗口内 `/api/v1/works`、`/api/v1/models`、`/api/v1/settings` 均 200，空库默认值合理；常驻 371.0 MB。说明单接口探针不足，首屏读取链路已按多接口覆盖 |
 | v1.8 | 2026-10-23 | **修复后重测打包态并作废空库读数**：带迁移 SQL 重打包运行——首帧 349 ms、运行时就绪 13.51 s（initdb 12.32 s）、服务就绪 15.70 s（1.65 s，含 16 条迁移）、UI 15.98 s、常驻 **362.0 MB**、同源 `/api/v1/works` **200 / itemCount 0**、退出无残留；§2.10 内的 389.3 MB / 15.81 s 为空库读数，明确作废；内存余量按 400 MB 重算为 38 MB |

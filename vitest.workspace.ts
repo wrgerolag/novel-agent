@@ -24,6 +24,13 @@ export default defineWorkspace([
       // 备份/恢复类集成套件的 beforeAll 要建库 + pg_dump + 恢复，实测 12–18s，
       // 默认 10s hookTimeout 会让它随机判失败（断言本身从不超时，故只放宽钩子）。
       hookTimeout: 30_000,
+      /**
+       * 真库集成用例同样不能用默认 5s `testTimeout`：实测 `with-test-db.integration.test.ts`
+       * 的两条 `reset` 用例单跑 1.29s / 1.36s，全量套件里（同一 5433 上还要跑 pg_dump/restore）
+       * 被压到 >5s 直接判超时（2026-10-23 连续两次全量复现）。放宽到 30s，
+       * 更长的建库/恢复类用例仍按文件内显式超时（180s/90s）单独标注。
+       */
+      testTimeout: 30_000,
       // 单 fork：WorkBuddy fs 垫片下多 fork 并发写 vitest SSR 缓存会 EPERM（2026-10-20 实测）
       poolOptions: { forks: { singleFork: true } },
       include: [
