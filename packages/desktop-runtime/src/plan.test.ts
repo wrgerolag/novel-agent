@@ -18,7 +18,7 @@ import {
   sparePort,
   portNotice,
   PORT_LADDER,
-} from './desktop-bundle';
+} from './plan';
 
 const PG_ROOT = 'C:/Program Files/PostgreSQL/16';
 const REDIS_ROOT = 'D:/RedisGo/redis';

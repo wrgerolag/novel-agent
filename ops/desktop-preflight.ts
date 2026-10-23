@@ -2,7 +2,7 @@
  * S3-INF-01 随包可行性预检（架构 ADR-21 路径 A / FR-21 前置）。
  *
  * 本机可测的五项，逐项给数据、不给推测：
- * - `--mode=bundle`：随包 PG + Redis 二进制清单与体积合计（`ops/lib/desktop-bundle.ts` 的纯计划 + 真实 fs）；
+ * - `--mode=bundle`：随包 PG + Redis 二进制清单与体积合计（`@novel/desktop-runtime` 的纯计划 + 真实 fs）；
  * - `--mode=native`：生产依赖闭包里有无需编译的原生模块（`.node` 产物 / install 脚本）；
  * - `--mode=initdb`：首次 initdb 计时（目标 30–60s，>90s 视为阻塞）；只初始化，不启动 postmaster；
  * - `--mode=ports`：默认端口 5432/6379 的实时占用与随包实例的降级方案；
@@ -53,7 +53,7 @@ import {
   sparePort,
   toCygdrivePath,
   type BundlePlan,
-} from './lib/desktop-bundle';
+} from '@novel/desktop-runtime';
 import { REDIS_863_DIR } from './lib/redis-dev';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');

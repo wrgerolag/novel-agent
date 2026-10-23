@@ -2,7 +2,7 @@
  * 随包运行时装配（架构 §4 / ADR-21 路径 A 的 `ops/bundle-pg-redis`）。
  *
  * 只做「把清单里的二进制拷到目标目录 + 生成首启模板配置」这一件事：
- * 清单与体积口径在 `ops/lib/desktop-bundle.ts`（`planBundle`），这里不另写一份。
+ * 清单与体积口径在 `@novel/desktop-runtime`（`planBundle`），这里不另写一份。
  *
  * 用法：
  *   pnpm bundle:runtime --out=D:/build/runtime --pg-root="C:/Program Files/PostgreSQL/16" --redis-root=D:/RedisGo/...
@@ -27,7 +27,7 @@ import {
   planPorts,
   portNotice,
   toCygdrivePath,
-} from './lib/desktop-bundle';
+} from '@novel/desktop-runtime';
 import { REDIS_863_DIR } from './lib/redis-dev';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -89,7 +89,7 @@ function main(): void {
           backups: 'backups',
           logs: 'logs',
         },
-        note: '首启向导读取本文件；端口被占时按 desktop-bundle.planPorts 的阶梯重算并回写',
+        note: '首启向导读取本文件；端口被占时按 desktop-runtime.planPorts 的阶梯重算并回写',
       },
       null,
       2,

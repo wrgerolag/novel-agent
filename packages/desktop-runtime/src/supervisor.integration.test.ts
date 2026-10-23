@@ -1,0 +1,123 @@
+/**
+ * 随包运行时生命周期真库集成测试（S3-APP-01 地基）。
+ *
+ * 用**已安装的 PG/Redis 二进制** + 一次性数据目录跑两轮：
+ * 首轮做 initdb 并起两服务 → 停 → 次轮复用数据目录（不再 initdb）→ 再停。
+ * 断言：端口不碰 QA 预留、数据目录落在指定根下、停止后端口释放、URL 与实际端口一致。
+ */
+import { connect } from 'node:net';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import { QA_RESERVED_PORTS } from './plan';
+import { startRuntime, type RuntimeHandles } from './supervisor';
+
+const PG_ROOT = process.env.NOVEL_PG_ROOT ?? 'C:/Program Files/PostgreSQL/16';
+const REDIS_ROOT =
+  process.env.NOVEL_REDIS_ROOT ??
+  'D:/RedisGo/Redis-8.6.3-Windows-x64-cygwin/Redis-8.6.3-Windows-x64-cygwin';
+
+let dataRoot = '';
+const started: RuntimeHandles[] = [];
+
+function tcpOpen(port: number): Promise<boolean> {
+  return new Promise((resolveOpen) => {
+    const socket = connect({ host: '127.0.0.1', port });
+    socket.setTimeout(800, () => {
+      socket.destroy();
+      resolveOpen(false);
+    });
+    socket.once('connect', () => {
+      socket.destroy();
+      resolveOpen(true);
+    });
+    socket.once('error', () => resolveOpen(false));
+  });
+}
+
+function redisPing(port: number): Promise<boolean> {
+  return new Promise((resolvePing) => {
+    const socket = connect({ host: '127.0.0.1', port });
+    let buffer = '';
+    socket.setTimeout(1_000, () => {
+      socket.destroy();
+      resolvePing(false);
+    });
+    socket.once('connect', () => socket.write('*1\r\n$4\r\nPING\r\n'));
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      if (buffer.includes('PONG')) {
+        socket.destroy();
+        resolvePing(true);
+      }
+    });
+    socket.once('error', () => resolvePing(false));
+  });
+}
+
+beforeAll(async () => {
+  dataRoot = await mkdtemp(join(tmpdir(), 'novel-desktop-runtime-'));
+});
+
+afterAll(async () => {
+  for (const handle of started) await handle.stop().catch(() => undefined);
+  if (dataRoot !== '') await rm(dataRoot, { recursive: true, force: true });
+});
+
+describe('S3-APP-01 随包 PG/Redis 生命周期', () => {
+  it('首轮：initdb 后两服务就绪，端口不碰 QA 预留，停止后端口释放', async () => {
+    const handle = await startRuntime({
+      runtimeRoot: join(dataRoot, 'runtime-unused'),
+      dataRoot: join(dataRoot, 'appdata'),
+      pgRootOverride: PG_ROOT,
+      redisRootOverride: REDIS_ROOT,
+    });
+    started.push(handle);
+
+    expect(handle.initdbRan).toBe(true);
+    expect(handle.initdbMs ?? 0).toBeGreaterThan(0);
+    expect(handle.ports.pg).not.toBe(QA_RESERVED_PORTS.pg);
+    expect(handle.ports.redis).not.toBe(QA_RESERVED_PORTS.redis);
+    expect(handle.ports.pg).not.toBe(handle.ports.redis);
+    expect(handle.databaseUrl).toContain(`:${String(handle.ports.pg)}/`);
+    expect(handle.redisUrl).toContain(`:${String(handle.ports.redis)}/`);
+
+    // 数据目录与首启配置确实落在指定根下
+    expect(existsSync(join(handle.pgDataDir, 'PG_VERSION'))).toBe(true);
+    expect(existsSync(join(handle.redisDataDir, 'redis.conf'))).toBe(true);
+    expect(existsSync(join(handle.redisDataDir, 'appendonlydir'))).toBe(true);
+
+    expect(await tcpOpen(handle.ports.pg)).toBe(true);
+    expect(await redisPing(handle.ports.redis)).toBe(true);
+
+    const { pg, redis } = handle.ports;
+    await handle.stop();
+    expect(await tcpOpen(pg)).toBe(false);
+    expect(await redisPing(redis)).toBe(false);
+  }, 180_000);
+
+  it('次轮：复用同一数据目录（不再 initdb），端口与首轮一致', async () => {
+    const first = started[0];
+    expect(first).toBeDefined();
+    const handle = await startRuntime({
+      runtimeRoot: join(dataRoot, 'runtime-unused'),
+      dataRoot: join(dataRoot, 'appdata'),
+      pgRootOverride: PG_ROOT,
+      redisRootOverride: REDIS_ROOT,
+    });
+    started.push(handle);
+
+    expect(handle.initdbRan, '已有 PG_VERSION 时不得重新 initdb').toBe(false);
+    expect(handle.initdbMs).toBeNull();
+    expect(handle.ports).toEqual(first?.ports);
+    expect(await tcpOpen(handle.ports.pg)).toBe(true);
+    expect(await redisPing(handle.ports.redis)).toBe(true);
+
+    await handle.stop();
+    expect(await tcpOpen(handle.ports.pg)).toBe(false);
+  }, 180_000);
+});

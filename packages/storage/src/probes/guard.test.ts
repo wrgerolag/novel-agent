@@ -90,7 +90,8 @@ describe('故障注入护栏', () => {
         'ops/fault/guard.ts',
         'ops/fault/pg-stop.ts',
         'ops/desktop-preflight.ts',
-        'ops/lib/desktop-bundle.ts',
+        'packages/desktop-runtime/src/plan.ts',
+        'packages/desktop-runtime/src/supervisor.ts',
         'ops/bundle-pg-redis.ts',
         'packages/storage/src/probes/pg-cluster-probe.ts',
       ].sort(),
@@ -100,15 +101,17 @@ describe('故障注入护栏', () => {
     expect(pgStop).toContain('new PgProbe');
     expect(pgStop).toContain('TEST_CLUSTER_PORT');
 
-    // 随包验证新增的三个文件按「不同性质的允许」收进白名单，并各带可机检的约束：
-    // - desktop-bundle.ts / bundle-pg-redis.ts 只做清单与配置（含 pg_ctl.exe 这一条目名）或拷文件，
-    //   **不得含任何子进程能力**——能发 pg_ctl 就意味着能绕开 PgProbe 的 5433 护栏；
-    // - desktop-preflight.ts 真起 postgres，但只允许在 %TEMP% 新建的一次性数据目录上操作，
-    //   且绝不引用系统 PG 的数据目录（随包实测见 docs/S3-INF-01-随包可行性验证-v1.md §2.4）。
-    for (const copierOnly of ['ops/lib/desktop-bundle.ts', 'ops/bundle-pg-redis.ts']) {
+    // 随包相关文件按「不同性质的允许」收进白名单，并各带可机检的约束：
+    // - plan.ts / bundle-pg-redis.ts 只做清单、配置生成或拷文件，**不得含任何子进程能力**；
+    // - desktop-preflight.ts 与 desktop-runtime/supervisor.ts 真起 postgres，但只允许操作
+    //   调用方/临时目录给的数据目录，**绝不引用系统 PG 的数据目录**（否则等于能停用户的服务）。
+    for (const copierOnly of ['packages/desktop-runtime/src/plan.ts', 'ops/bundle-pg-redis.ts']) {
       const source = readFileSync(copierOnly, 'utf8');
       expect(source, copierOnly).not.toMatch(/child_process|execFileSync|execFile\(|spawn\(/);
     }
+    const supervisorSource = readFileSync('packages/desktop-runtime/src/supervisor.ts', 'utf8');
+    expect(supervisorSource).not.toMatch(/PostgreSQL\/16\/data|postgresql-x64-16/);
+    expect(supervisorSource).toContain('dataDirs(options.dataRoot)');
     const preflightSource = readFileSync('ops/desktop-preflight.ts', 'utf8');
     expect(preflightSource).toMatch(/mkdtemp\(join\(tmpdir\(\)/);
     expect(preflightSource).not.toMatch(/PostgreSQL\/16\/data/);

@@ -1,6 +1,6 @@
 /** toCygdrivePath 的口径（S3-INF-01 实测出来的坑，锁成回归）。 */
 import { describe, expect, it } from 'vitest';
-import { toCygdrivePath } from './desktop-bundle';
+import { toCygdrivePath } from './plan';
 
 describe('cygwin Redis 路径口径', () => {
   it('反斜杠与正斜杠的绝对盘路径都转成 /cygdrive/<小写盘>/', () => {

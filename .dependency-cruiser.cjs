@@ -130,5 +130,20 @@ module.exports = {
         ],
       },
     },
+    {
+      // ⑥ 桌面运行时保持「无 workspace 依赖」：它要能被打进 Electron 主进程，
+      // 一旦 import 了 storage/server，就会把 pg/ioredis/Fastify 拖进主进程包。
+      name: 'desktop-runtime-no-workspace-deps',
+      comment:
+        'S3-APP-01：packages/desktop-runtime 只允许 Node 内置模块与自身文件，不得 import 其它 workspace 包',
+      severity: 'error',
+      from: { path: `^packages${S}desktop-runtime${S}` },
+      to: {
+        path: [
+          `^packages${S}(?!desktop-runtime${S})[^${NC}]+${S}(?:src|lib|dist)${S}`,
+          `^packages${S}desktop-runtime${S}node_modules${S}@novel${S}`,
+        ],
+      },
+    },
   ],
 };
