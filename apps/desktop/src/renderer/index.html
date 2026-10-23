@@ -31,7 +31,7 @@
       <ol id="steps"></ol>
       <p class="notice" id="notice" hidden></p>
       <p class="error" id="error" hidden></p>
-      <button id="retry" type="button" hidden>重试</button>
+      <button id="retry" type="button" hidden>重试启动</button>
     </main>
     <script>
       const MARKS = { pending: '·', active: '›', done: '✓', failed: '×' };
@@ -78,9 +78,14 @@
         const error = document.getElementById('error');
         const retry = document.getElementById('retry');
         if (state.error) {
+          const fault = state.fault;
           error.hidden = false;
-          error.textContent = `启动失败：${state.error}`;
+          // ④：三类故障各给「文案 + 可恢复路径」，原始报错留在末行供排障。
+          error.textContent = fault
+            ? `${fault.title}\n可恢复路径：${fault.recovery}\n原始报错：${state.error}`
+            : `启动失败：${state.error}`;
           retry.hidden = false;
+          retry.textContent = '重试启动';
         } else {
           error.hidden = true;
           retry.hidden = true;
@@ -94,7 +99,7 @@
         }
       });
 
-      window.renderStartup({ phase: 'boot', steps: [], degraded: [], error: null });
+      window.renderStartup({ phase: 'boot', steps: [], degraded: [], error: null, fault: null });
     </script>
   </body>
 </html>

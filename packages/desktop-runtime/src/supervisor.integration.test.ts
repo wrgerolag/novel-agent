@@ -100,6 +100,22 @@ describe('S3-APP-01 随包 PG/Redis 生命周期', () => {
     expect(await redisPing(redis)).toBe(false);
   }, 180_000);
 
+  it('④ 磁盘不足：在 initdb 之前拒绝，且不留下已初始化的数据目录', async () => {
+    const root = join(dataRoot, 'appdata-diskfull');
+    await expect(
+      startRuntime({
+        runtimeRoot: join(dataRoot, 'runtime-unused'),
+        dataRoot: root,
+        pgRootOverride: PG_ROOT,
+        redisRootOverride: REDIS_ROOT,
+        // 注入 8 MB 可用（阈值 512 MB）：真实 statfs 走 startup-fault 的换算，本用例只验证拦截时机。
+        freeBytesAt: async () => 8 * 1024 * 1024,
+      }),
+    ).rejects.toThrow(/磁盘空间不足/u);
+    // initdb 未跑过 ⇒ 不会有 PG_VERSION，下一轮也不会误判成「已初始化」而带着半套目录启动。
+    expect(existsSync(join(root, 'pgdata', 'PG_VERSION'))).toBe(false);
+  }, 30_000);
+
   it('次轮：复用同一数据目录（不再 initdb），端口与首轮一致', async () => {
     const first = started[0];
     expect(first).toBeDefined();

@@ -13,6 +13,7 @@
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { statfs } from 'node:fs/promises';
 import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -26,6 +27,7 @@ import {
   planPorts,
   toCygdrivePath,
 } from './plan';
+import { assertFreeSpaceForInit, freeBytesFromStatfs } from './startup-fault';
 
 const execFileAsync = promisify(execFile);
 
@@ -45,6 +47,8 @@ export interface StartRuntimeOptions extends RuntimeLayout {
   readonly log?: (line: string) => void;
   /** initdb / 启动就绪的超时（毫秒）。 */
   readonly readyTimeoutMs?: number;
+  /** 可用空间查询注入点（默认真 `fs.statfs`），让磁盘预检可确定性测试。 */
+  readonly freeBytesAt?: (dir: string) => Promise<number>;
 }
 
 export interface RuntimeHandles {
@@ -186,6 +190,8 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
   const log = options.log ?? (() => undefined);
   const readyTimeoutMs = options.readyTimeoutMs ?? 60_000;
   const probe = options.probePort ?? probePortFree;
+  const freeBytesAt =
+    options.freeBytesAt ?? (async (dir: string) => freeBytesFromStatfs(await statfs(dir)));
   const { pgRoot, redisRoot } = resolveBin(options);
   const dirs = dataDirs(options.dataRoot);
 
@@ -217,6 +223,9 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
   try {
     // 1) 首次 initdb（已有 PG_VERSION 即复用数据目录；升级不清库）
     if (!existsSync(join(dirs.pgData, 'PG_VERSION'))) {
+      // S3-APP-01 ④：磁盘不足要在 initdb 之前拦住——写满时 initdb 会留下半套目录，
+      // 下一轮因 PG_VERSION 已存在而跳过初始化，变成「库里缺系统表」的更难解释的故障。
+      assertFreeSpaceForInit({ dir: dirs.pgData, freeBytes: await freeBytesAt(dirs.pgData) });
       const startedAt = Date.now();
       await run(join(pgRoot, 'bin', 'initdb.exe'), [
         '-D',

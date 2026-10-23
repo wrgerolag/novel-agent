@@ -12,7 +12,12 @@ import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { ensureDatabase, startRuntime, type RuntimeHandles } from '@novel/desktop-runtime';
+import {
+  classifyStartupError,
+  ensureDatabase,
+  startRuntime,
+  type RuntimeHandles,
+} from '@novel/desktop-runtime';
 import { startService, type ServiceHandles } from './service-host';
 import { BrowserWindow, app, ipcMain, safeStorage } from 'electron';
 
@@ -88,6 +93,8 @@ interface StartupState {
   steps: StartupStep[];
   degraded: { service: 'pg' | 'redis'; from: number; to: number }[];
   error: string | null;
+  /** ④：三类首启故障各有文案与可恢复路径；未归类时为 null（只显示原始报错）。 */
+  fault: { kind: string; title: string; recovery: string } | null;
 }
 
 /** 首启向导的状态（渲染进程只读；每 300ms 推一次，终止于 UI 载入）。 */
@@ -101,6 +108,7 @@ const startup: StartupState = {
   ],
   degraded: [],
   error: null,
+  fault: null,
 };
 /** 相位迁移时间线（spike 报告与排障用）。 */
 const startupPhases: { phase: string; atMs: number }[] = [{ phase: 'boot', atMs: 0 }];
@@ -201,9 +209,11 @@ async function startBundledRuntime(): Promise<void> {
     if (mainWindow !== null && !mainWindow.isDestroyed()) void mainWindow.loadURL(started.origin);
   } catch (error) {
     const message = (error as Error).message;
+    const fault = classifyStartupError(error);
     const active = startup.steps.find((item) => item.status === 'active');
     if (active !== undefined) active.status = 'failed';
     startup.error = message;
+    startup.fault = { kind: fault.kind, title: fault.title, recovery: fault.recovery };
     setPhase('failed');
     if (runtimeStatus?.ok === true) {
       serviceStatus = { ok: false, origin: null, readyMs: null, dbCreated, error: message };

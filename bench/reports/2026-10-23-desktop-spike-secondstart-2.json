@@ -1,0 +1,79 @@
+{
+  "electron": "45.0.0",
+  "node": "24.22.0",
+  "chrome": "156.0.8078.48",
+  "platform": "win32-x64",
+  "tAppReadyMs": 64,
+  "tWindowLoadedMs": 311,
+  "coldStartMs": 311,
+  "residentMb": 351.8,
+  "processCount": 4,
+  "safeStorageAvailable": true,
+  "safeStorageRoundTrip": true,
+  "safeStorageError": null,
+  "safeStorageApi": "async",
+  "runtime": {
+    "ok": true,
+    "ports": {
+      "pg": 5434,
+      "redis": 6379
+    },
+    "initdbRan": false,
+    "initdbMs": null,
+    "degraded": [
+      {
+        "service": "pg",
+        "from": 5432,
+        "to": 5434
+      }
+    ],
+    "error": null
+  },
+  "tRuntimeReadyMs": 1401,
+  "service": {
+    "ok": true,
+    "origin": "http://127.0.0.1:7801",
+    "readyMs": 772,
+    "dbCreated": false,
+    "error": null
+  },
+  "tServiceReadyMs": 2344,
+  "tUiLoadedMs": 2467,
+  "startupPhases": [
+    {
+      "phase": "boot",
+      "atMs": 0
+    },
+    {
+      "phase": "runtime",
+      "atMs": 65
+    },
+    {
+      "phase": "service",
+      "atMs": 1401
+    },
+    {
+      "phase": "ready",
+      "atMs": 2467
+    }
+  ],
+  "startupPageReady": true,
+  "uiApiChecks": [
+    {
+      "path": "/api/v1/works",
+      "status": 200,
+      "body": "{\"code\":0,\"data\":{\"items\":[],\"nextCursor\":null},\"message\":\"\",\"requestId\":\"req-mvkp9629-xhytwg\"}"
+    },
+    {
+      "path": "/api/v1/models",
+      "status": 200,
+      "body": "{\"code\":0,\"data\":{\"items\":[]},\"message\":\"\",\"requestId\":\"req-mvkp962b-pj1947\"}"
+    },
+    {
+      "path": "/api/v1/settings",
+      "status": 200,
+      "body": "{\"code\":0,\"data\":{\"exfiltrationAck\":false,\"backup.encrypt\":false},\"message\":\"\",\"requestId\":\"req-mvkp962c-b2fz4q\"}"
+    }
+  ],
+  "spike": true
+}
