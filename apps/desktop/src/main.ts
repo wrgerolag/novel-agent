@@ -54,7 +54,7 @@ interface SpikeReport {
   readonly tUiLoadedMs: number | null;
   readonly startupPhases: readonly { phase: string; atMs: number }[];
   readonly startupPageReady: boolean;
-  readonly uiApi: { readonly status: number; readonly itemCount: number | null; readonly body: string } | null;
+  readonly uiApiChecks: readonly { readonly path: string; readonly status: number; readonly body: string }[];
   readonly spike: boolean;
 }
 
@@ -74,7 +74,7 @@ let tServiceReadyMs: number | null = null;
 let tUiLoadedMs: number | null = null;
 let dbCreated = false;
 let startupPageReady = false;
-let uiApi: { status: number; itemCount: number | null; body: string } | null = null;
+let uiApiChecks: { path: string; status: number; body: string }[] = [];
 
 type StepKey = 'data' | 'database' | 'service' | 'ui';
 type StepStatus = 'pending' | 'active' | 'done' | 'failed';
@@ -285,7 +285,7 @@ async function report(windowLoaded: boolean, memory: { residentMb: number; proce
     tUiLoadedMs,
     startupPhases: [...startupPhases],
     startupPageReady,
-    uiApi,
+    uiApiChecks,
     spike,
   };
 }
@@ -387,24 +387,19 @@ void app.whenReady().then(() => {
       // 同源探针：证明「界面 → 本地服务」这条链在真实窗口里通（不是只有 curl 能通）。
       void window.webContents
         .executeJavaScript(
-          `fetch('/api/v1/works').then(async (res) => {
-            const text = await res.text();
-            const items = (() => {
-              try {
-                const parsed = JSON.parse(text);
-                return parsed && parsed.data && Array.isArray(parsed.data.items) ? parsed.data.items.length : null;
-              } catch {
-                return null;
-              }
-            })();
-            return { status: res.status, itemCount: items, body: text.slice(0, 300) };
-          }).catch((error) => ({ status: 0, itemCount: null, body: String(error) }))`,
+          `Promise.all(
+            ['/api/v1/works', '/api/v1/models', '/api/v1/settings'].map((path) =>
+              fetch(path)
+                .then(async (res) => ({ path, status: res.status, body: (await res.text()).slice(0, 160) }))
+                .catch((error) => ({ path, status: 0, body: String(error) })),
+            ),
+          )`,
         )
         .then((value: unknown) => {
-          uiApi = value as { status: number; itemCount: number | null; body: string };
+          uiApiChecks = value as { path: string; status: number; body: string }[];
         })
         .catch(() => {
-          uiApi = { status: 0, itemCount: null, body: 'executeJavaScript 失败' };
+          uiApiChecks = [{ path: 'executeJavaScript', status: 0, body: '调用失败' }];
         });
     }
     if (spike) {
