@@ -1,9 +1,9 @@
-# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.2
+# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.3
 
 | 项目 | 内容 |
 |---|---|
 | 文档名称 | S3-INF-01-随包可行性验证-v1.md（文件名固定，文内版本递增） |
-| 版本 | v1.2 |
+| 版本 | v1.3 |
 | 日期 | 2026-10-23 |
 | 上游 | 《任务分解与分工》**v1.12** 的 `S3-INF-01`（验收 ①~⑥）；《架构设计》**v1.12** 的 ADR-15（壳）、ADR-20（Redis 角色边界）、ADR-21 路径 A（随包捆绑）、§11 部署前提；《PRD》v1.4 FR-21 |
 | 复现 | 存储侧：`pnpm desktop:preflight`（全项）；壳与安装包：`apps/desktop` 的 `pnpm --filter @novel/desktop spike` / `pnpm bundle:runtime --out=…` / `npx electron-builder --win nsis --config <临时配置>`；机器可读结果落 `bench/reports/` |
@@ -131,6 +131,25 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 > 本节证明的是「壳 + 运行时」这段链路；**真实 Fastify 服务宿主、首启向导 UI、安装/卸载实测仍未做**，归 S3-APP-01 剩余部分。
 
+### 2.7 真实 Fastify 服务宿主（本机实测，2026-10-23）
+
+服务不是占位健康检查，而是 `packages/server/src/main.ts` 用 esbuild 打的 **3.8 MB 单文件**（ESM），由主进程以 `ELECTRON_RUN_AS_NODE` 子进程拉起；启动序走服务自己的实现（探 PG → 迁移 → 探 Redis → 对账 → listen 127.0.0.1）。
+
+| 项 | 实测 |
+|---|---|
+| 首帧 | **374 ms**（运行时与服务都在后台跑） |
+| 运行时就绪 | 13.55 s（initdb 12.24 s） |
+| 业务库 | 首次启动自动 `CREATE DATABASE novel_agent`（`dbCreated: true`） |
+| 服务就绪（`/doctor` 返回 <500） | **737 ms**（相对运行时就绪），总 14.90 s |
+| 退出残留 | 无：5434 / 6379 / 7801 全部不再监听 |
+
+**打包要点（写进 build.mjs 与注释）**：
+1. 服务包必须是 **ESM + `createRequire` 横幅**：Fastify 是 ESM，而 `pg` 内部有动态 `require`，纯 ESM 包会抛 `Dynamic require of "events" is not supported`（实测）。
+2. `pg-native` 保持 external（未安装也不该被尝试解析）。
+3. 桌面版没有 `.env`：`config.ts` 的必填键由 `service-host.ts` 逐项注入，数据库/Redis 地址取自运行时实际分配端口。
+
+> 仍缺：UI 静态托管与窗口载入（服务目前不 serve `packages/ui/dist`）、首启向导（initdb 进度与端口降级提示）、安装/卸载实测、签名与自动更新。
+
 ## 3. 随包启动必须处理的 cygwin Redis 路径口径
 
 **已知前提**：`ops/lib/redis-dev.ts` 里已留有一条 2026-10-20 的实测注释——cygwin 程序传 Windows 绝对路径会被拼成
@@ -178,6 +197,7 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v1.3 | 2026-10-23 | **补 §2.7：真实 Fastify 服务宿主实测**——3.8 MB esbuild 单文件（ESM + createRequire 横幅，修复 `pg` 动态 require）、首次自建 `novel_agent` 库、`/doctor` 探活 737 ms、总就绪 14.90 s（initdb 12.24 s）、首帧 374 ms、退出后 5434/6379/7801 无残留；UI 静态托管与首启向导仍未做 |
 | v1.2 | 2026-10-23 | **补 §2.6：桌面壳接入随包运行时的实测**（首帧 281 ms / 运行时就绪 11.97 s（initdb 10.85 s）/ 退出无残留），并记录三条实现坑与一条环境事实：主进程同步 exec 会把首帧拖到 19.9 s；`pg_ctl` 用 `execFile` 会等 postmaster 继承的管道、实测拖成 132 s，必须 `spawn + stdio ignore`；停止需共享 Promise 且先于窗口销毁，否则 `app.exit` 掐断 `pg_ctl stop` 留下孤儿 PG；自动化环境需 `unset ELECTRON_RUN_AS_NODE`。真实服务宿主与首启向导仍未做 |
 | v1.1 | 2026-10-23 | **补 ①⑤ 的实测（Electron 45 最小包 + NSIS 安装包）**：新增 §2.5（首帧 161/204 ms、常驻 316.8/329.8 MB、safeStorage async 往返、shell 安装包 112.2 MB、含运行时 132.4 MB、解包 460.6 MB、签名 NotSigned、两条环境事实）；§2.1 的「推算 43~52 MB 增量 / 190~210 MB 总量」被实测取代（增量 20.2 MB、总量 132.4 MB）；结论表 ① 改实测通过、⑤ 给出阈值读数并加 ADR-15 风险注、整体判定改「本机 pass + 干净机器 observe」；§5 未测项收窄为冷机/安装向导/干净机器/自动更新 |
 | v1.0 | 2026-10-22 | 首版：②③④ 的本机实测数据（子集 86.5 MB、initdb 7–8.4s、端口降级 5434/6381、PG/Redis 子集真起真停 + 三扩展可建）；①⑤ 与 ④ 干净机器部分列为未测并给复现命令；§3 把 2026-10-20 已记录的 cygwin 路径规避补成随包可用的 `/cygdrive` 口径并落 `toCygdrivePath()`；§4 登记 PG 依赖机器 VC++ 运行库的待决项（含 2.3 MB 自带方案）；§6 登记两处与任务表/ADR 的口径差 |

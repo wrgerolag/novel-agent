@@ -13,7 +13,8 @@ import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { startRuntime, type RuntimeHandles } from '@novel/desktop-runtime';
+import { ensureDatabase, startRuntime, type RuntimeHandles } from '@novel/desktop-runtime';
+import { startService, type ServiceHandles } from './service-host';
 import { BrowserWindow, app, safeStorage } from 'electron';
 
 interface RuntimeStatus {
@@ -22,6 +23,14 @@ interface RuntimeStatus {
   readonly initdbRan: boolean;
   readonly initdbMs: number | null;
   readonly degraded: readonly { readonly service: 'pg' | 'redis'; readonly from: number; readonly to: number }[];
+  readonly error: string | null;
+}
+
+interface ServiceStatus {
+  readonly ok: boolean;
+  readonly origin: string | null;
+  readonly readyMs: number | null;
+  readonly dbCreated: boolean;
   readonly error: string | null;
 }
 
@@ -44,6 +53,8 @@ interface SpikeReport {
   readonly safeStorageApi: 'async' | 'sync' | 'none';
   readonly runtime: RuntimeStatus | null;
   readonly tRuntimeReadyMs: number | null;
+  readonly service: ServiceStatus | null;
+  readonly tServiceReadyMs: number | null;
   readonly spike: boolean;
 }
 
@@ -63,6 +74,10 @@ let childError: string | null = null;
 let encryptionAvailable: boolean | null = null;
 let runtime: RuntimeHandles | null = null;
 let runtimeStatus: RuntimeStatus | null = null;
+let service: ServiceHandles | null = null;
+let serviceStatus: ServiceStatus | null = null;
+let tServiceReadyMs: number | null = null;
+let dbCreated = false;
 
 /** 解包后的运行时目录：打包态在 resources/runtime；开发态由 NOVEL_RUNTIME_ROOT 指定。 */
 function runtimeRoot(): string {
@@ -95,15 +110,39 @@ async function startBundledRuntime(): Promise<void> {
       degraded: handles.degraded,
       error: null,
     };
-  } catch (error) {
-    runtimeStatus = {
-      ok: false,
-      ports: null,
-      initdbRan: false,
-      initdbMs: null,
-      degraded: [],
-      error: (error as Error).message,
+
+    // 运行时就绪后才有业务库：首次启动建库，再拉真实服务（服务自己跑迁移与对账）。
+    dbCreated = await ensureDatabase({ pgRoot: handles.pgRoot, port: handles.ports.pg, name: "novel_agent" });
+    const started = await startService({
+      dataRoot: dataRoot(),
+      entry: join(__dirname, "service", "server.mjs"),
+      databaseUrl: `postgres://postgres@127.0.0.1:${String(handles.ports.pg)}/novel_agent`,
+      redisUrl: handles.redisUrl,
+      log: (line) => console.log(`[desktop] ${line}`),
+    });
+    service = started;
+    tServiceReadyMs = Date.now() - startedAt;
+    serviceStatus = {
+      ok: true,
+      origin: started.origin,
+      readyMs: started.readyMs,
+      dbCreated,
+      error: null,
     };
+  } catch (error) {
+    const message = (error as Error).message;
+    if (runtimeStatus?.ok === true) {
+      serviceStatus = { ok: false, origin: null, readyMs: null, dbCreated, error: message };
+    } else {
+      runtimeStatus = {
+        ok: false,
+        ports: null,
+        initdbRan: false,
+        initdbMs: null,
+        degraded: [],
+        error: message,
+      };
+    }
   }
 }
 
@@ -170,6 +209,8 @@ async function report(windowLoaded: boolean, memory: { residentMb: number; proce
     safeStorageApi: probe.api,
     runtime: runtimeStatus,
     tRuntimeReadyMs,
+    service: serviceStatus,
+    tServiceReadyMs,
     spike,
   };
 }
@@ -183,9 +224,12 @@ async function finish(window: BrowserWindow | null, memory: { residentMb: number
   child?.kill();
   // 顺序要紧：先停运行时（共享 Promise，before-quit 会等同一个），再销毁窗口。
   // 反过来会触发 window-all-closed → quit → before-quit 提前 app.exit，把 pg_ctl stop 掐断。
-  const stopping = runtime;
+  const stoppingService = service;
+  const stoppingRuntime = runtime;
+  service = null;
   runtime = null;
-  await stopping?.stop().catch(() => undefined);
+  await stoppingService?.stop().catch(() => undefined);
+  await stoppingRuntime?.stop().catch(() => undefined);
   if (window !== null) window.destroy();
   app.quit();
 }
@@ -198,11 +242,16 @@ void app.whenReady().then(() => {
   // 退出前必须把运行时停干净：同步阻塞 stop 会让 quit 卡住，直接放行又会留下孤儿 postmaster，
   // 所以 preventDefault → stop → app.exit（stop 幂等，spike 收尾已停过时这里立刻返回）。
   app.on('before-quit', (event) => {
-    const stopping = runtime;
-    if (stopping === null) return;
+    const stoppingService = service;
+    const stoppingRuntime = runtime;
+    if (stoppingService === null && stoppingRuntime === null) return;
     event.preventDefault();
+    service = null;
     runtime = null;
-    void stopping.stop().finally(() => {
+    void Promise.allSettled([
+      stoppingService?.stop() ?? Promise.resolve(),
+      stoppingRuntime?.stop() ?? Promise.resolve(),
+    ]).then(() => {
       app.exit(0);
     });
   });
@@ -269,6 +318,8 @@ void app.whenReady().then(() => {
             safeStorage: encryptionAvailable ?? false,
             runtime: runtimeStatus,
             tRuntimeReadyMs,
+            service: serviceStatus,
+            tServiceReadyMs,
           })})`,
         )
         .catch(() => undefined);
@@ -285,7 +336,8 @@ void app.whenReady().then(() => {
       const deadline = Date.now() + (withRuntime ? 180_000 : 8_000);
       const waitReady = (): void => {
         const childSettled = tChildReadyMs !== null || Date.now() > deadline;
-        const runtimeSettled = !withRuntime || runtimeStatus !== null || Date.now() > deadline;
+        // 服务在运行时之后启动：等 serviceStatus 落地才算本轮启动流程结束。
+        const runtimeSettled = !withRuntime || serviceStatus !== null || Date.now() > deadline;
         if (childSettled && runtimeSettled) {
           setTimeout(() => {
             void finish(window, sampleMemory());

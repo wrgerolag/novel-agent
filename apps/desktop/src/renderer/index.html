@@ -30,6 +30,8 @@
       <dt>safeStorage（DPAPI）</dt><dd id="safe">—</dd>
       <dt>随包运行时（PG/Redis）</dt><dd id="runtime">—</dd>
       <dt>运行时就绪耗时</dt><dd id="runtimeMs">—</dd>
+      <dt>本地服务</dt><dd id="service">—</dd>
+      <dt>服务就绪耗时</dt><dd id="serviceMs">—</dd>
       <dt>子进程异常</dt><dd id="error">—</dd>
     </dl>
     <pre id="raw">等待主进程采样…</pre>
@@ -65,6 +67,17 @@
         } else {
           set('runtime', `启动失败：${rt.error}`, false);
           set('runtimeMs', '—');
+        }
+        const svc = status.service;
+        if (svc === null || svc === undefined) {
+          set('service', '未启用');
+          set('serviceMs', '—');
+        } else if (svc.ok) {
+          set('service', `${svc.origin}${svc.dbCreated ? '（本次新建数据库）' : ''}`, true);
+          set('serviceMs', `${status.tServiceReadyMs} ms（/doctor 探活通过）`);
+        } else {
+          set('service', `启动失败：${svc.error}`, false);
+          set('serviceMs', '—');
         }
         set('error', status.childError === null ? '无' : status.childError, status.childError === null);
         document.getElementById('raw').textContent = JSON.stringify(status, null, 2);

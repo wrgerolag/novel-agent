@@ -56,6 +56,8 @@ export interface RuntimeHandles {
   readonly redisUrl: string;
   readonly pgDataDir: string;
   readonly redisDataDir: string;
+  /** 实际使用的 PG 根目录（随包或 override），供建库/迁移调用同源 psql。 */
+  readonly pgRoot: string;
   readonly pgLogFile: string;
   stop(): Promise<void>;
 }
@@ -266,6 +268,7 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
       redisUrl: `redis://127.0.0.1:${String(portPlan.redis)}/0`,
       pgDataDir: dirs.pgData,
       redisDataDir: dirs.redisData,
+      pgRoot,
       pgLogFile,
       stop,
     };
@@ -283,4 +286,45 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
       `运行时启动失败：${(error as Error).message}${logTail === '' ? '' : `｜postgres.log: ${logTail}`}`,
     );
   }
+}
+
+/**
+ * 确保业务库存在（首次启动建库）。用同源 `psql.exe`，不依赖外部客户端。
+ * 库名只允许小写字母/数字/下划线（不拼未知输入）；返回 true 表示本次新建。
+ */
+export async function ensureDatabase(options: {
+  readonly pgRoot: string;
+  readonly port: number;
+  readonly name: string;
+}): Promise<boolean> {
+  if (!/^[a-z_][a-z0-9_]*$/u.test(options.name)) {
+    throw new Error(`非法库名：${options.name}`);
+  }
+  const psql = join(options.pgRoot, 'bin', 'psql.exe');
+  const found = await run(psql, [
+    '-h',
+    '127.0.0.1',
+    '-p',
+    String(options.port),
+    '-U',
+    'postgres',
+    '-d',
+    'postgres',
+    '-tAc',
+    `SELECT 1 FROM pg_database WHERE datname = '${options.name}'`,
+  ]);
+  if (found.trim() === '1') return false;
+  await run(psql, [
+    '-h',
+    '127.0.0.1',
+    '-p',
+    String(options.port),
+    '-U',
+    'postgres',
+    '-d',
+    'postgres',
+    '-c',
+    `CREATE DATABASE ${options.name}`,
+  ]);
+  return true;
 }

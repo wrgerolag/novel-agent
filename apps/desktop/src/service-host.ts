@@ -1,0 +1,132 @@
+/**
+ * 真实服务宿主（S3-APP-01）：把 esbuild 打好的 Fastify 单文件拉起来并等它就绪。
+ *
+ * 与 `@novel/desktop-runtime` 的分工：那个包只管 PG/Redis 的生命周期；这里管
+ * 「服务进程 + 端口 + 环境变量 + /doctor 探活」。主进程不直接承载业务（ADR-15）。
+ *
+ * 环境变量按 `packages/server/src/config.ts` 的必填键逐项给全：
+ * 桌面版没有 `.env`，数据库/Redis 地址只能来自运行时分配的实际端口。
+ */
+import { spawn, type ChildProcess } from 'node:child_process';
+import { request } from 'node:http';
+import { createServer } from 'node:net';
+
+export interface ServiceHostOptions {
+  /** 可变数据根（与 PG/Redis 同根，备份/导出都落在它下面）。 */
+  readonly dataRoot: string;
+  /** 服务入口文件（打包后为 resources/app.asar/dist/service/server.mjs）。 */
+  readonly entry: string;
+  readonly databaseUrl: string;
+  readonly redisUrl: string;
+  readonly portCandidates?: readonly number[];
+  readonly log?: (line: string) => void;
+  readonly readyTimeoutMs?: number;
+  readonly extraEnv?: NodeJS.ProcessEnv;
+}
+
+export interface ServiceHandles {
+  readonly port: number;
+  readonly origin: string;
+  readonly readyMs: number;
+  readonly stop: () => Promise<void>;
+  readonly readLog: () => string;
+}
+
+const DEFAULT_PORTS = [7801, 7802, 7803, 7804, 7805];
+
+function probeHttp(port: number, timeoutMs = 1_500): Promise<boolean> {
+  return new Promise<boolean>((resolveProbe) => {
+    const req = request({ host: '127.0.0.1', port, path: '/doctor', method: 'GET', timeout: timeoutMs }, (res) => {
+      res.resume();
+      resolveProbe(res.statusCode !== undefined && res.statusCode < 500);
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      resolveProbe(false);
+    });
+    req.on('error', () => resolveProbe(false));
+    req.end();
+  });
+}
+
+async function pickPort(candidates: readonly number[]): Promise<number> {
+  for (const port of candidates) {
+    // 能探测到 HTTP 说明被占；探测不通再看 TCP 是否可绑（用 server 会与 probeHttp 重叠，简化：绑一次）
+    const free = await new Promise<boolean>((resolveFree) => {
+      const server = createServer();
+      server.once('error', () => resolveFree(false));
+      server.once('listening', () => {
+        server.close(() => resolveFree(true));
+      });
+      server.listen({ port, host: '127.0.0.1', exclusive: true });
+    });
+    if (free) return port;
+  }
+  throw new Error(`服务端口候选已用尽：${candidates.join('、')}`);
+}
+
+export async function startService(options: ServiceHostOptions): Promise<ServiceHandles> {
+  const log = options.log ?? (() => undefined);
+  const readyTimeoutMs = options.readyTimeoutMs ?? 120_000;
+  const port = await pickPort(options.portCandidates ?? DEFAULT_PORTS);
+
+  let output = '';
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    // 桌面版没有 .env：config.ts 的必填键在这里逐项给全（测试/端到端地址与主库同源）。
+    NOVEL_PORT: String(port),
+    NOVEL_DATA_DIR: options.dataRoot,
+    NOVEL_LOG_LEVEL: 'info',
+    NOVEL_STORAGE_MODE: 'pg',
+    NOVEL_SYNC_MODE: 'on',
+    DATABASE_URL: options.databaseUrl,
+    DATABASE_URL_TEST: options.databaseUrl,
+    DATABASE_URL_E2E: options.databaseUrl,
+    REDIS_URL: options.redisUrl,
+    TEST_REDIS_URL: options.redisUrl,
+    E2E_REDIS_URL: options.redisUrl,
+    ...options.extraEnv,
+  };
+  // 用 Electron 自带的 Node 跑单文件服务：fork 等价物是 spawn + ELECTRON_RUN_AS_NODE。
+  delete env.ELECTRON_NO_ATTACH_CONSOLE;
+  const child: ChildProcess = spawn(process.execPath, [options.entry], {
+    cwd: options.dataRoot,
+    env: { ...env, ELECTRON_RUN_AS_NODE: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  child.stdout?.on('data', (chunk: Buffer) => {
+    output += chunk.toString('utf8');
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    output += chunk.toString('utf8');
+  });
+
+  const startedAt = Date.now();
+  const deadline = startedAt + readyTimeoutMs;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(`服务进程提前退出（code=${String(child.exitCode)}）｜${output.slice(-600)}`);
+    }
+    if (await probeHttp(port)) {
+      log(`服务就绪：http://127.0.0.1:${String(port)}（${String(Date.now() - startedAt)}ms）`);
+      return {
+        port,
+        origin: `http://127.0.0.1:${String(port)}`,
+        readyMs: Date.now() - startedAt,
+        stop: async () => {
+          if (child.exitCode === null) child.kill();
+          await new Promise<void>((done) => {
+            if (child.exitCode !== null) return done();
+            child.once('exit', () => done());
+            setTimeout(done, 5_000);
+          });
+        },
+        readLog: () => output,
+      };
+    }
+    await new Promise((sleep) => setTimeout(sleep, 300));
+  }
+  child.kill();
+  throw new Error(`服务在 ${String(readyTimeoutMs)}ms 内未就绪｜${output.slice(-600)}`);
+}
