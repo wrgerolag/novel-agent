@@ -11,10 +11,11 @@
  */
 'use strict';
 
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 
 import {
   PORT_LADDER,
@@ -25,6 +26,8 @@ import {
   planPorts,
   toCygdrivePath,
 } from './plan';
+
+const execFileAsync = promisify(execFile);
 
 export interface RuntimeLayout {
   /** 解包后的运行时根目录：`<root>/pg/{bin,lib,share}` 与 `<root>/redis/` */
@@ -64,26 +67,54 @@ function resolveBin(options: StartRuntimeOptions): { pgRoot: string; redisRoot: 
   };
 }
 
-function runBlocking(exe: string, args: readonly string[], env?: NodeJS.ProcessEnv): string {
-  return execFileSync(exe, [...args], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 180_000,
-    env: { ...process.env, ...env },
-  });
+/**
+ * **全部异步**：Electron 主进程是单线程，同步 exec 会在首启 initdb（实测 ~18 s）期间
+ * 把窗口与事件循环一起冻住（2026-10-23 打包态实测：首帧被拖到 19.9 s）。
+ * 失败时把 stderr 尾部带进错误信息，便于定位「起不来」的原因。
+ */
+async function run(exe: string, args: readonly string[], env?: NodeJS.ProcessEnv): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync(exe, [...args], {
+      encoding: 'utf8',
+      timeout: 180_000,
+      env: { ...process.env, ...env },
+    });
+    return stdout;
+  } catch (error) {
+    const err = error as { stderr?: string; message: string };
+    const tail = typeof err.stderr === 'string' && err.stderr !== '' ? `｜${err.stderr.slice(-400)}` : '';
+    throw new Error(`启动子进程失败：${err.message}${tail}`);
+  }
 }
 
 /**
  * 起停 PostgreSQL 专用：**stdio 必须 ignore**。
- * `pg_ctl start` 拉起的 postmaster 会继承 stdout/stderr 管道，用 pipe 时 execFileSync 会等管道 EOF，
- * postmaster 不退出 → 调用方挂到超时（packages/storage 的 PgProbe 踩过同一条，见其注释）。
+ * `pg_ctl start` 拉起的 postmaster 会继承 stdout/stderr 管道，用 pipe 时调用方会等管道 EOF，
+ * postmaster 不退出 → 挂到超时（packages/storage 的 PgProbe 踩过同一条，见其注释）。
  * 启动日志本来就走 `-l <file>`，不需要在这里读输出。
  */
-function runPgCtl(exe: string, args: readonly string[]): void {
-  execFileSync(exe, [...args], {
-    stdio: 'ignore',
-    timeout: 120_000,
-    env: { ...process.env, PGUSER: 'postgres' },
+async function runPgCtl(exe: string, args: readonly string[]): Promise<void> {
+  // 用 spawn + stdio ignore：execFile 一律 pipe，而 postmaster 继承管道会让回调等 EOF，
+  // 实测要等满 timeout（120 s）才返回，等于把「起 PG」拖成两分钟。
+  await new Promise<void>((resolveDone, rejectDone) => {
+    const child = spawn(exe, [...args], {
+      stdio: 'ignore',
+      env: { ...process.env, PGUSER: 'postgres' },
+      windowsHide: true,
+    });
+    const timer = setTimeout(() => {
+      child.kill();
+      rejectDone(new Error(`pg_ctl 超时（${args.join(' ')}）`));
+    }, 120_000);
+    child.once('error', (error) => {
+      clearTimeout(timer);
+      rejectDone(error);
+    });
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolveDone();
+      else rejectDone(new Error(`pg_ctl 退出码 ${String(code)}（${args.join(' ')}）`));
+    });
   });
 }
 
@@ -185,7 +216,7 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
     // 1) 首次 initdb（已有 PG_VERSION 即复用数据目录；升级不清库）
     if (!existsSync(join(dirs.pgData, 'PG_VERSION'))) {
       const startedAt = Date.now();
-      runBlocking(join(pgRoot, 'bin', 'initdb.exe'), [
+      await run(join(pgRoot, 'bin', 'initdb.exe'), [
         '-D',
         dirs.pgData,
         '-U',
@@ -201,8 +232,8 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
     }
 
     // 2) PG：pg_ctl 子进程起停（不注册服务）
-    runPgCtl(join(pgRoot, 'bin', 'pg_ctl.exe'), ['-D', dirs.pgData, '-l', pgLogFile, '-w', 'start']);
-    const ready = runBlocking(join(pgRoot, 'bin', 'pg_isready.exe'), ['-h', '127.0.0.1', '-p', String(portPlan.pg)]);
+    await runPgCtl(join(pgRoot, 'bin', 'pg_ctl.exe'), ['-D', dirs.pgData, '-l', pgLogFile, '-w', 'start']);
+    const ready = await run(join(pgRoot, 'bin', 'pg_isready.exe'), ['-h', '127.0.0.1', '-p', String(portPlan.pg)]);
     if (!/accepting connections/u.test(ready)) throw new Error(`pg_isready 未接受连接：${ready.trim()}`);
 
     // 3) Redis：conf 里的 dir 必须是 cygwin 可识别的 /cygdrive 形态
@@ -214,13 +245,16 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
     });
     await waitRedis(portPlan.redis, readyTimeoutMs);
 
-    let stopped = false;
-    const stop = async (): Promise<void> => {
-      if (stopped) return;
-      stopped = true;
-      await shutdownRedis(portPlan.redis);
-      if (redisChild !== null && redisChild.exitCode === null) redisChild.kill();
-      runPgCtl(join(pgRoot, 'bin', 'pg_ctl.exe'), ['-D', dirs.pgData, '-m', 'fast', '-w', 'stop']);
+    let stopPromise: Promise<void> | null = null;
+    // 幂等且共享同一个 Promise：退出流程里 finish() 与 before-quit 可能同时喊停，
+    // 若第二次立刻返回，调用方会以为「已停完」而 app.exit，把 pg_ctl stop 掐断（实测发生过）。
+    const stop = (): Promise<void> => {
+      stopPromise ??= (async () => {
+        await shutdownRedis(portPlan.redis);
+        if (redisChild !== null && redisChild.exitCode === null) redisChild.kill();
+        await runPgCtl(join(pgRoot, 'bin', 'pg_ctl.exe'), ['-D', dirs.pgData, '-m', 'fast', '-w', 'stop']);
+      })();
+      return stopPromise;
     };
 
     return {
@@ -240,7 +274,7 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
     await shutdownRedis(portPlan.redis).catch(() => undefined);
     if (redisChild !== null && redisChild.exitCode === null) redisChild.kill();
     try {
-      runPgCtl(join(pgRoot, 'bin', 'pg_ctl.exe'), ['-D', dirs.pgData, '-m', 'immediate', '-w', 'stop']);
+      await runPgCtl(join(pgRoot, 'bin', 'pg_ctl.exe'), ['-D', dirs.pgData, '-m', 'immediate', '-w', 'stop']);
     } catch {
       /* 首次 initdb 失败等场景 PG 本就没起，忽略停止错误 */
     }

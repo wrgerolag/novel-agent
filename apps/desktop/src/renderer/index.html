@@ -28,6 +28,8 @@
       <dt>常驻内存</dt><dd id="memory">—</dd>
       <dt>进程数</dt><dd id="procs">—</dd>
       <dt>safeStorage（DPAPI）</dt><dd id="safe">—</dd>
+      <dt>随包运行时（PG/Redis）</dt><dd id="runtime">—</dd>
+      <dt>运行时就绪耗时</dt><dd id="runtimeMs">—</dd>
       <dt>子进程异常</dt><dd id="error">—</dd>
     </dl>
     <pre id="raw">等待主进程采样…</pre>
@@ -46,6 +48,24 @@
         set('memory', `${status.residentMb} MB`);
         set('procs', String(status.processCount));
         set('safe', status.safeStorage ? '可用' : '不可用', status.safeStorage);
+        const rt = status.runtime;
+        if (rt === null || rt === undefined) {
+          set('runtime', '未启用（不带 --with-runtime）');
+          set('runtimeMs', '—');
+        } else if (rt.ok) {
+          const degraded =
+            rt.degraded.length === 0
+              ? ''
+              : `（降级：${rt.degraded.map((item) => `${item.service} ${item.from}→${item.to}`).join('；')}）`;
+          set('runtime', `PG ${rt.ports.pg} / Redis ${rt.ports.redis}${degraded}`, true);
+          set(
+            'runtimeMs',
+            `${status.tRuntimeReadyMs} ms${rt.initdbRan ? `（首启 initdb ${rt.initdbMs} ms）` : '（复用数据目录）'}`,
+          );
+        } else {
+          set('runtime', `启动失败：${rt.error}`, false);
+          set('runtimeMs', '—');
+        }
         set('error', status.childError === null ? '无' : status.childError, status.childError === null);
         document.getElementById('raw').textContent = JSON.stringify(status, null, 2);
       };

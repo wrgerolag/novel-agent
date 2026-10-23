@@ -1,19 +1,29 @@
 /**
- * Electron 桌面壳 · 最小可运行包（S3-INF-01 ①）。
+ * Electron 桌面壳（S3-INF-01 ① / S3-APP-01 地基）。
  *
- * 只证明 ADR-15 的三件事在这一台机器上成立：
- * 主进程不承载业务 → `fork` 一个 Node 子进程跑服务 → 子进程回报就绪后开窗。
- * 真正的服务宿主（Fastify、PG/Redis 生命周期、首启向导）归 S3-APP-01。
+ * 主进程不承载业务：`fork` 一个 Node 子进程跑服务，子进程回报就绪后再把状态交给窗口。
+ * `--with-runtime` 时先起随包运行时（initdb → PG → Redis，见 @novel/desktop-runtime），
+ * 服务子进程接入真实 Fastify 宿主归 S3-APP-01 的下一步。
  *
- * `--spike` 模式：开窗、采样、写 JSON、自动退出，便于无人值守测量；
- * 手动运行（不带 --spike）则常驻，窗口里显示子进程状态与端口。
+ * `--spike` 模式：开窗、采样、写 JSON、自动退出（含停止运行时），便于无人值守测量；
+ * 手动运行则常驻，窗口里显示服务子进程与运行时状态。
  */
 import { fork, type ChildProcess } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { startRuntime, type RuntimeHandles } from '@novel/desktop-runtime';
 import { BrowserWindow, app, safeStorage } from 'electron';
+
+interface RuntimeStatus {
+  readonly ok: boolean;
+  readonly ports: { readonly pg: number; readonly redis: number } | null;
+  readonly initdbRan: boolean;
+  readonly initdbMs: number | null;
+  readonly degraded: readonly { readonly service: 'pg' | 'redis'; readonly from: number; readonly to: number }[];
+  readonly error: string | null;
+}
 
 interface SpikeReport {
   readonly electron: string;
@@ -32,21 +42,70 @@ interface SpikeReport {
   readonly safeStorageRoundTrip: boolean;
   readonly safeStorageError: string | null;
   readonly safeStorageApi: 'async' | 'sync' | 'none';
+  readonly runtime: RuntimeStatus | null;
+  readonly tRuntimeReadyMs: number | null;
   readonly spike: boolean;
 }
 
 const spike = process.argv.includes('--spike');
+const withRuntime = process.argv.includes('--with-runtime');
 const startedAt = Date.now();
 const childPath = join(__dirname, 'service', 'health-server.js');
 
 let tAppReadyMs = -1;
 let tChildReadyMs: number | null = null;
 let tWindowLoadedMs: number | null = null;
+let tRuntimeReadyMs: number | null = null;
 let childPort: number | null = null;
 let child: ChildProcess | null = null;
 let childExitCode: number | null = null;
 let childError: string | null = null;
 let encryptionAvailable: boolean | null = null;
+let runtime: RuntimeHandles | null = null;
+let runtimeStatus: RuntimeStatus | null = null;
+
+/** 解包后的运行时目录：打包态在 resources/runtime；开发态由 NOVEL_RUNTIME_ROOT 指定。 */
+function runtimeRoot(): string {
+  const fromEnv = process.env.NOVEL_RUNTIME_ROOT;
+  if (fromEnv !== undefined && fromEnv !== '') return fromEnv;
+  if (app.isPackaged) return join(process.resourcesPath, 'runtime');
+  return join(__dirname, '..', '..', '..', 'build', 'runtime');
+}
+
+/** 数据根：ADR-21 定的是 %LOCALAPPDATA%，Electron 默认的 userData 在 %APPDATA%，故显式取前者。 */
+function dataRoot(): string {
+  const fromEnv = process.env.NOVEL_DATA_ROOT;
+  if (fromEnv !== undefined && fromEnv !== '') return fromEnv;
+  const localAppData = process.env.LOCALAPPDATA;
+  return localAppData === undefined || localAppData === ''
+    ? app.getPath('userData')
+    : join(localAppData, 'novel-agent');
+}
+
+async function startBundledRuntime(): Promise<void> {
+  try {
+    const handles = await startRuntime({ runtimeRoot: runtimeRoot(), dataRoot: dataRoot() });
+    runtime = handles;
+    tRuntimeReadyMs = Date.now() - startedAt;
+    runtimeStatus = {
+      ok: true,
+      ports: handles.ports,
+      initdbRan: handles.initdbRan,
+      initdbMs: handles.initdbMs,
+      degraded: handles.degraded,
+      error: null,
+    };
+  } catch (error) {
+    runtimeStatus = {
+      ok: false,
+      ports: null,
+      initdbRan: false,
+      initdbMs: null,
+      degraded: [],
+      error: (error as Error).message,
+    };
+  }
+}
 
 function sampleMemory(): { residentMb: number; processCount: number } {
   const metrics = app.getAppMetrics();
@@ -109,6 +168,8 @@ async function report(windowLoaded: boolean, memory: { residentMb: number; proce
     safeStorageRoundTrip: probe.roundTrip,
     safeStorageError: probe.error,
     safeStorageApi: probe.api,
+    runtime: runtimeStatus,
+    tRuntimeReadyMs,
     spike,
   };
 }
@@ -119,8 +180,13 @@ async function finish(window: BrowserWindow | null, memory: { residentMb: number
   writeFileSync(out, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
   console.log(`[desktop] spike report → ${out}`);
   console.log(JSON.stringify(payload, null, 2));
-  if (window !== null) window.destroy();
   child?.kill();
+  // 顺序要紧：先停运行时（共享 Promise，before-quit 会等同一个），再销毁窗口。
+  // 反过来会触发 window-all-closed → quit → before-quit 提前 app.exit，把 pg_ctl stop 掐断。
+  const stopping = runtime;
+  runtime = null;
+  await stopping?.stop().catch(() => undefined);
+  if (window !== null) window.destroy();
   app.quit();
 }
 
@@ -129,6 +195,23 @@ void app.whenReady().then(() => {
   app.on('window-all-closed', () => {
     app.quit();
   });
+  // 退出前必须把运行时停干净：同步阻塞 stop 会让 quit 卡住，直接放行又会留下孤儿 postmaster，
+  // 所以 preventDefault → stop → app.exit（stop 幂等，spike 收尾已停过时这里立刻返回）。
+  app.on('before-quit', (event) => {
+    const stopping = runtime;
+    if (stopping === null) return;
+    event.preventDefault();
+    runtime = null;
+    void stopping.stop().finally(() => {
+      app.exit(0);
+    });
+  });
+
+  // 运行时与窗口并行起：窗口先显示进度，PG/Redis 就绪后状态页再翻成 ok。
+  // 手动模式下退出前也要停，避免留下孤儿 postmaster。
+  if (withRuntime) {
+    void startBundledRuntime();
+  }
 
   child = fork(childPath, [], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   child.on('message', (message: unknown) => {
@@ -184,6 +267,8 @@ void app.whenReady().then(() => {
             residentMb: memory.residentMb,
             processCount: memory.processCount,
             safeStorage: encryptionAvailable ?? false,
+            runtime: runtimeStatus,
+            tRuntimeReadyMs,
           })})`,
         )
         .catch(() => undefined);
@@ -195,9 +280,13 @@ void app.whenReady().then(() => {
     });
     if (spike) {
       // 等子进程就绪或 8s 超时，再留 1.5s 让内存采样稳定（冷启动口径是「到首帧」，已单独记录）。
-      const deadline = Date.now() + 8000;
+      // 带运行时的时候要把 initdb（首启 7–8s，干净机器可能 30s+）等进来，
+      // 否则 spike 会在运行时还没就绪时退出，把 initdb/pg_ctl 留成孤儿进程。
+      const deadline = Date.now() + (withRuntime ? 180_000 : 8_000);
       const waitReady = (): void => {
-        if (tChildReadyMs !== null || Date.now() > deadline) {
+        const childSettled = tChildReadyMs !== null || Date.now() > deadline;
+        const runtimeSettled = !withRuntime || runtimeStatus !== null || Date.now() > deadline;
+        if (childSettled && runtimeSettled) {
           setTimeout(() => {
             void finish(window, sampleMemory());
           }, 1500);

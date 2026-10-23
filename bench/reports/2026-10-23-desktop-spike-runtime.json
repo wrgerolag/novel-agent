@@ -1,0 +1,37 @@
+{
+  "electron": "45.0.0",
+  "node": "24.22.0",
+  "chrome": "156.0.8078.48",
+  "platform": "win32-x64",
+  "tAppReadyMs": 48,
+  "tChildReadyMs": 198,
+  "tWindowLoadedMs": 281,
+  "coldStartMs": 281,
+  "childExitCode": null,
+  "childError": null,
+  "residentMb": 324.8,
+  "processCount": 4,
+  "safeStorageAvailable": true,
+  "safeStorageRoundTrip": true,
+  "safeStorageError": null,
+  "safeStorageApi": "async",
+  "runtime": {
+    "ok": true,
+    "ports": {
+      "pg": 5434,
+      "redis": 6379
+    },
+    "initdbRan": true,
+    "initdbMs": 10852,
+    "degraded": [
+      {
+        "service": "pg",
+        "from": 5432,
+        "to": 5434
+      }
+    ],
+    "error": null
+  },
+  "tRuntimeReadyMs": 11968,
+  "spike": true
+}

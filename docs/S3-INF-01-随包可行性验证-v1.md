@@ -1,9 +1,9 @@
-# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.1
+# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.2
 
 | 项目 | 内容 |
 |---|---|
 | 文档名称 | S3-INF-01-随包可行性验证-v1.md（文件名固定，文内版本递增） |
-| 版本 | v1.1 |
+| 版本 | v1.2 |
 | 日期 | 2026-10-23 |
 | 上游 | 《任务分解与分工》**v1.12** 的 `S3-INF-01`（验收 ①~⑥）；《架构设计》**v1.12** 的 ADR-15（壳）、ADR-20（Redis 角色边界）、ADR-21 路径 A（随包捆绑）、§11 部署前提；《PRD》v1.4 FR-21 |
 | 复现 | 存储侧：`pnpm desktop:preflight`（全项）；壳与安装包：`apps/desktop` 的 `pnpm --filter @novel/desktop spike` / `pnpm bundle:runtime --out=…` / `npx electron-builder --win nsis --config <临时配置>`；机器可读结果落 `bench/reports/` |
@@ -111,6 +111,26 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 **ADR-15 风险注（需在 S3-APP-01 完工后复测）**：空白页已占 **329.8 MB**，距 400 MB 阈值只剩 70 MB；接上 React 工作台、Fastify 服务与随包 PG/Redis 后超线概率高。ADR-15 的推翻条件是「冷启动 >3 s 或常驻内存 >400 MB **且用户不接受**」，因此触发后仍需用户裁决（转 Tauri 追加 3–5 人日）。本轮不据此改壳。
 
+### 2.6 桌面壳接入随包运行时（本机实测，2026-10-23）
+
+`apps/desktop` 加 `--with-runtime`：主进程用 `@novel/desktop-runtime` 起 PG/Redis，窗口与运行时并行，`--spike` 下采完样先停运行时再退出。三组读数（同一台机，热缓存）：
+
+| 项 | 首启（initdb） | 次启（复用数据目录） |
+|---|---|---|
+| 首帧（did-finish-load） | **281 ms** | 约 250–300 ms |
+| 运行时就绪 | **11.97 s**（initdb 10.85 s） | 约 1.1 s |
+| 端口 | PG 5434（5432 被占）/ Redis 6379 | 同左（阶梯决定） |
+| 退出后残留 | 无（5434 与 6379 均不再监听） | 无 |
+
+**三条实现坑（都已在代码里修掉并留注释）**：
+1. **主进程禁止同步 exec**：第一版用 `execFileSync` 起运行时，initdb 的 18 s 把窗口首帧一起拖到 **19.9 s**（实测）。改成异步后首帧回到 281 ms，initdb 在后台跑。
+2. **`pg_ctl` 只能用 `spawn` + `stdio: ignore`**：`execFile` 一律 pipe，postmaster 继承管道后回调要等 EOF，实测把「起 PG」拖成 **132 s**（`tRuntimeReadyMs = 132276`）。
+3. **停止必须共享同一个 Promise 且先于窗口销毁**：`window.destroy()` 会触发 `window-all-closed → quit → before-quit`，若此时 `stop()` 因「已停过」立刻返回，`app.exit` 会掐断 `pg_ctl stop`，PG 留成孤儿（实测 5434 仍在监听）。现在 `stop()` 幂等且返回同一 Promise，`finish()` 先停后销毁。
+
+另记一条**环境事实**（仅影响自动化）：本机 shell 里带着 `ELECTRON_RUN_AS_NODE=1`（Qoder 自身跑在 Electron 里），直接 `npx electron` 会以纯 Node 跑主进程、`require("electron")` 拿到的是可执行文件路径而不是 API。自动化脚本启动 Electron 前必须 `unset ELECTRON_RUN_AS_NODE`。
+
+> 本节证明的是「壳 + 运行时」这段链路；**真实 Fastify 服务宿主、首启向导 UI、安装/卸载实测仍未做**，归 S3-APP-01 剩余部分。
+
 ## 3. 随包启动必须处理的 cygwin Redis 路径口径
 
 **已知前提**：`ops/lib/redis-dev.ts` 里已留有一条 2026-10-20 的实测注释——cygwin 程序传 Windows 绝对路径会被拼成
@@ -158,5 +178,6 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v1.2 | 2026-10-23 | **补 §2.6：桌面壳接入随包运行时的实测**（首帧 281 ms / 运行时就绪 11.97 s（initdb 10.85 s）/ 退出无残留），并记录三条实现坑与一条环境事实：主进程同步 exec 会把首帧拖到 19.9 s；`pg_ctl` 用 `execFile` 会等 postmaster 继承的管道、实测拖成 132 s，必须 `spawn + stdio ignore`；停止需共享 Promise 且先于窗口销毁，否则 `app.exit` 掐断 `pg_ctl stop` 留下孤儿 PG；自动化环境需 `unset ELECTRON_RUN_AS_NODE`。真实服务宿主与首启向导仍未做 |
 | v1.1 | 2026-10-23 | **补 ①⑤ 的实测（Electron 45 最小包 + NSIS 安装包）**：新增 §2.5（首帧 161/204 ms、常驻 316.8/329.8 MB、safeStorage async 往返、shell 安装包 112.2 MB、含运行时 132.4 MB、解包 460.6 MB、签名 NotSigned、两条环境事实）；§2.1 的「推算 43~52 MB 增量 / 190~210 MB 总量」被实测取代（增量 20.2 MB、总量 132.4 MB）；结论表 ① 改实测通过、⑤ 给出阈值读数并加 ADR-15 风险注、整体判定改「本机 pass + 干净机器 observe」；§5 未测项收窄为冷机/安装向导/干净机器/自动更新 |
 | v1.0 | 2026-10-22 | 首版：②③④ 的本机实测数据（子集 86.5 MB、initdb 7–8.4s、端口降级 5434/6381、PG/Redis 子集真起真停 + 三扩展可建）；①⑤ 与 ④ 干净机器部分列为未测并给复现命令；§3 把 2026-10-20 已记录的 cygwin 路径规避补成随包可用的 `/cygdrive` 口径并落 `toCygdrivePath()`；§4 登记 PG 依赖机器 VC++ 运行库的待决项（含 2.3 MB 自带方案）；§6 登记两处与任务表/ADR 的口径差 |

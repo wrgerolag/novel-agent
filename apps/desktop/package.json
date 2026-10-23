@@ -6,7 +6,7 @@
   "type": "commonjs",
   "main": "dist/main.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json --noEmit && esbuild src/main.ts src/service/health-server.ts --bundle --platform=node --format=cjs --target=node22 --external:electron --outbase=src --outdir=dist --sourcemap",
     "start": "pnpm build && electron .",
     "spike": "pnpm build && electron . --spike",
     "pack": "pnpm build && electron-builder --dir",
