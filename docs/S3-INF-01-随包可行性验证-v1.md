@@ -1,9 +1,9 @@
-# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.4
+# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.5
 
 | 项目 | 内容 |
 |---|---|
 | 文档名称 | S3-INF-01-随包可行性验证-v1.md（文件名固定，文内版本递增） |
-| 版本 | v1.4 |
+| 版本 | v1.5 |
 | 日期 | 2026-10-23 |
 | 上游 | 《任务分解与分工》**v1.12** 的 `S3-INF-01`（验收 ①~⑥）；《架构设计》**v1.12** 的 ADR-15（壳）、ADR-20（Redis 角色边界）、ADR-21 路径 A（随包捆绑）、§11 部署前提；《PRD》v1.4 FR-21 |
 | 复现 | 存储侧：`pnpm desktop:preflight`（全项）；壳与安装包：`apps/desktop` 的 `pnpm --filter @novel/desktop spike` / `pnpm bundle:runtime --out=…` / `npx electron-builder --win nsis --config <临时配置>`；机器可读结果落 `bench/reports/` |
@@ -169,6 +169,23 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 > 仍缺：首启向导（initdb 进度与端口降级提示）、安装/卸载实测、签名与自动更新。
 
+### 2.9 首启向导（本机实测，2026-10-23）
+
+启动期不再是技术自检页，而是四步向导：**准备数据目录 → 初始化数据库（显示「首次约 10–30 秒」）→ 启动本地服务 → 载入界面**；端口被占时在页面上给出「PostgreSQL 5432 → 5434」这类降级提示；失败时显示错误与「重试」（`app.relaunch()` 整进程重启，不在半初始化状态里重入 initdb/pg_ctl）；真实 UI 载入后停止推送。
+
+| 项 | 实测 |
+|---|---|
+| 首帧（启动页） | 283 ms |
+| 相位时间线 | boot 0 → runtime 55 ms → service 12.85 s → ready 14.35 s |
+| 真实 UI 载入 | 14.35 s（服务就绪后约 100 ms） |
+| 启动页自证 | `startupPageReady: true`（`renderStartup` 确实装上，不是空白页） |
+| 常驻内存 | 353.2 MB（上一轮同一套件 371.6 MB，属页内波动；仍按 400 MB 阈值留 46.8 MB 余量） |
+| 退出残留 | 无（5434 / 6379 / 7801 均不再响应） |
+
+**顺带删除**：原来的占位健康子进程（`service/health-server.ts`）已由真实服务宿主取代，移除后主进程不再 fork 一个只做 PING 的多余 Node 进程。
+
+> 仍缺：安装/卸载实测（发布策略已明确暂不处理：不签名、不接自动更新）。
+
 ## 3. 随包启动必须处理的 cygwin Redis 路径口径
 
 **已知前提**：`ops/lib/redis-dev.ts` 里已留有一条 2026-10-20 的实测注释——cygwin 程序传 Windows 绝对路径会被拼成
@@ -216,6 +233,7 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v1.5 | 2026-10-23 | **补 §2.9：首启向导实测**——四步向导 + 端口降级提示 + 失败重试（`app.relaunch`）；相位时间线 boot 0 → runtime 55 ms → service 12.85 s → ready 14.35 s，首帧 283 ms，`startupPageReady: true`，常驻 353.2 MB，退出无残留；同时移除已被真实服务取代的占位健康子进程。发布策略确认暂不处理（不签名、不接自动更新） |
 | v1.4 | 2026-10-23 | **补 §2.8：窗口载入真实 UI 的实测**——`NOVEL_UI_DIR` 由服务托管静态资源，UI 在服务就绪后约 100 ms 载入（总 12.14 s）；常驻 371.6 MB（真实 UI 比自检页 +46.8 MB，距 ADR-15 的 400 MB 只剩 28 MB）。记录路由纪律：health 的 `GET /` 静态优先于通配，桌面模式需 `serveRoot=false`，`/doctor` 与 `/api/*` 不变 |
 | v1.3 | 2026-10-23 | **补 §2.7：真实 Fastify 服务宿主实测**——3.8 MB esbuild 单文件（ESM + createRequire 横幅，修复 `pg` 动态 require）、首次自建 `novel_agent` 库、`/doctor` 探活 737 ms、总就绪 14.90 s（initdb 12.24 s）、首帧 374 ms、退出后 5434/6379/7801 无残留；UI 静态托管与首启向导仍未做 |
 | v1.2 | 2026-10-23 | **补 §2.6：桌面壳接入随包运行时的实测**（首帧 281 ms / 运行时就绪 11.97 s（initdb 10.85 s）/ 退出无残留），并记录三条实现坑与一条环境事实：主进程同步 exec 会把首帧拖到 19.9 s；`pg_ctl` 用 `execFile` 会等 postmaster 继承的管道、实测拖成 132 s，必须 `spawn + stdio ignore`；停止需共享 Promise 且先于窗口销毁，否则 `app.exit` 掐断 `pg_ctl stop` 留下孤儿 PG；自动化环境需 `unset ELECTRON_RUN_AS_NODE`。真实服务宿主与首启向导仍未做 |

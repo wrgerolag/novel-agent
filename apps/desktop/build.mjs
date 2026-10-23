@@ -24,13 +24,6 @@ await build({
 
 await build({
   ...shared,
-  entryPoints: ['src/service/health-server.ts'],
-  format: 'cjs',
-  outfile: 'dist/service/health-server.js',
-});
-
-await build({
-  ...shared,
   entryPoints: ['../../packages/server/src/main.ts'],
   format: 'esm',
   external: ['pg-native'],

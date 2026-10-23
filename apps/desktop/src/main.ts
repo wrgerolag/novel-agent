@@ -8,14 +8,13 @@
  * `--spike` 模式：开窗、采样、写 JSON、自动退出（含停止运行时），便于无人值守测量；
  * 手动运行则常驻，窗口里显示服务子进程与运行时状态。
  */
-import { fork, type ChildProcess } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { ensureDatabase, startRuntime, type RuntimeHandles } from '@novel/desktop-runtime';
 import { startService, type ServiceHandles } from './service-host';
-import { BrowserWindow, app, safeStorage } from 'electron';
+import { BrowserWindow, app, ipcMain, safeStorage } from 'electron';
 
 interface RuntimeStatus {
   readonly ok: boolean;
@@ -40,11 +39,8 @@ interface SpikeReport {
   readonly chrome: string;
   readonly platform: string;
   readonly tAppReadyMs: number;
-  readonly tChildReadyMs: number | null;
   readonly tWindowLoadedMs: number | null;
   readonly coldStartMs: number | null;
-  readonly childExitCode: number | null;
-  readonly childError: string | null;
   readonly residentMb: number | null;
   readonly processCount: number;
   readonly safeStorageAvailable: boolean;
@@ -56,23 +52,18 @@ interface SpikeReport {
   readonly service: ServiceStatus | null;
   readonly tServiceReadyMs: number | null;
   readonly tUiLoadedMs: number | null;
+  readonly startupPhases: readonly { phase: string; atMs: number }[];
+  readonly startupPageReady: boolean;
   readonly spike: boolean;
 }
 
 const spike = process.argv.includes('--spike');
 const withRuntime = process.argv.includes('--with-runtime');
 const startedAt = Date.now();
-const childPath = join(__dirname, 'service', 'health-server.js');
 
 let tAppReadyMs = -1;
-let tChildReadyMs: number | null = null;
 let tWindowLoadedMs: number | null = null;
 let tRuntimeReadyMs: number | null = null;
-let childPort: number | null = null;
-let child: ChildProcess | null = null;
-let childExitCode: number | null = null;
-let childError: string | null = null;
-let encryptionAvailable: boolean | null = null;
 let runtime: RuntimeHandles | null = null;
 let runtimeStatus: RuntimeStatus | null = null;
 let service: ServiceHandles | null = null;
@@ -81,6 +72,56 @@ let serviceStatus: ServiceStatus | null = null;
 let tServiceReadyMs: number | null = null;
 let tUiLoadedMs: number | null = null;
 let dbCreated = false;
+let startupPageReady = false;
+
+type StepKey = 'data' | 'database' | 'service' | 'ui';
+type StepStatus = 'pending' | 'active' | 'done' | 'failed';
+interface StartupStep {
+  key: StepKey;
+  status: StepStatus;
+  detail: string;
+}
+interface StartupState {
+  phase: 'boot' | 'runtime' | 'service' | 'ready' | 'failed';
+  steps: StartupStep[];
+  degraded: { service: 'pg' | 'redis'; from: number; to: number }[];
+  error: string | null;
+}
+
+/** 首启向导的状态（渲染进程只读；每 300ms 推一次，终止于 UI 载入）。 */
+const startup: StartupState = {
+  phase: 'boot',
+  steps: [
+    { key: 'data', status: 'active', detail: '' },
+    { key: 'database', status: 'pending', detail: '' },
+    { key: 'service', status: 'pending', detail: '' },
+    { key: 'ui', status: 'pending', detail: '' },
+  ],
+  degraded: [],
+  error: null,
+};
+/** 相位迁移时间线（spike 报告与排障用）。 */
+const startupPhases: { phase: string; atMs: number }[] = [{ phase: 'boot', atMs: 0 }];
+
+function setPhase(phase: StartupState['phase']): void {
+  if (startup.phase === phase) return;
+  startup.phase = phase;
+  startupPhases.push({ phase, atMs: Date.now() - startedAt });
+}
+
+function setStep(key: StepKey, status: StepStatus, detail = ''): void {
+  const step = startup.steps.find((item) => item.key === key);
+  if (step === undefined) return;
+  step.status = status;
+  step.detail = detail;
+}
+
+function pushStartup(): void {
+  if (mainWindow === null || mainWindow.isDestroyed()) return;
+  mainWindow.webContents
+    .executeJavaScript(`window.renderStartup(${JSON.stringify(startup)})`)
+    .catch(() => undefined);
+}
 
 /** 解包后的运行时目录：打包态在 resources/runtime；开发态由 NOVEL_RUNTIME_ROOT 指定。 */
 function runtimeRoot(): string {
@@ -109,10 +150,20 @@ function dataRoot(): string {
 }
 
 async function startBundledRuntime(): Promise<void> {
+  setPhase('runtime');
   try {
     const handles = await startRuntime({ runtimeRoot: runtimeRoot(), dataRoot: dataRoot() });
     runtime = handles;
     tRuntimeReadyMs = Date.now() - startedAt;
+    startup.degraded = [...handles.degraded];
+    setStep('data', 'done', dataRoot());
+    setStep(
+      'database',
+      'done',
+      handles.initdbRan ? `${String(handles.initdbMs ?? 0)} ms（首次初始化）` : '复用已有数据目录',
+    );
+    setStep('service', 'active');
+    setPhase('service');
     runtimeStatus = {
       ok: true,
       ports: handles.ports,
@@ -134,6 +185,8 @@ async function startBundledRuntime(): Promise<void> {
     });
     service = started;
     tServiceReadyMs = Date.now() - startedAt;
+    setStep('service', 'done', `${String(started.readyMs)} ms`);
+    setStep('ui', 'active');
     serviceStatus = {
       ok: true,
       origin: started.origin,
@@ -145,6 +198,10 @@ async function startBundledRuntime(): Promise<void> {
     if (mainWindow !== null && !mainWindow.isDestroyed()) void mainWindow.loadURL(started.origin);
   } catch (error) {
     const message = (error as Error).message;
+    const active = startup.steps.find((item) => item.status === 'active');
+    if (active !== undefined) active.status = 'failed';
+    startup.error = message;
+    setPhase('failed');
     if (runtimeStatus?.ok === true) {
       serviceStatus = { ok: false, origin: null, readyMs: null, dbCreated, error: message };
     } else {
@@ -209,12 +266,9 @@ async function report(windowLoaded: boolean, memory: { residentMb: number; proce
     chrome: process.versions.chrome ?? 'unknown',
     platform: `${process.platform}-${process.arch}`,
     tAppReadyMs,
-    tChildReadyMs,
     tWindowLoadedMs,
     // 冷启动口径 = 进程启动到首帧（did-finish-load），不是「采样结束」；采样等待不计入。
     coldStartMs: windowLoaded ? tWindowLoadedMs : null,
-    childExitCode,
-    childError,
     residentMb: memory.residentMb,
     processCount: memory.processCount,
     safeStorageAvailable: probe.available,
@@ -226,6 +280,8 @@ async function report(windowLoaded: boolean, memory: { residentMb: number; proce
     service: serviceStatus,
     tServiceReadyMs,
     tUiLoadedMs,
+    startupPhases: [...startupPhases],
+    startupPageReady,
     spike,
   };
 }
@@ -236,7 +292,6 @@ async function finish(window: BrowserWindow | null, memory: { residentMb: number
   writeFileSync(out, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
   console.log(`[desktop] spike report → ${out}`);
   console.log(JSON.stringify(payload, null, 2));
-  child?.kill();
   // 顺序要紧：先停运行时（共享 Promise，before-quit 会等同一个），再销毁窗口。
   // 反过来会触发 window-all-closed → quit → before-quit 提前 app.exit，把 pg_ctl stop 掐断。
   const stoppingService = service;
@@ -251,6 +306,11 @@ async function finish(window: BrowserWindow | null, memory: { residentMb: number
 
 void app.whenReady().then(() => {
   tAppReadyMs = Date.now() - startedAt;
+  // 启动失败页的「重试」：整进程重启，避免在半初始化状态里重入 initdb/pg_ctl。
+  ipcMain.on('novel:retry-startup', () => {
+    app.relaunch();
+    app.exit(0);
+  });
   app.on('window-all-closed', () => {
     app.quit();
   });
@@ -277,21 +337,6 @@ void app.whenReady().then(() => {
     void startBundledRuntime();
   }
 
-  child = fork(childPath, [], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
-  child.on('message', (message: unknown) => {
-    const data = message as { type?: string; port?: number };
-    if (data.type === 'ready') {
-      tChildReadyMs = Date.now() - startedAt;
-      childPort = data.port ?? null;
-    }
-  });
-  child.on('error', (error) => {
-    childError = error.message;
-  });
-  child.on('exit', (code) => {
-    childExitCode = code;
-    if (tChildReadyMs === null && childError === null) childError = `子进程提前退出（code=${String(code)}）`;
-  });
 
   // 窗口不等子进程：先证明壳能起来，再把子进程状态显示出来。
   const window = new BrowserWindow({
@@ -299,63 +344,52 @@ void app.whenReady().then(() => {
     height: 720,
     show: !spike,
     title: 'Novel Agent',
-    webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
+    webPreferences: {
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      preload: join(__dirname, 'preload.js'),
+    },
   });
 
   mainWindow = window;
   window.webContents.on('did-finish-load', () => {
-    if (tWindowLoadedMs === null) tWindowLoadedMs = Date.now() - startedAt;
-    else tUiLoadedMs = Date.now() - startedAt;
-    const refresh = (): void => {
-      if (encryptionAvailable !== null) {
-        render();
-        return;
-      }
-      void safeStorage
-        .isAsyncEncryptionAvailable()
-        .then((value) => {
-          encryptionAvailable = value;
-          render();
+    if (tWindowLoadedMs === null) {
+      // 第一次载入 = 启动页：先画步骤，再按 300ms 节拍推进；UI 载入后停止推送。
+      tWindowLoadedMs = Date.now() - startedAt;
+      // 自证启动页真的装上了 renderStartup（否则界面是空白，时间线再漂亮也不算数）。
+      void window.webContents
+        .executeJavaScript('typeof window.renderStartup === "function"')
+        .then((value: unknown) => {
+          startupPageReady = value === true;
         })
         .catch(() => undefined);
-    };
-    const render = (): void => {
-      const memory = sampleMemory();
-      window.webContents
-        .executeJavaScript(
-          `window.renderStatus(${JSON.stringify({
-            electron: process.versions.electron ?? '',
-            tAppReadyMs,
-            tChildReadyMs,
-            tWindowLoadedMs,
-            childPort,
-            childError,
-            residentMb: memory.residentMb,
-            processCount: memory.processCount,
-            safeStorage: encryptionAvailable ?? false,
-            runtime: runtimeStatus,
-            tRuntimeReadyMs,
-            service: serviceStatus,
-            tServiceReadyMs,
-          })})`,
-        )
-        .catch(() => undefined);
-    };
-    refresh();
-    const timer = setInterval(refresh, 1000);
-    window.on('closed', () => {
-      clearInterval(timer);
-    });
+      pushStartup();
+      const timer = setInterval(() => {
+        if (startup.phase === 'ready' || startup.phase === 'failed' || window.isDestroyed()) {
+          clearInterval(timer);
+          return;
+        }
+        pushStartup();
+      }, 300);
+      window.on('closed', () => {
+        clearInterval(timer);
+      });
+    } else {
+      // 第二次载入 = 真实 UI（服务托管 index.html）
+      tUiLoadedMs = Date.now() - startedAt;
+      setStep('ui', 'done', `${String(tUiLoadedMs)} ms`);
+      setPhase('ready');
+    }
     if (spike) {
       // 等子进程就绪或 8s 超时，再留 1.5s 让内存采样稳定（冷启动口径是「到首帧」，已单独记录）。
       // 带运行时的时候要把 initdb（首启 7–8s，干净机器可能 30s+）等进来，
       // 否则 spike 会在运行时还没就绪时退出，把 initdb/pg_ctl 留成孤儿进程。
       const deadline = Date.now() + (withRuntime ? 180_000 : 8_000);
       const waitReady = (): void => {
-        const childSettled = tChildReadyMs !== null || Date.now() > deadline;
         // 服务在运行时之后启动：等 serviceStatus 落地才算本轮启动流程结束。
         const runtimeSettled = !withRuntime || serviceStatus !== null || Date.now() > deadline;
-        if (childSettled && runtimeSettled) {
+        if (runtimeSettled) {
           setTimeout(() => {
             void finish(window, sampleMemory());
           }, 1500);

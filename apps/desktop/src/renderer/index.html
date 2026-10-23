@@ -2,86 +2,99 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <title>Novel Agent · 桌面壳自检</title>
+    <title>Novel Agent · 启动中</title>
     <style>
-      :root { color-scheme: light dark; }
-      body { font: 14px/1.7 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; margin: 24px; }
-      h1 { font-size: 18px; margin: 0 0 4px; }
-      .hint { opacity: .65; margin: 0 0 16px; }
-      dl { display: grid; grid-template-columns: 160px 1fr; gap: 6px 12px; max-width: 720px; }
-      dt { opacity: .7; }
-      dd { margin: 0; font-variant-numeric: tabular-nums; }
-      .ok { color: #1a7f37; }
-      .bad { color: #b42318; }
-      pre { margin-top: 18px; padding: 12px; background: rgba(127,127,127,.12); border-radius: 6px; overflow: auto; }
+      :root { color-scheme: light dark; --ok: #1a7f37; --bad: #b42318; --muted: 0.62; }
+      body { font: 14px/1.7 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; margin: 0; display: grid; place-items: center; min-height: 100vh; }
+      main { width: min(560px, 88vw); }
+      h1 { font-size: 20px; margin: 0 0 4px; }
+      .hint { opacity: var(--muted); margin: 0 0 20px; }
+      ol { list-style: none; margin: 0; padding: 0; }
+      li { display: grid; grid-template-columns: 28px 1fr auto; gap: 10px; align-items: baseline; padding: 10px 0; border-bottom: 1px solid rgba(127,127,127,.18); }
+      li:last-child { border-bottom: 0; }
+      .marker { font-variant-numeric: tabular-nums; opacity: var(--muted); }
+      li[data-status="active"] .marker { opacity: 1; }
+      li[data-status="done"] .marker { color: var(--ok); }
+      li[data-status="failed"] .marker, li[data-status="failed"] .detail { color: var(--bad); }
+      .detail { opacity: var(--muted); font-variant-numeric: tabular-nums; }
+      .notice { margin: 16px 0 0; padding: 10px 12px; border-radius: 6px; background: rgba(191,135,0,.12); }
+      .error { margin: 16px 0 0; padding: 12px; border-radius: 6px; background: rgba(180,35,24,.10); color: var(--bad); white-space: pre-wrap; }
+      button { margin-top: 16px; padding: 8px 16px; border-radius: 6px; border: 1px solid rgba(127,127,127,.4); background: transparent; font: inherit; cursor: pointer; }
+      button:hover { background: rgba(127,127,127,.12); }
+      [hidden] { display: none !important; }
     </style>
   </head>
   <body>
-    <h1>桌面壳自检（S3-INF-01）</h1>
-    <p class="hint">本页只验证「Electron 主进程 → fork 服务子进程 → 就绪探测」这条链路；业务页面由 S3-APP-01 接入本地服务后承载。</p>
-    <dl>
-      <dt>Electron</dt><dd id="electron">—</dd>
-      <dt>主进程就绪</dt><dd id="appReady">—</dd>
-      <dt>服务子进程就绪</dt><dd id="childReady">—</dd>
-      <dt>首帧完成</dt><dd id="loaded">—</dd>
-      <dt>子进程端口</dt><dd id="port">—</dd>
-      <dt>常驻内存</dt><dd id="memory">—</dd>
-      <dt>进程数</dt><dd id="procs">—</dd>
-      <dt>safeStorage（DPAPI）</dt><dd id="safe">—</dd>
-      <dt>随包运行时（PG/Redis）</dt><dd id="runtime">—</dd>
-      <dt>运行时就绪耗时</dt><dd id="runtimeMs">—</dd>
-      <dt>本地服务</dt><dd id="service">—</dd>
-      <dt>服务就绪耗时</dt><dd id="serviceMs">—</dd>
-      <dt>子进程异常</dt><dd id="error">—</dd>
-    </dl>
-    <pre id="raw">等待主进程采样…</pre>
+    <main>
+      <h1>正在启动 Novel Agent</h1>
+      <p class="hint">首次启动需要初始化本地数据库，耗时约 10–30 秒（机械盘会更久）。此窗口请勿关闭。</p>
+      <ol id="steps"></ol>
+      <p class="notice" id="notice" hidden></p>
+      <p class="error" id="error" hidden></p>
+      <button id="retry" type="button" hidden>重试</button>
+    </main>
     <script>
-      window.renderStatus = (status) => {
-        const set = (id, text, good) => {
-          const node = document.getElementById(id);
-          node.textContent = text;
-          node.className = good === undefined ? '' : good ? 'ok' : 'bad';
-        };
-        set('electron', status.electron || 'unknown');
-        set('appReady', `${status.tAppReadyMs} ms`);
-        set('childReady', status.tChildReadyMs === null ? '未就绪（8s 内未回报）' : `${status.tChildReadyMs} ms`, status.tChildReadyMs !== null);
-        set('loaded', status.tWindowLoadedMs === null ? '—' : `${status.tWindowLoadedMs} ms`);
-        set('port', status.childPort === null ? '—' : String(status.childPort));
-        set('memory', `${status.residentMb} MB`);
-        set('procs', String(status.processCount));
-        set('safe', status.safeStorage ? '可用' : '不可用', status.safeStorage);
-        const rt = status.runtime;
-        if (rt === null || rt === undefined) {
-          set('runtime', '未启用（不带 --with-runtime）');
-          set('runtimeMs', '—');
-        } else if (rt.ok) {
-          const degraded =
-            rt.degraded.length === 0
-              ? ''
-              : `（降级：${rt.degraded.map((item) => `${item.service} ${item.from}→${item.to}`).join('；')}）`;
-          set('runtime', `PG ${rt.ports.pg} / Redis ${rt.ports.redis}${degraded}`, true);
-          set(
-            'runtimeMs',
-            `${status.tRuntimeReadyMs} ms${rt.initdbRan ? `（首启 initdb ${rt.initdbMs} ms）` : '（复用数据目录）'}`,
-          );
-        } else {
-          set('runtime', `启动失败：${rt.error}`, false);
-          set('runtimeMs', '—');
-        }
-        const svc = status.service;
-        if (svc === null || svc === undefined) {
-          set('service', '未启用');
-          set('serviceMs', '—');
-        } else if (svc.ok) {
-          set('service', `${svc.origin}${svc.dbCreated ? '（本次新建数据库）' : ''}`, true);
-          set('serviceMs', `${status.tServiceReadyMs} ms（/doctor 探活通过）`);
-        } else {
-          set('service', `启动失败：${svc.error}`, false);
-          set('serviceMs', '—');
-        }
-        set('error', status.childError === null ? '无' : status.childError, status.childError === null);
-        document.getElementById('raw').textContent = JSON.stringify(status, null, 2);
+      const MARKS = { pending: '·', active: '›', done: '✓', failed: '×' };
+      const STEP_LABELS = {
+        data: '准备数据目录',
+        database: '初始化数据库（首次）',
+        service: '启动本地服务',
+        ui: '载入界面',
       };
+
+      window.renderStartup = (state) => {
+        const list = document.getElementById('steps');
+        const steps = state.steps || [];
+        list.innerHTML = '';
+        for (const step of steps) {
+          const li = document.createElement('li');
+          li.dataset.status = step.status;
+          const marker = document.createElement('span');
+          marker.className = 'marker';
+          marker.textContent = MARKS[step.status] || '·';
+          const label = document.createElement('span');
+          label.textContent = STEP_LABELS[step.key] || step.key;
+          const detail = document.createElement('span');
+          detail.className = 'detail';
+          detail.textContent = step.detail || '';
+          li.append(marker, label, detail);
+          list.append(li);
+        }
+
+        const notice = document.getElementById('notice');
+        const degraded = state.degraded || [];
+        if (degraded.length === 0) {
+          notice.hidden = true;
+        } else {
+          notice.hidden = false;
+          notice.textContent =
+            '端口已自动调整：' +
+            degraded
+              .map((item) => `${item.service === 'pg' ? 'PostgreSQL' : 'Redis'} ${item.from} → ${item.to}`)
+              .join('；') +
+            '（该选择会写入运行时配置，后续启动沿用）。';
+        }
+
+        const error = document.getElementById('error');
+        const retry = document.getElementById('retry');
+        if (state.error) {
+          error.hidden = false;
+          error.textContent = `启动失败：${state.error}`;
+          retry.hidden = false;
+        } else {
+          error.hidden = true;
+          retry.hidden = true;
+        }
+        document.title = state.phase === 'failed' ? 'Novel Agent · 启动失败' : 'Novel Agent · 启动中';
+      };
+
+      document.getElementById('retry').addEventListener('click', () => {
+        if (window.novelDesktop && typeof window.novelDesktop.retryStartup === 'function') {
+          window.novelDesktop.retryStartup();
+        }
+      });
+
+      window.renderStartup({ phase: 'boot', steps: [], degraded: [], error: null });
     </script>
   </body>
 </html>
