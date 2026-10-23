@@ -1,0 +1,62 @@
+{
+  "electron": "45.0.0",
+  "node": "24.22.0",
+  "chrome": "156.0.8078.48",
+  "platform": "win32-x64",
+  "tAppReadyMs": 58,
+  "tWindowLoadedMs": 343,
+  "coldStartMs": 343,
+  "residentMb": 389.3,
+  "processCount": 4,
+  "safeStorageAvailable": true,
+  "safeStorageRoundTrip": true,
+  "safeStorageError": null,
+  "safeStorageApi": "async",
+  "runtime": {
+    "ok": true,
+    "ports": {
+      "pg": 5434,
+      "redis": 6379
+    },
+    "initdbRan": true,
+    "initdbMs": 12664,
+    "degraded": [
+      {
+        "service": "pg",
+        "from": 5432,
+        "to": 5434
+      }
+    ],
+    "error": null
+  },
+  "tRuntimeReadyMs": 14199,
+  "service": {
+    "ok": true,
+    "origin": "http://127.0.0.1:7801",
+    "readyMs": 736,
+    "dbCreated": true,
+    "error": null
+  },
+  "tServiceReadyMs": 15687,
+  "tUiLoadedMs": 15807,
+  "startupPhases": [
+    {
+      "phase": "boot",
+      "atMs": 0
+    },
+    {
+      "phase": "runtime",
+      "atMs": 58
+    },
+    {
+      "phase": "service",
+      "atMs": 14200
+    },
+    {
+      "phase": "ready",
+      "atMs": 15807
+    }
+  ],
+  "startupPageReady": true,
+  "spike": true
+}

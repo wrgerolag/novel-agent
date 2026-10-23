@@ -1,9 +1,9 @@
-# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.5
+# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.6
 
 | 项目 | 内容 |
 |---|---|
 | 文档名称 | S3-INF-01-随包可行性验证-v1.md（文件名固定，文内版本递增） |
-| 版本 | v1.5 |
+| 版本 | v1.6 |
 | 日期 | 2026-10-23 |
 | 上游 | 《任务分解与分工》**v1.12** 的 `S3-INF-01`（验收 ①~⑥）；《架构设计》**v1.12** 的 ADR-15（壳）、ADR-20（Redis 角色边界）、ADR-21 路径 A（随包捆绑）、§11 部署前提；《PRD》v1.4 FR-21 |
 | 复现 | 存储侧：`pnpm desktop:preflight`（全项）；壳与安装包：`apps/desktop` 的 `pnpm --filter @novel/desktop spike` / `pnpm bundle:runtime --out=…` / `npx electron-builder --win nsis --config <临时配置>`；机器可读结果落 `bench/reports/` |
@@ -186,6 +186,25 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 > 仍缺：安装/卸载实测（发布策略已明确暂不处理：不签名、不接自动更新）。
 
+### 2.10 打包布局端到端跑通（本机实测，2026-10-23）
+
+按发布布局打包（`electron-builder --dir`，非安装包）后直接运行 `win-unpacked/NovelAgent.exe`：资源目录为 `resources/{app.asar, runtime, ui}`，应用从 `resources/runtime` 起 PG/Redis、从 `resources/ui` 托管界面，**不再依赖仓库路径**。
+
+| 项 | 实测 |
+|---|---|
+| 解包体积 | **473.0 MB**（shell 374.0 + 运行时 86.6 + UI 约 1.4 + 其余开销），1882 个文件 |
+| 首帧（启动页） | 343 ms |
+| 相位时间线 | boot 0 → runtime 58 ms → service 14.20 s → ready 15.81 s |
+| initdb | 12.66 s（路径改为 resources 后比 §2.8 的 10–12 s 略长） |
+| 服务就绪 | 15.69 s（服务自身 736 ms） |
+| 真实 UI | 15.81 s（`startupPageReady: true`，`dbCreated: true`） |
+| 常驻内存 | **389.3 MB** |
+| 退出残留 | 无（5434 / 6379 / 7801 均不再响应，`NovelAgent.exe` 已退出） |
+
+**ADR-15 阈值告警**：打包态常驻 **389.3 MB**，距 400 MB 阈值只剩 **10.7 MB**。这一版界面还只是首屏工作台；接入任务中心、流水线视图、2000 章虚拟滚动等重页面后几乎必然超线。按 ADR-15 的推翻条件（冷启动 >3 s 或常驻 >400 MB 且用户不接受 → 转 Tauri + sidecar，3–5 人日），超线后需裁决。本轮不改壳、不预判结论。
+
+> 安装包（NSIS）与安装/卸载流程未在本轮验证：用户已确认本项目暂不发布，签名与自动更新不处理。
+
 ## 3. 随包启动必须处理的 cygwin Redis 路径口径
 
 **已知前提**：`ops/lib/redis-dev.ts` 里已留有一条 2026-10-20 的实测注释——cygwin 程序传 Windows 绝对路径会被拼成
@@ -233,6 +252,7 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v1.6 | 2026-10-23 | **补 §2.10：打包布局端到端跑通**——`resources/{app.asar, runtime, ui}` 下直接运行 `NovelAgent.exe`，从 resources 起 PG/Redis 与 UI；解包 473.0 MB；首帧 343 ms；相位 boot 0 → runtime 58 ms → service 14.20 s → ready 15.81 s；`startupPageReady/dbCreated` 均为 true；退出无残留。**常驻 389.3 MB，距 ADR-15 的 400 MB 仅 10.7 MB**，重页面接入后需按推翻条件裁决；安装包与安装/卸载未验证（用户确认暂不发布） |
 | v1.5 | 2026-10-23 | **补 §2.9：首启向导实测**——四步向导 + 端口降级提示 + 失败重试（`app.relaunch`）；相位时间线 boot 0 → runtime 55 ms → service 12.85 s → ready 14.35 s，首帧 283 ms，`startupPageReady: true`，常驻 353.2 MB，退出无残留；同时移除已被真实服务取代的占位健康子进程。发布策略确认暂不处理（不签名、不接自动更新） |
 | v1.4 | 2026-10-23 | **补 §2.8：窗口载入真实 UI 的实测**——`NOVEL_UI_DIR` 由服务托管静态资源，UI 在服务就绪后约 100 ms 载入（总 12.14 s）；常驻 371.6 MB（真实 UI 比自检页 +46.8 MB，距 ADR-15 的 400 MB 只剩 28 MB）。记录路由纪律：health 的 `GET /` 静态优先于通配，桌面模式需 `serveRoot=false`，`/doctor` 与 `/api/*` 不变 |
 | v1.3 | 2026-10-23 | **补 §2.7：真实 Fastify 服务宿主实测**——3.8 MB esbuild 单文件（ESM + createRequire 横幅，修复 `pg` 动态 require）、首次自建 `novel_agent` 库、`/doctor` 探活 737 ms、总就绪 14.90 s（initdb 12.24 s）、首帧 374 ms、退出后 5434/6379/7801 无残留；UI 静态托管与首启向导仍未做 |
