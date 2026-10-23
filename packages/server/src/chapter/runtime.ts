@@ -2410,8 +2410,29 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         throw new ApiError(409, 'E_STATE_CONFLICT', '本章还没有正文，无法计算文风风险');
       }
       const calibration = aiStyleCalibrationProvider();
+      // PRD §10.2 的 `style_risk_computed` 是「完成/跳过」两态事件；跳过同样要落一行，
+      // 否则 SSE warning 一旦划过就无从回答「哪些章没算成」。
+      const recordSkipped = async (reason: string): Promise<void> => {
+        if (repos === null) return;
+        await repos.events
+          .record({
+            name: 'style_risk_computed',
+            workId: detail.chapter.workId,
+            chapterId,
+            props: {
+              score: null,
+              band: null,
+              confidence: null,
+              detectorVersion: AI_STYLE_VERSION,
+              status: 'skipped',
+              reason,
+            },
+          })
+          .catch(() => undefined);
+      };
       if (calibration === null) {
         logger.warn('AI 文风风险跳过：缺少校准文件（calibration-v1.json）', { chapterId });
+        await recordSkipped('calibration_missing');
         return {
           status: 'skipped',
           reason: 'calibration_missing',
@@ -2497,6 +2518,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         };
       } catch (error) {
         logger.warn('AI 文风风险计算失败，章节状态保持不变', { chapterId, err: errorMessageOf(error) });
+        await recordSkipped('compute_failed');
         return {
           status: 'skipped',
           reason: 'compute_failed',

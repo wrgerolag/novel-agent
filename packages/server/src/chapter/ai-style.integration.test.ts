@@ -95,6 +95,15 @@ describe('S3-AI-02 AI 文风风险接入', () => {
     expect(result).toMatchObject({ status: 'skipped', reason: 'calibration_missing' });
     const chapter = await chapters.getChapter(chapterId);
     expect(chapter?.status).not.toBe('failed');
+    // PRD §10.2 把 `style_risk_computed` 定义为「完成/跳过」两态事件；EX-26 的跳过必须留痕，
+    // 否则「本次未生成诊断」只在 SSE 里出现一次，事后无法回答「哪几章没算」。
+    const events = await db.pool.query<{ props_json: { status?: string; reason?: string } | null }>(
+      `SELECT props_json FROM events
+        WHERE chapter_id = $1 AND name = 'style_risk_computed'
+        ORDER BY ts DESC LIMIT 1`,
+      [chapterId],
+    );
+    expect(events.rows[0]?.props_json).toMatchObject({ status: 'skipped', reason: 'calibration_missing' });
     await bare.drain();
   });
 

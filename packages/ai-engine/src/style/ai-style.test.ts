@@ -135,6 +135,15 @@ describe('人类基线分档 v1', () => {
     expect(report.evidence[0]?.suggestion).toMatch(/短句|段尾|过渡词|抽象|重复/u);
   });
 
+  it('短文本不单独给出 high 结论：分数仍在 high 区，档位封顶为 watch', () => {
+    const calibration = f0Calibration();
+    const report = computeAiStyleReport(uniformText(), calibration);
+    // 封顶必须真的发生：先证明未封顶的分数确实落在 high 区，否则这条断言是恒真的。
+    expect(report.score).toBeGreaterThanOrEqual(80);
+    expect(report.band).toBe('watch');
+    expect(report.confidence).toBe('low');
+  });
+
   it('报告字段封闭：不出现 AI 概率/署名判定', () => {
     const serialized = JSON.stringify(computeAiStyleReport(uniformText(), f0Calibration()));
     for (const forbidden of ['aiProbability', 'aiRate', 'authorship']) {
@@ -197,7 +206,12 @@ describe('F1 校准 v1（S3-AI-02）', () => {
     expect(model.weights.every((weight) => weight >= 0)).toBe(true);
     expect(model.thresholds.max).toBeGreaterThan(model.thresholds.p95);
 
-    const ai = computeAiStyleReport(aiCorpusText(7), calibration);
+    // 分档断言必须用够长的样本：不足 350 字按 PRD FR-23 封顶为 watch（见上一条用例），
+    // 拿短样本验 high 档会把「证据不足」和「风险低」混为一谈。
+    const ai = computeAiStyleReport(
+      Array.from({ length: 5 }, (_, k) => aiCorpusText(7 + k)).join('\n\n'),
+      calibration,
+    );
     expect(ai.calibration.method).toBe('f1-logistic-v1');
     expect(ai.band === 'high' || ai.band === 'very_high').toBe(true);
 

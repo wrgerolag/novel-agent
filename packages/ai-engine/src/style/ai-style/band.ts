@@ -222,15 +222,22 @@ function clamp(value: number): number {
   return Math.max(0, Math.min(100, Math.round(value * 10) / 10));
 }
 
-function bandForScore(score: number): AiStyleBand {
-  if (score >= 80) return 'very_high';
-  if (score >= 55) return 'high';
+/**
+ * 定论所需的最少中文字数（PRD FR-23「Given 文本 <350 中文字，Then 置信度降为 low，
+ * 不单独给出 high 结论」）。低于此值时分数与证据照留，但档位只降不升、封顶为 watch，
+ * 下游的自动修订门禁（只看 band）因此不会被一段不足以定论的文本触发。
+ */
+const MIN_CONCLUSIVE_CHARS = 350;
+
+function bandForScore(score: number, conclusive: boolean): AiStyleBand {
+  if (score >= 80) return conclusive ? 'very_high' : 'watch';
+  if (score >= 55) return conclusive ? 'high' : 'watch';
   if (score >= 45) return 'watch';
   return 'low';
 }
 
 function confidenceFor(score: number, charCount: number, sampleCount: number): AiStyleConfidence {
-  if (charCount < 350 || sampleCount < 300) return 'low';
+  if (charCount < MIN_CONCLUSIVE_CHARS || sampleCount < 300) return 'low';
   if (score >= 35 && score <= 65) return 'medium';
   return sampleCount >= 1000 ? 'high' : 'medium';
 }
@@ -359,13 +366,14 @@ export function computeAiStyleReport(
     ? scoreFromIndex(f1Index(model, f1FeatureVector(risk.features, risk.profile.voiceDrift)), model.thresholds)
     : scoreFromIndex(risk.raw, baseline.scoreThresholds);
   const warnings: string[] = [];
-  if (rawFeatures.charCount < 350) warnings.push('text_short');
+  const conclusive = rawFeatures.charCount >= MIN_CONCLUSIVE_CHARS;
+  if (!conclusive) warnings.push('text_short');
   if (baseline.sampleCount < 300) warnings.push('baseline_small');
-  if (baseline.sampleCount < 300 || rawFeatures.charCount < 350) warnings.push('confidence_low');
+  if (baseline.sampleCount < 300 || !conclusive) warnings.push('confidence_low');
   return {
     version: AI_STYLE_VERSION,
     score,
-    band: bandForScore(score),
+    band: bandForScore(score, conclusive),
     confidence: confidenceFor(score, rawFeatures.charCount, baseline.sampleCount),
     calibration: {
       version: AI_STYLE_CALIBRATION_VERSION,
