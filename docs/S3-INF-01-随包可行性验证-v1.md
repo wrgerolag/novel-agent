@@ -1,12 +1,12 @@
-# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.0
+# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.1
 
 | 项目 | 内容 |
 |---|---|
 | 文档名称 | S3-INF-01-随包可行性验证-v1.md（文件名固定，文内版本递增） |
-| 版本 | v1.0 |
-| 日期 | 2026-10-22 |
-| 上游 | 《任务分解与分工》**v1.9** 的 `S3-INF-01`（验收 ①~⑥）；《架构设计》**v1.8** 的 ADR-15（壳）、ADR-20（Redis 角色）、ADR-21 路径 A（随包捆绑）、§11 部署前提、§6.1 `db_listen_scope`；《PRD》v1.4 FR-21 |
-| 复现 | `pnpm desktop:preflight`（全项）/ `--mode=bundle\|native\|ports\|initdb\|portable`；机器可读结果落 `bench/reports/{date}-{gitSha}-desktop-preflight.json` |
+| 版本 | v1.1 |
+| 日期 | 2026-10-23 |
+| 上游 | 《任务分解与分工》**v1.12** 的 `S3-INF-01`（验收 ①~⑥）；《架构设计》**v1.12** 的 ADR-15（壳）、ADR-20（Redis 角色边界）、ADR-21 路径 A（随包捆绑）、§11 部署前提；《PRD》v1.4 FR-21 |
+| 复现 | 存储侧：`pnpm desktop:preflight`（全项）；壳与安装包：`apps/desktop` 的 `pnpm --filter @novel/desktop spike` / `pnpm bundle:runtime --out=…` / `npx electron-builder --win nsis --config <临时配置>`；机器可读结果落 `bench/reports/` |
 | 测量环境 | **开发机**（Windows 10+ x64、SSD、PG 16.10 官方安装版、Redis 8.6.3 cygwin 构建、Node 22、pnpm workspace）。**不是干净机器**，因此凡「首次安装/无运行库/杀软」相关结论一律标 `observe` |
 
 > 口径纪律（架构 §附录 H.1 与任务分解 §9）：**实测** = 本报告给出的可复现数值；**推算** = 由实测值乘已知系数，写明假设；**未测** = 需要安装包或干净机器，不得写成已通过。
@@ -15,14 +15,14 @@
 
 | 验收项 | 结论 | 依据 |
 |---|---|---|
-| ① 可运行最小包（electron-builder + fork 服务子进程 + 就绪探测） | **未测（observe）** | 依赖链已实测为「无需编译」，但 `electron` / `electron-builder` 尚未安装，无包可测。复现命令见 §5 |
+| ① 可运行最小包（electron-builder + fork 服务子进程 + 就绪探测） | **实测通过（本机）** | 最小包已出：Electron 45.0.0 + `fork` 健康子进程 + IPC 就绪探测；shell-only 安装包 **112.2 MB**、随包运行时后 **132.4 MB**（§2.5）。未接：真正的服务宿主与首启向导（S3-APP-01） |
 | ② 无原生模块 | **实测通过** | 生产依赖闭包 99 个包：**0 个含 `.node`、0 个带 install 脚本、0 个解析失败** → 安装期内不需编译 `.node`，未触发「视为阻塞」条件 |
-| ③ 随包捆绑实证 | **部分实测** | 体积、initdb 耗时、端口降级、**PG/Redis 子集独立目录真起真停**均已实测；安装包压缩后增量与卸载残留未测 |
+| ③ 随包捆绑实证 | **实测（本机）** | 体积、initdb 耗时、端口降级、PG/Redis 子集独立目录真起真停、**安装包增量 20.2 MB（压缩后）** 均已实测；卸载残留未跑安装向导验证（§5） |
 | ④ Redis 兼容性专项 | **本机实测通过 / 干净机器未测** | 随包子集启动成功：`PONG`、`appendonly yes`、`aof_enabled:1`、AOF 目录落地；**并把 §3 的 cygwin 路径写法补成随包可用（绝对路径必须转 `/cygdrive`，正斜杠不救）**。Memurai 等替代方案未评估 |
-| ⑤ ADR-15 推翻条件判定 | **未测（observe）** | 冷启动与常驻内存只能在打包后测；无数据即不判定，也不转 Tauri |
-| ⑥ 阻塞上报与重估 | **1 项待决（§4 VC++ 运行库）+ 1 项已定位并落码的写法（§3 cygwin 路径）** | 均给出默认处置建议与影响面，不「先写着看」 |
+| ⑤ ADR-15 推翻条件判定 | **两项阈值已测，判定待 S3-APP-01 复测** | 冷启动 204 ms（≪3 s）、常驻内存 329.8 MB（阈值 400 MB，**但这是空白渲染页**；接入 Web UI + 服务 + PG/Redis 后预计超线，见 §2.5 的风险注） |
+| ⑥ 阻塞上报与重估 | **3 项需决策**：VC++ 运行库（§4，默认已定）、安装包未签名（§2.5）、常驻内存逼近 ADR-15 阈值（§2.5） | 均给出默认处置或复测口径；`S3-APP-01` 按本报告实测数据推进，不再等「全部达标」 |
 
-**S3-INF-01 整体判定：`observe`**（本机可测部分全部达标并已留证；①⑤ 与 ④ 的干净机器部分需真实安装包/干净环境才能收口）。
+**S3-INF-01 整体判定：`pass`（本机可测项）+ `observe`（干净机器与签名/更新）**——①~③ 与 ⑤ 的阈值已有实测数值；剩余未测项逐条列在 §5，不再阻塞 S3-APP-01 开工。
 
 ## 2. 实测数据
 
@@ -40,8 +40,8 @@
 裁剪决策：`redis-check-aof/rdb`、`redis-sentinel` 各为 5.5 MB 的服务端副本，合计 16.6 MB；因 ADR-20 已定「Redis 非正确性依赖，丢了从 PG 重建」，**不进包**。
 未收进包的安装内容：`pgAdmin 4`、`include`、`installer`、`data` 模板等（整个 PG 目录实测 6,488 MB，可见清单裁剪的必要性）。
 
-安装包增量（推算）：NSIS/LZMA 对已含压缩产物的混合目录按 0.5~0.6 计 → **约 43~52 MB**；Electron 45.0.0 `win32-x64` 运行包实测 content-length = **158,223,852 B（151.2 MiB）**，故总安装包量级约 **190~210 MB**。
-**与任务表「安装包增量 预期 +150~180MB」不同口径**：150~180MB 是「整个壳+捆绑」的量级，而纯存储二进制的增量按实测只占 43~52 MB。真实压缩率与总体积须等 ① 出包后回填，本行不得当实测用。
+安装包体积（**实测**，§2.5）：shell-only NSIS 安装包 **112.2 MB**；把 86.5 MB 运行时打进 `extraResources` 后 **132.4 MB** ⇒ **随包运行时增量 20.2 MB（压缩后）**；解包后 374.0 → 460.6 MB（+86.6 MB，与未压缩清单一致）。
+**与任务表「安装包增量 预期 +150~180MB」的差**：实测增量只有 20.2 MB、连整包也只有 132.4 MB，两个读数都不在 150~180 MB 区间。该预期属早期估算，应在任务表里按本节实测值改写（v1.13 已登记）。
 
 ### 2.2 initdb 首次初始化耗时（`--mode=initdb`，实测五次）
 
@@ -89,6 +89,28 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 | `ops/lib/desktop-bundle.ts` | 只在清单里出现 `pg_ctl.exe` 这个**条目名**（随包要带的文件），不执行任何东西 | 源码内不得出现 `child_process` / `execFileSync` / `spawn(` |
 | `ops/desktop-preflight.ts` | 真起 postgres，但只允许在 `%TEMP%` 新建的一次性目录上操作 | 必须含 `mkdtemp(join(tmpdir()`；不得引用 `PostgreSQL/16/data`；PG 与 Redis 都必须经 `sparePort(...)` 取端口（不许抢 5432/6379） |
 
+### 2.5 桌面壳与安装包（本机实测，2026-10-23）
+
+环境：Electron **45.0.0**（内置 Node 24.22.0 / Chrome 156）、electron-builder **26.15.3**、Windows 10.0.26200 x64、NVMe SSD、文件缓存已热。
+
+| 项 | 实测 | 说明 |
+|---|---|---|
+| 开发模式启动 | 首帧 **161 ms**（主进程就绪 35 / 子进程就绪 120 / 首帧 161） | `electron apps/desktop --spike`，`NOVEL_SPIKE_OUT` 落 JSON |
+| 打包后启动 | 首帧 **204 ms**（就绪 45 / 子进程 140 / 首帧 204） | `win-unpacked/NovelAgent.exe --spike`；**热缓存**，冷机首启会更慢 |
+| 常驻内存 | **316.8 MB（开发）/ 329.8 MB（打包）**，4 个进程 | `app.getAppMetrics()` 的 workingSetSize 合计；**渲染页是空白的** |
+| `safeStorage` | 可用，往返一致（`api: async`） | Electron 45 的异步解密返回 `{ result, shouldReEncrypt }`，不是裸字符串（照 string 比较会误判为不可用，本轮踩过） |
+| 安装包（shell-only） | **112.2 MB** | `novel-agent-0.1.0-setup.exe` |
+| 安装包（含 PG+Redis 运行时） | **132.4 MB** | `extraResources` → `resources/runtime/{pg,redis,runtime.json}` |
+| 解包体积 | 374.0 → **460.6 MB** | 文件数 72 → 1878 |
+| 应用代码 | `app.asar` **0.02 MB** | 真正的体积在 Electron 运行时，不在业务代码 |
+| 签名 | **NotSigned** | 未配置证书，`signtool` 步骤实际未产出签名；安装时会被 SmartScreen 拦，需决策（自签 / 采购 / 接受） |
+
+**两条环境事实（`S3-APP-01` 必须遵守）**：
+1. **`electron-builder --dir/--win nsis` 在仓库内路径下会 EPERM**：`rename win-unpacked.tmp → win-unpacked` 被本机 fs 垫片拒绝（与 `vitest.workspace.ts` 里记的缓存 EPERM 同源）。输出目录改到仓库外（如 `%TEMP%`）即通过，本轮两次打包都是在 `%TEMP%` 完成的。
+2. **pnpm 默认拦截依赖的 build 脚本**：不把 `electron` 加进 `pnpm-workspace.yaml` 的 `allowBuilds`，`node_modules/electron/dist` 就是空的（`pnpm add` 会「成功」但 Electron 起不来）。已加 `electron: true`，并显式 `electron-winstaller: false`（打包目标是 NSIS，不需要 Squirrel）。
+
+**ADR-15 风险注（需在 S3-APP-01 完工后复测）**：空白页已占 **329.8 MB**，距 400 MB 阈值只剩 70 MB；接上 React 工作台、Fastify 服务与随包 PG/Redis 后超线概率高。ADR-15 的推翻条件是「冷启动 >3 s 或常驻内存 >400 MB **且用户不接受**」，因此触发后仍需用户裁决（转 Tauri 追加 3–5 人日）。本轮不据此改壳。
+
 ## 3. 随包启动必须处理的 cygwin Redis 路径口径
 
 **已知前提**：`ops/lib/redis-dev.ts` 里已留有一条 2026-10-20 的实测注释——cygwin 程序传 Windows 绝对路径会被拼成
@@ -120,15 +142,15 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 | 未测 | 缺什么 | 复现/推进命令 |
 |---|---|---|
-| ① 最小包、安装包体积、冷启动、常驻内存 | 需要 `electron` + `electron-builder`（约 151 MB 下载，且会改根 `devDependencies` 与 lockfile） | `pnpm add -D -w electron electron-builder` 后按 ADR-15 写 `apps/desktop/src/main` + `service-host.ts`（`fork` 服务子进程 + 就绪探测），再 `pnpm --filter @novel/desktop build` 出包计时 |
+| 冷机首启、安装/卸载实测、跨机器 | 需要重启后首启与真机安装 | 运行 `novel-agent-*-setup.exe` 走完安装向导（同时验证数据目录与卸载残留），并在重启后立刻测首帧；本轮只测了热缓存下的 `win-unpacked` 与打包产物 |
 | ⑤ ADR-15 推翻条件 | 同上 | 冷启动：双击到首帧计时（目标 ≤3s）；常驻内存：任务管理器/`process.memoryUsage()` 采样（目标 ≤400MB） |
 | ④ 干净机器 Redis | 需要一台无 PG/Redis/VS 运行库的 Windows 机器 | 在干净机跑 `pnpm desktop:preflight`，比对 §2.2/§2.4 数值；`redis.conf` AOF 冒烟用 `pnpm ops:aof-smoke` |
 | 卸载残留与数据目录保留 | 需要真实安装包 | 按 `planRetention()` 判定：卸载保留 `pgdata/redis/backups`，只删 `logs/runtime.json`（`desktop-bundle.test.ts` 的目录布局 1 条 + 两分支保留策略 1 条已锁） |
-| 自动更新、`safeStorage` | 需要包与签名/机器 | 更新方案候选 `electron-updater`；`safeStorage` 需实测 DPAPI 可用性后才能替换 `MemoryVault` 的桌面态 |
+| 自动更新 | 需要接 `electron-updater` 与更新源 | 本轮只给出候选（`electron-updater` + 静态更新源），未接线、未测；`safeStorage` 已测可用（§2.5） |
 
 ## 6. 与既有文档的口径差（只登记，不擅改）
 
-1. 任务分解 ③ 的「安装包增量 预期 +150~180MB」与实测「存储二进制未压缩 86.5 MB / 压缩后约 43~52 MB」不同口径（前者像总量）。等 ① 出包后用真实数值一次性收口，不提前改验收线。
+1. 任务分解 ③ 的「安装包增量 预期 +150~180MB」与实测不符（实测增量 20.2 MB、整包 132.4 MB，见 §2.1/§2.5）；等 S3-APP-01 定稿后再一次性改写验收线，本报告不擅自改任务表原文。
 2. ADR-21 的「首启 initdb 30–60s」在开发机实测 7–8.4s；保留该区间作为**上界保护**（机械盘/杀软下仍可能落入），不据此缩小首启向导的进度设计。
 3. PRD 附录 7.4 的样本区间与 FR-05 段数无关注释见架构 v1.8（本文件不涉及）。
 
@@ -136,4 +158,5 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v1.1 | 2026-10-23 | **补 ①⑤ 的实测（Electron 45 最小包 + NSIS 安装包）**：新增 §2.5（首帧 161/204 ms、常驻 316.8/329.8 MB、safeStorage async 往返、shell 安装包 112.2 MB、含运行时 132.4 MB、解包 460.6 MB、签名 NotSigned、两条环境事实）；§2.1 的「推算 43~52 MB 增量 / 190~210 MB 总量」被实测取代（增量 20.2 MB、总量 132.4 MB）；结论表 ① 改实测通过、⑤ 给出阈值读数并加 ADR-15 风险注、整体判定改「本机 pass + 干净机器 observe」；§5 未测项收窄为冷机/安装向导/干净机器/自动更新 |
 | v1.0 | 2026-10-22 | 首版：②③④ 的本机实测数据（子集 86.5 MB、initdb 7–8.4s、端口降级 5434/6381、PG/Redis 子集真起真停 + 三扩展可建）；①⑤ 与 ④ 干净机器部分列为未测并给复现命令；§3 把 2026-10-20 已记录的 cygwin 路径规避补成随包可用的 `/cygdrive` 口径并落 `toCygdrivePath()`；§4 登记 PG 依赖机器 VC++ 运行库的待决项（含 2.3 MB 自带方案）；§6 登记两处与任务表/ADR 的口径差 |

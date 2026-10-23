@@ -6,6 +6,11 @@ packages:
 # esbuild 需要其 postinstall 放置平台二进制，否则 vite build / vitest 无法运行。
 allowBuilds:
   esbuild: true
+  # Electron 的 postinstall 才是真正下载运行包的那一步（pnpm 默认拦截 build 脚本，
+  # 拦掉后 node_modules/electron/dist 是空的，直到手工跑 install.js 才补上）。
+  electron: true
+  # 打包目标是 NSIS，不需要 Squirrel 的 electron-winstaller 落地二进制。
+  electron-winstaller: false
 
 # 链接器选择（2026-10-20 实测决策）：
 # 本机 pnpm 12.11.2 的原生链接器（@pnpm/exe.win32-x64）在 isolated 模式下

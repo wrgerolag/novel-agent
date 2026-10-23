@@ -2,20 +2,37 @@
   "name": "@novel/desktop",
   "version": "0.1.0",
   "private": true,
-  "type": "module",
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
-  "exports": {
-    ".": "./src/index.ts",
-    "./package.json": "./package.json"
-  },
+  "description": "Electron 桌面壳（S3-INF-01 最小可运行包；服务宿主与打包流程由 S3-APP-01 补全）",
+  "type": "commonjs",
+  "main": "dist/main.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run --passWithNoTests"
+    "build": "tsc -p tsconfig.json",
+    "start": "pnpm build && electron .",
+    "spike": "pnpm build && electron . --spike",
+    "pack": "pnpm build && electron-builder --dir",
+    "dist": "pnpm build && electron-builder --win nsis"
   },
-  "devDependencies": {
-    "@types/node": "^22",
-    "typescript": "~5.6",
-    "vitest": "^2"
+  "build": {
+    "appId": "com.novel.agent",
+    "productName": "NovelAgent",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "src/renderer/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "artifactName": "novel-agent-${version}-setup.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false
+    }
   }
 }

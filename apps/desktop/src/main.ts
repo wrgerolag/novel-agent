@@ -1,0 +1,213 @@
+/**
+ * Electron 桌面壳 · 最小可运行包（S3-INF-01 ①）。
+ *
+ * 只证明 ADR-15 的三件事在这一台机器上成立：
+ * 主进程不承载业务 → `fork` 一个 Node 子进程跑服务 → 子进程回报就绪后开窗。
+ * 真正的服务宿主（Fastify、PG/Redis 生命周期、首启向导）归 S3-APP-01。
+ *
+ * `--spike` 模式：开窗、采样、写 JSON、自动退出，便于无人值守测量；
+ * 手动运行（不带 --spike）则常驻，窗口里显示子进程状态与端口。
+ */
+import { fork, type ChildProcess } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { BrowserWindow, app, safeStorage } from 'electron';
+
+interface SpikeReport {
+  readonly electron: string;
+  readonly node: string;
+  readonly chrome: string;
+  readonly platform: string;
+  readonly tAppReadyMs: number;
+  readonly tChildReadyMs: number | null;
+  readonly tWindowLoadedMs: number | null;
+  readonly coldStartMs: number | null;
+  readonly childExitCode: number | null;
+  readonly childError: string | null;
+  readonly residentMb: number | null;
+  readonly processCount: number;
+  readonly safeStorageAvailable: boolean;
+  readonly safeStorageRoundTrip: boolean;
+  readonly safeStorageError: string | null;
+  readonly safeStorageApi: 'async' | 'sync' | 'none';
+  readonly spike: boolean;
+}
+
+const spike = process.argv.includes('--spike');
+const startedAt = Date.now();
+const childPath = join(__dirname, 'service', 'health-server.js');
+
+let tAppReadyMs = -1;
+let tChildReadyMs: number | null = null;
+let tWindowLoadedMs: number | null = null;
+let childPort: number | null = null;
+let child: ChildProcess | null = null;
+let childExitCode: number | null = null;
+let childError: string | null = null;
+let encryptionAvailable: boolean | null = null;
+
+function sampleMemory(): { residentMb: number; processCount: number } {
+  const metrics = app.getAppMetrics();
+  const kb = metrics.reduce((sum, metric) => sum + metric.memory.workingSetSize, 0);
+  return { residentMb: Number((kb / 1024).toFixed(1)), processCount: metrics.length };
+}
+
+async function safeStorageProbe(): Promise<{
+  available: boolean;
+  roundTrip: boolean;
+  error: string | null;
+  api: 'async' | 'sync' | 'none';
+}> {
+  const probe = 'novel-agent-safe-storage-probe';
+  try {
+    // Electron 45 起同步 API 废弃，异步版同样走 DPAPI；S3-APP-01 换真实密钥存储时用这一组。
+    const available = await safeStorage.isAsyncEncryptionAvailable();
+    if (!available) return { available, roundTrip: false, error: 'DPAPI 不可用', api: 'none' };
+
+    const encrypted = await safeStorage.encryptStringAsync(probe);
+    // Electron 45 的异步解密返回 { result, shouldReEncrypt }，不是一个裸字符串——
+    // 直接 String() 会得到 [object Object] 并把可用的加密通道误判成不可用。
+    const decrypted = await safeStorage.decryptStringAsync(encrypted);
+    if (decrypted.result === probe) {
+      return { available, roundTrip: true, error: null, api: 'async' };
+    }
+    const text = decrypted.result;
+
+    // 异步 API 往返不一致时退回同步版并记录现象：这条差异要带给 S3-APP-01，
+    // 不能因为「换了个 API 就默认等价」把可用的加密通道判死。
+    const syncOk = safeStorage.decryptString(safeStorage.encryptString(probe)) === probe;
+    return {
+      available,
+      roundTrip: syncOk,
+      error: `async 往返不一致（解密得到 ${JSON.stringify(text.slice(0, 40))}），已用同步 API 复核`,
+      api: 'sync',
+    };
+  } catch (error) {
+    return { available: false, roundTrip: false, error: (error as Error).message, api: 'none' };
+  }
+}
+
+async function report(windowLoaded: boolean, memory: { residentMb: number; processCount: number }): Promise<SpikeReport> {
+  const probe = await safeStorageProbe();
+  return {
+    electron: process.versions.electron ?? 'unknown',
+    node: process.versions.node,
+    chrome: process.versions.chrome ?? 'unknown',
+    platform: `${process.platform}-${process.arch}`,
+    tAppReadyMs,
+    tChildReadyMs,
+    tWindowLoadedMs,
+    // 冷启动口径 = 进程启动到首帧（did-finish-load），不是「采样结束」；采样等待不计入。
+    coldStartMs: windowLoaded ? tWindowLoadedMs : null,
+    childExitCode,
+    childError,
+    residentMb: memory.residentMb,
+    processCount: memory.processCount,
+    safeStorageAvailable: probe.available,
+    safeStorageRoundTrip: probe.roundTrip,
+    safeStorageError: probe.error,
+    safeStorageApi: probe.api,
+    spike,
+  };
+}
+
+async function finish(window: BrowserWindow | null, memory: { residentMb: number; processCount: number }): Promise<void> {
+  const payload = await report(tWindowLoadedMs !== null, memory);
+  const out = process.env.NOVEL_SPIKE_OUT ?? join(tmpdir(), 'novel-desktop-spike.json');
+  writeFileSync(out, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  console.log(`[desktop] spike report → ${out}`);
+  console.log(JSON.stringify(payload, null, 2));
+  if (window !== null) window.destroy();
+  child?.kill();
+  app.quit();
+}
+
+void app.whenReady().then(() => {
+  tAppReadyMs = Date.now() - startedAt;
+  app.on('window-all-closed', () => {
+    app.quit();
+  });
+
+  child = fork(childPath, [], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  child.on('message', (message: unknown) => {
+    const data = message as { type?: string; port?: number };
+    if (data.type === 'ready') {
+      tChildReadyMs = Date.now() - startedAt;
+      childPort = data.port ?? null;
+    }
+  });
+  child.on('error', (error) => {
+    childError = error.message;
+  });
+  child.on('exit', (code) => {
+    childExitCode = code;
+    if (tChildReadyMs === null && childError === null) childError = `子进程提前退出（code=${String(code)}）`;
+  });
+
+  // 窗口不等子进程：先证明壳能起来，再把子进程状态显示出来。
+  const window = new BrowserWindow({
+    width: 1024,
+    height: 720,
+    show: !spike,
+    title: 'Novel Agent',
+    webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
+  });
+
+  window.webContents.on('did-finish-load', () => {
+    tWindowLoadedMs = Date.now() - startedAt;
+    const refresh = (): void => {
+      if (encryptionAvailable !== null) {
+        render();
+        return;
+      }
+      void safeStorage
+        .isAsyncEncryptionAvailable()
+        .then((value) => {
+          encryptionAvailable = value;
+          render();
+        })
+        .catch(() => undefined);
+    };
+    const render = (): void => {
+      const memory = sampleMemory();
+      window.webContents
+        .executeJavaScript(
+          `window.renderStatus(${JSON.stringify({
+            electron: process.versions.electron ?? '',
+            tAppReadyMs,
+            tChildReadyMs,
+            tWindowLoadedMs,
+            childPort,
+            childError,
+            residentMb: memory.residentMb,
+            processCount: memory.processCount,
+            safeStorage: encryptionAvailable ?? false,
+          })})`,
+        )
+        .catch(() => undefined);
+    };
+    refresh();
+    const timer = setInterval(refresh, 1000);
+    window.on('closed', () => {
+      clearInterval(timer);
+    });
+    if (spike) {
+      // 等子进程就绪或 8s 超时，再留 1.5s 让内存采样稳定（冷启动口径是「到首帧」，已单独记录）。
+      const deadline = Date.now() + 8000;
+      const waitReady = (): void => {
+        if (tChildReadyMs !== null || Date.now() > deadline) {
+          setTimeout(() => {
+            void finish(window, sampleMemory());
+          }, 1500);
+          return;
+        }
+        setTimeout(waitReady, 100);
+      };
+      waitReady();
+    }
+  });
+
+  void window.loadFile(join(__dirname, '..', 'src', 'renderer', 'index.html'));
+});

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>Novel Agent · 桌面壳自检</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body { font: 14px/1.7 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; margin: 24px; }
+      h1 { font-size: 18px; margin: 0 0 4px; }
+      .hint { opacity: .65; margin: 0 0 16px; }
+      dl { display: grid; grid-template-columns: 160px 1fr; gap: 6px 12px; max-width: 720px; }
+      dt { opacity: .7; }
+      dd { margin: 0; font-variant-numeric: tabular-nums; }
+      .ok { color: #1a7f37; }
+      .bad { color: #b42318; }
+      pre { margin-top: 18px; padding: 12px; background: rgba(127,127,127,.12); border-radius: 6px; overflow: auto; }
+    </style>
+  </head>
+  <body>
+    <h1>桌面壳自检（S3-INF-01）</h1>
+    <p class="hint">本页只验证「Electron 主进程 → fork 服务子进程 → 就绪探测」这条链路；业务页面由 S3-APP-01 接入本地服务后承载。</p>
+    <dl>
+      <dt>Electron</dt><dd id="electron">—</dd>
+      <dt>主进程就绪</dt><dd id="appReady">—</dd>
+      <dt>服务子进程就绪</dt><dd id="childReady">—</dd>
+      <dt>首帧完成</dt><dd id="loaded">—</dd>
+      <dt>子进程端口</dt><dd id="port">—</dd>
+      <dt>常驻内存</dt><dd id="memory">—</dd>
+      <dt>进程数</dt><dd id="procs">—</dd>
+      <dt>safeStorage（DPAPI）</dt><dd id="safe">—</dd>
+      <dt>子进程异常</dt><dd id="error">—</dd>
+    </dl>
+    <pre id="raw">等待主进程采样…</pre>
+    <script>
+      window.renderStatus = (status) => {
+        const set = (id, text, good) => {
+          const node = document.getElementById(id);
+          node.textContent = text;
+          node.className = good === undefined ? '' : good ? 'ok' : 'bad';
+        };
+        set('electron', status.electron || 'unknown');
+        set('appReady', `${status.tAppReadyMs} ms`);
+        set('childReady', status.tChildReadyMs === null ? '未就绪（8s 内未回报）' : `${status.tChildReadyMs} ms`, status.tChildReadyMs !== null);
+        set('loaded', status.tWindowLoadedMs === null ? '—' : `${status.tWindowLoadedMs} ms`);
+        set('port', status.childPort === null ? '—' : String(status.childPort));
+        set('memory', `${status.residentMb} MB`);
+        set('procs', String(status.processCount));
+        set('safe', status.safeStorage ? '可用' : '不可用', status.safeStorage);
+        set('error', status.childError === null ? '无' : status.childError, status.childError === null);
+        document.getElementById('raw').textContent = JSON.stringify(status, null, 2);
+      };
+    </script>
+  </body>
+</html>
