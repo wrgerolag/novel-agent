@@ -82,15 +82,22 @@ async function pathFreeBytes(
 
 /** 建运行时（默认用真实探针；probe 模式下已注册替身优先）。 */
 export function createDoctorRuntime(config: AppConfig, logger: Logger): DoctorRuntime {
+  const throttled = createThrottledLog(logger);
   const dbOverride = getOverride<DbProbe>('db');
-  const pool: PgPool | null = dbOverride ? null : createPgPool(config.databaseUrl);
+  const pool: PgPool | null = dbOverride
+    ? null
+    : createPgPool(config.databaseUrl, 10, (error: Error) => {
+        // EX-22：空闲连接被杀只记一条（30s 内不重复，防日志洪水），可用性判定仍归 DbProbe.ping()。
+        throttled('pool-idle-error', 'warn', 'PG 池空闲连接异常（已由 pool 监听吞掉，进程不退出）', {
+          err: error.message,
+        });
+      });
   const dbProbe: DbProbe = dbOverride ?? createPgProbe(pool as PgPool);
   const redisProbe: RedisProbe = seam('redis', createRedisProbe(config.redisUrl));
   const diskProbe = seam('disk', realDiskProbe);
   const keyVault: KeyVault = seam('keyvault', unconfiguredKeyVault);
   // 桌面版把迁移随服务一起打包，路径由 NOVEL_MIGRATIONS_DIR 指定；Web 版仍用仓库路径。
   const migrationsDir = config.migrationsDir ?? join(config.repoRoot, 'packages/storage/src/migrations');
-  const throttled = createThrottledLog(logger);
 
   /** 角色能力（v1.5）：model_configs.capabilities_json；schema 未就绪 → 全部缺（黄）。 */
   async function checkRoleCapabilities(dbOk: boolean): Promise<RoleCapabilityStatus[]> {

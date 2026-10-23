@@ -16,7 +16,7 @@
     "dev-down": "tsx ops/dev-down.ts",
     "build": "pnpm -r build && tsc -p ops/tsconfig.json --noEmit",
     "test": "vitest run --passWithNoTests",
-    "e2e": "vitest run packages/e2e/src/main-flow.e2e.test.ts",
+    "e2e": "vitest run packages/e2e",
     "eval": "tsx ops/eval.ts",
     "style:check": "tsx ops/ai-style.ts --mode=check",
     "eval:style": "tsx ops/ai-style.ts --mode=eval",

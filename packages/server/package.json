@@ -11,9 +11,11 @@
     "./authoring/runtime": "./src/authoring/runtime.ts",
     "./chapter/runtime": "./src/chapter/runtime.ts",
     "./transfer/runtime": "./src/transfer/runtime.ts",
+    "./backup/runtime": "./src/backup/runtime.ts",
     "./routes/api.route": "./src/routes/api.route.ts",
     "./routes/chapter.route": "./src/routes/chapter.route.ts",
     "./routes/transfer.route": "./src/routes/transfer.route.ts",
+    "./routes/backup.route": "./src/routes/backup.route.ts",
     "./config": "./src/config.ts",
     "./logger": "./src/logger.ts",
     "./package.json": "./package.json"

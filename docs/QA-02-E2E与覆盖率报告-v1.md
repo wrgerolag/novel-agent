@@ -52,8 +52,12 @@
 
 ```bash
 pnpm test:coverage   # 覆盖率 + 门槛（失败时退出码 1）
-pnpm e2e             # E2E 主流程 3 连跑
+pnpm e2e             # E2E 门禁：主流程 3 连跑 + 12 项冒烟清单（v1.2 起）
 pnpm test            # 全量（含集成/E2E/UI）
 ```
 
 环境前提：PG 5433（`novel_agent_test`）与 Redis 6380 已启动（`pnpm test:env-up`）。
+
+## 5. 追加（2026-10-23，v1.2）
+
+`pnpm e2e` 从「只跑 `main-flow.e2e.test.ts` 一条」改为跑 `packages/e2e` 整个目录，纳入 `S3-APP-01` ⑦ 的 12 项冒烟清单（`desktop-smoke.e2e.test.ts`，12 项各 1 条 + 真实网络 0 次，共 13 条）。当前读数：**2 文件 / 14 条全绿，14.73s**；备份与恢复两项跑真 `pg_dump` / `pg_restore --clean`，只打 `127.0.0.1:5433/novel_agent_e2e`（连接串在用任何备份动作前先由 `assertE2eDatabase` 校验，另有 `probes/guard.test.ts` 的静态断言盯住源码，防止退化成连开发库）。

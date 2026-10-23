@@ -130,4 +130,25 @@ describe('故障注入护栏', () => {
     const source = readFileSync('packages/storage/src/probes/pg-cluster-probe.ts', 'utf8');
     expect(source).toMatch(/constructor\([\s\S]{0,200}assertTestClusterPort\(/);
   });
+
+  it('EX-22 池守卫不可丢：createPgPool 必须同时接住池级与已 checkout 客户端的 error', () => {
+    const source = readFileSync('packages/storage/src/drivers/pg/pool.ts', 'utf8');
+    // 架构 §10 EX-22 的捕获层写着「全局 pool.on('error')」，此前代码里没有：
+    // 空闲连接被杀即 uncaughtException，与「进程不退出」的降级语义相反。
+    expect(source).toMatch(/pool\.on\('error'/);
+    // pg 的 idleListener 只覆盖池内空闲客户端；事务/请求中的客户端要单独挂，同样不能裸抛。
+    expect(source).toMatch(/pool\.on\('connect'/);
+    expect(source).toMatch(/client\.on\('error'/);
+  });
+
+  it('12 项冒烟套件的备份/恢复只能打 5433 的 novel_agent_e2e', () => {
+    const source = readFileSync('packages/e2e/src/desktop-smoke.e2e.test.ts', 'utf8');
+    // 备份/恢复跑真 pg_dump/pg_restore --clean；误连开发库等于清掉用户真实的书，
+    // 所以「先校验连接串再动手」必须留在源码里，而不只写在注释上。
+    expect(source).toMatch(/assertE2eDatabase\(e2eUrl\)/);
+    expect(source).toMatch(/DATABASE_URL_E2E=/);
+    expect(source).toMatch(/novel_agent_e2e/u);
+    expect(source).toMatch(/port !== '5433'/u);
+    expect(source).not.toMatch(/DATABASE_URL=/);
+  });
 });

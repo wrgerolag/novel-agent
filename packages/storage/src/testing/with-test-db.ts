@@ -203,11 +203,17 @@ export async function withTestDb(options: WithTestDbOptions = {}): Promise<TestD
     application_name: 'novel-agent-test-lock',
     connectionTimeoutMillis: 3_000,
   });
+  // EX-22 / 57P01：`pg_restore --clean` 与 `pg_terminate_backend` 会踢掉本库全部空闲连接，
+  // 含这把 advisory lock 的连接。无 `error` 监听即 uncaughtException（实测会打断整个测试文件）。
+  lockPool.on('error', () => undefined);
   let lockClient: PoolClient | null = null;
   let pool: Pool | null = null;
 
   try {
     lockClient = await lockPool.connect();
+    // 这把锁连接是**已 checkout** 的客户端，pg 的 idleListener 不覆盖它；
+    // 恢复类用例（`pg_restore --clean` / `pg_terminate_backend`）会把它杀掉 → 无监听即 uncaughtException。
+    lockClient.on('error', () => undefined);
     await lockClient.query('SELECT pg_advisory_lock(20261020, $1)', [workerId]);
 
     await ensureSchema(rawUrl, schema, recreate);
@@ -219,6 +225,8 @@ export async function withTestDb(options: WithTestDbOptions = {}): Promise<TestD
       application_name: 'novel-agent-test',
       connectionTimeoutMillis: 3_000,
     });
+    // 同 lockPool：恢复/踢连接时 idle client 的 error 必须有人接，否则抛到进程外层。
+    pool.on('error', () => undefined);
     await proveTestConnection(pool, dbName, schema, expectedPort);
     await runMigrations(pool, MIGRATIONS_DIR, `test-with-test-db:${kind}`);
 
