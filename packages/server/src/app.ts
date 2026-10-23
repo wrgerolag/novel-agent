@@ -16,6 +16,7 @@ import { chapterRoutes } from './routes/chapter.route';
 import { transferRoutes } from './routes/transfer.route';
 import { promptRoutes } from './routes/prompt.route';
 import { backupRoutes } from './routes/backup.route';
+import { registerUi } from './ui/static';
 import { createOpsRuntime, type OpsRuntime } from './ops/runtime';
 import type { DoctorRuntime } from './doctor/runtime';
 import type { AuthoringRuntime } from './authoring/runtime';
@@ -88,7 +89,11 @@ export async function createApp(options: AppOptions): Promise<FastifyInstance> {
 
   const ops = options.ops ?? createOpsRuntime(options.config, { logger, pool: options.doctor.pool });
 
-  await app.register(healthRoutes, { doctor: options.doctor });
+  await app.register(healthRoutes, {
+    doctor: options.doctor,
+    // 桌面版：`/` 交给 UI 静态；Web 版保留根健康 JSON（既有行为不变）。
+    serveRoot: options.config.uiDir === null,
+  });
   await app.register(opsRoutes, { ops });
   if (options.authoring !== undefined) {
     await app.register(apiRoutes, {
@@ -115,6 +120,10 @@ export async function createApp(options: AppOptions): Promise<FastifyInstance> {
       runtime: options.transfer,
       logger,
     });
+  }
+  if (options.config.uiDir !== null) {
+    // 桌面版：UI 由服务自己托管（Web 版不设该环境变量，行为不变）。
+    await registerUi(app, options.config.uiDir);
   }
   if (options.backup !== undefined) {
     await app.register(backupRoutes, {

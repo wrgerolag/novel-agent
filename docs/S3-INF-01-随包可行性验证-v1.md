@@ -1,9 +1,9 @@
-# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.3
+# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.4
 
 | 项目 | 内容 |
 |---|---|
 | 文档名称 | S3-INF-01-随包可行性验证-v1.md（文件名固定，文内版本递增） |
-| 版本 | v1.3 |
+| 版本 | v1.4 |
 | 日期 | 2026-10-23 |
 | 上游 | 《任务分解与分工》**v1.12** 的 `S3-INF-01`（验收 ①~⑥）；《架构设计》**v1.12** 的 ADR-15（壳）、ADR-20（Redis 角色边界）、ADR-21 路径 A（随包捆绑）、§11 部署前提；《PRD》v1.4 FR-21 |
 | 复现 | 存储侧：`pnpm desktop:preflight`（全项）；壳与安装包：`apps/desktop` 的 `pnpm --filter @novel/desktop spike` / `pnpm bundle:runtime --out=…` / `npx electron-builder --win nsis --config <临时配置>`；机器可读结果落 `bench/reports/` |
@@ -150,6 +150,25 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 > 仍缺：UI 静态托管与窗口载入（服务目前不 serve `packages/ui/dist`）、首启向导（initdb 进度与端口降级提示）、安装/卸载实测、签名与自动更新。
 
+### 2.8 窗口载入真实 UI（本机实测，2026-10-23）
+
+桌面版没有第二个静态服务进程：`NOVEL_UI_DIR` 指向 `packages/ui/dist` 时，Fastify 在根路径托管 UI，窗口在服务就绪后 `loadURL(origin)`；启动期与失败兜底仍显示自检页。
+
+| 项 | 实测 |
+|---|---|
+| 首帧（自检页） | 241 ms |
+| 运行时就绪 | 10.83 s（initdb 见 §2.7 的 10–12 s 区间） |
+| 服务就绪 | 12.04 s（服务自身启动 693 ms） |
+| **真实 UI 载入** | **12.14 s**（服务就绪后约 100 ms） |
+| 常驻内存 | **371.6 MB**（自检页 324.8 MB → 真实 UI +46.8 MB） |
+| 退出残留 | 无（5434 / 6379 / 7801 均不再响应） |
+
+**路由纪律（实测踩到的坑）**：`healthRoutes` 本来就注册了 `GET /` 返回健康 JSON，而 find-my-way 的**静态路由优先于通配**，所以静态插件后注册也无法接管 `/`——第一版桌面窗口拿到的是 `{"name":"novel-agent"}` 而不是界面。现在 `healthRoutes` 增加 `serveRoot` 开关：桌面模式（`NOVEL_UI_DIR` 存在）不注册根健康 JSON，`/doctor` 与 `/api/*` 行为不变；Web 版（无该环境变量）保持原样。
+
+**ADR-15 内存余量更新**：真实 UI 下常驻 371.6 MB，距 400 MB 阈值仅剩 **28 MB**；再接入任务中心/流水线等重页面后大概率先超线，需要在 S3-APP-01 收尾时按同一口径复测并触发裁决。
+
+> 仍缺：首启向导（initdb 进度与端口降级提示）、安装/卸载实测、签名与自动更新。
+
 ## 3. 随包启动必须处理的 cygwin Redis 路径口径
 
 **已知前提**：`ops/lib/redis-dev.ts` 里已留有一条 2026-10-20 的实测注释——cygwin 程序传 Windows 绝对路径会被拼成
@@ -197,6 +216,7 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v1.4 | 2026-10-23 | **补 §2.8：窗口载入真实 UI 的实测**——`NOVEL_UI_DIR` 由服务托管静态资源，UI 在服务就绪后约 100 ms 载入（总 12.14 s）；常驻 371.6 MB（真实 UI 比自检页 +46.8 MB，距 ADR-15 的 400 MB 只剩 28 MB）。记录路由纪律：health 的 `GET /` 静态优先于通配，桌面模式需 `serveRoot=false`，`/doctor` 与 `/api/*` 不变 |
 | v1.3 | 2026-10-23 | **补 §2.7：真实 Fastify 服务宿主实测**——3.8 MB esbuild 单文件（ESM + createRequire 横幅，修复 `pg` 动态 require）、首次自建 `novel_agent` 库、`/doctor` 探活 737 ms、总就绪 14.90 s（initdb 12.24 s）、首帧 374 ms、退出后 5434/6379/7801 无残留；UI 静态托管与首启向导仍未做 |
 | v1.2 | 2026-10-23 | **补 §2.6：桌面壳接入随包运行时的实测**（首帧 281 ms / 运行时就绪 11.97 s（initdb 10.85 s）/ 退出无残留），并记录三条实现坑与一条环境事实：主进程同步 exec 会把首帧拖到 19.9 s；`pg_ctl` 用 `execFile` 会等 postmaster 继承的管道、实测拖成 132 s，必须 `spawn + stdio ignore`；停止需共享 Promise 且先于窗口销毁，否则 `app.exit` 掐断 `pg_ctl stop` 留下孤儿 PG；自动化环境需 `unset ELECTRON_RUN_AS_NODE`。真实服务宿主与首启向导仍未做 |
 | v1.1 | 2026-10-23 | **补 ①⑤ 的实测（Electron 45 最小包 + NSIS 安装包）**：新增 §2.5（首帧 161/204 ms、常驻 316.8/329.8 MB、safeStorage async 往返、shell 安装包 112.2 MB、含运行时 132.4 MB、解包 460.6 MB、签名 NotSigned、两条环境事实）；§2.1 的「推算 43~52 MB 增量 / 190~210 MB 总量」被实测取代（增量 20.2 MB、总量 132.4 MB）；结论表 ① 改实测通过、⑤ 给出阈值读数并加 ADR-15 风险注、整体判定改「本机 pass + 干净机器 observe」；§5 未测项收窄为冷机/安装向导/干净机器/自动更新 |

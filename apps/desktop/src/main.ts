@@ -55,6 +55,7 @@ interface SpikeReport {
   readonly tRuntimeReadyMs: number | null;
   readonly service: ServiceStatus | null;
   readonly tServiceReadyMs: number | null;
+  readonly tUiLoadedMs: number | null;
   readonly spike: boolean;
 }
 
@@ -75,8 +76,10 @@ let encryptionAvailable: boolean | null = null;
 let runtime: RuntimeHandles | null = null;
 let runtimeStatus: RuntimeStatus | null = null;
 let service: ServiceHandles | null = null;
+let mainWindow: BrowserWindow | null = null;
 let serviceStatus: ServiceStatus | null = null;
 let tServiceReadyMs: number | null = null;
+let tUiLoadedMs: number | null = null;
 let dbCreated = false;
 
 /** 解包后的运行时目录：打包态在 resources/runtime；开发态由 NOVEL_RUNTIME_ROOT 指定。 */
@@ -85,6 +88,14 @@ function runtimeRoot(): string {
   if (fromEnv !== undefined && fromEnv !== '') return fromEnv;
   if (app.isPackaged) return join(process.resourcesPath, 'runtime');
   return join(__dirname, '..', '..', '..', 'build', 'runtime');
+}
+
+/** UI 静态目录：打包态在 resources/ui；开发态优先 NOVEL_UI_DIR，否则用仓库内 ui/dist。 */
+function uiDir(): string {
+  const fromEnv = process.env.NOVEL_UI_DIR;
+  if (fromEnv !== undefined && fromEnv !== '') return fromEnv;
+  if (app.isPackaged) return join(process.resourcesPath, 'ui');
+  return join(__dirname, '..', '..', '..', 'packages', 'ui', 'dist');
 }
 
 /** 数据根：ADR-21 定的是 %LOCALAPPDATA%，Electron 默认的 userData 在 %APPDATA%，故显式取前者。 */
@@ -118,6 +129,7 @@ async function startBundledRuntime(): Promise<void> {
       entry: join(__dirname, "service", "server.mjs"),
       databaseUrl: `postgres://postgres@127.0.0.1:${String(handles.ports.pg)}/novel_agent`,
       redisUrl: handles.redisUrl,
+      uiDir: uiDir(),
       log: (line) => console.log(`[desktop] ${line}`),
     });
     service = started;
@@ -129,6 +141,8 @@ async function startBundledRuntime(): Promise<void> {
       dbCreated,
       error: null,
     };
+    // 服务就绪后把窗口切到真实 UI（状态页只用于启动期与失败兜底）。
+    if (mainWindow !== null && !mainWindow.isDestroyed()) void mainWindow.loadURL(started.origin);
   } catch (error) {
     const message = (error as Error).message;
     if (runtimeStatus?.ok === true) {
@@ -211,6 +225,7 @@ async function report(windowLoaded: boolean, memory: { residentMb: number; proce
     tRuntimeReadyMs,
     service: serviceStatus,
     tServiceReadyMs,
+    tUiLoadedMs,
     spike,
   };
 }
@@ -287,8 +302,10 @@ void app.whenReady().then(() => {
     webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
   });
 
+  mainWindow = window;
   window.webContents.on('did-finish-load', () => {
-    tWindowLoadedMs = Date.now() - startedAt;
+    if (tWindowLoadedMs === null) tWindowLoadedMs = Date.now() - startedAt;
+    else tUiLoadedMs = Date.now() - startedAt;
     const refresh = (): void => {
       if (encryptionAvailable !== null) {
         render();

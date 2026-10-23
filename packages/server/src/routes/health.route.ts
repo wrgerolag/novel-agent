@@ -9,6 +9,8 @@ import type { DoctorRuntime } from '../doctor/runtime';
 /** /doctor 路由插件（响应体为 DoctorReport）。 */
 export const healthRoutes: FastifyPluginAsync<{
   doctor: DoctorRuntime;
+  /** 桌面版由 UI 静态托管占用 `/`，此时不注册根健康 JSON（见 app.ts）。 */
+  serveRoot?: boolean;
 }> = async (fastify: FastifyInstance, options) => {
   fastify.get('/doctor', async (_request, reply) => {
     const report = await options.doctor.runDoctor();
@@ -17,9 +19,11 @@ export const healthRoutes: FastifyPluginAsync<{
     return reply.send(report);
   });
 
-  fastify.get('/', async () => ({
-    name: 'novel-agent',
-    doctor: '/doctor',
-    status: (await options.doctor.runDoctor()).overall,
-  }));
+  if (options.serveRoot !== false) {
+    fastify.get('/', async () => ({
+      name: 'novel-agent',
+      doctor: '/doctor',
+      status: (await options.doctor.runDoctor()).overall,
+    }));
+  }
 };
