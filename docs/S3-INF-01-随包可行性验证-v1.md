@@ -1,9 +1,9 @@
-# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.6
+# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.7
 
 | 项目 | 内容 |
 |---|---|
 | 文档名称 | S3-INF-01-随包可行性验证-v1.md（文件名固定，文内版本递增） |
-| 版本 | v1.6 |
+| 版本 | v1.7 |
 | 日期 | 2026-10-23 |
 | 上游 | 《任务分解与分工》**v1.12** 的 `S3-INF-01`（验收 ①~⑥）；《架构设计》**v1.12** 的 ADR-15（壳）、ADR-20（Redis 角色边界）、ADR-21 路径 A（随包捆绑）、§11 部署前提；《PRD》v1.4 FR-21 |
 | 复现 | 存储侧：`pnpm desktop:preflight`（全项）；壳与安装包：`apps/desktop` 的 `pnpm --filter @novel/desktop spike` / `pnpm bundle:runtime --out=…` / `npx electron-builder --win nsis --config <临时配置>`；机器可读结果落 `bench/reports/` |
@@ -205,6 +205,25 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 > 安装包（NSIS）与安装/卸载流程未在本轮验证：用户已确认本项目暂不发布，签名与自动更新不处理。
 
+### 2.11 界面 → 服务的同源联通，以及一处「静默空库」缺陷（本机实测，2026-10-23）
+
+在真实窗口里（而不是 curl）发起一次 `fetch('/api/v1/works')` 作为探针，第一次得到 **500**：
+
+```
+{"code":"E_INTERNAL","data":null,"message":"服务内部错误"}
+```
+
+服务日志给出根因：`迁移完成 applied: [] expected: 0`，随后 `relation "works" does not exist`。**迁移目录被硬编码为 `join(config.repoRoot, packages/storage/src/migrations)`**，打包后不存在该路径；而 `loadMigrationFiles` 在 `readdir` 失败时**返回空数组**——于是「0 条迁移」被当成「迁移完成」，服务照常 listen，所有业务接口 500。这就是「库内字段相等 ≠ 链路生效」的又一变体：没有任何日志级别报错，只有真正打一次接口才暴露。
+
+**修复**：
+1. `loadMigrationFiles` 对「目录不存在」与「目录里没有 .sql」**直接抛错**（迁移是启动序的第 4 步，找不到文件必须拒绝启动，符合 EX-14 的「失败即拒绝启动」）。
+2. 新增 `NOVEL_MIGRATIONS_DIR`：桌面版由 `service-host` 注入 `dist/service/migrations`，构建时把 `packages/storage/src/migrations/*.sql` 拷进该目录；`applyMigrations` 与 `/doctor` 的 checksum 项都走同一个解析（`config.migrationsDir ?? 仓库路径`）。
+3. 单测锁定：目录不存在 → `迁移目录不存在`；空目录 → `迁移目录为空`。
+
+修复后同源探针：**`/api/v1/works` → 200**，`{"data":{"items":[],"nextCursor":null}}`（空库的首屏是正确的空列表，不是报错）。
+
+> 本轮打包态（§2.10）的验收数据因此需要补一句：**上一轮 389.3 MB / 15.81 s 是在迁移未执行的空库上测的**；修复后 dev 模式总就绪 14.70 s、服务自启 1.98 s（迁移 16 条）、常驻 360.3 MB。打包态需在 S3-APP-01 收尾复测时一并重测。
+
 ## 3. 随包启动必须处理的 cygwin Redis 路径口径
 
 **已知前提**：`ops/lib/redis-dev.ts` 里已留有一条 2026-10-20 的实测注释——cygwin 程序传 Windows 绝对路径会被拼成
@@ -252,6 +271,7 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v1.7 | 2026-10-23 | **补 §2.11：界面→服务同源联通 + 修「静默空库」**——真实窗口里 `fetch(/api/v1/works)` 首次 500，根因是迁移目录硬编码为仓库路径、`loadMigrationFiles` 找不到目录时**静默返回空数组**，于是「0 条迁移」被当成完成、空库照常 listen。修复：迁移目录不存在/为空一律抛错（EX-14）、新增 `NOVEL_MIGRATIONS_DIR` 并把 SQL 随服务打包、单测锁定；修复后同源探针返回 200 + 空列表。并注明 §2.10 的打包态读数是在修复前的空库上测的，收尾需重测 |
 | v1.6 | 2026-10-23 | **补 §2.10：打包布局端到端跑通**——`resources/{app.asar, runtime, ui}` 下直接运行 `NovelAgent.exe`，从 resources 起 PG/Redis 与 UI；解包 473.0 MB；首帧 343 ms；相位 boot 0 → runtime 58 ms → service 14.20 s → ready 15.81 s；`startupPageReady/dbCreated` 均为 true；退出无残留。**常驻 389.3 MB，距 ADR-15 的 400 MB 仅 10.7 MB**，重页面接入后需按推翻条件裁决；安装包与安装/卸载未验证（用户确认暂不发布） |
 | v1.5 | 2026-10-23 | **补 §2.9：首启向导实测**——四步向导 + 端口降级提示 + 失败重试（`app.relaunch`）；相位时间线 boot 0 → runtime 55 ms → service 12.85 s → ready 14.35 s，首帧 283 ms，`startupPageReady: true`，常驻 353.2 MB，退出无残留；同时移除已被真实服务取代的占位健康子进程。发布策略确认暂不处理（不签名、不接自动更新） |
 | v1.4 | 2026-10-23 | **补 §2.8：窗口载入真实 UI 的实测**——`NOVEL_UI_DIR` 由服务托管静态资源，UI 在服务就绪后约 100 ms 载入（总 12.14 s）；常驻 371.6 MB（真实 UI 比自检页 +46.8 MB，距 ADR-15 的 400 MB 只剩 28 MB）。记录路由纪律：health 的 `GET /` 静态优先于通配，桌面模式需 `serveRoot=false`，`/doctor` 与 `/api/*` 不变 |

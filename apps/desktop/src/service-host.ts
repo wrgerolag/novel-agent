@@ -20,6 +20,8 @@ export interface ServiceHostOptions {
   readonly redisUrl: string;
   /** 桌面版 UI 目录；提供后由服务自己托管静态资源。 */
   readonly uiDir?: string;
+  /** 迁移文件目录；桌面版指向随服务打包的副本。 */
+  readonly migrationsDir?: string;
   readonly portCandidates?: readonly number[];
   readonly log?: (line: string) => void;
   readonly readyTimeoutMs?: number;
@@ -88,6 +90,7 @@ export async function startService(options: ServiceHostOptions): Promise<Service
     TEST_REDIS_URL: options.redisUrl,
     E2E_REDIS_URL: options.redisUrl,
     ...(options.uiDir === undefined ? {} : { NOVEL_UI_DIR: options.uiDir }),
+    ...(options.migrationsDir === undefined ? {} : { NOVEL_MIGRATIONS_DIR: options.migrationsDir }),
     ...options.extraEnv,
   };
   // 用 Electron 自带的 Node 跑单文件服务：fork 等价物是 spawn + ELECTRON_RUN_AS_NODE。

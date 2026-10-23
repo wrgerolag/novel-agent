@@ -32,3 +32,8 @@ await build({
     js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);",
   },
 });
+
+// 迁移 SQL 随服务一起打包：桌面版没有仓库，迁移目录必须由 NOVEL_MIGRATIONS_DIR 指过来。
+const { cp } = await import('node:fs/promises');
+await cp('../../packages/storage/src/migrations', 'dist/service/migrations', { recursive: true });
+console.log('copied migrations → dist/service/migrations');

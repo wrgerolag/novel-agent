@@ -88,13 +88,13 @@ export function isNoTransaction(sql: string): boolean {
   return /^\s*--\s*migrate:\s*no-transaction\b/m.test(sql);
 }
 
-/** 读取迁移目录（不存在或为空 → 空列表）。 */
+/** 读取迁移目录；**目录不存在或为空直接失败**——否则打包后路径不对会静默变成空库却报「迁移完成」（实测踩到）。 */
 export async function loadMigrationFiles(dir: string = MIGRATIONS_DIR): Promise<MigrationFile[]> {
   let names: string[];
   try {
     names = await readdir(dir);
-  } catch {
-    return [];
+  } catch (error) {
+    throw new Error(`迁移目录不存在：${dir}（${(error as Error).message}）`);
   }
   const files: MigrationFile[] = [];
   for (const name of sortMigrationIds(names.filter((n) => n.endsWith('.sql')))) {
@@ -105,6 +105,9 @@ export async function loadMigrationFiles(dir: string = MIGRATIONS_DIR): Promise<
       checksum: computeChecksum(sql),
       noTransaction: isNoTransaction(sql),
     });
+  }
+  if (files.length === 0) {
+    throw new Error(`迁移目录为空：${dir}（至少应有 0000_extensions.sql）`);
   }
   return files;
 }

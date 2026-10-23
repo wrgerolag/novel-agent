@@ -88,7 +88,8 @@ export function createDoctorRuntime(config: AppConfig, logger: Logger): DoctorRu
   const redisProbe: RedisProbe = seam('redis', createRedisProbe(config.redisUrl));
   const diskProbe = seam('disk', realDiskProbe);
   const keyVault: KeyVault = seam('keyvault', unconfiguredKeyVault);
-  const migrationsDir = join(config.repoRoot, 'packages/storage/src/migrations');
+  // 桌面版把迁移随服务一起打包，路径由 NOVEL_MIGRATIONS_DIR 指定；Web 版仍用仓库路径。
+  const migrationsDir = config.migrationsDir ?? join(config.repoRoot, 'packages/storage/src/migrations');
   const throttled = createThrottledLog(logger);
 
   /** 角色能力（v1.5）：model_configs.capabilities_json；schema 未就绪 → 全部缺（黄）。 */
@@ -266,7 +267,7 @@ export async function ensureDataDirs(config: AppConfig): Promise<void> {
 export async function applyMigrations(config: AppConfig, pool: PgPool, logger?: Logger) {
   return runMigrations(
     pool,
-    join(config.repoRoot, 'packages/storage/src/migrations'),
+    config.migrationsDir ?? join(config.repoRoot, 'packages/storage/src/migrations'),
     config.version,
     {
       beforeUpgrade: async (pending) => {

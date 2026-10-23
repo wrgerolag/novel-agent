@@ -52,6 +52,8 @@ export interface AppConfig {
   readonly envFile: string | null;
   /** 桌面版 UI 静态目录（NOVEL_UI_DIR）；Web 版为 null，由 vite 独立服务。 */
   readonly uiDir: string | null;
+  /** 迁移文件目录（NOVEL_MIGRATIONS_DIR）；桌面版指向随包副本，Web 版为 null 走仓库路径。 */
+  readonly migrationsDir: string | null;
   /**
    * 平台托管 Key（S2-API-02）：`provider → key`，`'*'` 为通用兜底。
    * 来源：`NOVEL_PLATFORM_KEY`（通用）与 `NOVEL_PLATFORM_KEY_<PROVIDER>`（覆盖）。
@@ -207,6 +209,10 @@ export function loadConfig(
       merged.NOVEL_UI_DIR === undefined || merged.NOVEL_UI_DIR === ''
         ? null
         : resolve(repoRoot, merged.NOVEL_UI_DIR),
+    migrationsDir:
+      merged.NOVEL_MIGRATIONS_DIR === undefined || merged.NOVEL_MIGRATIONS_DIR === ''
+        ? null
+        : resolve(repoRoot, merged.NOVEL_MIGRATIONS_DIR),
     platformKeys: readPlatformKeys(merged),
   };
 }
