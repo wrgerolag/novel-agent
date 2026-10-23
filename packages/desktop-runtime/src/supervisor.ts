@@ -12,7 +12,7 @@
 'use strict';
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
 import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
@@ -195,6 +195,14 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
   const { pgRoot, redisRoot } = resolveBin(options);
   const dirs = dataDirs(options.dataRoot);
 
+  /**
+   * ①「任一步失败不留半成品数据目录」的前提是**分得清是谁建的**：
+   * 只回收本次运行新出现的目录，作者已有的目录与其中内容一律不碰（他可能把数据目录指到别处）。
+   */
+  const dataRootPreexisted = existsSync(options.dataRoot);
+  const createdDirs = [dirs.pgData, dirs.redisData, dirs.backups, dirs.logs].filter(
+    (dir) => !existsSync(dir),
+  );
   for (const dir of [dirs.pgData, dirs.redisData, dirs.backups, dirs.logs]) {
     mkdirSync(dir, { recursive: true });
   }
@@ -291,6 +299,19 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
       /* 首次 initdb 失败等场景 PG 本就没起，忽略停止错误 */
     }
     const logTail = existsSync(pgLogFile) ? readFileSync(pgLogFile, 'utf8').split('\n').slice(-5).join(' / ') : '';
+    // ①：本轮没跑成 initdb 就失败 → 回收本次新建的目录，不留半成品。
+    // initdb 已成功（PG_VERSION 有效）时**绝不清**：那是可复用的库，清掉等于删作者的档。
+    if (!initdbRan) {
+      try {
+        if (dataRootPreexisted) {
+          for (const dir of createdDirs) rmSync(dir, { recursive: true, force: true });
+        } else {
+          rmSync(options.dataRoot, { recursive: true, force: true });
+        }
+      } catch (cleanupError) {
+        log(`清理半成品数据目录失败：${(cleanupError as Error).message}`);
+      }
+    }
     throw new Error(
       `运行时启动失败：${(error as Error).message}${logTail === '' ? '' : `｜postgres.log: ${logTail}`}`,
     );

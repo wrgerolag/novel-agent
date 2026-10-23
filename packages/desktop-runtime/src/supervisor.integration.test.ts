@@ -6,7 +6,7 @@
  * 断言：端口不碰 QA 预留、数据目录落在指定根下、停止后端口释放、URL 与实际端口一致。
  */
 import { connect } from 'node:net';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -112,8 +112,30 @@ describe('S3-APP-01 随包 PG/Redis 生命周期', () => {
         freeBytesAt: async () => 8 * 1024 * 1024,
       }),
     ).rejects.toThrow(/磁盘空间不足/u);
-    // initdb 未跑过 ⇒ 不会有 PG_VERSION，下一轮也不会误判成「已初始化」而带着半套目录启动。
+    // ①：本轮没跑成 initdb 就失败 ⇒ 回收本次新建的目录，不留半成品（连 pgdata 本身都不该在）。
+    expect(existsSync(join(root, 'pgdata'))).toBe(false);
     expect(existsSync(join(root, 'pgdata', 'PG_VERSION'))).toBe(false);
+    // 只回收本次的根，不碰调用方传进来的父目录。
+    expect(existsSync(dataRoot)).toBe(true);
+  }, 30_000);
+
+  it('① 回滚的安全边界：作者已有的目录与其中文件一律不碰', async () => {
+    const root = join(dataRoot, 'appdata-existing');
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, '旧笔记.txt'), '不要删我', 'utf8');
+
+    await expect(
+      startRuntime({
+        runtimeRoot: join(dataRoot, 'runtime-unused'),
+        dataRoot: root,
+        pgRootOverride: PG_ROOT,
+        redisRootOverride: REDIS_ROOT,
+        freeBytesAt: async () => 1024 * 1024,
+      }),
+    ).rejects.toThrow(/磁盘空间不足/u);
+
+    expect(existsSync(join(root, '旧笔记.txt')), '已有的用户文件不得被回滚删掉').toBe(true);
+    expect(existsSync(join(root, 'pgdata')), '本次新建的空目录应被回收').toBe(false);
   }, 30_000);
 
   it('次轮：复用同一数据目录（不再 initdb），端口与首轮一致', async () => {
