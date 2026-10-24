@@ -45,9 +45,11 @@ import { QuickSearchDrawer } from '../features/QuickSearchDrawer';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
 import { ROLE_LABELS } from '../lib/pipeline-capabilities';
+import { alignParagraphs, anchorForRange, outlineEvents } from '../lib/outline-alignment';
 import {
   composeMerged,
   diffParagraphs,
+  splitParagraphs,
   type HunkChoice,
   type ParagraphOp,
 } from '../lib/revision-diff';
@@ -177,6 +179,9 @@ interface PlanInfo {
   readonly infoGain: string | null;
   readonly hook: string | null;
   readonly wordTarget: number | null;
+  /** 批次 6.3：章纲条目（无段号，只能按文本近似匹配）与章功能。 */
+  readonly events: readonly string[];
+  readonly chapterFunction: string | null;
 }
 
 /** 章节树摘要：优先信息增量，其次章末钩；截断到 20 字。 */
@@ -401,6 +406,10 @@ export function WorkspacePage({
             infoGain: chapter.infoGain ?? null,
             hook: chapter.hook ?? null,
             wordTarget: chapter.wordTarget ?? null,
+            events: Array.isArray(chapter.events)
+              ? chapter.events.filter((item): item is string => typeof item === 'string')
+              : [],
+            chapterFunction: chapter.function ?? null,
           });
         }
         setPlan(next);
@@ -1369,6 +1378,45 @@ export function WorkspacePage({
   const phase = phaseChip(detail?.chapter ?? null, pendingRevisions.length, genDone !== null);
   /** 专注模式红线：暂停/取消入口必须仍可达，所以从任务列表里挑一个在跑的直接给按钮。 */
   const runningTask = tasks.find((task) => task.status === 'running' || task.status === 'queued') ?? null;
+  /** 批次 6.3：当前章章纲（合并面板用它做「段落大概对应哪一条」的推断）。 */
+  const mergePlan = detail === null ? undefined : plan.get(detail.chapter.chapterNo);
+  const mergeOutline = useMemo(() => outlineEvents(mergePlan?.events ?? []), [mergePlan]);
+
+  /**
+   * 每个改动块落在哪条章纲事件上：按 mergeOps 顺序累计原稿段落下标，
+   * 再交给单调分段对齐的结果查表；纯插入块（原稿侧为空）单独对齐它自己的修稿段落。
+   */
+  const mergeHunkAnchors = useMemo(() => {
+    const map = new Map<string, { readonly kind: 'event' | 'span' | 'none'; readonly labels: readonly string[]; readonly confidence: string }>();
+    if (!mergeOpen || detail === null) return map;
+    const original = detail.currentVersion?.body ?? '';
+    const anchors = alignParagraphs(splitParagraphs(original), mergeOutline);
+    let cursor = 0;
+    for (const op of mergeOps) {
+      if (op.kind === 'same') {
+        cursor += 1;
+        continue;
+      }
+      const start = cursor;
+      cursor += op.original.length;
+      if (op.original.length > 0) {
+        const anchor = anchorForRange(anchors, start, cursor);
+        map.set(op.key, {
+          kind: anchor.kind,
+          labels: anchor.kind === 'none' ? [] : mergeOutline.slice(anchor.from, anchor.to + 1).map((event) => event.text),
+          confidence: anchor.confidence,
+        });
+        continue;
+      }
+      // 纯插入：原稿侧没有段落可比，退回用修稿段落自身对一次
+      const inserted = alignParagraphs(op.revised, mergeOutline).filter((anchor) => anchor.eventIndex !== null);
+      const first = inserted[0];
+      map.set(op.key, first === undefined
+        ? { kind: 'none', labels: [], confidence: 'low' }
+        : { kind: 'event', labels: [mergeOutline[first.eventIndex as number]?.text ?? ''], confidence: first.confidence });
+    }
+    return map;
+  }, [mergeOpen, detail, mergeOps, mergeOutline]);
   const styleReport = aiStyle?.status === 'completed' ? aiStyle.report ?? null : null;
 
   // 批次 2.1：专注模式的实时字数与目标（目标优先取章纲 word_target，缺省 3000）。
@@ -1976,11 +2024,18 @@ export function WorkspacePage({
           <p className="muted">
             {mergeOps.filter((op) => op.kind === 'hunk').length} 处改动；未改段落已折叠。选择后点「完成合并」，正文会生成新版本，原稿仍可在历史中查看。
           </p>
+          {mergePlan === undefined ? null : (
+            <p className="muted" data-testid="merge-plan">
+              本章章纲：{mergePlan.infoGain ?? mergePlan.hook ?? '（未登记信息增量）'}
+              {mergePlan.chapterFunction === null ? null : ` · 章功能 ${mergePlan.chapterFunction}`}
+            </p>
+          )}
           {mergeError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{mergeError}</p> : null}
           <ul className="list-plain">
             {mergeOps.map((op, index) => {
               if (op.kind === 'same') return null;
               const choice = mergeChoices[op.key] ?? 'revised';
+              const outlineAnchor = mergeHunkAnchors.get(op.key);
               return (
                 <li key={op.key} data-testid="merge-hunk" style={{ display: 'block', borderTop: '1px solid var(--line)', paddingTop: 8 }}>
                   <div className="row">
@@ -2013,6 +2068,14 @@ export function WorkspacePage({
                       onChange={(event) => setMergeManual((current) => ({ ...current, [op.key]: event.target.value }))}
                     />
                   ) : null}
+                  <p className="muted" data-testid="merge-outline">
+                    {outlineAnchor === undefined || outlineAnchor.kind === 'none'
+                      ? '章纲未对应（可能是在补过渡段）'
+                      : `章纲${outlineAnchor.confidence === 'high' ? '' : '（推断）'}：${outlineAnchor.labels.join(' → ')}`}
+                    {mergePlan?.chapterFunction === null || mergePlan?.chapterFunction === undefined
+                      ? ''
+                      : ` · 章功能 ${mergePlan.chapterFunction}`}
+                  </p>
                 </li>
               );
             })}

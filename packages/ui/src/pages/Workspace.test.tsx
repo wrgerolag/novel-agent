@@ -315,7 +315,16 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
       confirmedAt: now,
       invalidatedReason: null,
       chapters: [
-        { id: 'oc1', chapterNo: 1, title: '第 1 章', events: [], hook: '灯灭之后谁在数数', infoGain: '守夜人第一次察觉潮汐被人为改动', wordTarget: 1200 },
+        {
+          id: 'oc1',
+          chapterNo: 1,
+          title: '第 1 章',
+          events: ['初始正文被改写'],
+          hook: '灯灭之后谁在数数',
+          infoGain: '守夜人第一次察觉潮汐被人为改动',
+          wordTarget: 1200,
+          function: '爆发',
+        },
       ],
     });
   }
@@ -486,6 +495,11 @@ describe('S1-UI-04 工作台', () => {
     await waitFor(() => document.body.textContent?.includes('待合并修订稿') === true);
     await click(buttonByText('逐段确认'));
     await waitFor(() => document.querySelector('#merge-hunk') !== null || document.querySelectorAll('[data-testid="merge-hunk"]').length > 0);
+    // 批次 6.3：改动块要显示推断对应的章纲条目与章功能
+    const outlineLine = document.querySelector('[data-testid="merge-outline"]')?.textContent ?? '';
+    expect(outlineLine).toContain('初始正文被改写');
+    expect(outlineLine).toContain('章功能 爆发');
+    expect(document.querySelector('[data-testid="merge-plan"]')?.textContent).toContain('守夜人第一次察觉潮汐');
     const select = document.querySelector<HTMLSelectElement>('select[aria-label="改动 1 的选择"]') as HTMLSelectElement;
     expect(select).not.toBeNull();
     select.value = 'original';

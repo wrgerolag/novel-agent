@@ -144,6 +144,8 @@ export interface ChapterItem {
   /** 改纲后受影响章节的标记（批次 2.3 章节树红点）。后端已返回，旧声明遗漏。 */
   readonly staleAt?: string | null;
   readonly staleReason?: string | null;
+  /** 绑定的章纲条目（批次 6.3 章纲对照）。 */
+  readonly outlineChapterId?: string | null;
 }
 
 export interface ChapterVersionItem {
@@ -157,10 +159,25 @@ export interface ChapterVersionItem {
   readonly createdAt: string;
 }
 
+/** 批次 6.3：章节详情附带的章纲（只读快照）。 */
+export interface ChapterOutlineView {
+  readonly id: string;
+  readonly chapterNo: number;
+  readonly title: string | null;
+  readonly events: unknown;
+  readonly characters: unknown;
+  readonly infoGain: string | null;
+  readonly hook: string | null;
+  readonly wordTarget: number | null;
+  readonly function: string | null;
+  readonly status: string;
+}
+
 export interface ChapterDetailView {
   readonly chapter: ChapterItem;
   readonly currentVersion: ChapterVersionItem | null;
   readonly meta: Record<string, unknown> | null;
+  readonly outlineChapter?: ChapterOutlineView | null;
 }
 
 export interface GenerationView {
@@ -508,6 +525,8 @@ export interface OutlineChapterView {
   /** 章纲的信息增量与目标字数：章节树摘要与专注模式目标条复用（批次 2）。 */
   readonly infoGain?: string | null;
   readonly wordTarget?: number | null;
+  /** 章功能（批次 3.1/6.3 合并面板用）。 */
+  readonly function?: string | null;
 }
 
 export interface OutlineDetailView extends OutlineView {
@@ -695,6 +714,18 @@ export interface ReplacementPreviewView {
   readonly items: readonly ReplacementMatch[];
   readonly total: number;
   readonly truncated: boolean;
+}
+
+/** 设定实体 → 章节反查（批次 6.4）。 */
+export interface EntityImpactView {
+  readonly items: readonly {
+    readonly id: string;
+    readonly chapters: readonly {
+      readonly chapterNo: number;
+      readonly title: string | null;
+      readonly sources: readonly ('body' | 'outline')[];
+    }[];
+  }[];
 }
 
 /** 9 类任务路由（S2-API-02）。 */
@@ -1003,6 +1034,12 @@ export const api = {
   },
   ignoreStyleFinding(id: string, reason: string): Promise<unknown> {
     return request('POST', `/style-findings/${id}/feedback`, { status: 'ignored', reason });
+  },
+  getEntityImpact(
+    workId: string,
+    entities: readonly { readonly id: string; readonly name: string }[],
+  ): Promise<EntityImpactView> {
+    return request('POST', `/works/${workId}/entity-impact`, { entities });
   },
   getUsage(workId: string, range?: { from?: string; to?: string }): Promise<UsageView> {
     const query = range === undefined
