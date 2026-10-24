@@ -27,6 +27,7 @@ import { createAuthoringRuntime } from './authoring/runtime';
 import { createChapterRuntime } from './chapter/runtime';
 import { createTransferRuntime } from './transfer/runtime';
 import { createBackupRuntime } from './backup/runtime';
+import { startDailyBackupScheduler } from './backup/scheduler';
 import { resolveChatModel } from './models/resolver';
 
 /** PG 探测重试参数（§11：≤10 次 × 500ms；单次 2s 超时）。 */
@@ -203,6 +204,10 @@ async function main(): Promise<void> {
   }
   logger.info(`服务已监听 http://${config.host}:${config.port}`, { doctor: '/doctor' });
 
+  // 批次 7.3：每日备份调度（listen 之后才起，避免与启动迁移的 pre_upgrade 备份撞车）
+  const backupScheduler = dbAvailable ? startDailyBackupScheduler({ runtime: backup, logger }) : null;
+  if (backupScheduler === null) logger.warn('数据库不可用：每日备份调度未启动');
+
   const summary = await doctor.runDoctor();
   logger.info('/doctor 摘要', {
     overall: summary.overall,
@@ -216,6 +221,7 @@ async function main(): Promise<void> {
   // 优雅退出
   const shutdown = async (signal: string): Promise<void> => {
     logger.info('收到退出信号，正在关闭', { signal });
+    backupScheduler?.stop();
     await app.close().catch(() => undefined);
     await ops.dispose().catch(() => undefined);
     await doctor.dispose();
