@@ -354,6 +354,14 @@ export {
 } from './check/llm-checker';
 export type { LlmCheckInput, LlmCheckIssue, LlmCheckResult } from './check/llm-checker';
 
+// ── 确定性校对（批次 6.1）：零 token ──
+export {
+  detectProofreadIssues,
+  learnPetPhrases,
+  TYPO_PAIRS,
+} from './check/proofread';
+export type { ProofreadIssue, ProofreadKind, ProofreadOptions } from './check/proofread';
+
 // ── 文风自动修订（S2-AI-04；FR-08） ──
 export {
   checkPlotInvariant,
