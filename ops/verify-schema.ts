@@ -42,11 +42,30 @@ function record(id: string, name: string, pass: boolean, detail: string): void {
   process.stderr.write(`${pass ? '✅' : '❌'} ${id} ${name} — ${detail}\n`);
 }
 
-/** 整库置空（测试库专用：先删扩展再删 public，避免扩展对象残留半死状态）。 */
+/**
+ * 整库置空（测试库专用）。
+ *
+ * 历史缺陷：只清 public + 三个扩展，非 public 的自定义 schema 会残留（例如整库 dump 里
+ * 带出来的历史 t1/t99 之类）。结果是第 ⑥ 项第一次跑通过、之后每次都因「schema 已存在」
+ * 假失败。这里改为**清理所有非系统 schema**，保证脚本可重复运行。
+ */
 async function resetDatabase(pool: PgPool): Promise<void> {
   for (const ext of ['vector', 'pg_trgm', 'pgcrypto']) {
     await pool.query(`DROP EXTENSION IF EXISTS ${ext} CASCADE`);
   }
+  await pool.query(`
+    DO $$
+    DECLARE s record;
+    BEGIN
+      FOR s IN
+        SELECT schema_name FROM information_schema.schemata
+         WHERE schema_name NOT IN ('pg_catalog', 'information_schema', 'public', 'pg_toast')
+           AND schema_name NOT LIKE 'pg_%'
+      LOOP
+        EXECUTE format('DROP SCHEMA %I CASCADE', s.schema_name);
+      END LOOP;
+    END $$;
+  `);
   await pool.query('DROP SCHEMA IF EXISTS public CASCADE');
   await pool.query('CREATE SCHEMA IF NOT EXISTS public');
 }
@@ -230,7 +249,10 @@ async function main(): Promise<void> {
       pass6 = coreTables.every((t) => before[t] === after[t] && (before[t] ?? 0) > 0);
       detail6 = coreTables.map((t) => `${t} ${String(before[t])}→${String(after[t])}`).join('；');
     } catch (error) {
-      detail6 = `恢复失败：${(error as Error).message.slice(0, 120)}`;
+      // 截断会丢掉 pg_restore 的真实 stderr（诊断 #1：每次都只能看到半条命令，定位不了）。
+      const err = error as Error & { stderr?: string; stdout?: string };
+      const reason = (err.stderr ?? err.stdout ?? err.message).trim();
+      detail6 = `恢复失败：${reason.replace(/\s+/gu, ' ').slice(0, 300)}`;
     } finally {
       await restorePool.end().catch(() => undefined);
     }

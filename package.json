@@ -71,7 +71,8 @@
     "qa:report": "tsx ops/qa02-report.ts",
     "desktop:preflight": "tsx ops/desktop-preflight.ts --mode=all",
     "desktop:bundle-plan": "tsx ops/desktop-preflight.ts --mode=bundle",
-    "bundle:runtime": "tsx ops/bundle-pg-redis.ts"
+    "bundle:runtime": "tsx ops/bundle-pg-redis.ts",
+    "fixtures:demo": "tsx ops/fixtures-demo.ts"
   },
   "devDependencies": {
     "@types/node": "^22",
