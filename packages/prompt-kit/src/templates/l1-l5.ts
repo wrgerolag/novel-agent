@@ -53,6 +53,63 @@ export type L4TaskKind =
   | 'memory_extract'
   | 'fullbook_audit';
 
+/**
+ * 批次 3.2：章纲 v2（七字段，新增 `function` 章功能）。
+ *
+ * 与 `0018_prompt_layers_v2.sql` 播种到模板库 `L4.outline` 的内容**逐字一致**——
+ * 数据库模板优先，这里的常量只作模板库缺失时的兜底。
+ */
+export const L4_OUTLINE_TEMPLATE_V2 = `任务：为作品《{{workTitle}}》生成 {{level}} 级大纲的章纲。
+每章给这些字段：
+- chapterNo：章号
+- title：章名
+- events：核心事件（数组，按发生顺序）
+- infoGain：本章读者新获得的信息（一句话，写「知道了什么」，不写「发生了什么」）
+- hook：章末钩（一句话，必须是未解答的问题或刚出现的威胁）
+- function：本章在结构里的功能，建议值：过渡/蓄势/爆发/揭示/回收（可用更准确的词）
+- wordTarget：目标字数（整数）
+若 {{level}} 为 L0，payload 还必须含 genre/theme/centralConflict/ending/pov/pacing/lengthTarget/mainCharacters/worldHook/sellingPoint。
+上一章末尾：{{previousHook}}
+只输出 JSON：{"payload":{...},"chapters":[...]}，不写正文。`;
+
+/**
+ * 批次 3.3：续写 v2——不再只喂 `tail`，而是「前情摘要 + 这场戏要改变什么 + 下一拍 + 尾巴」。
+ * 与 `0018_prompt_layers_v2.sql` 的 `L4.continuation` 逐字一致。
+ */
+export const L4_CONTINUATION_TEMPLATE_V2 = `任务：接着现有正文往下写 {{wordTarget}} 字，不重述前文。
+前情摘要：{{summary}}
+这场戏要改变什么：{{sceneChange}}
+下一拍要求：{{nextBeat}}
+已有正文结尾：{{tail}}
+要求：从结尾处无缝接续；人物、时间线、文风与上文一致；只写续写正文，不写标题或创作说明。`;
+
+/** 批次 5：局部建议的三种模式。模板库 key：`L4.suggest_*`，输出统一是 JSON `{"items":[...]}`。 */
+export type SuggestMode = 'next_beats' | 'rewrite_dialogue' | 'add_action';
+
+export const L4_SUGGEST_TEMPLATES: Readonly<Record<SuggestMode, { readonly key: string; readonly content: string }>> = {
+  next_beats: {
+    key: 'L4.suggest_next_beats',
+    content: `任务：为下面这段正文想 3 个**不同的**下文走向，每个一句话，必须是一个具体事件，不写气氛描写。
+上文：{{context}}
+当前片段：{{selection}}
+只输出 JSON：{"items":["走向1","走向2","走向3"]}，不写正文，不解释。`,
+  },
+  rewrite_dialogue: {
+    key: 'L4.suggest_rewrite_dialogue',
+    content: `任务：重写下面这句对话，保留信息与人物立场，只改说法与节奏，不要加旁白。
+上文：{{context}}
+原句：{{selection}}
+只输出 JSON：{"items":["改写1","改写2"]}。`,
+  },
+  add_action: {
+    key: 'L4.suggest_add_action',
+    content: `任务：给下面这句台词补一个具体动作（手、眼、身体），不改台词本身。
+上文：{{context}}
+原句：{{selection}}
+只输出 JSON：{"items":["带动作的版本1","带动作的版本2"]}。`,
+  },
+};
+
 export interface L4TaskTemplate {
   readonly taskKind: L4TaskKind;
   readonly versionId: string;
@@ -72,19 +129,15 @@ export const BUILT_IN_L4_TASK_TEMPLATES: Readonly<Record<L4TaskKind, L4TaskTempl
   },
   outline: {
     taskKind: 'outline',
-    versionId: 'builtin-l4-outline-v1',
-    content: `任务：为第{{chapterNo}}章生成章纲。
-六字段：章号、核心事件、出场人物、信息增量、章末悬念、目标字数。
-上一章末尾：{{previousHook}}
-只输出章纲条目，不写正文。`,
+    versionId: 'builtin-l4-outline-v2',
+    content: L4_OUTLINE_TEMPLATE_V2,
     cacheable: false,
     jsonSchemaBound: false,
   },
   continuation: {
     taskKind: 'continuation',
-    versionId: 'builtin-l4-continuation-v1',
-    content: `任务：从以下片段之后续写 {{wordTarget}} 字，保持人物、时间线与文风一致，不重述前文。
-片段：{{tail}}`,
+    versionId: 'builtin-l4-continuation-v2',
+    content: L4_CONTINUATION_TEMPLATE_V2,
     cacheable: false,
     jsonSchemaBound: false,
   },

@@ -229,3 +229,37 @@ describe('作品设置仿写强度 → L5 版本（S3-UI-03）', () => {
     }
   });
 });
+
+describe('批次 3：L4 章纲 / 续写 v2', () => {
+  it('章纲 v2 含 function 字段且可确定性渲染，渲染后不残留占位符', () => {
+    const template = BUILT_IN_L4_TASK_TEMPLATES.outline.content;
+    expect(template).toContain('function');
+    expect(template).toContain('本章在结构里的功能');
+    expect(BUILT_IN_L4_TASK_TEMPLATES.outline.versionId).toBe('builtin-l4-outline-v2');
+    const rendered = renderTemplate(template, {
+      workTitle: '灯塔守夜人',
+      level: 'L2',
+      previousHook: '灯灭了',
+    });
+    expect(rendered).toContain('灯塔守夜人');
+    expect(rendered).not.toContain('{{');
+  });
+
+  it('续写 v2 四要素齐全（前情/改变/下一拍/尾巴），不再只喂 tail', () => {
+    const template = BUILT_IN_L4_TASK_TEMPLATES.continuation.content;
+    for (const token of ['{{summary}}', '{{sceneChange}}', '{{nextBeat}}', '{{tail}}', '{{wordTarget}}']) {
+      expect(template).toContain(token);
+    }
+    expect(BUILT_IN_L4_TASK_TEMPLATES.continuation.versionId).toBe('builtin-l4-continuation-v2');
+  });
+
+  it('两个 v2 模板都过纯净闸门（L4 只收文学指令，不含审核类指令）', () => {
+    for (const content of [
+      BUILT_IN_L4_TASK_TEMPLATES.outline.content,
+      BUILT_IN_L4_TASK_TEMPLATES.continuation.content,
+    ]) {
+      const result = checkPurity(content, 'L4');
+      expect(result.ok).toBe(true);
+    }
+  });
+});
