@@ -394,6 +394,37 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     );
   });
 
+  // 确定性校对（批次 6.1）：零 token，结果进 style_findings
+  app.post('/chapters/:id/proofread', async (request, reply) => {
+    return send(reply, request, await runtime.runProofread(params(request).id ?? ''));
+  });
+
+  // 全文受控替换（批次 6.2）：预览命中 → 逐处确认 → 产新版本
+  app.post('/chapters/:id/replacements/preview', async (request, reply) => {
+    const body = bodyOf(request);
+    return send(
+      reply,
+      request,
+      await runtime.previewReplacements(params(request).id ?? '', {
+        ...(typeof body.query === 'string' ? { query: body.query } : {}),
+        ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
+      }),
+    );
+  });
+
+  app.post('/chapters/:id/replacements/apply', async (request, reply) => {
+    const body = bodyOf(request);
+    return send(
+      reply,
+      request,
+      await runtime.applyReplacements(params(request).id ?? '', {
+        ...(typeof body.query === 'string' ? { query: body.query } : {}),
+        ...(typeof body.replacement === 'string' ? { replacement: body.replacement } : {}),
+        ...(body.spans === undefined ? {} : { spans: body.spans }),
+      }),
+    );
+  });
+
   // 局部建议（批次 5）：选区 → 2/3 条候选；不建 generation、不写版本。
   app.post('/chapters/:id/suggestions', async (request, reply) => {
     const body = bodyOf(request);

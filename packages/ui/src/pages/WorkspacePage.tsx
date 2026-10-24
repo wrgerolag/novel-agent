@@ -29,7 +29,9 @@ import {
   type MaterialView,
   type MemoryFileView,
   type PendingRevisionView,
+  type ProofreadItem,
   type RecoveryCandidateView,
+  type ReplacementMatch,
   type ReviewSnapshotItemView,
   type ReviewSnapshotView,
   type SuggestView,
@@ -151,6 +153,14 @@ interface MaterialDraft {
 
 const EMPTY_MATERIAL_DRAFT: MaterialDraft = { open: false, kind: 'snippet', title: '', tags: '', content: '' };
 
+/** 批次 6.1：校对结果分类文案。 */
+const PROOFREAD_KIND_LABEL: Record<string, string> = {
+  typo: '错字',
+  adjacent_repeat: '重复',
+  punctuation_repeat: '标点',
+  pet_phrase: '口头禅',
+};
+
 /** 批次 5：三种局部建议模式（UI 文案，key 与模板库一致）。 */
 const SUGGEST_MODES: readonly { readonly id: SuggestView['mode']; readonly label: string; readonly hint: string }[] = [
   { id: 'next_beats', label: '下文走向', hint: '给 3 个不同的下一拍' },
@@ -256,6 +266,19 @@ export function WorkspacePage({
   const [suggestItems, setSuggestItems] = useState<readonly string[]>([]);
   const [suggestError, setSuggestError] = useState('');
   const [suggestRange, setSuggestRange] = useState({ start: 0, end: 0 });
+  /** 批次 6：校对与全文替换。 */
+  const [proofOpen, setProofOpen] = useState(false);
+  const [proofBusy, setProofBusy] = useState(false);
+  const [proofItems, setProofItems] = useState<readonly ProofreadItem[]>([]);
+  const [proofPet, setProofPet] = useState<readonly string[]>([]);
+  const [proofError, setProofError] = useState('');
+  const [replaceOpen, setReplaceOpen] = useState(false);
+  const [replaceQuery, setReplaceQuery] = useState('');
+  const [replaceWith, setReplaceWith] = useState('');
+  const [replaceMatches, setReplaceMatches] = useState<readonly ReplacementMatch[]>([]);
+  const [replacePicked, setReplacePicked] = useState<Record<number, boolean>>({});
+  const [replaceBusy, setReplaceBusy] = useState(false);
+  const [replaceError, setReplaceError] = useState('');
 
   const [pendingRevisions, setPendingRevisions] = useState<readonly PendingRevisionView[]>([]);
   const [snapshots, setSnapshots] = useState<readonly ReviewSnapshotView[]>([]);
@@ -790,6 +813,83 @@ export function WorkspacePage({
     setSuggestItems([]);
     setSuggestError('');
   }, [detail?.chapter.id]);
+
+  const runProofread = useCallback(async (): Promise<void> => {
+    if (detail === null) return;
+    setProofOpen(true);
+    setProofBusy(true);
+    setProofError('');
+    try {
+      const view = await api.proofreadChapter(detail.chapter.id);
+      setProofItems(view.items);
+      setProofPet(view.petPhrases);
+    } catch (catchError) {
+      setProofError(catchError instanceof ApiError ? catchError.message : '校对失败，请稍后重试');
+    } finally {
+      setProofBusy(false);
+    }
+  }, [detail]);
+
+  const ignoreProofItem = useCallback(async (id: string): Promise<void> => {
+    try {
+      await api.ignoreStyleFinding(id, '作者忽略');
+      setProofItems((current) => current.filter((item) => item.id !== id));
+    } catch (catchError) {
+      setProofError(catchError instanceof ApiError ? catchError.message : '忽略失败');
+    }
+  }, []);
+
+  const previewReplace = useCallback(async (): Promise<void> => {
+    if (detail === null) return;
+    const query = replaceQuery.trim();
+    if (query === '') {
+      setReplaceError('先填要查找的词');
+      return;
+    }
+    setReplaceBusy(true);
+    setReplaceError('');
+    try {
+      const view = await api.previewReplacements(detail.chapter.id, query);
+      setReplaceMatches(view.items);
+      setReplacePicked(Object.fromEntries(view.items.map((_, index) => [index, true])));
+      if (view.items.length === 0) setReplaceError('正文里没有找到这个词');
+    } catch (catchError) {
+      setReplaceError(catchError instanceof ApiError ? catchError.message : '预览失败');
+    } finally {
+      setReplaceBusy(false);
+    }
+  }, [detail, replaceQuery]);
+
+  const applyReplace = useCallback(async (): Promise<void> => {
+    if (detail === null) return;
+    const spans = replaceMatches
+      .filter((_, index) => replacePicked[index] !== false)
+      .map((match) => ({ start: match.start, end: match.end }));
+    if (spans.length === 0) {
+      setReplaceError('至少勾选一处');
+      return;
+    }
+    setReplaceBusy(true);
+    setReplaceError('');
+    try {
+      const result = await api.applyReplacements(detail.chapter.id, {
+        query: replaceQuery.trim(),
+        replacement: replaceWith,
+        spans,
+      });
+      setReplaceOpen(false);
+      setReplaceMatches([]);
+      setReplacePicked({});
+      setSaveState(`已替换 ${String(result.replaced)} 处`);
+      notify('替换完成', `产生新版本（${String(result.replaced)} 处），旧版本保留`);
+      void loadDetail(detail.chapter.id);
+      void loadChapters();
+    } catch (catchError) {
+      setReplaceError(catchError instanceof ApiError ? catchError.message : '替换失败');
+    } finally {
+      setReplaceBusy(false);
+    }
+  }, [detail, loadChapters, loadDetail, notify, replaceMatches, replacePicked, replaceQuery, replaceWith]);
 
   const flushTokens = useCallback((): void => {
     if (flushTimer.current !== null) {
@@ -1414,6 +1514,12 @@ export function WorkspacePage({
                   <Button size="sm" variant="ghost" onClick={openSuggest} disabled={detail === null || generating}>
                     建议
                   </Button>
+                  <Button size="sm" variant="ghost" onClick={() => void runProofread()} disabled={detail === null || generating}>
+                    校对
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => { setReplaceOpen(true); setReplaceError(''); }} disabled={detail === null || generating}>
+                    替换
+                  </Button>
                   <Button size="sm" variant="ghost" onClick={openSaveMaterial} disabled={detail === null || generating}>
                     存素材
                   </Button>
@@ -1977,6 +2083,107 @@ export function WorkspacePage({
             </p>
           ) : null}
           {exportError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{exportError}</p> : null}
+        </div>
+      </Dialog>
+
+      <Dialog
+        open={proofOpen}
+        title="校对结果"
+        onClose={() => setProofOpen(false)}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setProofOpen(false)}>关闭</Button>
+            <Button variant="primary" onClick={() => void runProofread()} disabled={proofBusy}>
+              {proofBusy ? '校对中…' : '重新校对'}
+            </Button>
+          </>
+        }
+      >
+        <div className="stack">
+          {proofBusy ? <Skeleton lines={3} label="正在校对" /> : null}
+          {proofError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{proofError}</p> : null}
+          {!proofBusy && proofItems.length === 0 && proofError === '' ? (
+            <p className="muted">没有发现确定性问题（错字 / 重复 / 标点 / 口头禅）。</p>
+          ) : null}
+          <ul className="list-plain" aria-label="校对结果">
+            {proofItems.map((item) => (
+              <li key={item.id} data-testid="proof-item" style={{ display: 'block' }}>
+                <p>
+                  <span className="muted">[{PROOFREAD_KIND_LABEL[item.kind] ?? item.kind}]</span>{' '}
+                  <span className="mono">{item.quote}</span>
+                  {item.suggestion === null ? null : <span className="muted"> → {item.suggestion}</span>}
+                </p>
+                <Button size="sm" variant="ghost" onClick={() => void ignoreProofItem(item.id)}>忽略</Button>
+              </li>
+            ))}
+          </ul>
+          <p className="muted">
+            口头禅来自你自己的历史稿件：{proofPet.length === 0 ? '样本不足，暂未学习' : proofPet.join('、')}
+          </p>
+          <p className="muted">忽略后重算不再提示；校对零 token、不改正文。</p>
+        </div>
+      </Dialog>
+
+      <Dialog
+        open={replaceOpen}
+        title="全文替换"
+        onClose={() => setReplaceOpen(false)}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setReplaceOpen(false)}>关闭</Button>
+            <Button
+              variant="primary"
+              onClick={() => void applyReplace()}
+              disabled={replaceBusy || replaceMatches.length === 0}
+            >
+              {replaceBusy ? '处理中…' : '应用选中'}
+            </Button>
+          </>
+        }
+      >
+        <div className="stack">
+          <div className="row" style={{ flexWrap: 'wrap' }}>
+            <div className="field">
+              <label htmlFor="replace-query">查找</label>
+              <input
+                id="replace-query"
+                aria-label="查找"
+                value={replaceQuery}
+                onChange={(event) => setReplaceQuery(event.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="replace-with">替换为</label>
+              <input
+                id="replace-with"
+                aria-label="替换为"
+                value={replaceWith}
+                onChange={(event) => setReplaceWith(event.target.value)}
+              />
+            </div>
+            <Button variant="ghost" onClick={() => void previewReplace()} disabled={replaceBusy}>
+              预览
+            </Button>
+          </div>
+          {replaceError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{replaceError}</p> : null}
+          {replaceMatches.length > 0 ? (
+            <p className="muted">共 {replaceMatches.length} 处，勾选要替换的：</p>
+          ) : null}
+          <ul className="list-plain" aria-label="替换预览">
+            {replaceMatches.map((match, index) => (
+              <li key={`${String(match.start)}-${String(index)}`} data-testid="replace-match">
+                <label style={{ display: 'block' }}>
+                  <input
+                    type="checkbox"
+                    checked={replacePicked[index] !== false}
+                    onChange={(event) => setReplacePicked((current) => ({ ...current, [index]: event.target.checked }))}
+                  />{' '}
+                  {match.context}
+                </label>
+              </li>
+            ))}
+          </ul>
+          <p className="muted">应用会产生新版本，旧版本保留；正文被别的入口改过会拒绝执行，避免按旧坐标改错。</p>
         </div>
       </Dialog>
 

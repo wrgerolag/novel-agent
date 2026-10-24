@@ -29,6 +29,7 @@ let biblePatches: Record<string, unknown>[] = [];
 let materialPosts: Record<string, unknown>[] = [];
 let materialList: Record<string, unknown>[] = [];
 let suggestRequests: Record<string, unknown>[] = [];
+let replaceRequests: Record<string, unknown>[] = [];
 
 const now = new Date().toISOString();
 
@@ -256,6 +257,34 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
   if (method === 'GET' && path === '/works/w1/materials') {
     return json({ items: materialList, nextCursor: null });
   }
+  if (method === 'POST' && path === '/chapters/c1/proofread') {
+    return json({
+      detectorVersion: 'deterministic-proofread-v1',
+      scannedChars: 1200,
+      petPhrases: ['缓缓'],
+      inserted: 2,
+      items: [
+        { id: 'f1', kind: 'typo', severity: 'warn', spanStart: 0, spanEnd: 4, quote: '迫不急待', suggestion: '迫不及待', status: 'open' },
+        { id: 'f2', kind: 'pet_phrase', severity: 'hint', spanStart: 8, spanEnd: 10, quote: '缓缓', suggestion: null, status: 'open' },
+      ],
+    });
+  }
+  if (method === 'POST' && path === '/style-findings/f1/feedback') {
+    return json({ id: 'f1', status: 'ignored' });
+  }
+  if (method === 'POST' && path === '/chapters/c1/replacements/preview') {
+    replaceRequests.push(body as Record<string, unknown>);
+    return json({
+      query: String(body?.query ?? ''),
+      items: [{ start: 0, end: 2, context: '初始正文，替换测试' }],
+      total: 1,
+      truncated: false,
+    });
+  }
+  if (method === 'POST' && path === '/chapters/c1/replacements/apply') {
+    replaceRequests.push(body as Record<string, unknown>);
+    return json({ replaced: 1, version: { versionNo: 2, body: '新版正文。' } });
+  }
   if (method === 'POST' && path === '/chapters/c1/suggestions') {
     suggestRequests.push(body as Record<string, unknown>);
     return json({
@@ -392,6 +421,7 @@ beforeEach(() => {
   biblePatches = [];
   materialPosts = [];
   suggestRequests = [];
+  replaceRequests = [];
   materialList = [
     {
       id: 'm1',
@@ -801,5 +831,36 @@ describe('S1-UI-04 工作台', () => {
     await click(buttonByText('建议'));
     await waitFor(() => document.body.textContent?.includes('先选中一段正文') === true);
     expect(suggestRequests).toHaveLength(0);
+  }, 20000);
+
+  it('批次 6.1：校对列出问题，忽略后从列表消失（重算不再提示）', async () => {
+    await renderWorkspace();
+    await click(buttonByText('校对'));
+    await waitFor(() => document.querySelectorAll('[data-testid="proof-item"]').length === 2);
+    expect(document.body.textContent).toContain('迫不急待');
+    expect(document.body.textContent).toContain('迫不及待');
+    expect(document.body.textContent).toContain('缓缓');
+
+    await click(buttonByText('忽略'));
+    await waitFor(() => document.querySelectorAll('[data-testid="proof-item"]').length === 1);
+    expect(document.body.textContent).not.toContain('迫不急待');
+  }, 20000);
+
+  it('批次 6.2：替换先预览命中，再按 span 应用（产新版本）', async () => {
+    await renderWorkspace();
+    await click(buttonByText('替换'));
+    await fill(document.querySelector<HTMLInputElement>('input[aria-label="查找"]') as HTMLInputElement, '初始');
+    await fill(document.querySelector<HTMLInputElement>('input[aria-label="替换为"]') as HTMLInputElement, '新版');
+    await click(buttonByText('预览'));
+    await waitFor(() => document.querySelectorAll('[data-testid="replace-match"]').length === 1);
+    expect(replaceRequests[0]?.query).toBe('初始');
+
+    await click(buttonByText('应用选中'));
+    await waitFor(() => replaceRequests.length === 2, 2000);
+    // 落库由 loadDetail 刷新，saveState 会被重置；以完成提示为准
+    await waitFor(() => document.body.textContent?.includes('产生新版本（1 处）') === true);
+    const apply = replaceRequests[1] as { replacement?: string; spans?: { start: number; end: number }[] };
+    expect(apply.replacement).toBe('新版');
+    expect(apply.spans).toEqual([{ start: 0, end: 2 }]);
   }, 20000);
 });

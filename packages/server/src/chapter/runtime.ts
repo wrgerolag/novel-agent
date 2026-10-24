@@ -20,7 +20,9 @@ import {
   AI_STYLE_VERSION,
   computeAiStyleReport,
   computeStyleMetrics,
+  detectProofreadIssues,
   generateChapter,
+  learnPetPhrases,
   priceRuleFromRow,
   type AiStyleCalibration,
   type AiStyleReport,
@@ -42,6 +44,7 @@ import {
   type PromptStore,
   type PromptVersionRecord,
   type RepositorySet,
+  type StyleFindingRecord,
   type TaskSummaryRecord,
 } from '@novel/storage';
 import type { ModelTaskType } from '@novel/shared-types';
@@ -53,6 +56,7 @@ import {
   renderNegativeListByWorkSetting,
   renderTemplate,
   selectSamplesByStrength,
+  sha256Hex,
   strengthFromWorkSetting,
   structureInstructionFor,
   type PromptSegmentKey,
@@ -186,6 +190,17 @@ export interface ChapterRuntime {
     chapterId: string,
     input: { mode?: string; selection: string; context?: string },
   ): Promise<Record<string, unknown>>;
+  /** 确定性校对（批次 6.1）：零 token，结果写 style_findings。 */
+  runProofread(chapterId: string): Promise<Record<string, unknown>>;
+  /** 全文受控替换（批次 6.2）：先预览命中，再按 span 逐处确认应用。 */
+  previewReplacements(
+    chapterId: string,
+    input: { query?: string; limit?: number },
+  ): Promise<Record<string, unknown>>;
+  applyReplacements(
+    chapterId: string,
+    input: { query?: string; replacement?: string; spans?: unknown },
+  ): Promise<Record<string, unknown>>;
 
   /** 多模型流水线（S2-AI-06；FR-22）：三角色绑定、记忆频率、巡检开关。 */
   getPipeline(workId: string): Promise<Record<string, unknown>>;
@@ -236,6 +251,45 @@ export interface ChapterRuntime {
 }
 
 const SUGGEST_MODES: readonly SuggestMode[] = ['next_beats', 'rewrite_dialogue', 'add_action'];
+
+/** 确定性校对的 detector 版本：忽略回流按这个键隔离，整数升级即重算。 */
+const PROOFREAD_DETECTOR = 'deterministic-proofread-v1';
+
+function serializeFinding(row: StyleFindingRecord): Record<string, unknown> {
+  const suggestion = typeof row.evidence?.right === 'string' ? row.evidence.right : null;
+  return {
+    id: row.id,
+    kind: row.kind,
+    severity: row.severity,
+    spanStart: row.spanStart,
+    spanEnd: row.spanEnd,
+    quote: row.quote ?? '',
+    suggestion,
+    status: row.status,
+    detectorVersion: row.detectorVersion,
+  };
+}
+
+/** 受控替换的命中：给 span 供逐处确认，给 context 供人眼判断。 */
+function findReplacementMatches(
+  body: string,
+  query: string,
+  limit: number,
+): { start: number; end: number; context: string }[] {
+  const out: { start: number; end: number; context: string }[] = [];
+  let from = 0;
+  while (out.length < limit) {
+    const index = body.indexOf(query, from);
+    if (index < 0) break;
+    out.push({
+      start: index,
+      end: index + query.length,
+      context: body.slice(Math.max(0, index - 24), Math.min(body.length, index + query.length + 24)),
+    });
+    from = index + query.length;
+  }
+  return out;
+}
 
 /** 局部建议（批次 5）：模型输出优先按 JSON 的 `items` 解，解不动再逐行兜底。 */
 function parseSuggestionItems(text: string): string[] {
@@ -2073,6 +2127,127 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       }
       // 刻意不建 generations 行、不写 chapter_versions：建议只是候选，采纳时才落版本
       return { mode, items, durationMs: Date.now() - startedAt };
+    },
+
+    async runProofread(chapterId) {
+      const store = requireStore();
+      const detail = await store.getChapterDetail(chapterId);
+      if (detail === null) throw notFoundError(`章节 ${chapterId} 不存在`);
+      const version = detail.currentVersion;
+      if (version === null || version.body.trim() === '') {
+        throw new ApiError(409, 'E_STATE_CONFLICT', '本章还没有正文，先写一点再校对');
+      }
+      const workId = detail.chapter.workId;
+      // 口头禅词表来自作者自己的其它章节；取不到就只跑前三类检查
+      const siblings = await store
+        .listRecentChapterBodies({ workId, excludeChapterId: chapterId, limit: 30 })
+        .catch(() => [] as string[]);
+      const petPhrases = learnPetPhrases(siblings);
+      const issues = detectProofreadIssues(version.body, { petPhrases });
+      const ignored = new Set(
+        await store.listIgnoredStyleIssueKeys(workId, PROOFREAD_DETECTOR).catch(() => [] as string[]),
+      );
+      const inputs = issues
+        .map((issue) => ({
+          workId,
+          chapterId,
+          versionId: version.id,
+          kind: issue.kind,
+          severity: issue.severity,
+          spanStart: issue.spanStart,
+          spanEnd: issue.spanEnd,
+          quote: issue.quote,
+          evidence: issue.suggestion === null ? issue.evidence : { ...issue.evidence, right: issue.suggestion },
+          detectorVersion: PROOFREAD_DETECTOR,
+          issueKey: sha256Hex(
+            `${chapterId}|${version.id}|${PROOFREAD_DETECTOR}|${issue.kind}|${String(issue.spanStart)}|${String(issue.spanEnd)}`,
+          ).slice(0, 32),
+        }))
+        .filter((input) => !ignored.has(input.issueKey));
+      const inserted = inputs.length === 0 ? 0 : await store.saveStyleFindings(inputs);
+      const rows = await store.listStyleFindings({
+        workId,
+        chapterId,
+        status: 'open',
+        detectorVersion: PROOFREAD_DETECTOR,
+        limit: 100,
+      });
+      return {
+        detectorVersion: PROOFREAD_DETECTOR,
+        scannedChars: version.body.replace(/\s+/gu, '').length,
+        petPhrases,
+        inserted,
+        items: rows.map(serializeFinding),
+      };
+    },
+
+    async previewReplacements(chapterId, input) {
+      const store = requireStore();
+      const detail = await store.getChapterDetail(chapterId);
+      if (detail === null) throw notFoundError(`章节 ${chapterId} 不存在`);
+      const version = detail.currentVersion;
+      if (version === null) throw new ApiError(409, 'E_STATE_CONFLICT', '本章还没有正文');
+      const query = String(input?.query ?? '');
+      if (query.trim() === '') throw validationError('query 不能为空');
+      if (query.length > 200) throw validationError('query 最多 200 字');
+      const limit = Math.min(Math.max(Number(input?.limit ?? 200), 1), 500);
+      const found = findReplacementMatches(version.body, query, limit + 1);
+      return {
+        query,
+        items: found.slice(0, limit),
+        total: Math.min(found.length, limit),
+        truncated: found.length > limit,
+      };
+    },
+
+    async applyReplacements(chapterId, input) {
+      const store = requireStore();
+      const detail = await store.getChapterDetail(chapterId);
+      if (detail === null) throw notFoundError(`章节 ${chapterId} 不存在`);
+      const version = detail.currentVersion;
+      if (version === null) throw new ApiError(409, 'E_STATE_CONFLICT', '本章还没有正文');
+
+      const query = String(input?.query ?? '');
+      if (query.trim() === '') throw validationError('query 不能为空');
+      const replacement = String(input?.replacement ?? '');
+      const rawSpans = Array.isArray(input?.spans) ? input.spans : [];
+      if (rawSpans.length === 0) throw validationError('spans 不能为空');
+
+      const body = version.body;
+      const spans = rawSpans
+        .map((item) => {
+          const record = item as Record<string, unknown>;
+          const start = Number(record.start);
+          const end = Number(record.end);
+          if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > body.length) {
+            throw validationError('spans 必须是合法的 [start,end) 区间');
+          }
+          return { start, end };
+        })
+        .sort((a, b) => a.start - b.start);
+
+      let cursor = 0;
+      let newBody = '';
+      for (const span of spans) {
+        if (span.start < cursor) throw validationError('spans 不能重叠');
+        // 逐处校验原文：正文被别的入口改过就拒绝，避免按旧坐标改错地方
+        if (body.slice(span.start, span.end) !== query) {
+          throw new ApiError(409, 'E_STALE_SELECTION', '正文已变化，请重新预览后再替换');
+        }
+        newBody += `${body.slice(cursor, span.start)}${replacement}`;
+        cursor = span.end;
+      }
+      newBody += body.slice(cursor);
+
+      if (newBody === body) return { replaced: 0, version: null, chapter: detail.chapter };
+      // 走版本机制：产生新版本，绝不 UPDATE 正文（FR-09 底线）
+      const saved = await store.saveVersion({
+        chapterId,
+        body: newBody,
+        origin: 'human',
+        parentVersionId: version.id,
+      });
+      return { replaced: spans.length, version: saved.version, chapter: saved.chapter };
     },
 
     // ── 提示词版本库（S2-AI-02） ──────────────────────────────────────

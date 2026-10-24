@@ -23,6 +23,7 @@ export type {
   ReviewSnapshotItem,
   ReviewSnapshotRecord,
   SavePendingVersionInput,
+  StyleFindingRecord,
   StyleRevisionRecord,
   SaveConstraintBundleInput,
   CreateChapterGenerationInput,

@@ -729,6 +729,12 @@ export interface ChapterStore {
   getWritingDaily(input: WritingDailyInput): Promise<WritingDailyRecord>;
   /** 过程仪表（批次 4）：时速/卡文/修改率/完稿预测原料。 */
   getProcessMetrics(input: ProcessMetricsInput): Promise<ProcessMetricsRecord>;
+  /** 最近 N 章（不含指定章）的当前版本正文：供校对层从作者自己的稿件学口头禅（批次 6.1）。 */
+  listRecentChapterBodies(input: {
+    readonly workId: string;
+    readonly excludeChapterId?: string;
+    readonly limit?: number;
+  }): Promise<readonly string[]>;
   /** 记录实际使用的模型（EX-04：切换后与发起时不同）。 */
   updateGenerationModel(id: string, input: { modelId: string | null; mode?: 'byok' | 'platform' | null }): Promise<void>;
   getGeneration(id: string): Promise<GenerationDetailRecord | null>;

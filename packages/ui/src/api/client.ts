@@ -663,6 +663,40 @@ export interface SuggestView {
   readonly durationMs: number;
 }
 
+/** 确定性校对（批次 6.1）：零 token，结果落 style_findings。 */
+export interface ProofreadItem {
+  readonly id: string;
+  readonly kind: string;
+  readonly severity: string;
+  readonly spanStart: number;
+  readonly spanEnd: number;
+  readonly quote: string;
+  readonly suggestion: string | null;
+  readonly status: string;
+}
+
+export interface ProofreadView {
+  readonly detectorVersion: string;
+  readonly scannedChars: number;
+  readonly petPhrases: readonly string[];
+  readonly inserted: number;
+  readonly items: readonly ProofreadItem[];
+}
+
+/** 全文受控替换（批次 6.2）。 */
+export interface ReplacementMatch {
+  readonly start: number;
+  readonly end: number;
+  readonly context: string;
+}
+
+export interface ReplacementPreviewView {
+  readonly query: string;
+  readonly items: readonly ReplacementMatch[];
+  readonly total: number;
+  readonly truncated: boolean;
+}
+
 /** 9 类任务路由（S2-API-02）。 */
 export interface ModelRouteView {
   readonly taskType: string;
@@ -954,6 +988,21 @@ export const api = {
     input: { mode: SuggestView['mode']; selection: string; context?: string },
   ): Promise<SuggestView> {
     return request('POST', `/chapters/${chapterId}/suggestions`, input);
+  },
+  proofreadChapter(chapterId: string): Promise<ProofreadView> {
+    return request('POST', `/chapters/${chapterId}/proofread`);
+  },
+  previewReplacements(chapterId: string, queryText: string): Promise<ReplacementPreviewView> {
+    return request('POST', `/chapters/${chapterId}/replacements/preview`, { query: queryText });
+  },
+  applyReplacements(
+    chapterId: string,
+    input: { query: string; replacement: string; spans: readonly { start: number; end: number }[] },
+  ): Promise<{ readonly replaced: number; readonly version: { readonly versionNo: number; readonly body: string } | null }> {
+    return request('POST', `/chapters/${chapterId}/replacements/apply`, input);
+  },
+  ignoreStyleFinding(id: string, reason: string): Promise<unknown> {
+    return request('POST', `/style-findings/${id}/feedback`, { status: 'ignored', reason });
   },
   getUsage(workId: string, range?: { from?: string; to?: string }): Promise<UsageView> {
     const query = range === undefined

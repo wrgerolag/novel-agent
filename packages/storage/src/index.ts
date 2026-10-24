@@ -172,6 +172,7 @@ export type {
   ReviewSnapshotRecord,
   SavePendingVersionInput,
   SaveVersionInput,
+  StyleFindingRecord,
   StyleRevisionRecord,
   TaskControlResult,
   TaskDetailRecord,

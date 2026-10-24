@@ -1832,6 +1832,22 @@ export function createChapterStore(pool: Pool): ChapterStore {
       } satisfies ProcessMetricsRecord;
     },
 
+    async listRecentChapterBodies(input) {
+      const limit = Math.min(Math.max(input.limit ?? 30, 1), 100);
+      const result = await pool.query<{ body: string }>(
+        `SELECT v.body
+           FROM chapters c
+           JOIN chapter_versions v ON v.id = c.current_version_id
+          WHERE c.work_id = $1
+            AND c.deleted_at IS NULL
+            AND ($2::uuid IS NULL OR c.id <> $2)
+          ORDER BY c.chapter_no DESC
+          LIMIT $3`,
+        [input.workId, input.excludeChapterId ?? null, limit],
+      );
+      return result.rows.map((row) => row.body);
+    },
+
     async createRecoveryCandidate(input) {
       const result = await pool.query<RecoveryRow>(
         `INSERT INTO recovery_candidates
