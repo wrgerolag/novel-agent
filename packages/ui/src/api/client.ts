@@ -141,6 +141,9 @@ export interface ChapterItem {
   readonly wordCount: number;
   readonly rowVersion: number;
   readonly updatedAt: string;
+  /** 改纲后受影响章节的标记（批次 2.3 章节树红点）。后端已返回，旧声明遗漏。 */
+  readonly staleAt?: string | null;
+  readonly staleReason?: string | null;
 }
 
 export interface ChapterVersionItem {
@@ -411,14 +414,35 @@ export interface BibleWorldView {
   readonly taboo: string | null;
 }
 
+export interface BibleTimelineView {
+  readonly id: string;
+  readonly label: string;
+  readonly storyTime: string | null;
+  readonly chapterNo: number | null;
+  readonly event: string | null;
+  readonly characters: readonly string[] | null;
+}
+
+/** 伏笔（#17；作家视角批次 1：线索板需要完整字段判断「逾期未回收」）。 */
+export interface BibleForeshadowView {
+  readonly id: string;
+  readonly label: string;
+  /** 埋设章节号。 */
+  readonly setChapterNo: number | null;
+  /** 计划回收章节号；小于已完成章节数且 status=open 即为逾期。 */
+  readonly plannedPayoffChapterNo: number | null;
+  readonly status: 'open' | 'settled' | 'abandoned';
+  readonly notes: string | null;
+}
+
 export interface BibleView {
   readonly id: string;
   readonly workId: string;
   readonly version: number;
   readonly characters: readonly BibleCharacterView[];
   readonly world: readonly BibleWorldView[];
-  readonly timeline: readonly { readonly id: string; readonly label: string; readonly event: string | null }[];
-  readonly foreshadows: readonly { readonly id: string; readonly label: string; readonly status: string }[];
+  readonly timeline: readonly BibleTimelineView[];
+  readonly foreshadows: readonly BibleForeshadowView[];
 }
 
 export type BibleEntityKind = 'characters' | 'world' | 'timeline' | 'foreshadows';
@@ -481,6 +505,9 @@ export interface OutlineChapterView {
   readonly title: string | null;
   readonly events: unknown;
   readonly hook: string | null;
+  /** 章纲的信息增量与目标字数：章节树摘要与专注模式目标条复用（批次 2）。 */
+  readonly infoGain?: string | null;
+  readonly wordTarget?: number | null;
 }
 
 export interface OutlineDetailView extends OutlineView {
@@ -601,6 +628,39 @@ export interface StatsView {
   };
   readonly byVolume: readonly { readonly volumeNo: number; readonly chapterCount: number; readonly wordCount: number }[];
   readonly usage: UsageView;
+}
+
+/** 写作日报（批次 2.4 今日目标条）：今日净增字数与连续天数，来自 chapter_versions 聚合。 */
+export interface WritingDailyView {
+  readonly points: readonly { readonly date: string; readonly words: number }[];
+  readonly todayWords: number;
+  readonly streakDays: number;
+}
+
+/** 过程仪表（批次 4）：时速/卡文/修改率/完稿预测原料。 */
+export interface ProcessMetricsView {
+  readonly daily: readonly { readonly date: string; readonly words: number }[];
+  readonly hours: readonly { readonly hour: number; readonly words: number }[];
+  readonly chapters: readonly {
+    readonly chapterNo: number;
+    readonly title: string | null;
+    readonly wordCount: number;
+    readonly status: string;
+    readonly generations: number;
+    readonly versions: number;
+    readonly firstAt: string | null;
+    readonly lastAt: string | null;
+  }[];
+  readonly editRatio: readonly { readonly chapterNo: number; readonly ratio: number; readonly at: string }[];
+  readonly targetLength: number | null;
+  readonly writtenWords: number;
+}
+
+/** 局部建议（批次 5）：候选不入版本，采纳才写正文。 */
+export interface SuggestView {
+  readonly mode: 'next_beats' | 'rewrite_dialogue' | 'add_action';
+  readonly items: readonly string[];
+  readonly durationMs: number;
 }
 
 /** 9 类任务路由（S2-API-02）。 */
@@ -879,6 +939,21 @@ export const api = {
     params: { volumeNo?: number; from?: string; to?: string } = {},
   ): Promise<StatsView> {
     return request('GET', `/works/${workId}/stats${query(params)}`);
+  },
+  getWritingDaily(workId: string, days = 30): Promise<WritingDailyView> {
+    return request('GET', `/works/${workId}/writing-daily?days=${String(days)}`);
+  },
+  getProcessMetrics(
+    workId: string,
+    params: { days?: number; volumeNo?: number } = {},
+  ): Promise<ProcessMetricsView> {
+    return request('GET', `/works/${workId}/process-metrics${query(params)}`);
+  },
+  suggestSegment(
+    chapterId: string,
+    input: { mode: SuggestView['mode']; selection: string; context?: string },
+  ): Promise<SuggestView> {
+    return request('POST', `/chapters/${chapterId}/suggestions`, input);
   },
   getUsage(workId: string, range?: { from?: string; to?: string }): Promise<UsageView> {
     const query = range === undefined
@@ -1186,8 +1261,23 @@ export const api = {
     entity: BibleEntityKind,
     entityId: string,
     patch: Record<string, unknown>,
-  ): Promise<BibleView> {
+  ): Promise<{ bible: BibleView; entity: Record<string, unknown> }> {
     return request('PATCH', `/works/${workId}/bible/${entity}/${entityId}`, patch);
+  },
+  /**
+   * 新增设定条目（如线索板里新埋一条伏笔）。
+   * 注意：返回的是**新版本**的圣经，后续操作必须用新 id——旧 id 已失效。
+   */
+  createBibleEntity(
+    workId: string,
+    entity: BibleEntityKind,
+    input: Record<string, unknown>,
+  ): Promise<{ bible: BibleView; entity: Record<string, unknown> }> {
+    return request('POST', `/works/${workId}/bible/${entity}`, input);
+  },
+  /** 删除设定条目：复制出新版本时跳过该行。 */
+  deleteBibleEntity(workId: string, entity: BibleEntityKind, entityId: string): Promise<BibleView> {
+    return request('DELETE', `/works/${workId}/bible/${entity}/${entityId}`);
   },
   /** #48 素材库：按标签检索（tags 逗号分隔由服务端解析）。 */
   listMaterials(workId: string, input: { readonly tags?: readonly string[]; readonly kind?: string } = {}): Promise<{ items: readonly MaterialView[]; nextCursor: string | null }> {

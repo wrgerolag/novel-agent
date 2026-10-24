@@ -14,6 +14,7 @@ import { CommandPalette, type PaletteCommand } from './features/CommandPalette';
 import { TaskCenterDrawer } from './features/TaskCenterDrawer';
 import { NAV_PAGES, parseRoute, routeFor, titleFor } from './navigation';
 import { ArchivePage, OutlinePage } from './pages/ArchiveOutlinePages';
+import { BiblePage } from './pages/BiblePage';
 import { ComponentsPage, ComponentDemoPage } from './pages/ComponentsPages';
 import { ImportPage } from './pages/ImportPage';
 import { LibraryPage } from './pages/LibraryPage';
@@ -135,6 +136,9 @@ export default function App(): ReactElement {
     if (route.page === 'materials') {
       return <MaterialsPage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;
     }
+    if (route.page === 'bible') {
+      return <BiblePage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;
+    }
     if (route.page === 'import') return <ImportPage />;
     if (route.page === 'components') {
       return route.segments[0] === undefined ? <ComponentsPage /> : <ComponentDemoPage slug={route.segments[0]} />;
@@ -142,6 +146,8 @@ export default function App(): ReactElement {
     switch (route.page) {
       case 'archive':
         return <ArchivePage />;
+      case 'bible':
+        return <BiblePage />;
       case 'outline':
         return <OutlinePage />;
       case 'workspace':

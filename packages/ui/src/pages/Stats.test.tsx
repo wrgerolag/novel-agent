@@ -73,6 +73,46 @@ const STATS = {
   },
 };
 
+const PROCESS = {
+  daily: [
+    { date: '2026-10-21', words: 2000 },
+    { date: '2026-10-22', words: 2200 },
+    { date: '2026-10-23', words: 2100 },
+    { date: '2026-10-24', words: 2300 },
+  ],
+  hours: Array.from({ length: 24 }, (_, hour) => ({ hour, words: hour === 21 ? 3000 : 0 })),
+  chapters: [
+    {
+      chapterNo: 1,
+      title: '雨停之后',
+      wordCount: 3000,
+      status: 'adopted',
+      generations: 1,
+      versions: 2,
+      firstAt: '2026-10-21T10:00:00.000Z',
+      lastAt: '2026-10-21T12:00:00.000Z',
+    },
+    {
+      chapterNo: 2,
+      title: '第二封信',
+      wordCount: 3200,
+      status: 'adopted',
+      generations: 5,
+      versions: 9,
+      firstAt: '2026-10-01T10:00:00.000Z',
+      lastAt: '2026-10-23T10:00:00.000Z',
+    },
+  ],
+  editRatio: [
+    { chapterNo: 1, ratio: 0.5, at: '2026-10-21T10:00:00.000Z' },
+    { chapterNo: 2, ratio: 0.45, at: '2026-10-21T11:00:00.000Z' },
+    { chapterNo: 3, ratio: 0.2, at: '2026-10-22T10:00:00.000Z' },
+    { chapterNo: 4, ratio: 0.15, at: '2026-10-23T10:00:00.000Z' },
+  ],
+  targetLength: 100_000,
+  writtenWords: 60_000,
+};
+
 const fetchMock = vi.fn(async (input: string | URL | Request): Promise<Response> => {
   const url = new URL(String(input), 'http://localhost');
   const path = url.pathname.replace(/^\/api\/v1/u, '');
@@ -97,6 +137,7 @@ const fetchMock = vi.fn(async (input: string | URL | Request): Promise<Response>
     });
   }
   if (path === '/works/w1/stats') return json(STATS);
+  if (path === '/works/w1/process-metrics') return json(PROCESS);
   if (path === '/works/w1') {
     return json({
       id: 'w1',
@@ -204,5 +245,34 @@ describe('S2-UI-01 统计页', () => {
       await Promise.resolve();
     });
     await waitFor(() => requested.some((line) => line.includes('from=')));
+  });
+
+  it('过程仪表：时速/卡文/修改率/完稿预测四块都有数据，且口径与筛选联动', async () => {
+    await waitFor(() => document.body.textContent?.includes('卡文热力图') === true);
+
+    // 卡文：每章一个格子，难产的那章更不透明
+    const cells = [...document.querySelectorAll<HTMLElement>('[data-testid="heat-cell"]')];
+    expect(cells).toHaveLength(2);
+    const opacities = cells.map((cell) => Number(cell.style.opacity));
+    expect(Math.max(...opacities)).toBeGreaterThan(0.9);
+    expect(Math.min(...opacities)).toBeLessThan(0.6);
+
+    expect(document.body.textContent).toContain('时速曲线');
+    expect(document.body.textContent).toContain('时段分布');
+    expect(document.querySelector('[data-testid="edit-ratio-hint"]')?.textContent).toContain('收敛');
+    // 样本 4 天、波动 <50% → 给日期区间而不是「数据不足」
+    expect(document.querySelector('[data-testid="eta-text"]')?.textContent).toMatch(/月/u);
+    expect(document.body.textContent).toContain('还差 40000 字');
+
+    // 过程仪表也吃时间/卷筛选参数（与主统计同源）
+    const select = document.querySelector<HTMLSelectElement>('select[aria-label="时间范围"]');
+    await act(async () => {
+      if (select !== null) {
+        select.value = '7d';
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      await Promise.resolve();
+    });
+    await waitFor(() => requested.some((line) => line.startsWith('/works/w1/process-metrics') && line.includes('days=7')));
   });
 });

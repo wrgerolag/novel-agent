@@ -17,6 +17,7 @@ export interface NavPage {
 export const NAV_PAGES: readonly NavPage[] = [
   { id: 'works', label: '作品库', icon: '书' },
   { id: 'archive', label: '档案', icon: '档' },
+  { id: 'bible', label: '设定', icon: '典' },
   { id: 'outline', label: '大纲', icon: '纲' },
   { id: 'workspace', label: '工作台', icon: '写' },
   { id: 'materials', label: '素材库', icon: '素' },

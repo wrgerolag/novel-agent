@@ -26,16 +26,19 @@ import {
   type ExportView,
   type GenerationStreamHandlers,
   type GenerationView,
+  type MaterialView,
   type MemoryFileView,
   type PendingRevisionView,
   type RecoveryCandidateView,
   type ReviewSnapshotItemView,
   type ReviewSnapshotView,
+  type SuggestView,
   type TaskView,
   type UsageView,
   type WorkItem,
+  type WritingDailyView,
 } from '../api/client';
-import { Button, Chip, Dialog, Panel, Skeleton, Tabs, VirtualList } from '../components';
+import { Button, Chip, Dialog, Drawer, Panel, Skeleton, Tabs, VirtualList } from '../components';
 import { QuickSearchDrawer } from '../features/QuickSearchDrawer';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
@@ -128,6 +131,58 @@ const AI_STYLE_WARNING_LABELS: Record<string, string> = {
   confidence_low: '置信度低',
 };
 
+/** 素材类型（与素材页口径一致；工作台只做存入/插回，不做类型管理）。 */
+const MATERIAL_KINDS: readonly MaterialView['kind'][] = ['snippet', 'synopsis', 'idea', 'excerpt'];
+
+const MATERIAL_KIND_LABEL: Record<MaterialView['kind'], string> = {
+  snippet: '片段',
+  synopsis: '梗概',
+  idea: '点子',
+  excerpt: '摘录',
+};
+
+interface MaterialDraft {
+  readonly open: boolean;
+  readonly kind: MaterialView['kind'];
+  readonly title: string;
+  readonly tags: string;
+  readonly content: string;
+}
+
+const EMPTY_MATERIAL_DRAFT: MaterialDraft = { open: false, kind: 'snippet', title: '', tags: '', content: '' };
+
+/** 批次 5：三种局部建议模式（UI 文案，key 与模板库一致）。 */
+const SUGGEST_MODES: readonly { readonly id: SuggestView['mode']; readonly label: string; readonly hint: string }[] = [
+  { id: 'next_beats', label: '下文走向', hint: '给 3 个不同的下一拍' },
+  { id: 'rewrite_dialogue', label: '重写这句', hint: '保留信息，只改说法与节奏' },
+  { id: 'add_action', label: '这句加动作', hint: '补一个具体动作，不改台词' },
+];
+
+function splitTags(raw: string): string[] {
+  return [...new Set(raw.split(/[,，、]/u).map((tag) => tag.trim()).filter((tag) => tag !== ''))];
+}
+
+/** 章纲里章节树 / 目标条要用的三样东西（批次 2.3）。 */
+interface PlanInfo {
+  readonly infoGain: string | null;
+  readonly hook: string | null;
+  readonly wordTarget: number | null;
+}
+
+/** 章节树摘要：优先信息增量，其次章末钩；截断到 20 字。 */
+function planSummary(info: PlanInfo | undefined): string {
+  const text = (info?.infoGain ?? info?.hook ?? '').trim();
+  return text.length > 20 ? `${text.slice(0, 20)}…` : text;
+}
+
+/** 章纲没给目标字数时的兜底（不做持久化，纯展示口径）。 */
+const DEFAULT_CHAPTER_TARGET = 3000;
+
+/** 正文字数：与后端 word_count 同口径（去空白后的字符数），用于专注模式实时进度。 */
+function countWords(text: string): number {
+  return text.replace(/\s+/gu, '').length;
+}
+
 export function WorkspacePage({
   workId,
   chapterNo,
@@ -135,7 +190,7 @@ export function WorkspacePage({
   readonly workId?: string;
   readonly chapterNo?: string;
 }): ReactElement {
-  const { notify } = useToast();
+  const toast = useToast();
   const resolved = useResolvedWorkId(workId);
   const [work, setWork] = useState<WorkItem | null>(null);
   const [chapters, setChapters] = useState<readonly ChapterItem[]>([]);
@@ -186,6 +241,22 @@ export function WorkspacePage({
   /** 会话级守卫：切章/切作品后，旧请求与旧流的回调一律丢弃（Pagekin I-11）。 */
   const epochRef = useRef(0);
 
+  /** 批次 1.4：编辑器选区 → 素材库；素材库 → 光标处。 */
+  const selectionRef = useRef({ start: 0, end: 0 });
+  const [materialDraft, setMaterialDraft] = useState<MaterialDraft>(EMPTY_MATERIAL_DRAFT);
+  const [materialSaving, setMaterialSaving] = useState(false);
+  const [materialDrawerOpen, setMaterialDrawerOpen] = useState(false);
+  const [materials, setMaterials] = useState<readonly MaterialView[]>([]);
+  const [materialQuery, setMaterialQuery] = useState('');
+  const [materialLoading, setMaterialLoading] = useState(false);
+  /** 批次 5：局部建议（选区 → 候选 → 采纳才写正文）。 */
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [suggestMode, setSuggestMode] = useState<SuggestView['mode']>('next_beats');
+  const [suggestBusy, setSuggestBusy] = useState(false);
+  const [suggestItems, setSuggestItems] = useState<readonly string[]>([]);
+  const [suggestError, setSuggestError] = useState('');
+  const [suggestRange, setSuggestRange] = useState({ start: 0, end: 0 });
+
   const [pendingRevisions, setPendingRevisions] = useState<readonly PendingRevisionView[]>([]);
   const [snapshots, setSnapshots] = useState<readonly ReviewSnapshotView[]>([]);
   const [recovery, setRecovery] = useState<readonly RecoveryCandidateView[]>([]);
@@ -220,6 +291,49 @@ export function WorkspacePage({
   const [exportRecord, setExportRecord] = useState<ExportView | null>(null);
   const [exportError, setExportError] = useState('');
 
+  /** 批次 2.1：专注模式只存活在页面状态里（不落 localStorage，避免跨章/跨作品残留）。 */
+  const [focusMode, setFocusMode] = useState(false);
+  /** 批次 2.2：专注期间被收纳的非致命通知。 */
+  const [quietCount, setQuietCount] = useState(0);
+  const [quietLatest, setQuietLatest] = useState('');
+  /** 批次 2.3：章纲（信息增量 / 章末钩 / 目标字数）按章号索引，供章节树与目标条复用。 */
+  const [plan, setPlan] = useState<ReadonlyMap<number, PlanInfo>>(new Map());
+  /** 批次 2.4：今日目标条。今日字数由 writing-daily 聚合；每日目标是本地偏好（localStorage）。 */
+  const [daily, setDaily] = useState<WritingDailyView | null>(null);
+  const [dailyTarget, setDailyTarget] = useState<number>(() => {
+    const raw = typeof localStorage === 'undefined' ? null : localStorage.getItem('novel:daily-target');
+    const value = Number(raw ?? '');
+    return Number.isFinite(value) && value > 0 ? value : 2000;
+  });
+  /** 批次 2.5：打字机滚动（本机偏好）。 */
+  const [typewriter, setTypewriter] = useState<boolean>(() => {
+    const raw = typeof localStorage === 'undefined' ? null : localStorage.getItem('novel:typewriter');
+    return raw === '1';
+  });
+
+  // 批次 2.2 打扰分级：专注模式下只有 error（生成失败/用户动作失败）允许打断，其余只涨角标。
+  const notify = useCallback((title: string, message?: string, variant?: 'success' | 'error'): void => {
+    if (focusMode && variant !== 'error') {
+      setQuietCount((count) => count + 1);
+      setQuietLatest(title);
+      return;
+    }
+    toast.notify(title, message, variant);
+  }, [focusMode, toast.notify]);
+
+  /** 退出专注时把收纳的通知一次性交代清楚（不默认弹在专注中，退出后必须可见）。 */
+  const exitFocus = useCallback((): void => {
+    setFocusMode(false);
+    if (quietCount > 0) {
+      toast.notify(
+        `专注期间 ${String(quietCount)} 条通知`,
+        quietLatest === '' ? '已收起，可在对应面板里查看' : `最近一条：${quietLatest}`,
+      );
+      setQuietCount(0);
+      setQuietLatest('');
+    }
+  }, [quietCount, quietLatest, toast.notify]);
+
   const loadChapters = useCallback(async (): Promise<void> => {
     if (resolved.id === '') return;
     setLoading(true);
@@ -245,6 +359,55 @@ export function WorkspacePage({
   useEffect(() => {
     void loadChapters();
   }, [loadChapters]);
+
+  // 批次 2.3：取最近一次 L2 章纲，做成 章号 → {信息增量/章末钩/目标字数} 的索引。
+  // 章纲缺失或未生成是常态，失败一律静默（不打断写作主流程）。
+  useEffect(() => {
+    if (resolved.id === '') return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const list = await api.listOutlines(resolved.id, 'L2');
+        const outline = list.items.find((item) => item.status === 'confirmed') ?? list.items[0];
+        if (outline === undefined) return;
+        const detail = await api.getOutline(outline.id);
+        if (cancelled) return;
+        const next = new Map<number, PlanInfo>();
+        for (const chapter of detail.chapters) {
+          next.set(chapter.chapterNo, {
+            infoGain: chapter.infoGain ?? null,
+            hook: chapter.hook ?? null,
+            wordTarget: chapter.wordTarget ?? null,
+          });
+        }
+        setPlan(next);
+      } catch {
+        // 静默：没有章纲也能写作
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [resolved.id]);
+
+  // 批次 2.1：⌘/Ctrl+Enter 进出专注，Esc 退出。IME 组合期间不响应。
+  // 专注状态属于页面：切作品即退出，避免跨作品残留。
+  useEffect(() => {
+    setFocusMode(false);
+  }, [resolved.id]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.isComposing) return;
+      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+        event.preventDefault();
+        if (focusMode) exitFocus();
+        else setFocusMode(true);
+        return;
+      }
+      if (event.key === 'Escape') exitFocus();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => { window.removeEventListener('keydown', onKeyDown); };
+  }, [focusMode, exitFocus]);
 
   const refreshPending = useCallback(async (chapterId: string): Promise<void> => {
     try {
@@ -383,6 +546,32 @@ export function WorkspacePage({
     }
   }, [selectedId]);
 
+  const loadDaily = useCallback(async (): Promise<void> => {
+    if (resolved.id === '') return;
+    try {
+      setDaily(await api.getWritingDaily(resolved.id, 30));
+    } catch {
+      // 目标条是锦上添花：读不到就显示 0，不打扰写作
+      setDaily(null);
+    }
+  }, [resolved.id]);
+
+  useEffect(() => {
+    void loadDaily();
+  }, [loadDaily]);
+
+  const updateDailyTarget = (raw: string): void => {
+    const value = Number(raw);
+    if (!Number.isFinite(value) || value <= 0) return;
+    const next = Math.round(value);
+    setDailyTarget(next);
+    try {
+      localStorage.setItem('novel:daily-target', String(next));
+    } catch {
+      // 隐私模式禁用存储：只影响本机记忆，不影响功能
+    }
+  };
+
   const saveNow = useCallback(async (): Promise<void> => {
     if (detail === null || !dirty.current) return;
     try {
@@ -395,10 +584,11 @@ export function WorkspacePage({
         currentVersion: { ...saved.version },
       });
       setChapters((current) => current.map((item) => item.id === saved.chapter.id ? { ...item, ...saved.chapter } : item));
+      void loadDaily();
     } catch (catchError) {
       setSaveState(`保存失败：${catchError instanceof ApiError ? catchError.message : '未知错误'}`);
     }
-  }, [detail]);
+  }, [detail, loadDaily]);
 
   const onEditorChange = (value: string): void => {
     setEditor(value);
@@ -410,6 +600,25 @@ export function WorkspacePage({
       saveTimer.current = null;
       void saveNow();
     }, 1500);
+  };
+
+  const toggleTypewriter = (next: boolean): void => {
+    setTypewriter(next);
+    try {
+      localStorage.setItem('novel:typewriter', next ? '1' : '0');
+    } catch {
+      // 隐私模式禁用存储：只影响本机记忆
+    }
+  };
+
+  /** 打字机滚动：按光标在全文的比例近似居中（textarea 量不到真实行高，够用即可）。 */
+  const onEditorInput = (target: HTMLTextAreaElement, value: string): void => {
+    onEditorChange(value);
+    if (!typewriter) return;
+    const max = target.scrollHeight - target.clientHeight;
+    if (max <= 0 || value.length === 0) return;
+    const ratio = target.selectionStart / value.length;
+    target.scrollTop = Math.max(0, Math.min(max, ratio * target.scrollHeight - target.clientHeight * 0.4));
   };
 
   const onEditorKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>): void => {
@@ -454,6 +663,133 @@ export function WorkspacePage({
       target.selectionEnd = start + text.length;
     });
   }, [onEditorChange]);
+
+  /**
+   * 取当前选区（批次 1.4）：
+   * 优先用 textarea 的实时选区；点按钮会先让 textarea 失焦，部分环境里 selectionStart 会归零，
+   * 所以同时保存 onSelect 抓到的最后一次非空选区作为兜底。
+   */
+  const captureSelection = useCallback((): { text: string; start: number; end: number } => {
+    const target = editorRef.current;
+    const live = target === null ? null : { start: target.selectionStart, end: target.selectionEnd };
+    const range = live !== null && live.end > live.start ? live : selectionRef.current;
+    return {
+      text: editorValue.current.slice(range.start, range.end).trim(),
+      start: range.start,
+      end: range.end,
+    };
+  }, []);
+
+  const openSaveMaterial = useCallback((): void => {
+    const { text } = captureSelection();
+    if (text === '') {
+      notify('先选中一段正文', '选中想留着的那几句，再点「存素材」', 'error');
+      return;
+    }
+    setMaterialDraft({ open: true, kind: 'snippet', title: '', tags: '', content: text });
+  }, [captureSelection, notify]);
+
+  const saveMaterial = async (): Promise<void> => {
+    if (resolved.id === '' || detail === null || materialDraft.content.trim() === '') return;
+    setMaterialSaving(true);
+    try {
+      const tags = splitTags(materialDraft.tags);
+      await api.createMaterial(resolved.id, {
+        kind: materialDraft.kind,
+        content: materialDraft.content.trim(),
+        ...(materialDraft.title.trim() === '' ? {} : { title: materialDraft.title.trim() }),
+        ...(tags.length === 0 ? {} : { tags }),
+        // 来源记到章：日后插回正文时知道这段是从哪一章拆出来的
+        source: { from: `第 ${String(detail.chapter.chapterNo)} 章`, refId: detail.chapter.id },
+      });
+      setMaterialDraft(EMPTY_MATERIAL_DRAFT);
+      notify('已存入素材', `来自第 ${String(detail.chapter.chapterNo)} 章，可从「素材库」抽屉插回正文`);
+    } catch (catchError) {
+      notify('存入素材失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
+    } finally {
+      setMaterialSaving(false);
+    }
+  };
+
+  const openMaterials = async (): Promise<void> => {
+    setMaterialDrawerOpen(true);
+    if (resolved.id === '') return;
+    setMaterialLoading(true);
+    try {
+      const page = await api.listMaterials(resolved.id);
+      setMaterials(page.items);
+    } catch (catchError) {
+      notify('素材读取失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
+    } finally {
+      setMaterialLoading(false);
+    }
+  };
+
+  const visibleMaterials = useMemo(() => {
+    const keyword = materialQuery.trim();
+    if (keyword === '') return materials;
+    return materials.filter((item) => `${item.title ?? ''}${item.content}${item.tags.join('')}`.includes(keyword));
+  }, [materials, materialQuery]);
+
+  const runSuggest = useCallback(async (
+    mode: SuggestView['mode'],
+    range: { start: number; end: number },
+  ): Promise<void> => {
+    if (detail === null) return;
+    const selection = editorValue.current.slice(range.start, range.end).trim();
+    if (selection === '') {
+      setSuggestError('选区是空的，重新选一段再试');
+      return;
+    }
+    setSuggestBusy(true);
+    setSuggestError('');
+    setSuggestItems([]);
+    try {
+      const context = editorValue.current.slice(Math.max(0, range.start - 600), range.start).trim();
+      const view = await api.suggestSegment(detail.chapter.id, {
+        mode,
+        selection,
+        ...(context === '' ? {} : { context }),
+      });
+      setSuggestItems(view.items);
+    } catch (catchError) {
+      setSuggestError(catchError instanceof ApiError ? catchError.message : '建议生成失败，请稍后重试');
+    } finally {
+      setSuggestBusy(false);
+    }
+  }, [detail]);
+
+  const openSuggest = useCallback((): void => {
+    const { text, start, end } = captureSelection();
+    if (text === '') {
+      notify('先选中一段正文', '选中要改的那句或那一段，再点「建议」', 'error');
+      return;
+    }
+    setSuggestRange({ start, end });
+    setSuggestItems([]);
+    setSuggestError('');
+    setSuggestOpen(true);
+    void runSuggest(suggestMode, { start, end });
+  }, [captureSelection, notify, runSuggest, suggestMode]);
+
+  /** 采纳：改写类替换选区，走向类追加到选区之后。全程只改编辑器，落库仍走自动保存。 */
+  const applySuggestion = (text: string): void => {
+    const value = editorValue.current;
+    const next = suggestMode === 'next_beats'
+      ? `${value.slice(0, suggestRange.end)}\n${text}\n${value.slice(suggestRange.end)}`
+      : `${value.slice(0, suggestRange.start)}${text}${value.slice(suggestRange.end)}`;
+    onEditorChange(next);
+    setSuggestOpen(false);
+    setSuggestItems([]);
+    notify('已插入建议', '正文已改动，仍按自动保存节奏落库');
+  };
+
+  // 切章即清空建议：不把上一章的候选带到下一章
+  useEffect(() => {
+    setSuggestOpen(false);
+    setSuggestItems([]);
+    setSuggestError('');
+  }, [detail?.chapter.id]);
 
   const flushTokens = useCallback((): void => {
     if (flushTimer.current !== null) {
@@ -875,6 +1211,28 @@ export function WorkspacePage({
   );
   usePageCommands(commands);
 
+  /** 批次 2.3：章节树按卷分组（卷头 + 该卷完成数），卷内仍按 chapterNo 顺序。 */
+  type TreeRow =
+    | { readonly kind: 'volume'; readonly volumeNo: number; readonly done: number; readonly total: number }
+    | { readonly kind: 'chapter'; readonly chapter: ChapterItem };
+
+  const treeRows = useMemo<readonly TreeRow[]>(() => {
+    const rows: TreeRow[] = [];
+    let index = 0;
+    while (index < chapters.length) {
+      const volumeNo = chapters[index]?.volumeNo ?? 1;
+      const group: ChapterItem[] = [];
+      while (index < chapters.length && (chapters[index]?.volumeNo ?? 1) === volumeNo) {
+        const item = chapters[index];
+        if (item !== undefined) group.push(item);
+        index += 1;
+      }
+      rows.push({ kind: 'volume', volumeNo, done: group.filter((item) => item.status === 'adopted').length, total: group.length });
+      for (const chapter of group) rows.push({ kind: 'chapter', chapter });
+    }
+    return rows;
+  }, [chapters]);
+
   if (resolved.id === '') {
     return (
       <div className="page" data-testid="page-workspace">
@@ -909,66 +1267,173 @@ export function WorkspacePage({
   const chapterCache = (cost?.cache ?? {}) as { readonly hitTokens?: number; readonly missTokens?: number };
 
   const phase = phaseChip(detail?.chapter ?? null, pendingRevisions.length, genDone !== null);
+  /** 专注模式红线：暂停/取消入口必须仍可达，所以从任务列表里挑一个在跑的直接给按钮。 */
+  const runningTask = tasks.find((task) => task.status === 'running' || task.status === 'queued') ?? null;
   const styleReport = aiStyle?.status === 'completed' ? aiStyle.report ?? null : null;
+
+  // 批次 2.1：专注模式的实时字数与目标（目标优先取章纲 word_target，缺省 3000）。
+  const focusWords = countWords(editor);
+  const focusTarget = (detail === null ? null : plan.get(detail.chapter.chapterNo)?.wordTarget ?? null) ?? DEFAULT_CHAPTER_TARGET;
+  const focusPct = Math.min(100, Math.round((focusWords / Math.max(1, focusTarget)) * 100));
 
   return (
     <div className="page" data-testid="page-workspace">
-      <header className="page-header">
-        <div>
-          <div className="kicker">WORKSPACE</div>
-          <h1>{work?.title ?? '工作台'}</h1>
-          <p>章节树 / 编辑器 / 智能体面板；生成在章边界暂停，成本常驻。</p>
+      {focusMode ? null : (
+        <header className="page-header">
+          <div>
+            <div className="kicker">WORKSPACE</div>
+            <h1>{work?.title ?? '工作台'}</h1>
+            <p>章节树 / 编辑器 / 智能体面板；生成在章边界暂停，成本常驻。</p>
+          </div>
+          <div className="row">
+            <Button variant="ghost" onClick={() => { window.location.hash = `#/works/${resolved.id}/outline`; }}>大纲</Button>
+            <Button variant="ghost" onClick={() => { window.location.hash = `#/works/${resolved.id}/archive`; }}>档案</Button>
+            <Button onClick={openExport}>导出</Button>
+            <Button variant="ghost" onClick={() => setFocusMode(true)}>专注</Button>
+            <Button variant="primary" onClick={() => void generate()} disabled={generating || detail === null}>
+              {generating ? '生成中…' : '生成当前章'}
+            </Button>
+          </div>
+        </header>
+      )}
+
+      {focusMode ? (
+        <div className="focus-bar" data-testid="focus-bar">
+          <strong>专注</strong>
+          <span className="mono" data-testid="focus-progress">
+            本章 {focusWords} / {focusTarget} 字
+          </span>
+          <span className="focus-bar__track" aria-hidden="true">
+            <span className="focus-bar__fill" style={{ width: `${String(focusPct)}%` }} />
+          </span>
+          <span className="muted mono" data-testid="focus-daily">
+            今日 {daily?.todayWords ?? 0} 字 · 连续 {daily?.streakDays ?? 0} 天
+          </span>
+          <label className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <input
+              type="checkbox"
+              aria-label="打字机滚动"
+              checked={typewriter}
+              onChange={(event) => toggleTypewriter(event.target.checked)}
+            />
+            打字机
+          </label>
+          {quietCount > 0 ? (
+            <span className="focus-badge" data-testid="focus-quiet" title={`专注期间 ${String(quietCount)} 条通知：${quietLatest}`}>
+              {quietCount}
+            </span>
+          ) : null}
+          {generating ? (
+            <>
+              <Button size="sm" variant="ghost" onClick={() => void pause()}>暂停生成</Button>
+              {runningTask === null ? null : (
+                <Button size="sm" variant="ghost" onClick={() => void cancelTask(runningTask)}>取消任务</Button>
+              )}
+            </>
+          ) : null}
+          <Button size="sm" variant="ghost" onClick={exitFocus}>退出（Esc）</Button>
         </div>
-        <div className="row">
-          <Button variant="ghost" onClick={() => { window.location.hash = `#/works/${resolved.id}/outline`; }}>大纲</Button>
-          <Button variant="ghost" onClick={() => { window.location.hash = `#/works/${resolved.id}/archive`; }}>档案</Button>
-          <Button onClick={openExport}>导出</Button>
-          <Button variant="primary" onClick={() => void generate()} disabled={generating || detail === null}>
-            {generating ? '生成中…' : '生成当前章'}
-          </Button>
+      ) : null}
+
+      {focusMode ? null : (
+        <div className="daily-bar" data-testid="daily-bar">
+          <span>
+            今日 <strong className="mono">{daily?.todayWords ?? 0}</strong> / {dailyTarget} 字
+          </span>
+          <span className="muted" data-testid="daily-streak">连续更新 {daily?.streakDays ?? 0} 天</span>
+          <span className="row" style={{ gap: 6 }}>
+            <label className="muted" htmlFor="daily-target">每日目标</label>
+            <input
+              id="daily-target"
+              type="number"
+              min={100}
+              step={100}
+              value={dailyTarget}
+              onChange={(event) => updateDailyTarget(event.target.value)}
+            />
+          </span>
         </div>
-      </header>
+      )}
 
       {error !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p> : null}
       {loading ? <Panel title="工作台"><Skeleton lines={5} label="正在加载章节" /></Panel> : null}
 
       {!loading ? (
-        <div className="workspace-grid">
+        <div className={focusMode ? 'workspace-grid workspace-grid--focus' : 'workspace-grid'}>
+          {focusMode ? null : (
           <section className="workspace-col" aria-label="章节树">
             <Panel title="章节" actions={<span className="muted mono">{chapters.length}</span>}>
               <VirtualList
-                items={chapters}
+                items={treeRows}
                 height={560}
                 label="章节树"
-                renderItem={(chapter) => (
-                  <button
-                    type="button"
-                    onClick={() => setSelectedId(chapter.id)}
-                    disabled={generating}
-                    aria-current={selectedId === chapter.id ? 'true' : undefined}
-                    style={{ flex: 1, textAlign: 'left', color: 'inherit', font: 'inherit', padding: 0 }}
-                  >
-                    <span className="spread" style={{ width: '100%' }}>
-                      <span>第 {chapter.chapterNo} 章 · {chapter.title ?? '未命名'}</span>
-                      <span className="muted">{chapter.wordCount} 字 · {statusLabel(chapter.status)}</span>
-                    </span>
-                  </button>
-                )}
+                renderItem={(row) => {
+                  if (row.kind === 'volume') {
+                    return (
+                      <div className="volume-row" data-testid="volume-row">
+                        <span>第 {row.volumeNo} 卷</span>
+                        <span className="mono">完成 {row.done}/{row.total}</span>
+                      </div>
+                    );
+                  }
+                  const chapter = row.chapter;
+                  const summary = planSummary(plan.get(chapter.chapterNo));
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedId(chapter.id)}
+                      disabled={generating}
+                      aria-current={selectedId === chapter.id ? 'true' : undefined}
+                      style={{ flex: 1, textAlign: 'left', color: 'inherit', font: 'inherit', padding: 0 }}
+                    >
+                      <span className="spread" style={{ width: '100%' }}>
+                        <span>
+                          {chapter.staleAt == null ? null : <span className="stale-dot" role="img" aria-label="改纲后待复核" />}
+                          第 {chapter.chapterNo} 章 · {chapter.title ?? '未命名'}
+                        </span>
+                        <span className="muted">{chapter.wordCount} 字 · {statusLabel(chapter.status)}</span>
+                      </span>
+                      {summary === '' ? null : (
+                        <span className="chapter-row__summary" data-testid="chapter-summary">{summary}</span>
+                      )}
+                    </button>
+                  );
+                }}
               />
             </Panel>
           </section>
+          )}
 
           <section className="workspace-col" aria-label="编辑器">
             <Panel
               title={detail === null ? '编辑器' : `第 ${String(detail.chapter.chapterNo)} 章 · ${detail.chapter.title ?? '未命名'}`}
-              actions={
+              actions={focusMode ? (
+                <span className="muted mono">{saveState === '' ? `${String(focusWords)} 字` : saveState}</span>
+              ) : (
                 <div className="row">
+                  <Button size="sm" variant="ghost" onClick={openSuggest} disabled={detail === null || generating}>
+                    建议
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={openSaveMaterial} disabled={detail === null || generating}>
+                    存素材
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => void openMaterials()} disabled={detail === null || generating}>
+                    素材库
+                  </Button>
                   <Button size="sm" variant="ghost" onClick={openQuickSearch} disabled={detail === null || generating}>
                     检索选中词
                   </Button>
+                  <label className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <input
+                      type="checkbox"
+                      checked={typewriter}
+                      onChange={(event) => toggleTypewriter(event.target.checked)}
+                    />
+                    打字机
+                  </label>
                   <span className="muted mono">{saveState === '' ? `${String(detail?.chapter.wordCount ?? 0)} 字` : saveState}</span>
                 </div>
-              }
+              )}
             >
               {staleNotice !== '' ? (
                 <p role="status" data-testid="stale-notice" style={{ color: 'var(--accent-ink)' }}>{staleNotice}</p>
@@ -986,8 +1451,11 @@ export function WorkspacePage({
                   ref={editorRef}
                   aria-label="章节正文"
                   value={editor}
-                  onChange={(event) => onEditorChange(event.target.value)}
+                  onChange={(event) => onEditorInput(event.target, event.target.value)}
                   onKeyDown={onEditorKeyDown}
+                  onSelect={(event) => {
+                    selectionRef.current = { start: event.currentTarget.selectionStart, end: event.currentTarget.selectionEnd };
+                  }}
                   onDoubleClick={openQuickSearch}
                   data-testid="editor"
                   style={{ width: '100%', minHeight: 520, border: 0, background: 'transparent', fontFamily: 'var(--serif)', fontSize: 16, lineHeight: 2, resize: 'vertical' }}
@@ -996,9 +1464,9 @@ export function WorkspacePage({
             </Panel>
           </section>
 
+          {focusMode ? null : (
           <section className="workspace-col" aria-label="智能体面板">
-            <Panel title="智能体" actions={<Chip selected tone={phase.tone}>{phase.label}</Chip>}>
-              <Tabs
+            <Panel title="智能体" actions={<Chip selected tone={phase.tone}>{phase.label}</Chip>}>              <Tabs
                 label="智能体面板"
                 items={[
                   {
@@ -1374,6 +1842,7 @@ export function WorkspacePage({
               />
             </Panel>
           </section>
+          )}
         </div>
       ) : null}
 
@@ -1510,6 +1979,163 @@ export function WorkspacePage({
           {exportError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{exportError}</p> : null}
         </div>
       </Dialog>
+
+      <Dialog
+        open={suggestOpen}
+        title="局部建议"
+        onClose={() => setSuggestOpen(false)}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setSuggestOpen(false)}>关闭</Button>
+            <Button
+              variant="primary"
+              onClick={() => void runSuggest(suggestMode, suggestRange)}
+              disabled={suggestBusy || detail === null}
+            >
+              {suggestBusy ? '生成中…' : '换一批'}
+            </Button>
+          </>
+        }
+      >
+        <div className="stack">
+          <div className="row" style={{ flexWrap: 'wrap' }}>
+            {SUGGEST_MODES.map((item) => (
+              <Chip
+                key={item.id}
+                selected={suggestMode === item.id}
+                aria-label={`${item.label}：${item.hint}`}
+                onClick={() => {
+                  setSuggestMode(item.id);
+                  void runSuggest(item.id, suggestRange);
+                }}
+              >
+                {item.label}
+              </Chip>
+            ))}
+          </div>
+          <p className="muted" data-testid="suggest-selection">
+            选中范围：{editorValue.current.slice(suggestRange.start, suggestRange.end).slice(0, 40) || '（空）'}
+          </p>
+          {suggestError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{suggestError}</p> : null}
+          {suggestBusy ? <Skeleton lines={3} label="正在想建议" /> : null}
+          {!suggestBusy && suggestItems.length === 0 && suggestError === '' ? (
+            <p className="muted">还没有候选。</p>
+          ) : null}
+          <ul className="list-plain" aria-label="建议候选">
+            {suggestItems.map((item, index) => (
+              <li key={`${String(index)}-${item.slice(0, 8)}`} data-testid="suggest-item" style={{ display: 'block' }}>
+                <p>{item}</p>
+                <Button size="sm" variant="ghost" onClick={() => applySuggestion(item)}>插入</Button>
+              </li>
+            ))}
+          </ul>
+          <p className="muted">候选不写进版本历史；插入后仍按自动保存节奏落库。</p>
+        </div>
+      </Dialog>
+
+      <Dialog
+        open={materialDraft.open}
+        title="存入素材库"
+        onClose={() => setMaterialDraft(EMPTY_MATERIAL_DRAFT)}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setMaterialDraft(EMPTY_MATERIAL_DRAFT)}>取消</Button>
+            <Button
+              variant="primary"
+              onClick={() => void saveMaterial()}
+              disabled={materialSaving || materialDraft.content.trim() === ''}
+            >
+              {materialSaving ? '保存中…' : '保存素材'}
+            </Button>
+          </>
+        }
+      >
+        <div className="stack">
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="material-draft-kind">类型</label>
+              <select
+                id="material-draft-kind"
+                value={materialDraft.kind}
+                onChange={(event) => setMaterialDraft((current) => ({ ...current, kind: event.target.value as MaterialView['kind'] }))}
+              >
+                {MATERIAL_KINDS.map((kind) => <option key={kind} value={kind}>{MATERIAL_KIND_LABEL[kind]}</option>)}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="material-draft-title">标题（可选）</label>
+              <input
+                id="material-draft-title"
+                value={materialDraft.title}
+                onChange={(event) => setMaterialDraft((current) => ({ ...current, title: event.target.value }))}
+              />
+            </div>
+          </div>
+          <div className="field">
+            <label htmlFor="material-draft-content">内容</label>
+            <textarea
+              id="material-draft-content"
+              rows={5}
+              value={materialDraft.content}
+              onChange={(event) => setMaterialDraft((current) => ({ ...current, content: event.target.value }))}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="material-draft-tags">标签（逗号分隔）</label>
+            <input
+              id="material-draft-tags"
+              value={materialDraft.tags}
+              placeholder="道具、开场"
+              onChange={(event) => setMaterialDraft((current) => ({ ...current, tags: event.target.value }))}
+            />
+          </div>
+          <p className="muted">来源会自动记下当前章，日后插回正文时能回溯；正文本身不受影响。</p>
+        </div>
+      </Dialog>
+
+      <Drawer open={materialDrawerOpen} title="素材库 · 插入到光标处" onClose={() => setMaterialDrawerOpen(false)}>
+        <div className="stack">
+          <input
+            aria-label="筛选素材"
+            value={materialQuery}
+            placeholder="按标题、正文或标签筛选"
+            onChange={(event) => setMaterialQuery(event.target.value)}
+          />
+          {materialLoading ? <Skeleton lines={3} label="正在加载素材" /> : null}
+          {!materialLoading && visibleMaterials.length === 0 ? (
+            <p className="muted">
+              {materials.length === 0
+                ? '这部作品还没有素材。在正文里选中一段，点「存素材」就能存进来。'
+                : '没有匹配的素材。'}
+            </p>
+          ) : null}
+          <ul className="list-plain" aria-label="可插入素材">
+            {materialLoading ? null : visibleMaterials.map((item) => (
+              <li key={item.id} data-testid="material-pick" style={{ display: 'block' }}>
+                <div className="row">
+                  <Chip selected tone={item.kind === 'excerpt' ? 'amber' : 'green'}>{MATERIAL_KIND_LABEL[item.kind]}</Chip>
+                  <strong>{item.title ?? item.content.slice(0, 16)}</strong>
+                </div>
+                <p>{item.content}</p>
+                <div className="row">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      insertAtCursor(item.content);
+                      notify('已插入到光标处', item.source?.from === undefined ? '来自素材库' : `来源：${item.source.from}`);
+                    }}
+                  >
+                    插入
+                  </Button>
+                  {item.source?.from === undefined ? null : <span className="muted">{item.source.from}</span>}
+                </div>
+              </li>
+            ))}
+          </ul>
+          <p className="muted">插入只改当前正文，保存仍按编辑器的自动保存节奏走。</p>
+        </div>
+      </Drawer>
 
       <QuickSearchDrawer
         open={quickSearchOpen}

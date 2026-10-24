@@ -25,18 +25,23 @@ function material(index: number, tags: readonly string[]): Record<string, unknow
   };
 }
 
-let ALL = [
-  material(1, ['道具', '开场']),
-  material(2, ['道具']),
-  material(3, ['节奏']),
-  material(4, ['节奏', '开场']),
-  material(5, ['台词']),
-  material(6, ['台词', '道具']),
-  material(7, ['开场']),
-  material(8, ['节奏']),
-  material(9, ['道具']),
-  material(10, ['台词']),
-];
+/** 固定 10 条：每个用例前重置，避免 DELETE 用例把共享数组改小、后面用例凭空少条（顺序依赖）。 */
+function initialMaterials(): Record<string, unknown>[] {
+  return [
+    material(1, ['道具', '开场']),
+    material(2, ['道具']),
+    material(3, ['节奏']),
+    material(4, ['节奏', '开场']),
+    material(5, ['台词']),
+    material(6, ['台词', '道具']),
+    material(7, ['开场']),
+    material(8, ['节奏']),
+    material(9, ['道具']),
+    material(10, ['台词']),
+  ];
+}
+
+let ALL = initialMaterials();
 
 let root: Root | null = null;
 let container: HTMLElement;
@@ -165,6 +170,7 @@ beforeEach(() => {
   created = [];
   deleted = [];
   materialRequests = [];
+  ALL = initialMaterials();
   vi.stubGlobal('fetch', fetchMock);
   fetchMock.mockClear();
 });
@@ -174,6 +180,7 @@ afterEach(() => {
     root?.unmount();
   });
   root = null;
+  delete (navigator as { clipboard?: unknown }).clipboard;
   vi.unstubAllGlobals();
 });
 
@@ -242,5 +249,17 @@ describe('S3-UI-02 灵感素材库', () => {
     await waitFor(() => deleted.length === 1);
     expect(deleted[0]).toBe('m1');
     await waitFor(() => document.querySelectorAll('[data-testid="material-item"]').length === 9);
+  });
+
+  it('复制素材到剪贴板；插入正文由工作台素材库承担（此处只复制）', async () => {
+    const writeText = vi.fn(async (_text: string) => undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    await renderMaterials();
+    const item = document.querySelector<HTMLElement>('[data-testid="material-item"]') as HTMLElement;
+    await click(buttonByText('复制', item));
+    await waitFor(() => writeText.mock.calls.length === 1);
+    expect(writeText.mock.calls[0]?.[0]).toContain('玉佩的刻痕被磨平了');
+    await waitFor(() => document.body.textContent?.includes('已复制素材') === true);
+    expect(document.body.textContent).toContain('要带来源请用工作台的「素材库」插入');
   });
 });

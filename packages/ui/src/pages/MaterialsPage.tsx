@@ -145,6 +145,19 @@ export function MaterialsPage({ workId }: { readonly workId?: string } = {}): Re
     }
   };
 
+  /**
+   * 复制到剪贴板：素材页没有编辑器，拿不到「当前章 / 光标位置」，
+   * 所以这里只做复制；真正的「插入到光标处」在工作台的「素材库」抽屉里完成。
+   */
+  const copy = async (item: MaterialView): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(item.content);
+      notify('已复制素材', '粘贴到正文即可；要带来源请用工作台的「素材库」插入');
+    } catch {
+      notify('复制失败', '浏览器未授权剪贴板权限，请手动选中文字复制', 'error');
+    }
+  };
+
   return (
     <div className="page" data-testid="page-materials">
       <header className="page-header">
@@ -195,6 +208,7 @@ export function MaterialsPage({ workId }: { readonly workId?: string } = {}): Re
                   <div className="row">
                     <Chip selected tone={item.kind === 'excerpt' ? 'amber' : 'green'}>{KIND_LABEL[item.kind]}</Chip>
                     <strong>{item.title ?? item.content.slice(0, 16)}</strong>
+                    <Button size="sm" variant="ghost" onClick={() => void copy(item)}>复制</Button>
                     <Button size="sm" variant="ghost" onClick={() => void remove(item.id)}>删除</Button>
                   </div>
                   <p>{item.content}</p>
