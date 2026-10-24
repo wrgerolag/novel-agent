@@ -298,6 +298,31 @@ describe('S1-API-03 导出/导入（真库）', () => {
     for (const chapterId of exportChapterIds) expect(allText).not.toContain(chapterId);
   });
 
+  it('可读包可选导出全部历史版本（默认跳过自动保存的中间稿）', async () => {
+    // 给第 1 章追加一个「非当前、非里程碑」的人工版本（等价于自动保存的中间稿）
+    const firstChapterId = exportChapterIds[0] as string;
+    await chapters.saveVersion({ chapterId: firstChapterId, body: '第1章旧草稿-中间稿。', origin: 'human' });
+    await chapters.saveVersion({ chapterId: firstChapterId, body: '第1章正文标记-1。', origin: 'human' });
+
+    const readZip = async (url: string): Promise<JSZip> => {
+      const response = await fetch(url);
+      expect(response.status).toBe(200);
+      return JSZip.loadAsync(Buffer.from(await response.arrayBuffer()));
+    };
+    const readIndex = async (zip: JSZip): Promise<{ chapterNo: number; versionNo: number }[]> =>
+      JSON.parse(await zip.file('versions/index.json')!.async('string')) as { chapterNo: number; versionNo: number }[];
+
+    const milestoneZip = await readZip(`${baseUrl}/works/${exportWorkId}/readable-export`);
+    const milestone = (await readIndex(milestoneZip)).filter((item) => item.chapterNo === 1);
+    expect(milestone).toHaveLength(1); // 只有当前版
+
+    const allZip = await readZip(`${baseUrl}/works/${exportWorkId}/readable-export?allVersions=1`);
+    const all = (await readIndex(allZip)).filter((item) => item.chapterNo === 1);
+    expect(all.length).toBeGreaterThan(milestone.length);
+    expect(all.map((item) => item.versionNo)).toEqual([1, 2, 3]);
+    expect(await allZip.file('README.md')?.async('string')).toContain('全部历史版本');
+  });
+
   it('导出错误码：空作品 409、非法格式 400、下载不存在 404', async () => {
     const empty = await authoring.createWork({ title: '空作品' });
     const conflict = await api('POST', `/works/${empty.work.id}/export`, { format: 'txt' });

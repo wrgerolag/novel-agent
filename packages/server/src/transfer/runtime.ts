@@ -103,7 +103,7 @@ export interface TransferRuntime {
   ): Promise<{ items: readonly Record<string, unknown>[] }>;
 
   /** 可读全量导出（批次 7.4）：JSON + Markdown 结构包，立即返回内存缓冲。 */
-  buildReadableArchive(workId: string): Promise<{ buffer: Buffer; fileName: string }>;
+  buildReadableArchive(workId: string, options?: { allVersions?: boolean }): Promise<{ buffer: Buffer; fileName: string }>;
 
   drain(): Promise<void>;
 }
@@ -624,7 +624,7 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
       return { items: items as unknown as Record<string, unknown>[] };
     },
 
-    async buildReadableArchive(workId) {
+    async buildReadableArchive(workId, options) {
       const authoringStore = requireAuthoring();
       const chapterStore = requireChapters();
       const work = await authoringStore.getWork(workId);
@@ -635,7 +635,7 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
         authoringStore.getLatestArchive(workId).catch(() => null),
         authoringStore.listOutlines(workId, 'L2').catch(() => []),
         chapterStore.listManuscript({ workId, limit: 5000 }),
-        chapterStore.listMilestoneVersions(workId),
+        chapterStore.listMilestoneVersions(workId, { includeAll: options?.allVersions === true }),
       ]);
       if (manuscript.length === 0) throw new ApiError(409, 'E_STATE_CONFLICT', '没有可导出的章节');
 
@@ -728,6 +728,7 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
         },
         chapters: manuscript,
         versions,
+        allVersions: options?.allVersions === true,
       });
     },
 

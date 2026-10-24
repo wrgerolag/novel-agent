@@ -510,6 +510,8 @@ export interface EntityMentionInput {
 
 export interface EntityMentionChapter {
   readonly chapterNo: number;
+  /** 章节已建档时才有 id；只在章纲里出现的章号为 null。 */
+  readonly chapterId: string | null;
   readonly title: string | null;
   /** 命中位置：正文 / 章纲（同一章可能两边都中）。 */
   readonly sources: readonly ('body' | 'outline')[];
@@ -810,10 +812,19 @@ export interface ChapterStore {
   }): Promise<readonly string[]>;
   /** 实体名 → 章节反查（批次 6.4）：正文与章纲两处命中，只读。 */
   findEntityMentions(input: EntityMentionInput): Promise<readonly EntityMentionRecord[]>;
+  /** 6.4 补漏：把指定章节标为待复核（设定变更后的人工动作，不自动改稿）。 */
+  markChaptersStaleByIds(
+    workId: string,
+    chapterIds: readonly string[],
+    reason: string,
+  ): Promise<number>;
   /** 通读 / 可读导出（批次 7.2 / 7.4）：当前版本正文，按章号升序。 */
   listManuscript(input: ListManuscriptInput): Promise<readonly ManuscriptChapterRecord[]>;
-  /** 可读导出（批次 7.4）：里程碑版本正文，跳过每次自动保存。 */
-  listMilestoneVersions(workId: string): Promise<readonly ManuscriptVersionRecord[]>;
+  /** 可读导出（批次 7.4）：默认里程碑版本；includeAll=true 时导出全部历史。 */
+  listMilestoneVersions(
+    workId: string,
+    options?: { readonly includeAll?: boolean },
+  ): Promise<readonly ManuscriptVersionRecord[]>;
   /** 记录实际使用的模型（EX-04：切换后与发起时不同）。 */
   updateGenerationModel(id: string, input: { modelId: string | null; mode?: 'byok' | 'platform' | null }): Promise<void>;
   getGeneration(id: string): Promise<GenerationDetailRecord | null>;

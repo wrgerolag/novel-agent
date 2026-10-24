@@ -74,7 +74,8 @@ export async function transferRoutes(app: FastifyInstance, options: TransferRout
 
   // 可读全量导出（批次 7.4）：JSON + Markdown 结构包，立即下载，不落 exports 表。
   app.get('/works/:id/readable-export', async (request, reply) => {
-    const built = await runtime.buildReadableArchive(params(request).id ?? '');
+    const allVersions = queryOf(request).allVersions === '1';
+    const built = await runtime.buildReadableArchive(params(request).id ?? '', { allVersions });
     return reply
       .header('content-type', 'application/zip')
       .header(

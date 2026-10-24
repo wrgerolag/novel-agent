@@ -1925,14 +1925,19 @@ export function createChapterStore(pool: Pool): ChapterStore {
           out.push({ id: entity.id, chapters: [] });
           continue;
         }
-        const result = await pool.query<{ chapter_no: number; title: string | null; source: 'body' | 'outline' }>(
-          `SELECT c.chapter_no, c.title, 'body'::text AS source
+        const result = await pool.query<{ chapter_no: number; chapter_id: string | null; title: string | null; source: 'body' | 'outline' }>(
+          `SELECT c.chapter_no, c.id AS chapter_id, c.title, 'body'::text AS source
              FROM chapters c
              JOIN chapter_versions v ON v.id = c.current_version_id
             WHERE c.work_id = $1 AND c.deleted_at IS NULL
               AND position($2::text in lower(v.body)) > 0
            UNION ALL
-           SELECT oc.chapter_no, oc.title, 'outline'::text AS source
+           SELECT oc.chapter_no,
+                  (SELECT c2.id FROM chapters c2
+                    WHERE c2.work_id = $1 AND c2.chapter_no = oc.chapter_no AND c2.deleted_at IS NULL
+                    LIMIT 1) AS chapter_id,
+                  oc.title,
+                  'outline'::text AS source
              FROM outline_chapters oc
              JOIN (
                SELECT id FROM outlines
@@ -1950,9 +1955,14 @@ export function createChapterStore(pool: Pool): ChapterStore {
             ORDER BY chapter_no`,
           [input.workId, name],
         );
-        const byChapter = new Map<number, { title: string | null; sources: Set<'body' | 'outline'> }>();
+        const byChapter = new Map<number, { chapterId: string | null; title: string | null; sources: Set<'body' | 'outline'> }>();
         for (const row of result.rows) {
-          const entry = byChapter.get(row.chapter_no) ?? { title: row.title, sources: new Set<'body' | 'outline'>() };
+          const entry = byChapter.get(row.chapter_no) ?? {
+            chapterId: row.chapter_id,
+            title: row.title,
+            sources: new Set<'body' | 'outline'>(),
+          };
+          if (entry.chapterId === null) entry.chapterId = row.chapter_id;
           if (entry.title === null) entry.title = row.title;
           entry.sources.add(row.source);
           byChapter.set(row.chapter_no, entry);
@@ -1963,12 +1973,25 @@ export function createChapterStore(pool: Pool): ChapterStore {
             .sort((a, b) => a[0] - b[0])
             .map(([chapterNo, entry]) => ({
               chapterNo,
+              chapterId: entry.chapterId,
               title: entry.title,
               sources: [...entry.sources].sort() as ('body' | 'outline')[],
             })),
         });
       }
       return out;
+    },
+
+    async markChaptersStaleByIds(workId, chapterIds, reason) {
+      if (chapterIds.length === 0) return 0;
+      const result = await pool.query(
+        `UPDATE chapters
+            SET stale_at = COALESCE(stale_at, now()), stale_reason = $3, updated_at = now()
+          WHERE work_id = $1 AND id = ANY($2::uuid[]) AND deleted_at IS NULL
+            AND current_version_id IS NOT NULL`,
+        [workId, [...new Set(chapterIds)], reason],
+      );
+      return result.rowCount ?? 0;
     },
 
     async listManuscript(input) {
@@ -2000,7 +2023,7 @@ export function createChapterStore(pool: Pool): ChapterStore {
       }));
     },
 
-    async listMilestoneVersions(workId) {
+    async listMilestoneVersions(workId, options) {
       const result = await pool.query<{
         chapter_no: number;
         version_no: number;
@@ -2015,13 +2038,14 @@ export function createChapterStore(pool: Pool): ChapterStore {
            JOIN chapters c ON c.id = v.chapter_id
           WHERE c.work_id = $1 AND c.deleted_at IS NULL
             AND (
-              v.origin IN ('ai', 'import', 'mixed')
+              $2::boolean
+              OR v.origin IN ('ai', 'import', 'mixed')
               OR v.state IN ('merged', 'pending')
               OR c.current_version_id = v.id
               OR c.adopted_version_id = v.id
             )
           ORDER BY c.chapter_no, v.version_no`,
-        [workId],
+        [workId, options?.includeAll === true],
       );
       return result.rows.map((row) => ({
         chapterNo: row.chapter_no,

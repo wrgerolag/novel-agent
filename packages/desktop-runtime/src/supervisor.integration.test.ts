@@ -24,6 +24,16 @@ const REDIS_ROOT =
 let dataRoot = '';
 const started: RuntimeHandles[] = [];
 
+/** 等待文件/目录出现（Redis AOF 目录晚于 PING 就绪是正常时序）。 */
+async function waitForPath(path: string, timeoutMs = 15_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(path)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return existsSync(path);
+}
+
 function tcpOpen(port: number): Promise<boolean> {
   return new Promise((resolveOpen) => {
     const socket = connect({ host: '127.0.0.1', port });
@@ -86,10 +96,12 @@ describe('S3-APP-01 随包 PG/Redis 生命周期', () => {
     expect(handle.databaseUrl).toContain(`:${String(handle.ports.pg)}/`);
     expect(handle.redisUrl).toContain(`:${String(handle.ports.redis)}/`);
 
-    // 数据目录与首启配置确实落在指定根下
-    expect(existsSync(join(handle.pgDataDir, 'PG_VERSION'))).toBe(true);
-    expect(existsSync(join(handle.redisDataDir, 'redis.conf'))).toBe(true);
-    expect(existsSync(join(handle.redisDataDir, 'appendonlydir'))).toBe(true);
+    // 数据目录与首启配置确实落在指定根下。
+    // Redis 的 appendonlydir 是在 AOF 真正开始写之后才出现的，可能晚于 PING 就绪，
+    // 所以这里轮询等待而不是立即断言（此前的偶发红灯就是这个时序造成的）。
+    expect(await waitForPath(join(handle.pgDataDir, 'PG_VERSION'))).toBe(true);
+    expect(await waitForPath(join(handle.redisDataDir, 'redis.conf'))).toBe(true);
+    expect(await waitForPath(join(handle.redisDataDir, 'appendonlydir'))).toBe(true);
 
     expect(await tcpOpen(handle.ports.pg)).toBe(true);
     expect(await redisPing(handle.ports.redis)).toBe(true);

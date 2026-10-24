@@ -1,0 +1,12 @@
+{
+  "status": "pass",
+  "loadMs": 721,
+  "navMs": 361,
+  "fps": 139,
+  "maxGapMs": 76,
+  "memoryMb": 26,
+  "exportedChapters": 5,
+  "longTasks": [],
+  "consoleErrors": [],
+  "failures": []
+}

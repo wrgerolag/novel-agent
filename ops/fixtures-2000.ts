@@ -82,6 +82,22 @@ async function main(): Promise<void> {
         `UPDATE works SET word_count_cached = $2, chapter_count_cached = $3 WHERE id = $1`,
         [workId, CHAPTERS * CHARS_PER_CHAPTER, CHAPTERS],
       );
+      // 生成门禁（0008 确认层）要求「已确认的 L2 章纲」，否则 ops:ui-perf 点「生成当前章」
+      // 会被 E_STATE_CONFLICT 挡下，量不到流式生成期间的长任务。
+      const outline = await pool.query<{ id: string }>(
+        `INSERT INTO outlines (work_id, level, version, status, payload_json, outline_version_tag, confirmed_at)
+         VALUES ($1, 'L2', 1, 'confirmed', '{}'::jsonb, 'qa04-fixture', now())
+         RETURNING id`,
+        [workId],
+      );
+      await pool.query(
+        `INSERT INTO outline_chapters (outline_id, chapter_no, title, events_json, info_gain, hook, word_target, status)
+         SELECT $1::uuid, gs, '第' || gs || '章',
+                jsonb_build_array('QA04 固定语料第 ' || gs || ' 章'),
+                '性能基线条目 ' || gs, '钩子 ' || gs, $2::int, 'confirmed'
+           FROM generate_series(1, $3::int) AS gs`,
+        [String(outline.rows[0]?.id), CHARS_PER_CHAPTER, CHAPTERS],
+      );
       await pool.query('COMMIT');
     } catch (error) {
       await pool.query('ROLLBACK').catch(() => undefined);

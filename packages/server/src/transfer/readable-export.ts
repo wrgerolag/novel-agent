@@ -59,6 +59,8 @@ export interface ReadableOutline {
 }
 
 export interface ReadableExportInput {
+  /** true = 导出全部历史版本（体积大）；默认只导里程碑。 */
+  readonly allVersions?: boolean;
   readonly work: ReadableWork;
   readonly bible: ReadableBible | null;
   readonly archive: ReadableArchive | null;
@@ -122,7 +124,8 @@ function statsOf(chapters: readonly ManuscriptChapterRecord[]): Record<string, u
   };
 }
 
-const README = `# 可读全量导出
+function readme(allVersions: boolean): string {
+  return `# 可读全量导出
 
 这是一个**给人读**的备份包，不是数据库快照。
 
@@ -135,24 +138,25 @@ const README = `# 可读全量导出
 | \`archive.json\` | 档案（情节摘要/人物/关系/世界观/文风） |
 | \`outline.json\` | 最新 L2 章纲（含章功能、信息增量、章末钩、目标字数） |
 | \`chapters/0001-标题.md\` | 每章**当前版本**正文 |
-| \`versions/index.json\` | 版本索引（全部里程碑版本） |
-| \`versions/0001-v2.md\` | 里程碑版本正文（AI 产物 / 导入 / 合并 / 当前版 / 被采纳版） |
+| \`versions/index.json\` | 版本索引（${allVersions ? '全部历史版本' : '里程碑版本'}） |
+| \`versions/0001-v2.md\` | ${allVersions ? '每个历史版本正文（含自动保存的中间稿）' : '里程碑版本正文（AI 产物 / 导入 / 合并 / 当前版 / 被采纳版）'} |
 | \`stats.json\` | 按卷与状态的字数统计 |
 
 ## 说明
 
 - 不包含任何内部 ID、数据库账本、向量索引；这些只存在于加密 dump 里。
 - **不能**用它恢复到本工具；要完整恢复请使用「加密备份」。
-- 里程碑版本不等于全部历史：每次自动保存的中间稿不在这里，避免包体膨胀。
+- ${allVersions ? '本次导出**全部历史版本**，包含每次自动保存的中间稿，包体较大。' : '里程碑版本不等于全部历史：每次自动保存的中间稿不在这里，避免包体膨胀。'}
 - Markdown 与 JSON 都是 UTF-8，任何编辑器都能打开。
 
 导出时间：${new Date().toISOString()}
 `;
+}
 
 export async function buildReadableExport(input: ReadableExportInput): Promise<BuiltReadableExport> {
   if (input.chapters.length === 0) throw new Error('没有可导出的章节');
   const zip = new JSZip();
-  zip.file('README.md', README);
+  zip.file('README.md', readme(input.allVersions === true));
   zip.file('work.json', JSON.stringify(input.work, null, 2));
   zip.file('bible.json', JSON.stringify(input.bible, null, 2));
   zip.file('archive.json', JSON.stringify(input.archive, null, 2));

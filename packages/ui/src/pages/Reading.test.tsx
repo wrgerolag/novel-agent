@@ -211,4 +211,29 @@ describe('批次 7.2 通读模式', () => {
     await waitFor(() => deleted.length === 1);
     await waitFor(() => document.querySelectorAll('[data-testid="reading-note"]').length === 0);
   }, 20000);
+
+  it('7.2 补漏：选中某段写批注，来源记到「第 N 段」', async () => {
+    await renderReading();
+    const article = document.querySelector<HTMLElement>('[data-chapter-no="1"]') as HTMLElement;
+    const second = [...article.querySelectorAll('p')][1] as HTMLElement;
+    const range = document.createRange();
+    range.selectNodeContents(second);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    await act(async () => {
+      document.querySelector('.reading-main')?.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+      await Promise.resolve();
+    });
+
+    await click(buttonByText('写批注', article));
+    await waitFor(() => document.querySelector('textarea[aria-label="批注内容"]') !== null);
+    expect(document.body.textContent).toContain('第二段。');
+    await fill(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="批注内容"]') as HTMLTextAreaElement, '这段可以并到上一段。');
+    await click(buttonByText('保存为待办'));
+
+    await waitFor(() => created.length === 1);
+    expect(created[0]?.source).toEqual({ from: '第 1 章', paragraph: 2 });
+    await waitFor(() => (document.body.textContent ?? '').includes('第 2 段'));
+  }, 20000);
 });

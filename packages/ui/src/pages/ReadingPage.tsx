@@ -15,6 +15,7 @@ import { api, ApiError, type ChapterItem, type ManuscriptChapterView } from '../
 import { Button, Dialog, Panel, Skeleton } from '../components';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
+import { locateParagraph } from '../lib/reading-notes';
 
 const PAGE_SIZE = 20;
 const NOTE_TAG = '通读批注';
@@ -47,6 +48,8 @@ export function ReadingPage({ workId }: { readonly workId?: string } = {}): Reac
   const [noteError, setNoteError] = useState('');
   const [jumpTo, setJumpTo] = useState('');
   const selectionRef = useRef('');
+  /** 7.2 补漏：引文落在第几段（null = 跨段或未对上）。 */
+  const paragraphRef = useRef<number | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const loadPage = useCallback(async (from: number | null): Promise<void> => {
@@ -92,7 +95,9 @@ export function ReadingPage({ workId }: { readonly workId?: string } = {}): Reac
     setNoteChapter(chapter);
     setNoteText('');
     setNoteError('');
-    selectionRef.current = window.getSelection()?.toString().trim().slice(0, 300) ?? '';
+    const live = window.getSelection()?.toString().trim() ?? '';
+    if (live !== '') selectionRef.current = live.slice(0, 300);
+    paragraphRef.current = locateParagraph(chapter.body, selectionRef.current);
     setNoteOpen(true);
   };
 
@@ -111,10 +116,15 @@ export function ReadingPage({ workId }: { readonly workId?: string } = {}): Reac
         title: `批注：第 ${String(noteChapter.chapterNo)} 章`,
         content: body,
         tags: [NOTE_TAG],
-        source: { from: `第 ${String(noteChapter.chapterNo)} 章` },
+        source: {
+          from: `第 ${String(noteChapter.chapterNo)} 章`,
+          ...(paragraphRef.current === null ? {} : { paragraph: paragraphRef.current + 1 }),
+        },
       });
       setNotes((current) => [created as unknown as NoteView, ...current]);
       setNoteOpen(false);
+      selectionRef.current = '';
+      paragraphRef.current = null;
       notify('批注已加入待办', '在右侧「通读批注」里处理，处理完删除即可');
     } catch (catchError) {
       setNoteError(catchError instanceof ApiError ? catchError.message : '批注保存失败');
@@ -171,7 +181,14 @@ export function ReadingPage({ workId }: { readonly workId?: string } = {}): Reac
 
   return (
     <div className="reading-grid" data-testid="page-reading">
-      <div className="reading-main">
+      <div
+        className="reading-main"
+        onMouseUp={() => {
+          // 点按钮会丢选区：先把最后一次非空选择抓在 ref 里
+          const selected = window.getSelection()?.toString().trim() ?? '';
+          if (selected !== '') selectionRef.current = selected.slice(0, 300);
+        }}
+      >
         <header className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
           <div>
             <div className="kicker">READ</div>
@@ -240,7 +257,12 @@ export function ReadingPage({ workId }: { readonly workId?: string } = {}): Reac
               {notes.map((note) => (
                 <li key={note.id} data-testid="reading-note" style={{ display: 'block' }}>
                   <strong>{note.title ?? '批注'}</strong>
-                  <div className="muted">{note.source?.from ?? ''}</div>
+                  <div className="muted">
+                    {note.source?.from ?? ''}
+                    {typeof (note.source as { paragraph?: unknown } | null)?.paragraph === 'number'
+                      ? ` · 第 ${String((note.source as { paragraph: number }).paragraph)} 段`
+                      : ''}
+                  </div>
                   <p style={{ whiteSpace: 'pre-wrap' }}>{note.content}</p>
                   <Button size="sm" variant="ghost" onClick={() => void removeNote(note.id)}>处理完，删除</Button>
                 </li>
