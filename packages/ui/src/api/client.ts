@@ -728,6 +728,16 @@ export interface EntityImpactView {
   }[];
 }
 
+/** 通读模式（批次 7.2）：当前版本正文分页。 */
+export interface ManuscriptChapterView {
+  readonly chapterNo: number;
+  readonly volumeNo: number;
+  readonly title: string | null;
+  readonly status: string;
+  readonly wordCount: number;
+  readonly body: string;
+}
+
 /** 9 类任务路由（S2-API-02）。 */
 export interface ModelRouteView {
   readonly taskType: string;
@@ -1041,6 +1051,16 @@ export const api = {
   ): Promise<EntityImpactView> {
     return request('POST', `/works/${workId}/entity-impact`, { entities });
   },
+  getManuscript(
+    workId: string,
+    params: { fromChapterNo?: number; limit?: number } = {},
+  ): Promise<{ items: readonly ManuscriptChapterView[]; nextFromChapterNo: number | null }> {
+    const search = new URLSearchParams();
+    if (params.fromChapterNo !== undefined) search.set('fromChapterNo', String(params.fromChapterNo));
+    if (params.limit !== undefined) search.set('limit', String(params.limit));
+    const query = search.toString();
+    return request('GET', `/works/${workId}/manuscript${query === '' ? '' : `?${query}`}`);
+  },
   getUsage(workId: string, range?: { from?: string; to?: string }): Promise<UsageView> {
     const query = range === undefined
       ? ''
@@ -1116,7 +1136,7 @@ export const api = {
     return request('PUT', '/models/prices', input);
   },
 
-  createExport(workId: string, input: { format: 'txt' | 'docx' | 'epub'; scope: ExportScopeView }): Promise<{ exportId: string; status: string; progress: number }> {
+  createExport(workId: string, input: { format: 'txt' | 'docx' | 'epub' | 'print'; scope: ExportScopeView }): Promise<{ exportId: string; status: string; progress: number }> {
     return request('POST', `/works/${workId}/export`, input);
   },
   getExport(id: string): Promise<ExportView> {
@@ -1124,6 +1144,10 @@ export const api = {
   },
   exportDownloadUrl(id: string): string {
     return `${API_BASE}/exports/${id}/download`;
+  },
+  /** 可读全量导出（批次 7.4）：JSON + Markdown 结构包，直接下载。 */
+  readableExportUrl(workId: string): string {
+    return `${API_BASE}/works/${workId}/readable-export`;
   },
   setArchived(id: string, archived: boolean): Promise<WorkItem> {
     return request('POST', `/works/${id}/${archived ? 'archive' : 'restore'}`);

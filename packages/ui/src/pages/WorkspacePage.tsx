@@ -310,7 +310,7 @@ export function WorkspacePage({
   const [mergeError, setMergeError] = useState('');
 
   const [exportOpen, setExportOpen] = useState(false);
-  const [exportFormat, setExportFormat] = useState<'epub' | 'docx' | 'txt'>('epub');
+  const [exportFormat, setExportFormat] = useState<'epub' | 'docx' | 'txt' | 'print'>('epub');
   const [exportScope, setExportScope] = useState<'all' | 'volume' | 'range'>('all');
   const [exportVolume, setExportVolume] = useState('1');
   const [exportFrom, setExportFrom] = useState('1');
@@ -1434,6 +1434,7 @@ export function WorkspacePage({
             <p>章节树 / 编辑器 / 智能体面板；生成在章边界暂停，成本常驻。</p>
           </div>
           <div className="row">
+            <Button variant="ghost" onClick={() => { window.location.hash = `#/works/${resolved.id}/read`; }}>通读</Button>
             <Button variant="ghost" onClick={() => { window.location.hash = `#/works/${resolved.id}/outline`; }}>大纲</Button>
             <Button variant="ghost" onClick={() => { window.location.hash = `#/works/${resolved.id}/archive`; }}>档案</Button>
             <Button onClick={openExport}>导出</Button>
@@ -2116,6 +2117,7 @@ export function WorkspacePage({
               <label htmlFor="export-format">格式</label>
               <select id="export-format" value={exportFormat} onChange={(event) => setExportFormat(event.target.value as typeof exportFormat)}>
                 <option value="epub">EPUB</option>
+                <option value="print">打印稿（A4 · DOCX）</option>
                 <option value="docx">DOCX</option>
                 <option value="txt">TXT</option>
               </select>
@@ -2140,6 +2142,13 @@ export function WorkspacePage({
             ) : null}
           </div>
           <p className="muted">本次将导出 {expectedChapters} 章；文件附带「AI 辅助创作」说明，不含内部 ID。</p>
+          <p className="muted">
+            换工具或长期存档时用
+            {' '}
+            <a href={api.readableExportUrl(resolved.id)} download>可读备份（JSON + Markdown）</a>
+            {' '}
+            ——不加密、任何编辑器都能打开，但不能用来恢复数据库。
+          </p>
           {exportRecord !== null ? (
             <p role="status" className="mono">
               {exportRecord.status} · {exportRecord.progress}% · {exportRecord.wordCount} 字

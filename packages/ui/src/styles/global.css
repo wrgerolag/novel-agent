@@ -232,6 +232,14 @@ p{color:var(--ink-2)}
 .daily-bar{display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:4px 2px 8px;font-size:12px;color:var(--ink-2)}
 .daily-bar input{width:76px;padding:2px 6px;border:1px solid var(--rule);border-radius:var(--r2);background:var(--paper-2);font-size:12px;text-align:right}
 /* 章节树（批次 2.3）：卷分组头 + 摘要 + 改纲红点 */
+/* 通读模式（批次 7.2）：像翻书一样读，右侧只放批注待办 */
+.reading-grid{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:18px;align-items:start}
+.reading-main{max-width:780px;min-width:0}
+.reading-chapter{background:var(--paper-2);border:1px solid var(--rule);border-radius:var(--r2);padding:28px 32px;margin:16px 0;font-family:var(--serif);line-height:2}
+.reading-chapter h2{font-size:18px;margin:0 0 14px}
+.reading-chapter p{margin-bottom:14px;color:var(--ink);text-indent:2em}
+.reading-side{position:sticky;top:12px}
+@media (max-width: 980px){.reading-grid{grid-template-columns:1fr}}
 .volume-row{display:flex;justify-content:space-between;gap:8px;padding:10px 4px 4px;border-bottom:1px solid var(--rule);font-size:12px;color:var(--ink-3);letter-spacing:.04em}
 .chapter-row__summary{display:block;color:var(--ink-3);font-size:11px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .stale-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent);margin-right:4px;vertical-align:middle}

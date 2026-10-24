@@ -3,7 +3,7 @@
  */
 'use strict';
 
-export type ExportFormat = 'txt' | 'docx' | 'epub';
+export type ExportFormat = 'txt' | 'docx' | 'epub' | 'print';
 export type ExportScopeKind = 'all' | 'volume' | 'range';
 
 export interface ExportScope {

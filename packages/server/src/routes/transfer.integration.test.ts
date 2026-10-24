@@ -229,6 +229,75 @@ describe('S1-API-03 导出/导入（真库）', () => {
     expect(rangeTxt).not.toContain('正文标记-10');
   });
 
+  it('导出 print：A4/宋体/1.5 行距/章起新页/页脚页码，文件名带「打印稿」', async () => {
+    const created = await api('POST', `/works/${exportWorkId}/export`, { format: 'print' });
+    expect(created.status).toBe(202);
+    const exportId = String(dataOf(created).exportId);
+    await runtime.drain();
+
+    const record = await api('GET', `/exports/${exportId}`);
+    expect(dataOf(record).status).toBe('completed');
+    const { buffer, headers } = await download(exportId);
+    expect(headers.get('content-type')).toContain('wordprocessingml');
+    expect(headers.get('content-disposition')).toContain(encodeURIComponent('打印稿'));
+
+    const zip = await JSZip.loadAsync(buffer);
+    const documentXml = await zip.file('word/document.xml')?.async('string');
+    const styles = await zip.file('word/styles.xml')?.async('string');
+    const footer = await zip.file('word/footer1.xml')?.async('string');
+    expect(documentXml).toContain('w:pgSz w:w="11906" w:h="16838"');
+    expect(documentXml).toContain('footerReference');
+    // 章起新页：每个 Heading1 都带 pageBreakBefore（样式层定义一次即可）
+    expect(styles).toContain('<w:pageBreakBefore/>');
+    expect(styles).toContain('w:eastAsia="宋体"');
+    expect(styles).toContain('w:line="360"');
+    // 页码是域，不是写死的数字
+    expect(footer).toContain('PAGE');
+    expect(footer).toContain('第 ');
+    const headings = [...(documentXml?.matchAll(/<w:pStyle w:val="Heading1"\/>/gu) ?? [])];
+    expect(headings).toHaveLength(20);
+    expect(documentXml).not.toContain(exportWorkId);
+  });
+
+  it('可读全量导出：README/work/章节 md/统计/版本索引，且不含内部 ID', async () => {
+    const response = await fetch(`${baseUrl}/works/${exportWorkId}/readable-export`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toContain('application/zip');
+    expect(decodeURIComponent(response.headers.get('content-disposition') ?? '')).toContain('可读备份');
+    const zip = await JSZip.loadAsync(Buffer.from(await response.arrayBuffer()));
+
+    expect(await zip.file('README.md')?.async('string')).toContain('不能');
+    const work = JSON.parse(await zip.file('work.json')!.async('string')) as {
+      title: string; chapterCount: number; wordCount: number;
+    };
+    expect(work.title).toBe('导出测试作品');
+    expect(work.chapterCount).toBe(20);
+    expect(work.wordCount).toBe(exportWordCount);
+
+    const stats = JSON.parse(await zip.file('stats.json')!.async('string')) as {
+      chapterCount: number; byVolume: { volumeNo: number }[];
+    };
+    expect(stats.chapterCount).toBe(20);
+    expect(stats.byVolume.map((item) => item.volumeNo)).toEqual([1]);
+
+    const chapterFiles = Object.keys(zip.files).filter((name) => name.startsWith('chapters/') && name.endsWith('.md'));
+    expect(chapterFiles).toHaveLength(20);
+    const first = await zip.file(chapterFiles.sort()[0] as string)?.async('string');
+    expect(first).toContain('# 第 1 章 标题1');
+    expect(first).toContain('正文标记-1');
+
+    const versionIndex = JSON.parse(await zip.file('versions/index.json')!.async('string')) as unknown[];
+    expect(versionIndex.length).toBeGreaterThanOrEqual(20);
+    // 不泄露任何内部 ID
+    const allText = (await Promise.all(
+      Object.keys(zip.files)
+        .filter((name) => !zip.files[name]?.dir)
+        .map((name) => zip.file(name)?.async('string') ?? ''),
+    )).join('\n');
+    expect(allText).not.toContain(exportWorkId);
+    for (const chapterId of exportChapterIds) expect(allText).not.toContain(chapterId);
+  });
+
   it('导出错误码：空作品 409、非法格式 400、下载不存在 404', async () => {
     const empty = await authoring.createWork({ title: '空作品' });
     const conflict = await api('POST', `/works/${empty.work.id}/export`, { format: 'txt' });

@@ -394,6 +394,21 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     );
   });
 
+  // 通读模式（批次 7.2）：按章号分页取当前版本正文，只读。
+  app.get('/works/:id/manuscript', async (request, reply) => {
+    const query = queryOf(request);
+    const fromChapterNo = intQuery(query.fromChapterNo ?? query.from_chapter_no, 'fromChapterNo');
+    const limit = intQuery(query.limit, 'limit');
+    return send(
+      reply,
+      request,
+      await runtime.getManuscript(params(request).id ?? '', {
+        ...(fromChapterNo === undefined ? {} : { fromChapterNo }),
+        ...(limit === undefined ? {} : { limit }),
+      }),
+    );
+  });
+
   // 设定实体 → 章节反查（批次 6.4）：改设定前先看这处改动会碰到哪几章。
   app.post('/works/:id/entity-impact', async (request, reply) => {
     return send(reply, request, await runtime.getEntityImpact(params(request).id ?? '', bodyOf(request)));

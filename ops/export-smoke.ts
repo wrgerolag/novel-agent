@@ -29,14 +29,16 @@ async function main(): Promise<void> {
   const outDir = resolve('data/exports');
   await mkdir(outDir, { recursive: true });
   const paths: string[] = [];
-  for (const format of ['txt', 'docx', 'epub'] as const) {
+  // 批次 7.1：print 是 A4 打印稿（docx 容器），与 docx 一起落到 data/exports 供人工检查
+  for (const format of ['txt', 'docx', 'print', 'epub'] as const) {
     const built = await buildExport({
       title: '导出冒烟·记忆档案馆',
       format,
       chapters,
       includeAiNotice: true,
     });
-    const path = resolve(outDir, `qa03-smoke.${format}`);
+    const ext = format === 'print' ? 'print.docx' : format;
+    const path = resolve(outDir, `qa03-smoke.${ext}`);
     await writeFile(path, built.buffer);
     paths.push(path);
     console.log(`${format}: ${path}（${String(built.buffer.byteLength)} 字节 / ${String(built.wordCount)} 字）`);

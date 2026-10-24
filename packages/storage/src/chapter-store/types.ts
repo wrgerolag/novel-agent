@@ -470,6 +470,35 @@ export interface WritingDailyRecord {
   readonly streakDays: number;
 }
 
+/** 通读 / 可读导出用的章节正文（批次 7.2 / 7.4）：只取当前版本，按章号升序。 */
+export interface ManuscriptChapterRecord {
+  readonly chapterNo: number;
+  readonly volumeNo: number;
+  readonly title: string | null;
+  readonly status: string;
+  readonly wordCount: number;
+  readonly body: string;
+}
+
+/** 里程碑版本（批次 7.4）：AI/导入/合并产物、当前版与被采纳版；不含每次自动保存。 */
+export interface ManuscriptVersionRecord {
+  readonly chapterNo: number;
+  readonly versionNo: number;
+  readonly origin: string;
+  readonly state: string;
+  readonly wordCount: number;
+  readonly createdAt: Date;
+  readonly body: string;
+}
+
+export interface ListManuscriptInput {
+  readonly workId: string;
+  /** 从该章号（含）开始，便于通读分页。 */
+  readonly fromChapterNo?: number;
+  /** 默认 50，上限 5000。 */
+  readonly limit?: number;
+}
+
 /**
  * 设定实体 → 章节反查（批次 6.4）。只做只读「影响面」，
  * 不触发章纲重算：改一个设定该重算哪几章是 EX-16 的遗留，另行立项。
@@ -781,6 +810,10 @@ export interface ChapterStore {
   }): Promise<readonly string[]>;
   /** 实体名 → 章节反查（批次 6.4）：正文与章纲两处命中，只读。 */
   findEntityMentions(input: EntityMentionInput): Promise<readonly EntityMentionRecord[]>;
+  /** 通读 / 可读导出（批次 7.2 / 7.4）：当前版本正文，按章号升序。 */
+  listManuscript(input: ListManuscriptInput): Promise<readonly ManuscriptChapterRecord[]>;
+  /** 可读导出（批次 7.4）：里程碑版本正文，跳过每次自动保存。 */
+  listMilestoneVersions(workId: string): Promise<readonly ManuscriptVersionRecord[]>;
   /** 记录实际使用的模型（EX-04：切换后与发起时不同）。 */
   updateGenerationModel(id: string, input: { modelId: string | null; mode?: 'byok' | 'platform' | null }): Promise<void>;
   getGeneration(id: string): Promise<GenerationDetailRecord | null>;

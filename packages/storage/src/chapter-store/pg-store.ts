@@ -1971,6 +1971,69 @@ export function createChapterStore(pool: Pool): ChapterStore {
       return out;
     },
 
+    async listManuscript(input) {
+      const limit = Math.min(Math.max(input.limit ?? 50, 1), 5000);
+      const result = await pool.query<{
+        chapter_no: number;
+        volume_no: number;
+        title: string | null;
+        status: string;
+        word_count: number;
+        body: string | null;
+      }>(
+        `SELECT c.chapter_no, c.volume_no, c.title, c.status, c.word_count, v.body
+           FROM chapters c
+           LEFT JOIN chapter_versions v ON v.id = c.current_version_id
+          WHERE c.work_id = $1 AND c.deleted_at IS NULL
+            AND ($2::int IS NULL OR c.chapter_no >= $2)
+          ORDER BY c.chapter_no
+          LIMIT $3`,
+        [input.workId, input.fromChapterNo ?? null, limit],
+      );
+      return result.rows.map((row) => ({
+        chapterNo: row.chapter_no,
+        volumeNo: row.volume_no,
+        title: row.title,
+        status: row.status,
+        wordCount: row.word_count,
+        body: row.body ?? '',
+      }));
+    },
+
+    async listMilestoneVersions(workId) {
+      const result = await pool.query<{
+        chapter_no: number;
+        version_no: number;
+        origin: string;
+        state: string;
+        word_count: number;
+        created_at: Date;
+        body: string;
+      }>(
+        `SELECT c.chapter_no, v.version_no, v.origin, v.state, v.word_count, v.created_at, v.body
+           FROM chapter_versions v
+           JOIN chapters c ON c.id = v.chapter_id
+          WHERE c.work_id = $1 AND c.deleted_at IS NULL
+            AND (
+              v.origin IN ('ai', 'import', 'mixed')
+              OR v.state IN ('merged', 'pending')
+              OR c.current_version_id = v.id
+              OR c.adopted_version_id = v.id
+            )
+          ORDER BY c.chapter_no, v.version_no`,
+        [workId],
+      );
+      return result.rows.map((row) => ({
+        chapterNo: row.chapter_no,
+        versionNo: row.version_no,
+        origin: row.origin,
+        state: row.state,
+        wordCount: row.word_count,
+        createdAt: row.created_at,
+        body: row.body,
+      }));
+    },
+
     async createRecoveryCandidate(input) {
       const result = await pool.query<RecoveryRow>(
         `INSERT INTO recovery_candidates

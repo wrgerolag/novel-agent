@@ -18,6 +18,7 @@ import { BiblePage } from './pages/BiblePage';
 import { ComponentsPage, ComponentDemoPage } from './pages/ComponentsPages';
 import { ImportPage } from './pages/ImportPage';
 import { LibraryPage } from './pages/LibraryPage';
+import { ReadingPage } from './pages/ReadingPage';
 import { MaterialsPage } from './pages/MaterialsPage';
 import { NewWorkWizardPage } from './pages/NewWorkWizardPage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -132,6 +133,9 @@ export default function App(): ReactElement {
           {...(route.segments[2] === undefined ? {} : { chapterNo: route.segments[2] })}
         />
       );
+    }
+    if (route.page === 'works' && route.segments[1] === 'read') {
+      return <ReadingPage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;
     }
     if (route.page === 'materials') {
       return <MaterialsPage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;

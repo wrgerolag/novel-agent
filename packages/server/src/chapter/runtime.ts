@@ -203,6 +203,11 @@ export interface ChapterRuntime {
   ): Promise<Record<string, unknown>>;
   /** 设定实体 → 章节反查（批次 6.4）：只读影响面，不触发重算。 */
   getEntityImpact(workId: string, input?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** 通读模式（批次 7.2）：按章号分页取当前版本正文。 */
+  getManuscript(
+    workId: string,
+    input?: { fromChapterNo?: number; limit?: number },
+  ): Promise<Record<string, unknown>>;
 
   /** 多模型流水线（S2-AI-06；FR-22）：三角色绑定、记忆频率、巡检开关。 */
   getPipeline(workId: string): Promise<Record<string, unknown>>;
@@ -2273,6 +2278,21 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
             sources: chapter.sources,
           })),
         })),
+      };
+    },
+
+    async getManuscript(workId, input) {
+      const limit = Math.min(Math.max(input?.limit ?? 20, 1), 200);
+      const items = await requireStore().listManuscript({
+        workId,
+        ...(input?.fromChapterNo === undefined ? {} : { fromChapterNo: input.fromChapterNo }),
+        limit,
+      });
+      const last = items[items.length - 1];
+      return {
+        items,
+        // 少于要求条数 = 已经到底
+        nextFromChapterNo: items.length < limit || last === undefined ? null : last.chapterNo + 1,
       };
     },
 

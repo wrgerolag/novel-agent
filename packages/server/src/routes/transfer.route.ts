@@ -72,6 +72,18 @@ export async function transferRoutes(app: FastifyInstance, options: TransferRout
     return send(reply, request, result, 202);
   });
 
+  // 可读全量导出（批次 7.4）：JSON + Markdown 结构包，立即下载，不落 exports 表。
+  app.get('/works/:id/readable-export', async (request, reply) => {
+    const built = await runtime.buildReadableArchive(params(request).id ?? '');
+    return reply
+      .header('content-type', 'application/zip')
+      .header(
+        'content-disposition',
+        `attachment; filename*=UTF-8''${encodeURIComponent(built.fileName)}`,
+      )
+      .send(built.buffer);
+  });
+
   app.get('/exports/:id', async (request, reply) => {
     return send(reply, request, await runtime.getExport(params(request).id ?? ''));
   });

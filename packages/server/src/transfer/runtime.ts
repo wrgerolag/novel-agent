@@ -37,6 +37,7 @@ import { ApiError, limitError, notFoundError, validationError } from '../api/err
 import type { AppConfig } from '../config';
 import type { Logger } from '../logger';
 import { buildExport } from './exporter';
+import { buildReadableExport } from './readable-export';
 
 const MAX_IMPORT_BYTES = 200 * 1024 * 1024;
 const CHAR_FALLBACK = 3000;
@@ -101,12 +102,15 @@ export interface TransferRuntime {
     input?: { detector?: string; status?: string; limit?: number },
   ): Promise<{ items: readonly Record<string, unknown>[] }>;
 
+  /** 可读全量导出（批次 7.4）：JSON + Markdown 结构包，立即返回内存缓冲。 */
+  buildReadableArchive(workId: string): Promise<{ buffer: Buffer; fileName: string }>;
+
   drain(): Promise<void>;
 }
 
 function formatOf(value: unknown): ExportFormat {
-  if (value === 'txt' || value === 'docx' || value === 'epub') return value;
-  throw validationError('format 必须是 txt/docx/epub');
+  if (value === 'txt' || value === 'docx' || value === 'epub' || value === 'print') return value;
+  throw validationError('format 必须是 txt/docx/epub/print');
 }
 
 function scopeOf(value: unknown): ExportScope {
@@ -133,7 +137,7 @@ function scopeOf(value: unknown): ExportScope {
 
 function mimeOf(format: ExportFormat): string {
   if (format === 'epub') return 'application/epub+zip';
-  if (format === 'docx') {
+  if (format === 'docx' || format === 'print') {
     return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
   }
   return 'text/plain; charset=utf-8';
@@ -300,7 +304,7 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
             await store.updateExportProgress(record.id, 90);
             const outDir = join(config.dataDir, 'exports');
             await mkdir(outDir, { recursive: true });
-            const outPath = join(outDir, `${record.id}.${format}`);
+            const outPath = join(outDir, `${record.id}.${format === 'print' ? 'docx' : format}`);
             await writeFile(outPath, built.buffer);
             await store.completeExport(record.id, {
               filePath: outPath,
@@ -618,6 +622,113 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
     async listIssues(workId, input) {
       const items = await requireTransfers().listConsistencyIssues(workId, input);
       return { items: items as unknown as Record<string, unknown>[] };
+    },
+
+    async buildReadableArchive(workId) {
+      const authoringStore = requireAuthoring();
+      const chapterStore = requireChapters();
+      const work = await authoringStore.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+
+      const [bible, archive, outlines, manuscript, versions] = await Promise.all([
+        authoringStore.getLatestBible(workId).catch(() => null),
+        authoringStore.getLatestArchive(workId).catch(() => null),
+        authoringStore.listOutlines(workId, 'L2').catch(() => []),
+        chapterStore.listManuscript({ workId, limit: 5000 }),
+        chapterStore.listMilestoneVersions(workId),
+      ]);
+      if (manuscript.length === 0) throw new ApiError(409, 'E_STATE_CONFLICT', '没有可导出的章节');
+
+      // 最新 L2：已确认优先，其次版本号最大
+      const latest = [...outlines].sort((a, b) =>
+        a.status === b.status ? b.version - a.version : a.status === 'confirmed' ? -1 : 1,
+      )[0];
+      const outlineDetail = latest === undefined
+        ? null
+        : await authoringStore.getOutline(latest.id, { chapterLimit: 5000 }).catch(() => null);
+
+      return buildReadableExport({
+        work: {
+          title: work.title,
+          genre: work.genre,
+          status: work.status,
+          targetLength: work.targetLength ?? null,
+          wordCount: manuscript.reduce((sum, chapter) => sum + chapter.wordCount, 0),
+          chapterCount: manuscript.length,
+          createdAt: work.createdAt.toISOString(),
+          updatedAt: work.updatedAt.toISOString(),
+        },
+        bible: bible === null ? null : {
+          version: bible.version,
+          characters: bible.characters.map((item) => ({
+            name: item.name,
+            role: item.role,
+            identity: item.identity,
+            traits: item.traits,
+            firstChapterNo: item.firstChapterNo,
+            notes: item.notes,
+          })),
+          world: bible.world.map((item) => ({ name: item.name, rule: item.rule, taboo: item.taboo })),
+          timeline: bible.timeline.map((item) => ({
+            label: item.label,
+            storyTime: item.storyTime,
+            chapterNo: item.chapterNo,
+            event: item.event,
+          })),
+          foreshadows: bible.foreshadows.map((item) => ({
+            label: item.label,
+            setChapterNo: item.setChapterNo,
+            plannedPayoffChapterNo: item.plannedPayoffChapterNo,
+            status: item.status,
+            notes: item.notes,
+          })),
+        },
+        archive: archive === null ? null : {
+          version: archive.version,
+          sourceKind: archive.sourceKind,
+          status: archive.status,
+          plotSummary: archive.plotSummary,
+          characters: archive.characters.map((item) => ({
+            name: item.name,
+            role: item.role,
+            identity: item.identity,
+            traits: item.traits,
+          })),
+          relations: archive.relations.map((item) => ({
+            fromName: item.fromName,
+            toName: item.toName,
+            relation: item.relation,
+          })),
+          world: archive.world.map((item) => ({ name: item.name, rule: item.rule, taboo: item.taboo })),
+          style: archive.style === null ? null : {
+            pov: archive.style.pov,
+            avgSentenceLen: archive.style.avgSentenceLen,
+            sentenceCv: archive.style.sentenceCv,
+            dialogueRatio: archive.style.dialogueRatio,
+            metaphorDensity: archive.style.metaphorDensity,
+            idiomDensity: archive.style.idiomDensity,
+            paragraphRhythm: archive.style.paragraphRhythm,
+          },
+        },
+        outline: outlineDetail === null ? null : {
+          level: outlineDetail.level,
+          version: outlineDetail.version,
+          status: outlineDetail.status,
+          payload: outlineDetail.payload,
+          chapters: outlineDetail.chapters.map((chapter) => ({
+            chapterNo: chapter.chapterNo,
+            title: chapter.title,
+            events: chapter.events,
+            infoGain: chapter.infoGain,
+            hook: chapter.hook,
+            function: chapter.function,
+            wordTarget: chapter.wordTarget,
+            status: chapter.status,
+          })),
+        },
+        chapters: manuscript,
+        versions,
+      });
     },
 
     async drain() {
