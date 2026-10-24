@@ -21,7 +21,28 @@ export interface ChapterSummaryRecord {
   /** S2-AI-05：回退导致的上游变更标记。 */
   readonly staleAt?: Date | null;
   readonly staleReason?: string | null;
+  /** 绑定的章纲条目（生成时写入；批次 6.3 的「章纲对照」靠它）。 */
+  readonly outlineChapterId?: string | null;
   readonly updatedAt: Date;
+}
+
+/**
+ * 批次 6.3：章节详情附带的章纲快照。
+ *
+ * 只给合并面板做「这段对应章纲哪一条」的对照，不承担章纲编辑职责，
+ * 因此是只读结构，字段与 `outline_chapters` 一一对应。
+ */
+export interface ChapterOutlineRecord {
+  readonly id: string;
+  readonly chapterNo: number;
+  readonly title: string | null;
+  readonly events: unknown;
+  readonly characters: unknown;
+  readonly infoGain: string | null;
+  readonly hook: string | null;
+  readonly wordTarget: number | null;
+  readonly function: string | null;
+  readonly status: string;
 }
 
 export interface ChapterVersionBodyRecord {
@@ -41,6 +62,8 @@ export interface ChapterDetailRecord {
   readonly chapter: ChapterSummaryRecord;
   readonly currentVersion: ChapterVersionBodyRecord | null;
   readonly meta: Record<string, unknown> | null;
+  /** 批次 6.3：本章章纲（无绑定/无章纲时为 null）。 */
+  readonly outlineChapter?: ChapterOutlineRecord | null;
 }
 
 export interface ListChaptersInput {
@@ -448,6 +471,27 @@ export interface WritingDailyRecord {
 }
 
 /**
+ * 设定实体 → 章节反查（批次 6.4）。只做只读「影响面」，
+ * 不触发章纲重算：改一个设定该重算哪几章是 EX-16 的遗留，另行立项。
+ */
+export interface EntityMentionInput {
+  readonly workId: string;
+  readonly entities: readonly { readonly id: string; readonly name: string }[];
+}
+
+export interface EntityMentionChapter {
+  readonly chapterNo: number;
+  readonly title: string | null;
+  /** 命中位置：正文 / 章纲（同一章可能两边都中）。 */
+  readonly sources: readonly ('body' | 'outline')[];
+}
+
+export interface EntityMentionRecord {
+  readonly id: string;
+  readonly chapters: readonly EntityMentionChapter[];
+}
+
+/**
  * 过程仪表（批次 4）：时速 / 卡文 / 修改率 / 完稿预测的原料，全部只读聚合。
  * 章节维度不按时间窗裁（卡文要看完整历史），日/时维度按 days 裁。
  */
@@ -735,6 +779,8 @@ export interface ChapterStore {
     readonly excludeChapterId?: string;
     readonly limit?: number;
   }): Promise<readonly string[]>;
+  /** 实体名 → 章节反查（批次 6.4）：正文与章纲两处命中，只读。 */
+  findEntityMentions(input: EntityMentionInput): Promise<readonly EntityMentionRecord[]>;
   /** 记录实际使用的模型（EX-04：切换后与发起时不同）。 */
   updateGenerationModel(id: string, input: { modelId: string | null; mode?: 'byok' | 'platform' | null }): Promise<void>;
   getGeneration(id: string): Promise<GenerationDetailRecord | null>;

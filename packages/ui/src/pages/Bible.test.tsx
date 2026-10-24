@@ -27,6 +27,7 @@ let cycles = 0;
 const patches: Record<string, unknown>[] = [];
 const created: Record<string, unknown>[] = [];
 const deleted: string[] = [];
+const impactRequests: Record<string, unknown>[] = [];
 
 function bible(): Record<string, unknown> {
   const stamp = `v${String(version)}`;
@@ -47,6 +48,7 @@ function seed(): void {
   patches.length = 0;
   created.length = 0;
   deleted.length = 0;
+  impactRequests.length = 0;
   threads = [
     // 第 3 章埋、计划第 10 章回收，但已经写到第 12 章还没回收 → 逾期
     { id: 't1', label: '一箱记号浮标', setChapterNo: 3, plannedPayoffChapterNo: 10, status: 'open', notes: '父亲失踪前最后一次补给的可疑物品' },
@@ -83,6 +85,21 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     return json({ id: WORK, title: '灯塔守夜人', genre: '悬疑', status: 'writing', rowVersion: 0 });
   }
   if (method === 'GET' && path === `/works/${WORK}/bible`) return json(bible());
+  if (method === 'POST' && path === `/works/${WORK}/entity-impact`) {
+    impactRequests.push(body as Record<string, unknown>);
+    return json({
+      items: [
+        {
+          id: `char-v${String(version)}`,
+          chapters: [
+            { chapterNo: 2, title: '第 2 章', sources: ['body'] },
+            { chapterNo: 5, title: '第 5 章', sources: ['body', 'outline'] },
+          ],
+        },
+        { id: `world-v${String(version)}`, chapters: [] },
+      ],
+    });
+  }
   if (method === 'GET' && path === `/works/${WORK}/chapters`) {
     // 已经写到第 12 章
     return json({ items: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((no) => ({
@@ -286,5 +303,21 @@ describe('线索板（设定圣经）', () => {
     await waitFor(() => (container.textContent ?? '').includes('光束每十二秒一圈'));
     await click(buttonByText('时间线（1）'));
     await waitFor(() => (container.textContent ?? '').includes('沈父失踪'));
+  });
+
+  it('批次 6.4：依赖页反查实体出现在哪几章，并标出章纲来源', async () => {
+    await click(buttonByText('依赖'));
+    await waitFor(() => impactRequests.length === 1);
+    // 一次请求带上人物 + 世界观两个实体
+    const entities = impactRequests[0]?.entities as { id: string; name: string }[];
+    expect(entities.map((item) => item.name).sort()).toEqual(['沈砚', '灯塔运转']);
+
+    await waitFor(() => (container.textContent ?? '').includes('影响 2 章'));
+    const links = [...container.querySelectorAll<HTMLAnchorElement>('a')]
+      .filter((anchor) => (anchor.textContent ?? '').startsWith('第 '));
+    expect(links.some((anchor) => anchor.getAttribute('href')?.endsWith('/workspace/2'))).toBe(true);
+    expect(links.some((anchor) => anchor.getAttribute('href')?.endsWith('/workspace/5'))).toBe(true);
+    expect(container.textContent ?? '').toContain('（章纲）');
+    expect(container.textContent ?? '').toContain('正文与章纲里都还没出现这个名字');
   });
 });

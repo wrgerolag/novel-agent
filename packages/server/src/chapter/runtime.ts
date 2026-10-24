@@ -201,6 +201,8 @@ export interface ChapterRuntime {
     chapterId: string,
     input: { query?: string; replacement?: string; spans?: unknown },
   ): Promise<Record<string, unknown>>;
+  /** 设定实体 → 章节反查（批次 6.4）：只读影响面，不触发重算。 */
+  getEntityImpact(workId: string, input?: Record<string, unknown>): Promise<Record<string, unknown>>;
 
   /** 多模型流水线（S2-AI-06；FR-22）：三角色绑定、记忆频率、巡检开关。 */
   getPipeline(workId: string): Promise<Record<string, unknown>>;
@@ -2248,6 +2250,30 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         parentVersionId: version.id,
       });
       return { replaced: spans.length, version: saved.version, chapter: saved.chapter };
+    },
+
+    async getEntityImpact(workId, input) {
+      const raw = Array.isArray(input?.entities) ? (input.entities as unknown[]) : [];
+      const entities = raw
+        .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+        .map((item) => ({
+          id: typeof item.id === 'string' ? item.id : '',
+          name: typeof item.name === 'string' ? item.name.trim() : '',
+        }))
+        .filter((item) => item.id !== '' && item.name !== '')
+        .slice(0, 100);
+      if (entities.length === 0) throw validationError('entities 至少给一个 {id,name}');
+      const records = await requireStore().findEntityMentions({ workId, entities });
+      return {
+        items: records.map((record) => ({
+          id: record.id,
+          chapters: record.chapters.map((chapter) => ({
+            chapterNo: chapter.chapterNo,
+            title: chapter.title,
+            sources: chapter.sources,
+          })),
+        })),
+      };
     },
 
     // ── 提示词版本库（S2-AI-02） ──────────────────────────────────────

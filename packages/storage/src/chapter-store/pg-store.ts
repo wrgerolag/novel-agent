@@ -18,6 +18,7 @@ import {
 import type {
   AuditRunRecord,
   ChapterDetailRecord,
+  ChapterOutlineRecord,
   ChapterStore,
   ChapterSummaryRecord,
   ChapterVersionBodyRecord,
@@ -41,6 +42,7 @@ import type {
   StyleRevisionRecord,
   TaskSummaryRecord,
   UpdateChapterPatch,
+  EntityMentionRecord,
   ProcessMetricsRecord,
   WorkspaceStatsRecord,
   WritingDailyRecord,
@@ -143,11 +145,12 @@ interface ChapterRow extends Record<string, unknown> {
   adopted_version_id: string | null;
   word_count: number;
   row_version: number;
+  outline_chapter_id: string | null;
   updated_at: Date;
 }
 
 const CHAPTER_COLUMNS =
-  'id, work_id, chapter_no, volume_no, title, order_index, status, current_version_id, adopted_version_id, word_count, row_version, stale_at, stale_reason, updated_at';
+  'id, work_id, chapter_no, volume_no, title, order_index, status, current_version_id, adopted_version_id, word_count, row_version, stale_at, stale_reason, outline_chapter_id, updated_at';
 
 const toChapter = (row: ChapterRow): ChapterSummaryRecord => ({
   id: row.id,
@@ -163,8 +166,72 @@ const toChapter = (row: ChapterRow): ChapterSummaryRecord => ({
   rowVersion: row.row_version,
   staleAt: row.stale_at ?? null,
   staleReason: row.stale_reason ?? null,
+  outlineChapterId: row.outline_chapter_id ?? null,
   updatedAt: row.updated_at,
 });
+
+interface OutlineChapterBriefRow extends Record<string, unknown> {
+  id: string;
+  chapter_no: number;
+  title: string | null;
+  events_json: unknown;
+  characters_json: unknown;
+  info_gain: string | null;
+  hook: string | null;
+  word_target: number | null;
+  function: string | null;
+  status: string;
+}
+
+const outlineChapterBriefColumns = (prefix = ''): string =>
+  ['id', 'chapter_no', 'title', 'events_json', 'characters_json', 'info_gain', 'hook', 'word_target', '"function"', 'status']
+    .map((column) => `${prefix}${column}`)
+    .join(', ');
+
+const OUTLINE_CHAPTER_BRIEF_COLUMNS = outlineChapterBriefColumns();
+
+const toChapterOutline = (row: OutlineChapterBriefRow): ChapterOutlineRecord => ({
+  id: row.id,
+  chapterNo: row.chapter_no,
+  title: row.title,
+  events: row.events_json,
+  characters: row.characters_json,
+  infoGain: row.info_gain,
+  hook: row.hook,
+  wordTarget: row.word_target,
+  function: row.function,
+  status: row.status,
+});
+
+/**
+ * 批次 6.3：取本章章纲。
+ *
+ * 优先走 `chapters.outline_chapter_id`（生成时写入的权威绑定）；
+ * 老数据没有绑定，或绑定的章纲已被删除时，按章号在**已确认**的大纲里回退查一条，
+ * 保证合并面板在历史章节上也能显示章纲对照。
+ */
+async function readChapterOutline(
+  q: Queryable,
+  chapter: ChapterSummaryRecord,
+): Promise<ChapterOutlineRecord | null> {
+  if (chapter.outlineChapterId != null) {
+    const direct = await q.query<OutlineChapterBriefRow>(
+      `SELECT ${OUTLINE_CHAPTER_BRIEF_COLUMNS} FROM outline_chapters WHERE id = $1`,
+      [chapter.outlineChapterId],
+    );
+    if (direct.rows[0] !== undefined) return toChapterOutline(direct.rows[0]);
+  }
+  const fallback = await q.query<OutlineChapterBriefRow>(
+    `SELECT ${outlineChapterBriefColumns('oc.')}
+       FROM outline_chapters oc
+       JOIN outlines o ON o.id = oc.outline_id
+      WHERE o.work_id = $1 AND oc.chapter_no = $2
+      ORDER BY (o.status = 'confirmed') DESC, o.version DESC, o.updated_at DESC
+      LIMIT 1`,
+    [chapter.workId, chapter.chapterNo],
+  );
+  return fallback.rows[0] === undefined ? null : toChapterOutline(fallback.rows[0]);
+}
 
 interface VersionRow extends Record<string, unknown> {
   id: string;
@@ -603,6 +670,7 @@ export function createChapterStore(pool: Pool): ChapterStore {
         chapter,
         currentVersion: version,
         meta: meta.rows[0] ?? null,
+        outlineChapter: await readChapterOutline(pool, chapter),
       } satisfies ChapterDetailRecord;
     },
 
@@ -1846,6 +1914,61 @@ export function createChapterStore(pool: Pool): ChapterStore {
         [input.workId, input.excludeChapterId ?? null, limit],
       );
       return result.rows.map((row) => row.body);
+    },
+
+    async findEntityMentions(input) {
+      const out: EntityMentionRecord[] = [];
+      for (const entity of input.entities) {
+        const name = entity.name.trim().toLowerCase();
+        // 单字名会把整本书都算命中，直接视为「无法判定」
+        if (name.length < 2) {
+          out.push({ id: entity.id, chapters: [] });
+          continue;
+        }
+        const result = await pool.query<{ chapter_no: number; title: string | null; source: 'body' | 'outline' }>(
+          `SELECT c.chapter_no, c.title, 'body'::text AS source
+             FROM chapters c
+             JOIN chapter_versions v ON v.id = c.current_version_id
+            WHERE c.work_id = $1 AND c.deleted_at IS NULL
+              AND position($2::text in lower(v.body)) > 0
+           UNION ALL
+           SELECT oc.chapter_no, oc.title, 'outline'::text AS source
+             FROM outline_chapters oc
+             JOIN (
+               SELECT id FROM outlines
+                WHERE work_id = $1 AND level = 'L2'
+                ORDER BY (status = 'confirmed') DESC, version DESC
+                LIMIT 1
+             ) latest ON latest.id = oc.outline_id
+            WHERE position(
+                    $2::text in lower(
+                      coalesce(oc.events_json::text, '') || ' ' ||
+                      coalesce(oc.info_gain, '') || ' ' ||
+                      coalesce(oc.hook, '')
+                    )
+                  ) > 0
+            ORDER BY chapter_no`,
+          [input.workId, name],
+        );
+        const byChapter = new Map<number, { title: string | null; sources: Set<'body' | 'outline'> }>();
+        for (const row of result.rows) {
+          const entry = byChapter.get(row.chapter_no) ?? { title: row.title, sources: new Set<'body' | 'outline'>() };
+          if (entry.title === null) entry.title = row.title;
+          entry.sources.add(row.source);
+          byChapter.set(row.chapter_no, entry);
+        }
+        out.push({
+          id: entity.id,
+          chapters: [...byChapter.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([chapterNo, entry]) => ({
+              chapterNo,
+              title: entry.title,
+              sources: [...entry.sources].sort() as ('body' | 'outline')[],
+            })),
+        });
+      }
+      return out;
     },
 
     async createRecoveryCandidate(input) {

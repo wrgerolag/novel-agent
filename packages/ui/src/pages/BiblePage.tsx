@@ -10,7 +10,7 @@
 
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
 
-import { api, ApiError, type BibleView, type ChapterItem } from '../api/client';
+import { api, ApiError, type BibleView, type ChapterItem, type EntityImpactView } from '../api/client';
 import { Button, Panel, Skeleton, StatStrip, Tabs } from '../components';
 import { useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
@@ -44,6 +44,10 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState('threads');
   const [form, setForm] = useState(EMPTY_FORM);
+  /** 批次 6.4：设定实体 → 章节依赖（按需加载，不在首屏发请求）。 */
+  const [impact, setImpact] = useState<Readonly<Record<string, EntityImpactView['items'][number]>>>({});
+  const [impactBusy, setImpactBusy] = useState(false);
+  const [impactError, setImpactError] = useState('');
 
   const load = useCallback((id: string) => {
     setLoading(true);
@@ -162,6 +166,33 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
 
   const gotoChapter = (chapterNo: number | null): string =>
     chapterNo === null ? '#' : `#/works/${resolved.id}/workspace/${String(chapterNo)}`;
+
+  const loadImpact = useCallback(async (): Promise<void> => {
+    if (resolved.id === '') return;
+    const entities = [
+      ...(bible?.characters ?? []).map((item) => ({ id: item.id, name: item.name })),
+      ...(bible?.world ?? []).map((item) => ({ id: item.id, name: item.name })),
+    ];
+    if (entities.length === 0) {
+      setImpact({});
+      return;
+    }
+    setImpactBusy(true);
+    setImpactError('');
+    try {
+      const view = await api.getEntityImpact(resolved.id, entities);
+      setImpact(Object.fromEntries(view.items.map((item) => [item.id, item])));
+    } catch (catchError) {
+      setImpactError(catchError instanceof ApiError ? catchError.message : '依赖扫描失败');
+    } finally {
+      setImpactBusy(false);
+    }
+  }, [bible, resolved.id]);
+
+  useEffect(() => {
+    if (tab !== 'deps') return;
+    void loadImpact();
+  }, [tab, loadImpact]);
 
   const characters = bible?.characters ?? [];
   const world = bible?.world ?? [];
@@ -359,6 +390,56 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
                         </div>
                       ))
                     )}
+                  </div>
+                ),
+              },
+              {
+                id: 'deps',
+                label: '依赖',
+                content: (
+                  <div className="stack">
+                    <p className="muted">
+                      改这里的设定前，先看它会碰到哪几章：按实体名在当前正文与最新 L2 章纲里反查。
+                      只读，不会自动重算章纲。
+                    </p>
+                    {impactError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{impactError}</p> : null}
+                    {impactBusy ? <Skeleton lines={3} label="正在扫描依赖" /> : null}
+                    {!impactBusy && characters.length + world.length === 0 ? (
+                      <p className="muted">还没有人物或世界观条目，无从反查。</p>
+                    ) : null}
+                    {!impactBusy ? (
+                      <div className="stack">
+                        {[...characters, ...world].map((item) => {
+                          const entry = impact[item.id];
+                          return (
+                            <div className="person-card" key={item.id}>
+                              <strong>{item.name}</strong>
+                              <p className="muted" data-testid="entity-impact">
+                                {entry === undefined
+                                  ? '尚未扫描'
+                                  : entry.chapters.length === 0
+                                    ? '正文与章纲里都还没出现这个名字'
+                                    : `影响 ${String(entry.chapters.length)} 章`}
+                              </p>
+                              {entry === undefined || entry.chapters.length === 0 ? null : (
+                                <p>
+                                  {entry.chapters.map((chapter, index) => (
+                                    <span key={chapter.chapterNo}>
+                                      {index === 0 ? '' : '、'}
+                                      <a href={gotoChapter(chapter.chapterNo)}>第 {chapter.chapterNo} 章</a>
+                                      {chapter.sources.includes('outline') ? <span className="muted">（章纲）</span> : null}
+                                    </span>
+                                  ))}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                    <Button disabled={impactBusy} onClick={() => void loadImpact()}>
+                      {impactBusy ? '扫描中…' : '重新扫描'}
+                    </Button>
                   </div>
                 ),
               },

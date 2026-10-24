@@ -394,6 +394,11 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     );
   });
 
+  // 设定实体 → 章节反查（批次 6.4）：改设定前先看这处改动会碰到哪几章。
+  app.post('/works/:id/entity-impact', async (request, reply) => {
+    return send(reply, request, await runtime.getEntityImpact(params(request).id ?? '', bodyOf(request)));
+  });
+
   // 确定性校对（批次 6.1）：零 token，结果进 style_findings
   app.post('/chapters/:id/proofread', async (request, reply) => {
     return send(reply, request, await runtime.runProofread(params(request).id ?? ''));

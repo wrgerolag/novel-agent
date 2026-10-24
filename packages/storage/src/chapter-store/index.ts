@@ -5,6 +5,7 @@ export type {
   AuditRunRecord,
   ChapterBodyByNoRecord,
   ChapterDetailRecord,
+  ChapterOutlineRecord,
   ChapterStore,
   ChapterSummaryRecord,
   ChapterSummaryTextRecord,
