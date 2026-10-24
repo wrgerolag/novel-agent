@@ -14,6 +14,9 @@
 | `0009_archive_extraction.sql` | S1-AI-04：`archive_extraction_runs` / `archive_extraction_steps`（逐章收据）/ `entity_proposals`（待确认→审批入圣经） | 是 |
 | `0010_schema_v2.sql` | S2-AI-06：流水线 JSON 结构约束 + 约束包 hash 索引（表数不变，schema_version→2） | 是 |
 | `0011_audit_runs.sql` | S2-API-03：`audit_runs`（巡检运行）+ `consistency_issues.audit_run_id` | 是 |
+| `0017_outline_chapter_function.sql` | 批次 3.1：`outline_chapters.function`（章功能，开放文本不加 CHECK；表数不变） | 是 |
+| `0018_prompt_layers_v2.sql` | 批次 3.2/3.3：`L4.outline` / `L4.continuation` 模板 v2——只新增版本并切指针，旧版保留可回滚（表数不变） | 是 |
+| `0019_prompt_suggest_templates.sql` | 批次 5.3：局部建议三模板 `L4.suggest_next_beats / rewrite_dialogue / add_action`（输出 JSON items；表数不变） | 是 |
 
 - 由 `src/migrator.ts` 按文件名排序逐条执行，每条一个事务（PG 的 DDL 可回滚），并把
   `id / checksum / app_version / duration_ms` 写入 `schema_migrations` 账本。

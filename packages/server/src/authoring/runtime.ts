@@ -30,11 +30,12 @@ import {
   type ChatGateway,
   type EmbeddingProvider,
 } from '@novel/ai-engine';
-import { checkPurity, type PromptSegmentKey } from '@novel/prompt-kit';
+import { checkPurity, L4_OUTLINE_TEMPLATE_V2, renderTemplate, type PromptSegmentKey } from '@novel/prompt-kit';
 import { MODEL_TASK_LABELS, MODEL_TASK_TYPES, type ModelTaskType } from '@novel/shared-types';
 import {
   createAuthoringStore,
   createPoolExecutor,
+  createPromptStore,
   createRepositories,
   dumpDatabase,
   type ArchiveInput,
@@ -64,6 +65,9 @@ export const MAX_REF_WORDS = 1_000_000;
 /** 单次档案抽取的章节上限（超出的章节留到下次运行，避免一次抽整本烧钱）。 */
 export const MAX_ARCHIVE_CHAPTERS = 200;
 export const MAX_REFS_PER_WORK = 10;
+
+/** 圣经四大实体（路由与运行时共用的唯一口径）。 */
+const BIBLE_ENTITIES: readonly BibleEntity[] = ['characters', 'world', 'timeline', 'foreshadows'];
 
 export const L0_REQUIRED_FIELDS = [
   'genre',
@@ -167,6 +171,12 @@ export interface AuthoringRuntime {
     entityId: string,
     patch: Record<string, unknown>,
   ): Promise<Record<string, unknown>>;
+  createBibleEntity(
+    workId: string,
+    entity: BibleEntity,
+    input: Record<string, unknown>,
+  ): Promise<Record<string, unknown>>;
+  deleteBibleEntity(workId: string, entity: BibleEntity, entityId: string): Promise<BibleRecord>;
 
   listOutlines(workId: string, level?: 'L0' | 'L1' | 'L2'): Promise<Record<string, unknown>>;
   createOutline(
@@ -294,6 +304,23 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
     options.embedding ??
     (config.fakeModel ? createHashEmbeddingProvider() : undefined);
 
+  /**
+   * 批次 3.2：章纲模板走提示词版本库（作品模板 > 全局模板），库缺失或读取失败回落内置 v2。
+   * 只影响「章纲生成」这一条路径，不动章正文的 L4。
+   */
+  const resolveOutlineTemplate = async (workId: string): Promise<string> => {
+    if (pool === null) return L4_OUTLINE_TEMPLATE_V2;
+    try {
+      const { items } = await createPromptStore(pool).listTemplates(workId);
+      const candidates = items.filter((item) => item.key === 'L4.outline');
+      const chosen = candidates.find((item) => item.scope === 'work') ?? candidates.find((item) => item.scope === 'global');
+      const content = chosen?.currentVersion?.content;
+      return typeof content === 'string' && content.trim() !== '' ? content : L4_OUTLINE_TEMPLATE_V2;
+    } catch {
+      return L4_OUTLINE_TEMPLATE_V2;
+    }
+  };
+
   const fakeTurnsByKind: Record<GatewayKind, string> = {
     clarify: JSON.stringify({
       questions: ['本作的核心冲突是什么？', '主角最害怕失去什么？', '你希望读者读完后记住什么？'],
@@ -312,7 +339,15 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         sellingPoint: '档案员视角的悬疑',
       },
       chapters: [
-        { chapterNo: 1, title: '雨停之后', events: ['林晚收到一份匿名档案'], hook: '档案上是她自己的名字' },
+        {
+          chapterNo: 1,
+          title: '雨停之后',
+          events: ['林晚收到一份匿名档案'],
+          hook: '档案上是她自己的名字',
+          infoGain: '林晚发现自己十年前已被登记为死亡',
+          function: '爆发',
+          wordTarget: 3000,
+        },
       ],
     }),
     archive: JSON.stringify({
@@ -1106,7 +1141,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
     },
 
     async updateBibleEntity(workId, entity, entityId, patch) {
-      if (!['characters', 'world', 'timeline', 'foreshadows'].includes(entity)) {
+      if (!BIBLE_ENTITIES.includes(entity)) {
         throw validationError('entity 必须是 characters/world/timeline/foreshadows');
       }
       if (Object.keys(patch).length === 0) throw validationError('patch 不能为空');
@@ -1114,6 +1149,27 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const work = await store.getWork(workId);
       if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
       return store.updateBibleEntity(workId, entity, entityId, patch);
+    },
+
+    async createBibleEntity(workId, entity, input) {
+      if (!BIBLE_ENTITIES.includes(entity)) {
+        throw validationError('entity 必须是 characters/world/timeline/foreshadows');
+      }
+      if (Object.keys(input).length === 0) throw validationError('条目内容不能为空');
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      return store.createBibleEntity(workId, entity, input);
+    },
+
+    async deleteBibleEntity(workId, entity, entityId) {
+      if (!BIBLE_ENTITIES.includes(entity)) {
+        throw validationError('entity 必须是 characters/world/timeline/foreshadows');
+      }
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      return store.deleteBibleEntity(workId, entity, entityId);
     },
 
     async listOutlines(workId, level) {
@@ -1157,13 +1213,15 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       });
       track(
         executeTask(task.id, null, async () => {
+          const template = await resolveOutlineTemplate(workId);
+          const systemContent = renderTemplate(
+            template,
+            { workTitle: work.title, level: input.level, previousHook: '（暂无，按开篇处理）' },
+            { strict: false },
+          );
           const result = await gateway.streamChat({
             messages: [
-              {
-                role: 'system',
-                content:
-                  '你是小说大纲规划器。只输出 JSON：{"payload":{...},"chapters":[{"chapterNo","title","events","hook"}]}。L0 的 payload 必须含 genre/theme/centralConflict/ending/pov/pacing/lengthTarget/mainCharacters/worldHook/sellingPoint。',
-              },
+              { role: 'system', content: systemContent },
               {
                 role: 'user',
                 content: `作品：${work.title}；层级：${input.level}；父大纲：${input.baseOn ?? '自动取已确认上级'}`,
@@ -1184,6 +1242,9 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
                   ...(typeof item.title === 'string' ? { title: item.title } : {}),
                   ...(item.events === undefined ? {} : { events: item.events }),
                   ...(typeof item.hook === 'string' ? { hook: item.hook } : {}),
+                  ...(typeof item.infoGain === 'string' ? { infoGain: item.infoGain } : {}),
+                  ...(typeof item.function === 'string' ? { function: item.function } : {}),
+                  ...(typeof item.wordTarget === 'number' ? { wordTarget: item.wordTarget } : {}),
                 }))
             : [];
           await store.createOutline({

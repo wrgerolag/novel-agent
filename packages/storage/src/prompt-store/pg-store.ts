@@ -222,12 +222,17 @@ export function createPromptStore(pool: Pool): PromptStore {
 
     async resolveLayers(workId) {
       // 作品模板优先：同 (layer,key) 有 work 版本时覆盖 global。
+      // 只解析「每层的主模板」——L4 还有 outline/continuation 等任务模板，
+      // 若不按 key 过滤，DISTINCT ON (layer,key) 的多行会按 layer 互相覆盖，
+      // 章节正文会拿到章纲模板（批次 3 已踩过）。任务模板请用 listTemplates 按 key 取。
       const result = await pool.query<TemplateRow & { version_no: number; content: string; params_json: Record<string, unknown> | null }>(
         `SELECT DISTINCT ON (t.layer, t.key)
                 t.*, v.version_no, v.content, v.params_json
            FROM prompt_templates t
            JOIN prompt_versions v ON v.id = t.current_version_id
           WHERE t.status = 'active'
+            AND t.key IN ('L1.system', 'L2.style', 'L3.samples', 'L4.chapter_draft',
+                          'L5.negative', 'L6.detection', 'L7.eval')
             AND (t.scope = 'global' OR t.work_id = $1)
           ORDER BY t.layer, t.key,
                    CASE WHEN t.scope = 'work' THEN 0 ELSE 1 END`,

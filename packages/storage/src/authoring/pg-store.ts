@@ -525,32 +525,24 @@ const toEntityProposal = (row: EntityProposalRow): EntityProposalRecord => ({
   decidedAt: row.decided_at,
 });
 
-/** 复制圣经子表到新版本（与 updateBibleEntity 的复制口径一致）。 */
-async function cloneBibleChildren(client: Queryable, fromId: string, toId: string): Promise<void> {  await client.query(
-    `INSERT INTO bible_characters
-       (bible_id, name, role, appearance, identity, ability, traits, speech, first_chapter_no, status, notes)
-     SELECT $2, name, role, appearance, identity, ability, traits, speech, first_chapter_no, status, notes
-       FROM bible_characters WHERE bible_id = $1`,
-    [fromId, toId],
-  );
-  await client.query(
-    `INSERT INTO bible_world_rules (bible_id, name, rule, taboo)
-     SELECT $2, name, rule, taboo FROM bible_world_rules WHERE bible_id = $1`,
-    [fromId, toId],
-  );
-  await client.query(
-    `INSERT INTO bible_timeline (bible_id, label, story_time, chapter_no, event, characters_json)
-     SELECT $2, label, story_time, chapter_no, event, characters_json
-       FROM bible_timeline WHERE bible_id = $1`,
-    [fromId, toId],
-  );
-  await client.query(
-    `INSERT INTO bible_foreshadows
-       (bible_id, label, set_chapter_no, planned_payoff_chapter_no, status, notes)
-     SELECT $2, label, set_chapter_no, planned_payoff_chapter_no, status, notes
-       FROM bible_foreshadows WHERE bible_id = $1`,
-    [fromId, toId],
-  );
+/**
+ * 复制圣经子表到新版本（与 updateBibleEntity 的复制口径一致——两者共用
+ * `BIBLE_ENTITY_COPY_COLUMNS`，避免两份手写列清单漂移）。
+ *
+ * 注意保留 `created_at`：所有查询都按 `ORDER BY created_at, id` 排序，
+ * 若复制时重置为 now()，同一批行的相对顺序会退化成「按随机 uuid 排」，
+ * 连续多次改版后列表顺序会漂移。
+ */
+async function cloneBibleChildren(client: Queryable, fromId: string, toId: string): Promise<void> {
+  for (const entity of BIBLE_ENTITY_ORDER) {
+    const table = BIBLE_ENTITY_TABLE[entity];
+    const columnList = BIBLE_ENTITY_COPY_COLUMNS[entity].join(', ');
+    await client.query(
+      `INSERT INTO ${table} (bible_id, created_at, ${columnList})
+       SELECT $2, created_at, ${columnList} FROM ${table} WHERE bible_id = $1`,
+      [fromId, toId],
+    );
+  }
 }
 
 interface BibleRow extends Record<string, unknown> {
@@ -635,6 +627,43 @@ async function readBible(q: Queryable, id: string): Promise<BibleRecord> {
   };
 }
 
+/** 子表行 → camelCase（含 BIBLE_CAMEL 里未登记的列名则原样保留）。 */
+function mapEntityRow(row: Record<string, unknown>): Record<string, unknown> {
+  const mapped: Record<string, unknown> = {};
+  for (const column of Object.keys(row)) {
+    const camel = BIBLE_CAMEL[column] ?? column;
+    mapped[camel] = row[column];
+  }
+  return mapped;
+}
+
+/** 取最新圣经；没有就抛冲突（#17 的上游保证：作品一定已有圣经）。 */
+async function latestBibleRow(
+  client: Queryable,
+  workId: string,
+): Promise<BibleRow> {
+  const latest = await client.query<BibleRow>(
+    'SELECT * FROM story_bible WHERE work_id = $1 ORDER BY version DESC LIMIT 1',
+    [workId],
+  );
+  const oldBible = latest.rows[0];
+  if (oldBible === undefined) {
+    throw new StateConflictError('story_bible', `作品 ${workId} 尚无设定圣经`);
+  }
+  return oldBible;
+}
+
+/** 开一个新圣经版本（版本号 +1）。 */
+async function insertNextBible(client: Queryable, workId: string, version: number): Promise<string> {
+  const inserted = await client.query<BibleRow>(
+    `INSERT INTO story_bible (work_id, version) VALUES ($1, $2) RETURNING id`,
+    [workId, version],
+  );
+  const id = inserted.rows[0]?.id;
+  if (id === undefined) throw new StateConflictError('story_bible', '圣经版本插入失败');
+  return id;
+}
+
 interface OutlineRow extends Record<string, unknown> {
   id: string;
   work_id: string;
@@ -672,6 +701,7 @@ interface OutlineChapterRow extends Record<string, unknown> {
   info_gain: string | null;
   hook: string | null;
   word_target: number | null;
+  function: string | null;
   status: string;
 }
 
@@ -684,6 +714,7 @@ const toOutlineChapter = (row: OutlineChapterRow): OutlineChapterRecord => ({
   infoGain: row.info_gain,
   hook: row.hook,
   wordTarget: row.word_target,
+  function: row.function,
   status: row.status,
 });
 
@@ -724,8 +755,8 @@ async function insertOutlineChapters(
   for (const chapter of chapters) {
     await q.query(
       `INSERT INTO outline_chapters
-         (outline_id, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, status)
-       VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9)`,
+         (outline_id, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, "function", status)
+       VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9,$10)`,
       [
         outlineId,
         chapter.chapterNo,
@@ -737,11 +768,29 @@ async function insertOutlineChapters(
         chapter.infoGain ?? null,
         chapter.hook ?? null,
         chapter.wordTarget ?? null,
+        chapter.function ?? null,
         status,
       ],
     );
   }
 }
+
+/** 圣经四大实体 → 子表名 / 版本复制时的列清单（不含 id、bible_id、created_at、updated_at）。 */
+const BIBLE_ENTITY_ORDER: readonly BibleEntity[] = ['characters', 'world', 'timeline', 'foreshadows'];
+
+const BIBLE_ENTITY_TABLE: Readonly<Record<BibleEntity, string>> = {
+  characters: 'bible_characters',
+  world: 'bible_world_rules',
+  timeline: 'bible_timeline',
+  foreshadows: 'bible_foreshadows',
+};
+
+const BIBLE_ENTITY_COPY_COLUMNS: Readonly<Record<BibleEntity, readonly string[]>> = {
+  characters: ['name', 'role', 'appearance', 'identity', 'ability', 'traits', 'speech', 'first_chapter_no', 'status', 'notes'],
+  world: ['name', 'rule', 'taboo'],
+  timeline: ['label', 'story_time', 'chapter_no', 'event', 'characters_json'],
+  foreshadows: ['label', 'set_chapter_no', 'planned_payoff_chapter_no', 'status', 'notes'],
+};
 
 const BIBLE_ENTITY_COLUMNS: Readonly<Record<Exclude<BibleEntity, 'characters'>, readonly string[]>> = {
   world: ['rule', 'taboo', 'name'],
@@ -1399,84 +1448,129 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
 
     async updateBibleEntity(workId, entity, entityId, patch) {
       return inTransaction(pool, async (client) => {
-        const latest = await client.query<BibleRow>(
-          'SELECT * FROM story_bible WHERE work_id = $1 ORDER BY version DESC LIMIT 1',
-          [workId],
-        );
-        const oldBible = latest.rows[0];
-        if (oldBible === undefined) {
-          throw new StateConflictError('story_bible', `作品 ${workId} 尚无设定圣经`);
-        }
-        const table =
-          entity === 'characters'
-            ? 'bible_characters'
-            : entity === 'world'
-              ? 'bible_world_rules'
-              : entity === 'timeline'
-                ? 'bible_timeline'
-                : 'bible_foreshadows';
-        const unique = entity === 'characters' || entity === 'world' ? 'name' : 'label';
-        const oldEntity = await client.query<Record<string, unknown>>(
-          `SELECT * FROM ${table} WHERE id = $1 AND bible_id = $2`,
+        const oldBible = await latestBibleRow(client, workId);
+        const table = BIBLE_ENTITY_TABLE[entity];
+        const source = await client.query<{ id: string }>(
+          `SELECT id FROM ${table} WHERE id = $1 AND bible_id = $2`,
           [entityId, oldBible.id],
         );
-        const source = oldEntity.rows[0];
-        if (source === undefined) {
+        if (source.rows[0] === undefined) {
           throw new StateConflictError('story_bible', `${entity}(${entityId}) 不在最新圣经版本中`);
         }
         const pairs = biblePatchPairs(entity, patch);
         if (pairs.columns.length === 0) {
           throw new StateConflictError('story_bible', `没有可更新的字段：${Object.keys(patch).join(',')}`);
         }
-        const version = oldBible.version + 1;
-        const inserted = await client.query<BibleRow>(
-          `INSERT INTO story_bible (work_id, version) VALUES ($1, $2) RETURNING *`,
-          [workId, version],
-        );
-        const newBible = inserted.rows[0];
-        if (newBible === undefined) throw new StateConflictError('story_bible', '圣经版本插入失败');
-        const newId = newBible.id;
-        await client.query(
-          `INSERT INTO bible_characters
-             (bible_id, name, role, appearance, identity, ability, traits, speech, first_chapter_no, status, notes)
-           SELECT $2, name, role, appearance, identity, ability, traits, speech, first_chapter_no, status, notes
-             FROM bible_characters WHERE bible_id = $1`,
-          [oldBible.id, newId],
-        );
-        await client.query(
-          `INSERT INTO bible_world_rules (bible_id, name, rule, taboo)
-           SELECT $2, name, rule, taboo FROM bible_world_rules WHERE bible_id = $1`,
-          [oldBible.id, newId],
-        );
-        await client.query(
-          `INSERT INTO bible_timeline (bible_id, label, story_time, chapter_no, event, characters_json)
-           SELECT $2, label, story_time, chapter_no, event, characters_json
-             FROM bible_timeline WHERE bible_id = $1`,
-          [oldBible.id, newId],
-        );
-        await client.query(
-          `INSERT INTO bible_foreshadows
-             (bible_id, label, set_chapter_no, planned_payoff_chapter_no, status, notes)
-           SELECT $2, label, set_chapter_no, planned_payoff_chapter_no, status, notes
-             FROM bible_foreshadows WHERE bible_id = $1`,
-          [oldBible.id, newId],
-        );
-        const setSql = pairs.columns.map((column, index) => `${column} = $${index + 3}`);
+        const newId = await insertNextBible(client, workId, oldBible.version + 1);
+        // 复制四张子表到新版本：被修改的那行**单独复制**，用单行 INSERT ... RETURNING
+        // 可靠地拿到它的新 id。
+        //
+        // 旧实现在这里是用 `label`（characters/world 用 `name`）定位的，一旦同一作品里
+        // 出现两个同名条目——比如两条都叫「父亲的怀表」的伏笔——更新就会打到先 RETURNING
+        // 出来的那一行，静默改错数据。多行 INSERT...SELECT 的 RETURNING 顺序在 PG 中
+        // 未定义，同样不能用来做新旧行配对，所以必须靠单行 INSERT 拿 id。
+        let newEntityId: string | undefined;
+        for (const copyEntity of BIBLE_ENTITY_ORDER) {
+          const copyTable = BIBLE_ENTITY_TABLE[copyEntity];
+          const columnList = BIBLE_ENTITY_COPY_COLUMNS[copyEntity].join(', ');
+          if (copyEntity === entity) {
+            // 其余行照常复制；created_at 一并带上，保住列表的稳定顺序。
+            await client.query(
+              `INSERT INTO ${copyTable} (bible_id, created_at, ${columnList})
+               SELECT $2, created_at, ${columnList}
+                 FROM ${copyTable} WHERE bible_id = $1 AND id <> $3`,
+              [oldBible.id, newId, entityId],
+            );
+            const copied = await client.query<{ id: string }>(
+              `INSERT INTO ${copyTable} (bible_id, created_at, ${columnList})
+               SELECT $2, created_at, ${columnList}
+                 FROM ${copyTable} WHERE bible_id = $1 AND id = $3
+               RETURNING id`,
+              [oldBible.id, newId, entityId],
+            );
+            newEntityId = copied.rows[0]?.id;
+          } else {
+            await client.query(
+              `INSERT INTO ${copyTable} (bible_id, created_at, ${columnList})
+               SELECT $2, created_at, ${columnList}
+                 FROM ${copyTable} WHERE bible_id = $1`,
+              [oldBible.id, newId],
+            );
+          }
+        }
+        if (newEntityId === undefined) {
+          throw new StateConflictError('story_bible', '实体复制失败');
+        }
+        const setSql = pairs.columns.map((column, index) => `${column} = $${index + 2}`);
         const update = await client.query<Record<string, unknown>>(
           `UPDATE ${table} SET ${setSql.join(', ')}, updated_at = now()
-            WHERE bible_id = $1 AND ${unique} = $2
+            WHERE id = $1
           RETURNING *`,
-          [newId, source[unique], ...pairs.values],
+          [newEntityId, ...pairs.values],
         );
-        const entityRow = update.rows[0];
-        if (entityRow === undefined) throw new StateConflictError('story_bible', '实体复制失败');
+        const updatedRow = update.rows[0];
+        if (updatedRow === undefined) throw new StateConflictError('story_bible', '实体更新失败');
         const bible = await readBible(client, newId);
-        const mapped: Record<string, unknown> = {};
-        for (const column of Object.keys(entityRow)) {
-          const camel = BIBLE_CAMEL[column] ?? column;
-          mapped[camel] = entityRow[column];
+        return { bible, entity: mapEntityRow(updatedRow) };
+      });
+    },
+
+    async createBibleEntity(workId, entity, input) {
+      return inTransaction(pool, async (client) => {
+        const oldBible = await latestBibleRow(client, workId);
+        const table = BIBLE_ENTITY_TABLE[entity];
+        const keyColumn = entity === 'characters' || entity === 'world' ? 'name' : 'label';
+        const title = input[keyColumn === 'name' ? 'name' : 'label'];
+        if (typeof title !== 'string' || title.trim() === '') {
+          throw new StateConflictError('story_bible', `${keyColumn} 必填且不能为空`);
         }
-        return { bible, entity: mapped };
+        // 列白名单与 PATCH 共用同一份，避免两处口径漂移。
+        const pairs = biblePatchPairs(entity, input);
+        if (!pairs.columns.includes(keyColumn)) {
+          throw new StateConflictError('story_bible', `缺少必填字段：${keyColumn}`);
+        }
+        const newId = await insertNextBible(client, workId, oldBible.version + 1);
+        await cloneBibleChildren(client, oldBible.id, newId);
+        const placeholders = pairs.columns.map((_, index) => `$${index + 2}`);
+        const created = await client.query<Record<string, unknown>>(
+          `INSERT INTO ${table} (bible_id, ${pairs.columns.join(', ')})
+           VALUES ($1, ${placeholders.join(', ')})
+           RETURNING *`,
+          [newId, ...pairs.values],
+        );
+        const entityRow = created.rows[0];
+        if (entityRow === undefined) throw new StateConflictError('story_bible', '实体插入失败');
+        return { bible: await readBible(client, newId), entity: mapEntityRow(entityRow) };
+      });
+    },
+
+    async deleteBibleEntity(workId, entity, entityId) {
+      return inTransaction(pool, async (client) => {
+        const oldBible = await latestBibleRow(client, workId);
+        const table = BIBLE_ENTITY_TABLE[entity];
+        const source = await client.query<{ id: string }>(
+          `SELECT id FROM ${table} WHERE id = $1 AND bible_id = $2`,
+          [entityId, oldBible.id],
+        );
+        if (source.rows[0] === undefined) {
+          throw new StateConflictError('story_bible', `${entity}(${entityId}) 不在最新圣经版本中`);
+        }
+        const newId = await insertNextBible(client, workId, oldBible.version + 1);
+        for (const copyEntity of BIBLE_ENTITY_ORDER) {
+          const copyTable = BIBLE_ENTITY_TABLE[copyEntity];
+          const columnList = BIBLE_ENTITY_COPY_COLUMNS[copyEntity].join(', ');
+          // 目标表的待删行跳过复制即可；其余表照常整份复制。
+          const skip = copyEntity === entity ? ' AND id <> $3' : '';
+          const params = copyEntity === entity ? [oldBible.id, newId, entityId] : [oldBible.id, newId];
+          await client.query(
+            `INSERT INTO ${copyTable} (bible_id, created_at, ${columnList})
+             SELECT $2, created_at, ${columnList}
+               FROM ${copyTable} WHERE bible_id = $1${skip}`,
+            params,
+          );
+        }
+        const bible = await readBible(client, newId);
+        return bible;
       });
     },
 
@@ -1591,8 +1685,8 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
         if (input.chapters === undefined) {
           await client.query(
             `INSERT INTO outline_chapters
-               (outline_id, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, status)
-             SELECT $2, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, 'draft'
+               (outline_id, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, "function", status)
+             SELECT $2, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, "function", 'draft'
                FROM outline_chapters WHERE outline_id = $1`,
             [id, row.id],
           );
@@ -1700,8 +1794,8 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
         if (row === undefined) throw new StateConflictError('outlines', '大纲重生成失败');
         await client.query(
           `INSERT INTO outline_chapters
-             (outline_id, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, status)
-           SELECT $2, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, 'draft'
+             (outline_id, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, "function", status)
+           SELECT $2, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, "function", 'draft'
              FROM outline_chapters WHERE outline_id = $1`,
           [id, row.id],
         );

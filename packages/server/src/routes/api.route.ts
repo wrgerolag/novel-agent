@@ -84,6 +84,12 @@ function chapterInputs(value: unknown): readonly OutlineChapterInput[] | undefin
       ...(typeof chapter.title === 'string' ? { title: chapter.title } : {}),
       ...(chapter.events === undefined ? {} : { events: chapter.events }),
       ...(typeof chapter.hook === 'string' ? { hook: chapter.hook } : {}),
+      // 批次 3.1/3.2：章功能与信息增量以前被白名单丢掉，导致「生成时有、落库后没了」
+      ...(typeof chapter.infoGain === 'string' ? { infoGain: chapter.infoGain } : {}),
+      ...(typeof chapter.function === 'string' ? { function: chapter.function } : {}),
+      ...(typeof chapter.wordTarget === 'number' && Number.isFinite(chapter.wordTarget)
+        ? { wordTarget: chapter.wordTarget }
+        : {}),
     };
   });
 }
@@ -425,6 +431,30 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
         entity,
         params(request).entityId ?? '',
         patch,
+      ),
+    );
+  });
+
+  // 新增圣经条目（如新埋一条伏笔）：同样复制出新版本，旧 id 失效。
+  app.post('/works/:id/bible/:entity', async (request, reply) => {
+    const entity = params(request).entity as BibleEntity;
+    return send(
+      reply,
+      request,
+      await runtime.createBibleEntity(params(request).id ?? '', entity, bodyOf(request)),
+      201,
+    );
+  });
+
+  // 删除圣经条目：复制出新版本时跳过该行。
+  app.delete('/works/:id/bible/:entity/:entityId', async (request, reply) => {
+    return send(
+      reply,
+      request,
+      await runtime.deleteBibleEntity(
+        params(request).id ?? '',
+        params(request).entity as BibleEntity,
+        params(request).entityId ?? '',
       ),
     );
   });

@@ -41,7 +41,9 @@ import type {
   StyleRevisionRecord,
   TaskSummaryRecord,
   UpdateChapterPatch,
+  ProcessMetricsRecord,
   WorkspaceStatsRecord,
+  WritingDailyRecord,
 } from './types';
 
 interface Queryable {
@@ -53,6 +55,49 @@ interface Queryable {
 
 function countWords(body: string): number {
   return body.replace(/\s+/gu, '').length;
+}
+
+/**
+ * 净增字数按桶聚合（日 / 小时）——写作日报与过程仪表共用同一口径，避免两套算法漂移：
+ * 每个桶内每章取最后一个版本，与该章「桶开始前的最后一版」比字数，正差求和。
+ * `bucket` 只接受字面量联合，格式化串由它决定，不拼接外部输入。
+ */
+async function queryNetWords(
+  pool: Pool,
+  input: { readonly workId: string; readonly since: Date; readonly bucket: 'day' | 'hour' },
+): Promise<{ key: string; words: number }[]> {
+  const format = input.bucket === 'day' ? 'YYYY-MM-DD' : 'HH24';
+  const result = await pool.query<{ bucket: string; words: number }>(
+    `WITH scoped AS (
+       SELECT v.chapter_id, v.version_no, v.word_count, v.created_at
+         FROM chapter_versions v
+         JOIN chapters c ON c.id = v.chapter_id
+        WHERE c.work_id = $1 AND c.deleted_at IS NULL
+     ),
+     bucket_last AS (
+       SELECT chapter_id,
+              date_trunc('${input.bucket}', created_at) AS bucket,
+              max(version_no) AS version_no
+         FROM scoped
+        WHERE created_at >= $2
+        GROUP BY 1, 2
+     )
+     SELECT to_char(bl.bucket, '${format}') AS bucket,
+            COALESCE(SUM(GREATEST(cur.word_count - COALESCE(prev.word_count, 0), 0)), 0)::int AS words
+       FROM bucket_last bl
+       JOIN scoped cur ON cur.chapter_id = bl.chapter_id AND cur.version_no = bl.version_no
+       LEFT JOIN LATERAL (
+         SELECT p.word_count
+           FROM scoped p
+          WHERE p.chapter_id = bl.chapter_id AND p.created_at < bl.bucket
+          ORDER BY p.created_at DESC, p.version_no DESC
+          LIMIT 1
+       ) prev ON true
+      GROUP BY bl.bucket
+      ORDER BY bl.bucket`,
+    [input.workId, input.since],
+  );
+  return result.rows.map((row) => ({ key: row.bucket, words: row.words }));
 }
 
 function encodeCursor(parts: readonly (string | number)[]): string {
@@ -1663,6 +1708,128 @@ export function createChapterStore(pool: Pool): ChapterStore {
           wordCount: item.word_count,
         })),
       } satisfies WorkspaceStatsRecord;
+    },
+
+    async getWritingDaily(input) {
+      const days = Math.min(Math.max(input.days ?? 30, 1), 180);
+      const since = new Date();
+      since.setHours(0, 0, 0, 0);
+      since.setDate(since.getDate() - (days - 1));
+
+      const points = await queryNetWords(pool, { workId: input.workId, since, bucket: 'day' });
+      const byDate = new Map(points.map((point) => [point.key, point.words]));
+      const key = (date: Date): string => {
+        const month = String(date.getMonth() + 1).padStart(2, '0');
+        const day = String(date.getDate()).padStart(2, '0');
+        return `${String(date.getFullYear())}-${month}-${day}`;
+      };
+      const todayWords = byDate.get(key(new Date())) ?? 0;
+
+      // 连续天数：今日写了就从今日数；今日还没写就从昨日数（不把「今天还没开始」算成断更）
+      const cursor = new Date();
+      cursor.setHours(12, 0, 0, 0);
+      if (todayWords === 0) cursor.setDate(cursor.getDate() - 1);
+      let streakDays = 0;
+      while ((byDate.get(key(cursor)) ?? 0) > 0) {
+        streakDays += 1;
+        cursor.setDate(cursor.getDate() - 1);
+      }
+
+      return {
+        points: points.map((point) => ({ date: point.key, words: point.words })),
+        todayWords,
+        streakDays,
+      } satisfies WritingDailyRecord;
+    },
+
+    async getProcessMetrics(input) {
+      const days = Math.min(Math.max(input.days ?? 30, 1), 365);
+      const since = new Date();
+      since.setHours(0, 0, 0, 0);
+      since.setDate(since.getDate() - (days - 1));
+
+      const [dailyPoints, hourPoints, chapterRows, ratioRows, workRow] = await Promise.all([
+        queryNetWords(pool, { workId: input.workId, since, bucket: 'day' }),
+        queryNetWords(pool, { workId: input.workId, since, bucket: 'hour' }),
+        pool.query<{
+          chapter_no: number;
+          title: string | null;
+          word_count: number;
+          status: string;
+          generations: number;
+          versions: number;
+          first_at: Date | null;
+          last_at: Date | null;
+        }>(
+          `SELECT c.chapter_no, c.title, c.word_count, c.status,
+                  COALESCE(g.generations, 0)::int AS generations,
+                  COALESCE(v.versions, 0)::int AS versions,
+                  v.first_at, v.last_at
+             FROM chapters c
+             LEFT JOIN (
+               SELECT chapter_id, count(*)::int AS generations
+                 FROM generations
+                WHERE work_id = $1 AND kind = 'chapter' AND status = 'completed'
+                GROUP BY chapter_id
+             ) g ON g.chapter_id = c.id
+             LEFT JOIN (
+               SELECT chapter_id, count(*)::int AS versions, min(created_at) AS first_at, max(created_at) AS last_at
+                 FROM chapter_versions
+                GROUP BY chapter_id
+             ) v ON v.chapter_id = c.id
+            WHERE c.work_id = $1 AND c.deleted_at IS NULL
+              AND ($2::int IS NULL OR c.volume_no = $2)
+            ORDER BY c.chapter_no`,
+          [input.workId, input.volumeNo ?? null],
+        ),
+        pool.query<{ chapter_no: number; ratio: string; created_at: Date }>(
+          `SELECT c.chapter_no, v.human_edit_ratio::text AS ratio, v.created_at
+             FROM chapter_versions v
+             JOIN chapters c ON c.id = v.chapter_id
+            WHERE c.work_id = $1 AND c.deleted_at IS NULL
+              AND v.human_edit_ratio IS NOT NULL
+              AND ($2::int IS NULL OR c.volume_no = $2)
+            ORDER BY v.created_at DESC
+            LIMIT 300`,
+          [input.workId, input.volumeNo ?? null],
+        ),
+        pool.query<{ target_length: number | null; written: number }>(
+          `SELECT w.target_length,
+                  COALESCE((SELECT SUM(c.word_count) FROM chapters c
+                             WHERE c.work_id = w.id AND c.deleted_at IS NULL), 0)::int AS written
+             FROM works w WHERE w.id = $1`,
+          [input.workId],
+        ),
+      ]);
+
+      const hours = Array.from({ length: 24 }, (_, hour) => ({ hour, words: 0 }));
+      for (const point of hourPoints) {
+        const hour = Number(point.key);
+        if (!Number.isInteger(hour) || hour < 0 || hour > 23) continue;
+        // 同一个「几点」会横跨多天：必须累加，不能覆盖（否则时/日总量对不上）
+        hours[hour] = { hour, words: (hours[hour]?.words ?? 0) + point.words };
+      }
+
+      return {
+        daily: dailyPoints.map((point) => ({ date: point.key, words: point.words })),
+        hours,
+        chapters: chapterRows.rows.map((row) => ({
+          chapterNo: row.chapter_no,
+          title: row.title,
+          wordCount: row.word_count,
+          status: row.status,
+          generations: row.generations,
+          versions: row.versions,
+          firstAt: row.first_at,
+          lastAt: row.last_at,
+        })),
+        // UI 要时间升序画趋势；SQL 取最近 300 条（倒序），这里翻回来
+        editRatio: ratioRows.rows
+          .map((row) => ({ chapterNo: row.chapter_no, ratio: Number(row.ratio), at: row.created_at }))
+          .reverse(),
+        targetLength: workRow.rows[0]?.target_length ?? null,
+        writtenWords: workRow.rows[0]?.written ?? 0,
+      } satisfies ProcessMetricsRecord;
     },
 
     async createRecoveryCandidate(input) {

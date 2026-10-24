@@ -424,6 +424,65 @@ export interface WorkspaceStatsRecord {
   readonly byVolume: readonly WorkspaceVolumeStats[];
 }
 
+/**
+ * 写作日报（批次 2.4「今日目标条」）：只用现有 chapter_versions 聚合，不新增埋点。
+ * 口径：当日每章取最后一个版本，与该章此前最近版本比字数，正差求和（删减不抵扣）。
+ */
+export interface WritingDailyInput {
+  readonly workId: string;
+  /** 回溯天数（含今天），默认 30，夹在 1–180。 */
+  readonly days?: number;
+}
+
+export interface WritingDailyPoint {
+  /** 本地日期 YYYY-MM-DD。 */
+  readonly date: string;
+  readonly words: number;
+}
+
+export interface WritingDailyRecord {
+  readonly points: readonly WritingDailyPoint[];
+  readonly todayWords: number;
+  /** 连续有产出的天数（今日尚未写则从昨日往前数）。 */
+  readonly streakDays: number;
+}
+
+/**
+ * 过程仪表（批次 4）：时速 / 卡文 / 修改率 / 完稿预测的原料，全部只读聚合。
+ * 章节维度不按时间窗裁（卡文要看完整历史），日/时维度按 days 裁。
+ */
+export interface ProcessMetricsInput {
+  readonly workId: string;
+  /** 日/时维度回溯天数，默认 30，夹在 1–365。 */
+  readonly days?: number;
+  readonly volumeNo?: number;
+}
+
+export interface ProcessChapterPoint {
+  readonly chapterNo: number;
+  readonly title: string | null;
+  readonly wordCount: number;
+  readonly status: string;
+  readonly generations: number;
+  readonly versions: number;
+  /** 首个版本创建时间；无版本为 null。 */
+  readonly firstAt: Date | null;
+  /** 最后版本创建时间；无版本为 null。 */
+  readonly lastAt: Date | null;
+}
+
+export interface ProcessMetricsRecord {
+  readonly daily: readonly WritingDailyPoint[];
+  /** 0–23 时 × 净增字数（同一套「当日/当小时最后一版 vs 之前最近版」口径）。 */
+  readonly hours: readonly { readonly hour: number; readonly words: number }[];
+  readonly chapters: readonly ProcessChapterPoint[];
+  /** 修改率趋势：每条为某章某版本的 human_edit_ratio（时间升序）。 */
+  readonly editRatio: readonly { readonly chapterNo: number; readonly ratio: number; readonly at: Date }[];
+  /** 作品目标字数（works.target_length）；未设置为 null。 */
+  readonly targetLength: number | null;
+  readonly writtenWords: number;
+}
+
 /** 待合并修订稿（AI 修订/仿写优化，S2-AI-04）。 */
 export interface SavePendingVersionInput {
   readonly chapterId: string;
@@ -666,6 +725,10 @@ export interface ChapterStore {
 
   /** 统计看板（S2-UI-01）：7 项指标的内容/耗时/文风部分（成本由 usage 仓储同源提供）。 */
   getWorkspaceStats(input: WorkspaceStatsInput): Promise<WorkspaceStatsRecord>;
+  /** 写作日报（批次 2.4）：按章按日净增字数，复用 chapter_versions，不新增埋点。 */
+  getWritingDaily(input: WritingDailyInput): Promise<WritingDailyRecord>;
+  /** 过程仪表（批次 4）：时速/卡文/修改率/完稿预测原料。 */
+  getProcessMetrics(input: ProcessMetricsInput): Promise<ProcessMetricsRecord>;
   /** 记录实际使用的模型（EX-04：切换后与发起时不同）。 */
   updateGenerationModel(id: string, input: { modelId: string | null; mode?: 'byok' | 'platform' | null }): Promise<void>;
   getGeneration(id: string): Promise<GenerationDetailRecord | null>;

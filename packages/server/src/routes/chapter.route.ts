@@ -369,6 +369,45 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     );
   });
 
+  // 写作日报（批次 2.4）：只读聚合 chapter_versions，不新增埋点。
+  app.get('/works/:id/writing-daily', async (request, reply) => {
+    const days = intQuery(queryOf(request).days, 'days');
+    return send(
+      reply,
+      request,
+      await runtime.getWritingDaily(params(request).id ?? '', days === undefined ? {} : { days }),
+    );
+  });
+
+  // 过程仪表（批次 4）：只读聚合，口径与 /stats 一致（内容 chapters / 生成 generations / 文风 style_reports）。
+  app.get('/works/:id/process-metrics', async (request, reply) => {
+    const query = queryOf(request);
+    const days = intQuery(query.days, 'days');
+    const volumeNo = intQuery(query.volumeNo ?? query.volume_no, 'volumeNo');
+    return send(
+      reply,
+      request,
+      await runtime.getProcessMetrics(params(request).id ?? '', {
+        ...(days === undefined ? {} : { days }),
+        ...(volumeNo === undefined ? {} : { volumeNo }),
+      }),
+    );
+  });
+
+  // 局部建议（批次 5）：选区 → 2/3 条候选；不建 generation、不写版本。
+  app.post('/chapters/:id/suggestions', async (request, reply) => {
+    const body = bodyOf(request);
+    return send(
+      reply,
+      request,
+      await runtime.suggestSegment(params(request).id ?? '', {
+        ...(typeof body.mode === 'string' ? { mode: body.mode } : {}),
+        selection: typeof body.selection === 'string' ? body.selection : '',
+        ...(typeof body.context === 'string' ? { context: body.context } : {}),
+      }),
+    );
+  });
+
   // ── 文风修订 / 仿写优化（S2-AI-04；FR-08 / FR-12.5） ───────────────────
   app.post('/chapters/:id/style-revisions', async (request, reply) => {
     const body = request.body === undefined ? {} : bodyOf(request);

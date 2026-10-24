@@ -295,6 +295,8 @@ export interface OutlineChapterRecord {
   readonly infoGain: string | null;
   readonly hook: string | null;
   readonly wordTarget: number | null;
+  /** 批次 3.2：章功能（开放文本）。 */
+  readonly function: string | null;
   readonly status: string;
 }
 
@@ -325,6 +327,8 @@ export interface OutlineChapterInput {
   readonly infoGain?: string | null;
   readonly hook?: string | null;
   readonly wordTarget?: number | null;
+  /** 批次 3.2：章功能（开放文本，建议值见 UI）。 */
+  readonly function?: string | null;
 }
 
 export interface CreateOutlineInput {
@@ -446,6 +450,18 @@ export interface AuthoringStore {
     entityId: string,
     patch: Record<string, unknown>,
   ): Promise<{ bible: BibleRecord; entity: Record<string, unknown> }>;
+  /** 新增圣经条目：同样复制出新版本，新条目只存在于新版本中。 */
+  createBibleEntity(
+    workId: string,
+    entity: BibleEntity,
+    input: Record<string, unknown>,
+  ): Promise<{ bible: BibleRecord; entity: Record<string, unknown> }>;
+  /** 删除圣经条目：复制出新版本时跳过该行。 */
+  deleteBibleEntity(
+    workId: string,
+    entity: BibleEntity,
+    entityId: string,
+  ): Promise<BibleRecord>;
 
   listOutlines(workId: string, level?: 'L0' | 'L1' | 'L2'): Promise<readonly OutlineRecord[]>;
   getOutline(

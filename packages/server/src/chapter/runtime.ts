@@ -48,12 +48,15 @@ import type { ModelTaskType } from '@novel/shared-types';
 
 import {
   checkPurity,
+  L4_SUGGEST_TEMPLATES,
   negativeListForWorkSetting,
   renderNegativeListByWorkSetting,
+  renderTemplate,
   selectSamplesByStrength,
   strengthFromWorkSetting,
   structureInstructionFor,
   type PromptSegmentKey,
+  type SuggestMode,
 } from '@novel/prompt-kit';
 import { ApiError, notFoundError, validationError } from '../api/errors';
 import { budgetView, createBudgetGuard, type BudgetGuard } from '../budget/guard';
@@ -171,6 +174,18 @@ export interface ChapterRuntime {
     workId: string,
     input: { volumeNo?: number; from?: Date; to?: Date },
   ): Promise<Record<string, unknown>>;
+  /** 写作日报（批次 2.4）：今日净增字数 / 连续天数，复用 chapter_versions 聚合。 */
+  getWritingDaily(workId: string, input?: { days?: number }): Promise<Record<string, unknown>>;
+  /** 过程仪表（批次 4）：时速/卡文/修改率/完稿预测原料。 */
+  getProcessMetrics(
+    workId: string,
+    input?: { days?: number; volumeNo?: number },
+  ): Promise<Record<string, unknown>>;
+  /** 局部建议（批次 5）：选区 → 2/3 条候选，不入版本、不建 generation。 */
+  suggestSegment(
+    chapterId: string,
+    input: { mode?: string; selection: string; context?: string },
+  ): Promise<Record<string, unknown>>;
 
   /** 多模型流水线（S2-AI-06；FR-22）：三角色绑定、记忆频率、巡检开关。 */
   getPipeline(workId: string): Promise<Record<string, unknown>>;
@@ -218,6 +233,44 @@ export interface ChapterRuntime {
   chooseAbTest(id: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
 
   drain(): Promise<void>;
+}
+
+const SUGGEST_MODES: readonly SuggestMode[] = ['next_beats', 'rewrite_dialogue', 'add_action'];
+
+/** 局部建议（批次 5）：模型输出优先按 JSON 的 `items` 解，解不动再逐行兜底。 */
+function parseSuggestionItems(text: string): string[] {
+  const trimmed = text.trim();
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    const raw = Array.isArray(parsed)
+      ? parsed
+      : typeof parsed === 'object' && parsed !== null
+        ? (parsed as Record<string, unknown>).items
+        : null;
+    if (Array.isArray(raw)) {
+      // 明确给了 items（哪怕是空数组）就以它为准，不再走逐行兜底——
+      // 否则空的 {"items":[]} 会被当成一条「建议」原样塞给作家。
+      return raw
+        .map((item) => {
+          if (typeof item === 'string') return item;
+          if (typeof item === 'object' && item !== null) {
+            const value = (item as Record<string, unknown>).text;
+            return typeof value === 'string' ? value : '';
+          }
+          return '';
+        })
+        .map((item) => item.trim())
+        .filter((item) => item !== '')
+        .slice(0, 5);
+    }
+  } catch {
+    // 不是 JSON：走逐行兜底
+  }
+  return trimmed
+    .split('\n')
+    .map((line) => line.replace(/^\s*(?:\d+[.、)]|[-*•])\s*/u, '').trim())
+    .filter((line) => line !== '')
+    .slice(0, 5);
 }
 
 /** 预算入参：`limitMicro`（字符串/数字）优先，其次 `limitYuan`；0 = 不设预算。 */
@@ -1925,6 +1978,101 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         byVolume: content.byVolume,
         usage,
       };
+    },
+
+    async getWritingDaily(workId, input) {
+      const record = await requireStore().getWritingDaily({
+        workId,
+        ...(input?.days === undefined ? {} : { days: input.days }),
+      });
+      return {
+        points: record.points,
+        todayWords: record.todayWords,
+        streakDays: record.streakDays,
+      };
+    },
+
+    async getProcessMetrics(workId, input) {
+      const record = await requireStore().getProcessMetrics({
+        workId,
+        ...(input?.days === undefined ? {} : { days: input.days }),
+        ...(input?.volumeNo === undefined ? {} : { volumeNo: input.volumeNo }),
+      });
+      // 只透出 UI 需要的字段；Date 统一转 ISO，避免各端自己猜格式
+      return {
+        daily: record.daily,
+        hours: record.hours,
+        chapters: record.chapters.map((chapter) => ({
+          chapterNo: chapter.chapterNo,
+          title: chapter.title,
+          wordCount: chapter.wordCount,
+          status: chapter.status,
+          generations: chapter.generations,
+          versions: chapter.versions,
+          firstAt: chapter.firstAt?.toISOString() ?? null,
+          lastAt: chapter.lastAt?.toISOString() ?? null,
+        })),
+        editRatio: record.editRatio.map((point) => ({
+          chapterNo: point.chapterNo,
+          ratio: point.ratio,
+          at: point.at.toISOString(),
+        })),
+        targetLength: record.targetLength,
+        writtenWords: record.writtenWords,
+      };
+    },
+
+    async suggestSegment(chapterId, input) {
+      const store = requireStore();
+      const detail = await store.getChapterDetail(chapterId);
+      if (detail === null) throw notFoundError(`章节 ${chapterId} 不存在`);
+
+      const mode = input?.mode as SuggestMode | undefined;
+      if (mode === undefined || !SUGGEST_MODES.includes(mode)) {
+        throw validationError('mode 必须是 next_beats/rewrite_dialogue/add_action');
+      }
+      const selection = String(input?.selection ?? '').trim();
+      if (selection.length < 2) throw validationError('selection 至少 2 个字');
+      if (selection.length > 1000) throw validationError('selection 最多 1000 字');
+
+      const gateway = options.reviserGatewayFactory === undefined ? null : await options.reviserGatewayFactory();
+      if (gateway === null) {
+        throw new ApiError(503, 'E_KEY_MISSING', '未配置建议模型（revise 任务路由），无法给出局部建议', {
+          actionUrl: '/settings/models',
+        });
+      }
+
+      // 模板走版本库（作品 > 全局），缺失回落内置；渲染用 strict:false，缺变量不留占位符
+      const fallback = L4_SUGGEST_TEMPLATES[mode].content;
+      const template = await (async (): Promise<string> => {
+        try {
+          const { items } = await requirePrompt().listTemplates(detail.chapter.workId);
+          const key = L4_SUGGEST_TEMPLATES[mode].key;
+          const candidates = items.filter((item) => item.key === key);
+          const chosen = candidates.find((item) => item.scope === 'work') ?? candidates.find((item) => item.scope === 'global');
+          const content = chosen?.currentVersion?.content;
+          return typeof content === 'string' && content.trim() !== '' ? content : fallback;
+        } catch {
+          return fallback;
+        }
+      })();
+
+      const context = String(input?.context ?? '').trim().slice(-800);
+      const content = renderTemplate(template, { selection, context }, { strict: false });
+      const startedAt = Date.now();
+      const result = await gateway.streamChat({
+        messages: [
+          { role: 'system', content: '你是小说写作助手。只输出要求的 JSON，不写解释。' },
+          { role: 'user', content },
+        ],
+        temperature: 0.8,
+      });
+      const items = parseSuggestionItems(result.text);
+      if (items.length === 0) {
+        throw new ApiError(502, 'E_SUGGEST_EMPTY', '模型没有给出可用建议，请重试');
+      }
+      // 刻意不建 generations 行、不写 chapter_versions：建议只是候选，采纳时才落版本
+      return { mode, items, durationMs: Date.now() - startedAt };
     },
 
     // ── 提示词版本库（S2-AI-02） ──────────────────────────────────────

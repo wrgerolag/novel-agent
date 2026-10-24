@@ -152,12 +152,25 @@ afterAll(async () => {
 });
 
 describe('S2-AI-02 提示词版本库', () => {
-  it('内置模板已播种：L1–L7 各有 current v1', async () => {
+  it('内置模板已播种：七层主模板 + L4 的任务模板（章纲/续写/三种局部建议）', async () => {
     const view = (await runtime.listPrompts(workId)) as {
-      items: { layer: string; currentVersion: { versionNo: number } | null; versions: unknown[] }[];
+      items: { key: string; layer: string; currentVersion: { versionNo: number } | null; versions: unknown[] }[];
     };
-    const layers = view.items.map((item) => item.layer).sort();
-    expect(layers).toEqual(['L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'L7']);
+    const keys = view.items.map((item) => item.key).sort();
+    expect(keys).toEqual([
+      'L1.system',
+      'L2.style',
+      'L3.samples',
+      'L4.chapter_draft',
+      'L4.continuation',
+      'L4.outline',
+      'L4.suggest_add_action',
+      'L4.suggest_next_beats',
+      'L4.suggest_rewrite_dialogue',
+      'L5.negative',
+      'L6.detection',
+      'L7.eval',
+    ]);
     for (const item of view.items) {
       expect(item.currentVersion?.versionNo).toBe(1);
       expect(item.versions.length).toBeGreaterThanOrEqual(1);
@@ -166,9 +179,9 @@ describe('S2-AI-02 提示词版本库', () => {
 
   it('改模板 → 新版本 + 后续生成记录新版本；回滚 → 记录旧版本；历史生成不变', async () => {
     const list = (await runtime.listPrompts(workId)) as {
-      items: { id: string; layer: string; currentVersionId: string }[];
+      items: { id: string; layer: string; key: string; currentVersionId: string }[];
     };
-    const l4 = list.items.find((item) => item.layer === 'L4');
+    const l4 = list.items.find((item) => item.key === 'L4.chapter_draft');
     expect(l4).toBeDefined();
     const v1Id = l4?.currentVersionId as string;
 
@@ -186,9 +199,9 @@ describe('S2-AI-02 提示词版本库', () => {
     // 回滚到 v1
     await runtime.rollbackPrompt(l4?.id as string, v1Id);
     const afterRollback = (await runtime.listPrompts(workId)) as {
-      items: { layer: string; currentVersionId: string }[];
+      items: { layer: string; key: string; currentVersionId: string }[];
     };
-    expect(afterRollback.items.find((item) => item.layer === 'L4')?.currentVersionId).toBe(v1Id);
+    expect(afterRollback.items.find((item) => item.key === 'L4.chapter_draft')?.currentVersionId).toBe(v1Id);
 
     const g2 = await generate(chapterIds[1] as string);
     const gen2 = await chapters.getGeneration(g2);

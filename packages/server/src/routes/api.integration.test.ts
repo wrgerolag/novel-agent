@@ -580,6 +580,154 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(badEntity.statusCode).toBe(400);
   });
 
+  // 回归防御：曾用 `WHERE label = ?` 定位待更新行，两条同名条目会改错到另一条上。
+  it('设定圣经：同名条目分别更新互不串扰 + 改版后列表顺序稳定', async () => {
+    const latest = await db.pool.query<{ id: string; version: number }>(
+      'SELECT id, version FROM story_bible WHERE work_id = $1 ORDER BY version DESC LIMIT 1',
+      [workId],
+    );
+    const startVersion = latest.rows[0]?.version ?? 0;
+    const bibleId = latest.rows[0]?.id ?? '';
+
+    // 显式给两条「同年同月同日同分」以外的不同创建时间：readBible 按
+    // ORDER BY created_at, id 排序，若两条 created_at 相同就只能比随机 uuid，
+    // 改版后顺序必然漂移——那是数据模型的固有属性，不是本用例要守的口径。
+    const inserted = await db.pool.query<{ id: string }>(
+      `INSERT INTO bible_foreshadows (bible_id, label, set_chapter_no, notes, created_at)
+       VALUES ($1, '父亲的怀表', 1, '第一条', now() - interval '2 minutes'),
+              ($1, '父亲的怀表', 2, '第二条', now() - interval '1 minute')
+       RETURNING id`,
+      [bibleId],
+    );
+    const firstId = inserted.rows[0]?.id ?? '';
+    const secondId = inserted.rows[1]?.id ?? '';
+    expect(inserted.rows).toHaveLength(2);
+
+    const patched = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/works/${workId}/bible/foreshadows/${secondId}`,
+      payload: { plannedPayoffChapterNo: 30, notes: '第二条已定回收章' },
+    });
+    expect(patched.statusCode).toBe(200);
+
+    const readBack = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/bible` });
+    type Says = Readonly<{
+      id: string;
+      label: string;
+      setChapterNo: number | null;
+      plannedPayoffChapterNo: number | null;
+      notes: string | null;
+    }>;
+    const bible = dataOf(readBack) as { version: number; foreshadows: readonly Says[] };
+    expect(bible.version).toBe(startVersion + 1);
+
+    // 两条同名条目都还在，没有被互相覆盖或合并
+    const twins = bible.foreshadows.filter((item) => item.label === '父亲的怀表');
+    expect(twins).toHaveLength(2);
+
+    const updatedOne = bible.foreshadows.find((item) => item.plannedPayoffChapterNo === 30);
+    expect(updatedOne?.setChapterNo).toBe(2);
+    expect(updatedOne?.notes).toBe('第二条已定回收章');
+
+    // 关键断言：另一条同名条目必须原封不动
+    const untouched = bible.foreshadows.find(
+      (item) => item.label === '父亲的怀表' && item.setChapterNo === 1,
+    );
+    expect(untouched).toBeDefined();
+    expect(untouched?.plannedPayoffChapterNo).toBeNull();
+    expect(untouched?.notes).toBe('第一条');
+
+    // 改版复制保留 created_at，多轮编辑后列表顺序不漂移。
+    // 注意：每次保存都会产出新的圣经版本，旧 id 随即失效（409），客户端必须换用
+    // 返回体里的最新 id 再改下一处——线索板 UI 要按这个口径刷新。
+    const orderBefore = bible.foreshadows.map((item) => item.setChapterNo);
+    const firstIdNow = bible.foreshadows.find((item) => item.setChapterNo === 1)?.id ?? '';
+    const patchedFirst = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/works/${workId}/bible/foreshadows/${firstIdNow}`,
+      payload: { plannedPayoffChapterNo: 20 },
+    });
+    expect(patchedFirst.statusCode).toBe(200);
+
+    const staleId = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/works/${workId}/bible/foreshadows/${firstId}`,
+      payload: { plannedPayoffChapterNo: 99 },
+    });
+    expect(staleId.statusCode).toBe(409);
+
+    const readAgain = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/bible` });
+    const afterTwice = dataOf(readAgain) as { version: number; foreshadows: readonly Says[] };
+    expect(afterTwice.version).toBe(startVersion + 2);
+    expect(afterTwice.foreshadows.map((item) => item.setChapterNo)).toEqual(orderBefore);
+    expect(
+      afterTwice.foreshadows.find((item) => item.setChapterNo === 1)?.plannedPayoffChapterNo,
+    ).toBe(20);
+    expect(
+      afterTwice.foreshadows.find((item) => item.setChapterNo === 2)?.plannedPayoffChapterNo,
+    ).toBe(30);
+  });
+
+  it('设定圣经：新增条目 / 删除条目（同样走版本复制）', async () => {
+    const latest = await db.pool.query<{ id: string; version: number }>(
+      'SELECT id, version FROM story_bible WHERE work_id = $1 ORDER BY version DESC LIMIT 1',
+      [workId],
+    );
+    const startVersion = latest.rows[0]?.version ?? 0;
+
+    const created = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/bible/foreshadows`,
+      payload: { label: '试读书脊上的划痕', setChapterNo: 4, plannedPayoffChapterNo: 18 },
+    });
+    expect(created.statusCode).toBe(201);
+    const createdData = dataOf(created) as {
+      bible: { version: number; foreshadows: readonly { id: string; label: string; plannedPayoffChapterNo: number | null }[] };
+      entity: { id: string };
+    };
+    expect(createdData.bible.version).toBe(startVersion + 1);
+    const newId = createdData.entity.id;
+    expect(newId).not.toBe('');
+    expect(
+      createdData.bible.foreshadows.find((item) => item.label === '试读书脊上的划痕')?.plannedPayoffChapterNo,
+    ).toBe(18);
+
+    // 缺必填字段 label → 409
+    const missingLabel = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/bible/foreshadows`,
+      payload: { notes: '没有名字的伏笔' },
+    });
+    expect(missingLabel.statusCode).toBe(409);
+
+    // 未知 entity → 400
+    const badEntity = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/bible/aliens`,
+      payload: { label: 'x' },
+    });
+    expect(badEntity.statusCode).toBe(400);
+
+    const removed = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/works/${workId}/bible/foreshadows/${newId}`,
+    });
+    expect(removed.statusCode).toBe(200);
+    const removedData = dataOf(removed) as {
+      version: number;
+      foreshadows: readonly { id: string }[];
+    };
+    expect(removedData.version).toBe(startVersion + 2);
+    expect(removedData.foreshadows.some((item) => item.id === newId)).toBe(false);
+
+    // 删除不存在的条目 → 409
+    const removeMissing = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/works/${workId}/bible/foreshadows/${randomUUID()}`,
+    });
+    expect(removeMissing.statusCode).toBe(409);
+  });
+
   it('大纲：#20 生成/列表 → #23 确认门禁 → #21 读取 → #22 编辑 → #24 重生成', async () => {
     const l0 = await app.inject({
       method: 'POST',
@@ -618,7 +766,16 @@ describe('S1-API-01 /api/v1（真库）', () => {
       payload: {
         level: 'L2',
         baseOn: l1Id,
-        chapters: [{ chapterNo: 1, title: '雨停之后', hook: '档案上是她自己的名字' }],
+        chapters: [
+          {
+            chapterNo: 1,
+            title: '雨停之后',
+            hook: '档案上是她自己的名字',
+            infoGain: '林晚发现自己十年前已被登记为死亡',
+            function: '爆发',
+            wordTarget: 3000,
+          },
+        ],
       },
     });
     expect(l2.statusCode).toBe(201);
@@ -642,7 +799,14 @@ describe('S1-API-01 /api/v1（真库）', () => {
 
     const read = await app.inject({ method: 'GET', url: `/api/v1/outlines/${l2Id}?chapterLimit=1` });
     expect(read.statusCode).toBe(200);
-    expect((dataOf(read) as { chapters: { chapterNo: number }[] }).chapters[0]?.chapterNo).toBe(1);
+    const firstChapter = (dataOf(read) as {
+      chapters: { chapterNo: number; infoGain?: string | null; function?: string | null; wordTarget?: number | null }[];
+    }).chapters[0];
+    expect(firstChapter?.chapterNo).toBe(1);
+    // 批次 3.1/3.2：章功能与信息增量要能落库、能读回（0017 迁移 + 类型补齐）
+    expect(firstChapter?.function).toBe('爆发');
+    expect(firstChapter?.infoGain).toContain('十年前');
+    expect(firstChapter?.wordTarget).toBe(3000);
 
     const edited = await app.inject({
       method: 'PATCH',
