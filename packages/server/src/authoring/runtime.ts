@@ -19,6 +19,7 @@ import {
   createFakeGateway,
   createGatewayFromConfig,
   createHashEmbeddingProvider,
+  createHttpRerankProvider,
   createOpenAiCompatibleEmbeddingProvider,
   createOpenAiCompatibleGateway,
   embedQuery,
@@ -227,12 +228,19 @@ export interface AuthoringRuntime {
 
   /** 设置页：一次性模型连通性测试（Key 只在内存中使用，不落库）。 */
   testModel(input: {
-    kind: 'chat' | 'embedding';
+    kind: 'chat' | 'embedding' | 'rerank';
     provider?: string;
     baseUrl: string;
     model: string;
+    /** `rerank` 本地服务通常无鉴权，允许空串。 */
     key: string;
-  }): Promise<{ ok: true; kind: 'chat' | 'embedding'; model: string; provider: string; latencyMs: number }>;
+  }): Promise<{
+    ok: true;
+    kind: 'chat' | 'embedding' | 'rerank';
+    model: string;
+    provider: string;
+    latencyMs: number;
+  }>;
 
   /** 模型管理（S2-API-01）：列表/保存/测试已保存配置/删除。 */
   listModels(): Promise<{ items: readonly Record<string, unknown>[] }>;
@@ -1619,12 +1627,16 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const baseUrl = input.baseUrl.trim().replace(/\/+$/u, '');
       const model = input.model.trim();
       const key = input.key.trim();
-      if (baseUrl === '' || model === '' || key === '') {
-        throw validationError('baseUrl / model / key 均不能为空');
+      if (baseUrl === '' || model === '') {
+        throw validationError('baseUrl / model 均不能为空');
+      }
+      // 重排服务（TEI / 自写 CrossEncoder）通常没有鉴权
+      if (input.kind !== 'rerank' && key === '') {
+        throw validationError('chat/embedding 模型必须填写 Key');
       }
       if (!/^https?:\/\//u.test(baseUrl)) throw validationError('baseUrl 必须是 http(s) 地址');
-      if (input.kind !== 'chat' && input.kind !== 'embedding') {
-        throw validationError('kind 必须是 chat/embedding');
+      if (input.kind !== 'chat' && input.kind !== 'embedding' && input.kind !== 'rerank') {
+        throw validationError('kind 必须是 chat/embedding/rerank');
       }
       const rawProvider = input.provider?.trim() ?? '';
       const provider = rawProvider === '' ? 'openai-compatible' : rawProvider;
@@ -1642,6 +1654,16 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
             timeoutMs: 10_000,
           });
           await gateway.streamChat({ messages: [{ role: 'user', content: 'ping' }], maxTokens: 1 });
+        } else if (input.kind === 'rerank') {
+          const rerank = createHttpRerankProvider({
+            baseUrl,
+            apiKey: key,
+            model,
+            provider,
+            timeoutMs: 10_000,
+          });
+          // 用两条文档探活：只回一条也能验证端点与响应壳
+          await rerank.rerank({ query: 'ping', documents: ['ping', 'pong'] });
         } else {
           const embedding = createOpenAiCompatibleEmbeddingProvider({
             baseUrl,
@@ -1821,13 +1843,23 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const vault = requireVault();
       const mode = input.mode === 'platform' ? 'platform' : input.mode === 'byok' ? 'byok' : null;
       if (mode === null) throw validationError('mode 必须是 byok/platform');
-      const kind = input.kind === 'embedding' ? 'embedding' : input.kind === 'chat' ? 'chat' : null;
-      if (kind === null) throw validationError('kind 必须是 chat/embedding');
+      const kind =
+        input.kind === 'embedding'
+          ? 'embedding'
+          : input.kind === 'chat'
+            ? 'chat'
+            : input.kind === 'rerank'
+              ? 'rerank'
+              : null;
+      if (kind === null) throw validationError('kind 必须是 chat/embedding/rerank');
       const provider = String(input.provider ?? '').trim();
       const modelName = String(input.modelName ?? input.model_name ?? '').trim();
       if (provider === '' || modelName === '') throw validationError('provider / modelName 必传');
       const rawBaseUrl = typeof input.baseUrl === 'string' ? input.baseUrl.trim().replace(/\/+$/u, '') : '';
-      if (kind === 'chat' && rawBaseUrl === '') throw validationError('chat 模型必须配置 baseUrl');
+      // chat 与 rerank 都必须有地址（rerank 是独立 HTTP 服务，不像嵌入有默认厂商端点）
+      if ((kind === 'chat' || kind === 'rerank') && rawBaseUrl === '') {
+        throw validationError(`${kind} 模型必须配置 baseUrl`);
+      }
       if (rawBaseUrl !== '' && !/^https?:\/\//u.test(rawBaseUrl)) throw validationError('baseUrl 必须是 http(s) 地址');
       const capabilities =
         typeof input.capabilities === 'object' && input.capabilities !== null && !Array.isArray(input.capabilities)
@@ -1870,8 +1902,10 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const vault = requireVault();
       const record = await reposStore.models.getById(id);
       if (record === null) throw notFoundError(`模型配置 ${id} 不存在`);
-      const key = await vault.get(id);
-      if (key === null || key.trim() === '') {
+      const key = (await vault.get(id)) ?? '';
+      // 重排服务（TEI / 自写 CrossEncoder）通常没有鉴权：不能因为没 Key 就挡住探活，
+      // 否则「配好了本地重排却在设置页永远测不通」，而生成期其实能用（装配侧不要求 Key）。
+      if (record.kind !== 'rerank' && key.trim() === '') {
         throw new ApiError(409, 'E_KEY_MISSING', '该模型没有可用 Key（可能已删除）', {
           actionUrl: '/settings/models',
         });
@@ -1892,6 +1926,16 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         if (record.kind === 'chat') {
           const gateway = createGatewayFromConfig(record, key, { timeoutMs: 10_000 });
           await gateway.streamChat({ messages: [{ role: 'user', content: 'ping' }], maxTokens: 1 });
+        } else if (record.kind === 'rerank') {
+          if (record.baseUrl === null) throw new Error('rerank 配置缺少 baseUrl');
+          const rerank = createHttpRerankProvider({
+            baseUrl: record.baseUrl,
+            apiKey: key,
+            model: record.modelName,
+            provider: record.provider,
+            timeoutMs: 10_000,
+          });
+          await rerank.rerank({ query: 'ping', documents: ['ping', 'pong'] });
         } else {
           if (record.baseUrl === null) throw new Error('embedding 配置缺少 baseUrl');
           const embedding = createOpenAiCompatibleEmbeddingProvider({

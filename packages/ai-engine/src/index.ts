@@ -61,6 +61,13 @@ export {
 } from './embedding/hash';
 export type { HashEmbeddingOptions } from './embedding/hash';
 export { createOpenAiCompatibleEmbeddingProvider } from './embedding/openai-compatible';
+export {
+  createHttpRerankProvider,
+  parseRerankResponse,
+  rerankEndpoint,
+  RerankError,
+} from './rerank/http';
+export type { HttpRerankOptions, RerankCandidate, RerankInput, RerankProvider } from './rerank/http';
 export type { OpenAiEmbeddingOptions } from './embedding/openai-compatible';
 export type { EmbeddingProvider, EmbeddingResult } from './embedding/types';
 export { embedQuery, embedRefChunks } from './embedding/embed-refs';

@@ -17,6 +17,7 @@ import {
   REFERENCE_MAX_ITEMS,
   REFERENCE_QUERY_MAX_CHARS,
   recallReferencesForChapter,
+  rerankHits,
 } from './ref-recall';
 
 function hit(chunkId: string, score: number, body = `正文-${chunkId}`): HybridHit {
@@ -142,5 +143,61 @@ describe('recallReferencesForChapter 的前置短路', () => {
       { refIds: ['r1'], workId: 'w1', outline: '  ' },
     );
     expect(outcome.passages).toEqual([]);
+  });
+});
+
+describe('rerankHits（重排层的三个边界）', () => {
+  const base = [hit('a', 0.9), hit('b', 0.8), hit('c', 0.7)];
+
+  it('按 cross-encoder 分数重排：原本排最后的可以被提到第一', async () => {
+    const provider = {
+      name: 'fake',
+      model: 'fake',
+      rerank: async () => [
+        { index: 2, score: 0.95 },
+        { index: 0, score: 0.4 },
+        { index: 1, score: 0.1 },
+      ],
+    };
+    const ranked = await rerankHits(provider, '归雁塔', base, 3);
+    expect(ranked.map((item) => item.chunkId)).toEqual(['c', 'a', 'b']);
+  });
+
+  it('服务只回 top_n 时，未打分的条目保留原顺序排在后面（不丢候选）', async () => {
+    const provider = {
+      name: 'fake',
+      model: 'fake',
+      rerank: async () => [{ index: 1, score: 0.9 }],
+    };
+    const ranked = await rerankHits(provider, 'q', base, 1);
+    expect(ranked.map((item) => item.chunkId)).toEqual(['b', 'a', 'c']);
+  });
+
+  it('同分按原下标稳定排序（不因排序实现细节抖动）', async () => {
+    const provider = {
+      name: 'fake',
+      model: 'fake',
+      rerank: async () => [
+        { index: 2, score: 0.5 },
+        { index: 0, score: 0.5 },
+        { index: 1, score: 0.5 },
+      ],
+    };
+    const ranked = await rerankHits(provider, 'q', base, 3);
+    expect(ranked.map((item) => item.chunkId)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('候选 ≤1 时直接返回，不打服务', async () => {
+    let called = 0;
+    const provider = {
+      name: 'fake',
+      model: 'fake',
+      rerank: async () => {
+        called += 1;
+        return [];
+      },
+    };
+    expect((await rerankHits(provider, 'q', [hit('a', 0.1)], 1)).length).toBe(1);
+    expect(called).toBe(0);
   });
 });

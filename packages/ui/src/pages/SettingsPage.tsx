@@ -57,6 +57,32 @@ const SEGMENT_LABELS: Record<string, string> = {
   output_reserve: '输出预留（不发送给模型）',
 };
 
+/** 设置页的模型角色；`rerank` 是召回精排（可选，配了才生效）。 */
+type ModelKindUi = 'chat' | 'embedding' | 'rerank';
+
+const MODEL_KINDS: readonly ModelKindUi[] = ['chat', 'embedding', 'rerank'];
+
+const MODEL_META: Record<ModelKindUi, { title: string; short: string; keyRequired: boolean; hint: string }> = {
+  chat: {
+    title: '对话模型（主笔/大纲）',
+    short: '对话',
+    keyRequired: true,
+    hint: 'Key 加密保存在本机 KeyVault（keys.enc），页面只显示后 4 位；删除模型会同时删除 Key。',
+  },
+  embedding: {
+    title: '嵌入模型（检索）',
+    short: '嵌入',
+    keyRequired: true,
+    hint: '维度由库内列类型决定（2560），这里不用填；Key 只显示后 4 位。',
+  },
+  rerank: {
+    title: '重排模型（召回精排，可选）',
+    short: '重排',
+    keyRequired: false,
+    hint: '填一个 TEI / Cohere 兼容的 /rerank 服务地址即可；本地服务通常不需要 Key，留空也能保存。未配置或调用失败时自动回退到 RRF 顺序。',
+  },
+};
+
 interface ModelDraft {
   id: string;
   provider: string;
@@ -156,6 +182,7 @@ export function SettingsPage(): ReactElement {
   const [error, setError] = useState('');
   const [chat, setChat] = useState<ModelDraft>(defaultModel);
   const [embedding, setEmbedding] = useState<ModelDraft>(defaultModel);
+  const [rerank, setRerank] = useState<ModelDraft>(defaultModel);
 
   const [exfiltrationAck, setExfiltrationAck] = useState(false);
   const [backupEncrypt, setBackupEncrypt] = useState(false);
@@ -248,11 +275,12 @@ export function SettingsPage(): ReactElement {
       const models = typeof global.models === 'object' && global.models !== null ? (global.models as Record<string, unknown>) : {};
       setChat(modelFromSettings(models.chat, defaultModel()));
       setEmbedding(modelFromSettings(models.embedding, defaultModel()));
+      setRerank(modelFromSettings(models.rerank, defaultModel()));
       const savedModels = await api
         .listModels()
         .catch(() => ({ items: [] as readonly ModelConfigView[] }));
       setChatModels(savedModels.items.filter((item) => item.kind === 'chat'));
-      const pick = (kind: 'chat' | 'embedding'): ModelConfigView | undefined =>
+      const pick = (kind: ModelKindUi): ModelConfigView | undefined =>
         savedModels.items.find((item) => item.mode === 'byok' && item.kind === kind);
       const chatSaved = pick('chat');
       if (chatSaved !== undefined) {
@@ -276,6 +304,18 @@ export function SettingsPage(): ReactElement {
           model: embeddingSaved.modelName,
           keyLast4: embeddingSaved.keyLast4 ?? '',
           status: embeddingSaved.status === 'verified' ? '已验证' : '未验证',
+        });
+      }
+      const rerankSaved = pick('rerank');
+      if (rerankSaved !== undefined) {
+        setRerank({
+          ...defaultModel(),
+          id: rerankSaved.id,
+          provider: rerankSaved.provider,
+          baseUrl: rerankSaved.baseUrl ?? '',
+          model: rerankSaved.modelName,
+          keyLast4: rerankSaved.keyLast4 ?? '',
+          status: rerankSaved.status === 'verified' ? '已验证' : '未验证',
         });
       }
       if (work.id !== '') {
@@ -303,9 +343,15 @@ export function SettingsPage(): ReactElement {
     void loadPrompts(work.id);
   }, [loadPipeline, loadPrompts, work.id]);
 
-  const testModel = async (kind: 'chat' | 'embedding'): Promise<void> => {
-    const draft = kind === 'chat' ? chat : embedding;
-    const setDraft = kind === 'chat' ? setChat : setEmbedding;
+  const draftOf = (kind: ModelKindUi): ModelDraft =>
+    kind === 'chat' ? chat : kind === 'embedding' ? embedding : rerank;
+  const setterOf = (kind: ModelKindUi): ((next: ModelDraft) => void) =>
+    kind === 'chat' ? setChat : kind === 'embedding' ? setEmbedding : setRerank;
+
+  const testModel = async (kind: ModelKindUi): Promise<void> => {
+    const draft = draftOf(kind);
+    const setDraft = setterOf(kind);
+    const meta = MODEL_META[kind];
     if (draft.id !== '' && draft.key.trim() === '') {
       setDraft({ ...draft, status: '测试中…', latencyMs: null });
       try {
@@ -317,8 +363,19 @@ export function SettingsPage(): ReactElement {
       }
       return;
     }
-    if (draft.baseUrl.trim() === '' || draft.model.trim() === '' || draft.key.trim() === '') {
-      setDraft({ ...draft, status: '请填写 baseUrl / 模型名 / Key 后再测试', latencyMs: null });
+    // 重排服务（TEI / 自写 CrossEncoder）通常没有鉴权，Key 可以不填
+    if (
+      draft.baseUrl.trim() === '' ||
+      draft.model.trim() === '' ||
+      (meta.keyRequired && draft.key.trim() === '')
+    ) {
+      setDraft({
+        ...draft,
+        status: meta.keyRequired
+          ? '请填写 baseUrl / 模型名 / Key 后再测试'
+          : '请填写 baseUrl / 模型名后再测试',
+        latencyMs: null,
+      });
       return;
     }
     setDraft({ ...draft, status: '测试中…', latencyMs: null });
@@ -332,7 +389,7 @@ export function SettingsPage(): ReactElement {
       });
       const last4 = draft.key.trim().slice(-4);
       setDraft({ ...draft, key: '', keyLast4: last4, status: '连通正常', latencyMs: result.latencyMs });
-      notify('模型连通性正常', `${kind === 'chat' ? '对话' : '嵌入'}模型 ${draft.model} · ${String(result.latencyMs)}ms`);
+      notify('模型连通性正常', `${meta.short}模型 ${draft.model} · ${String(result.latencyMs)}ms`);
     } catch (catchError) {
       setDraft({
         ...draft,
@@ -344,14 +401,14 @@ export function SettingsPage(): ReactElement {
 
   const saveModels = async (): Promise<void> => {
     try {
-      const drafts = { chat, embedding } as const;
-      const saved: Partial<Record<'chat' | 'embedding', ModelConfigView>> = {};
-      for (const kind of ['chat', 'embedding'] as const) {
+      const drafts = { chat, embedding, rerank } as const;
+      const saved: Partial<Record<ModelKindUi, ModelConfigView>> = {};
+      for (const kind of MODEL_KINDS) {
         const draft = drafts[kind];
-        // 未填写的类型跳过（允许只配对话模型或只配嵌入模型）
+        // 未填写的类型跳过（允许只配对话模型 / 只配嵌入 / 只配重排）
         if (draft.baseUrl.trim() === '' && draft.model.trim() === '') continue;
         if (draft.baseUrl.trim() === '' || draft.model.trim() === '') {
-          throw new Error(`${kind === 'chat' ? '对话' : '嵌入'}模型需要同时填写 Base URL 与模型名`);
+          throw new Error(`${MODEL_META[kind].short}模型需要同时填写 Base URL 与模型名`);
         }
         saved[kind] = await api.saveModel({
           mode: 'byok',
@@ -363,6 +420,8 @@ export function SettingsPage(): ReactElement {
           // 嵌入维度不在前端写死：装配侧以 chunk_vec 列类型（2560）为准，
           // 前端一旦写错（如 1024）会让提供者在装配阶段被静默降级。
           ...(kind === 'chat' ? { capabilities: { context_len: 128000, file_reference: false } } : {}),
+          // 重排超时可调：CPU 上 50 条候选给 15s，超过就降级而不是把章节卡住
+          ...(kind === 'rerank' ? { capabilities: { timeout_ms: 15000 } } : {}),
         });
       }
       const chatRecord = saved.chat;
@@ -373,10 +432,15 @@ export function SettingsPage(): ReactElement {
       if (embeddingRecord !== undefined) {
         setEmbedding((current) => ({ ...current, id: embeddingRecord.id, key: '', keyLast4: embeddingRecord.keyLast4 ?? '', status: '已保存' }));
       }
+      const rerankRecord = saved.rerank;
+      if (rerankRecord !== undefined) {
+        setRerank((current) => ({ ...current, id: rerankRecord.id, key: '', keyLast4: rerankRecord.keyLast4 ?? '', status: '已保存' }));
+      }
       await api.updateSettings({
         models: {
           chat: { provider: chatRecord?.provider ?? chat.provider, baseUrl: chat.baseUrl, model: chat.model, keyLast4: chatRecord?.keyLast4 ?? chat.keyLast4 },
           embedding: { provider: embeddingRecord?.provider ?? embedding.provider, baseUrl: embedding.baseUrl, model: embedding.model, keyLast4: embeddingRecord?.keyLast4 ?? embedding.keyLast4 },
+          rerank: { provider: rerankRecord?.provider ?? rerank.provider, baseUrl: rerank.baseUrl, model: rerank.model, keyLast4: rerankRecord?.keyLast4 ?? rerank.keyLast4 },
         },
       });
       notify('模型设置已保存', 'Key 已加密存入本机 KeyVault，界面只显示后 4 位');
@@ -385,9 +449,9 @@ export function SettingsPage(): ReactElement {
     }
   };
 
-  const removeModel = async (kind: 'chat' | 'embedding'): Promise<void> => {
-    const draft = kind === 'chat' ? chat : embedding;
-    const setDraft = kind === 'chat' ? setChat : setEmbedding;
+  const removeModel = async (kind: ModelKindUi): Promise<void> => {
+    const draft = draftOf(kind);
+    const setDraft = setterOf(kind);
     if (draft.id === '') return;
     try {
       await api.deleteModel(draft.id);
@@ -697,13 +761,16 @@ export function SettingsPage(): ReactElement {
                 label: '模型',
                 content: (
                   <div className="grid grid--2">
-                    {(['chat', 'embedding'] as const).map((kind) => {
-                      const draft = kind === 'chat' ? chat : embedding;
-                      const setDraft = kind === 'chat' ? setChat : setEmbedding;
+                    {MODEL_KINDS.map((kind) => {
+                      const draft =
+                        kind === 'chat' ? chat : kind === 'embedding' ? embedding : rerank;
+                      const setDraft =
+                        kind === 'chat' ? setChat : kind === 'embedding' ? setEmbedding : setRerank;
+                      const meta = MODEL_META[kind];
                       return (
-                        <section key={kind} aria-label={kind === 'chat' ? '对话模型' : '嵌入模型'} className="stack">
+                        <section key={kind} aria-label={`${meta.short}模型`} className="stack">
                           <div className="spread">
-                            <h3 style={{ fontFamily: 'var(--serif)' }}>{kind === 'chat' ? '对话模型（主笔/大纲）' : '嵌入模型（检索）'}</h3>
+                            <h3 style={{ fontFamily: 'var(--serif)' }}>{meta.title}</h3>
                             <Chip selected tone={draft.latencyMs === null ? 'amber' : 'green'}>
                               {draft.latencyMs === null ? '未测试' : `连通 ${String(draft.latencyMs)}ms`}
                             </Chip>
@@ -714,7 +781,12 @@ export function SettingsPage(): ReactElement {
                           </div>
                           <div className="field">
                             <label htmlFor={`${kind}-base`}>Base URL</label>
-                            <input id={`${kind}-base`} value={draft.baseUrl} placeholder="https://api.example.com/v1" onChange={(event) => setDraft({ ...draft, baseUrl: event.target.value })} />
+                            <input
+                              id={`${kind}-base`}
+                              value={draft.baseUrl}
+                              placeholder={kind === 'rerank' ? 'http://127.0.0.1:8080' : 'https://api.example.com/v1'}
+                              onChange={(event) => setDraft({ ...draft, baseUrl: event.target.value })}
+                            />
                           </div>
                           <div className="field">
                             <label htmlFor={`${kind}-model`}>模型名</label>
@@ -727,7 +799,13 @@ export function SettingsPage(): ReactElement {
                               type="password"
                               value={draft.key}
                               autoComplete="off"
-                              placeholder={draft.keyLast4 === '' ? '输入 Key（仅内存测试，不落库）' : `已保存 ••••••••${draft.keyLast4}`}
+                              placeholder={
+                                meta.keyRequired
+                                  ? draft.keyLast4 === ''
+                                    ? '输入 Key（仅内存测试，不落库）'
+                                    : `已保存 ••••••••${draft.keyLast4}`
+                                  : '本地服务可留空'
+                              }
                               onChange={(event) => setDraft({ ...draft, key: event.target.value })}
                             />
                             <span className="muted mono">
@@ -741,7 +819,7 @@ export function SettingsPage(): ReactElement {
                             )}
                             {draft.status === '' ? null : <span className="muted" role="status">{draft.status}</span>}
                           </div>
-                          <p className="muted">Key 加密保存在本机 KeyVault（keys.enc），页面只显示后 4 位；删除模型会同时删除 Key。</p>
+                          <p className="muted">{meta.hint}</p>
                         </section>
                       );
                     })}

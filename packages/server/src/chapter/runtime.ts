@@ -31,6 +31,7 @@ import {
   type EmbeddingProvider,
   type FailoverCandidate,
   type PriceRule,
+  type RerankProvider,
 } from '@novel/ai-engine';
 import {
   createAuthoringStore,
@@ -71,6 +72,7 @@ import type { AppConfig } from '../config';
 import type { Logger } from '../logger';
 import { resolveChatCandidates } from '../models/resolver';
 import { resolveEmbeddingProvider } from '../models/embedding-factory';
+import { resolveRerankProvider } from '../models/rerank-factory';
 import {
   createPipelineRuntime,
   type MemoryFileAdapter,
@@ -122,6 +124,8 @@ export interface ChapterRuntimeOptions {
   readonly aiStyleCalibrationProvider?: () => AiStyleCalibration | null;
   /** 嵌入提供方（生成期参考书召回用）：不注入 = 按 `model_configs` 解析；无可用模型则检索降级为词法+实体。 */
   readonly embedding?: EmbeddingProvider;
+  /** 重排器（召回 50 → 重排 → top-12）：不注入 = 按 `model_configs` 中 `kind='rerank'` 解析；无配置则不重排。 */
+  readonly rerank?: RerankProvider;
 }
 
 export interface StartGenerationResult {
@@ -805,8 +809,14 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         onWarn: (message) => logger.warn(message),
       }).catch(() => null)) ??
       (config.fakeModel ? createHashEmbeddingProvider() : null);
+    // 重排器：没有配置 / 装配失败都返回 null（不重排），绝不阻断生成
+    const rerank =
+      options.rerank ??
+      (await resolveRerankProvider(repos, options.vault ?? null, {
+        onWarn: (message) => logger.warn(message),
+      }).catch(() => null));
     const refRecall = await recallReferencesForChapter(
-      { pool, embedding, warn: (message) => logger.warn(message) },
+      { pool, embedding, rerank, warn: (message) => logger.warn(message) },
       {
         workId: chapter.workId,
         outline: outlineText,
@@ -820,6 +830,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       logger.info('本章参考书片段降级', {
         chapterNo: chapter.chapterNo,
         degraded: refRecall.degraded,
+        reranked: refRecall.reranked,
         note: refRecall.note ?? '无查询向量，走词法+实体',
       });
     }

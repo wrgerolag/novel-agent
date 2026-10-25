@@ -19,6 +19,7 @@ import {
   hybridSearch,
   type EmbeddingProvider,
   type HybridHit,
+  type RerankProvider,
   type SqlDb,
 } from '@novel/ai-engine';
 import type { PgPool } from '@novel/storage';
@@ -31,6 +32,12 @@ export const COARSE_CHAPTER_LIMIT = 10;
 export const REFERENCE_QUERY_MAX_CHARS = 400;
 /** 粗召回结果少于该值时补一次全库检索。 */
 export const COARSE_FALLBACK_MIN_HITS = 3;
+/**
+ * 有重排时的候选数（召回 50 → 重排 → top-12）。
+ * 重排的价值来自「把 RRF 排在第 20 位但语义最相关的块捞上来」，
+ * 候选太少等于没重排；50 是方案 §4 的口径，也是 0.6B 在 CPU 上 ~10–20s 的边界。
+ */
+export const RERANK_CANDIDATE_LIMIT = 50;
 
 export interface ReferencePassage {
   readonly id: string;
@@ -51,6 +58,8 @@ export interface RefRecallOutcome {
   readonly refIds: readonly string[];
   /** 降级留痕：`null` = 一切正常。 */
   readonly note: string | null;
+  /** 本次是否真的跑过重排（false = 没配置重排器，或重排失败已回退）。 */
+  readonly reranked: boolean;
 }
 
 const EMPTY: RefRecallOutcome = {
@@ -60,6 +69,7 @@ const EMPTY: RefRecallOutcome = {
   query: '',
   refIds: [],
   note: null,
+  reranked: false,
 };
 
 /**
@@ -127,6 +137,39 @@ export function mergeHits(base: readonly HybridHit[], extra: readonly HybridHit[
   return [...byChunk.values()].sort((a, b) => b.score - a.score);
 }
 
+/**
+ * 用 cross-encoder 分数重排。
+ *
+ * 两个边界：
+ * - 服务只回 `top_n` 条时，**没被打分的条目保留原顺序排在最后**（不能丢候选，
+ *   否则「重排后反而少了几条」会让组装器以为库里的书变少）；
+ * - 分数相同时用原下标稳定排序（`Array.prototype.sort` 在 V8 已稳定，但不依赖它）。
+ */
+export async function rerankHits(
+  provider: RerankProvider,
+  query: string,
+  hits: readonly HybridHit[],
+  topN: number,
+): Promise<HybridHit[]> {
+  if (hits.length <= 1) return [...hits];
+  const candidates = await provider.rerank({
+    query,
+    documents: hits.map((hit) => hit.body),
+    topN,
+  });
+  const scoreByIndex = new Map(candidates.map((candidate) => [candidate.index, candidate.score]));
+  return hits
+    .map((hit, index) => ({ hit, index, score: scoreByIndex.get(index) }))
+    .sort((a, b) => {
+      if (a.score === undefined && b.score === undefined) return a.index - b.index;
+      if (a.score === undefined) return 1;
+      if (b.score === undefined) return -1;
+      if (b.score === a.score) return a.index - b.index;
+      return b.score - a.score;
+    })
+    .map((item) => item.hit);
+}
+
 async function runHybrid(
   db: SqlDb,
   input: {
@@ -158,7 +201,12 @@ async function runHybrid(
  * `embedding = null` 时仍会跑（词法＋实体两路），只在返回值里标 `degraded`。
  */
 export async function recallReferencePassages(
-  deps: { readonly db: SqlDb; readonly embedding: EmbeddingProvider | null },
+  deps: {
+    readonly db: SqlDb;
+    readonly embedding: EmbeddingProvider | null;
+    /** 不给 = 不重排（保持 RRF 顺序，行为与改造前一致）。 */
+    readonly rerank?: RerankProvider | null;
+  },
   input: {
     /** 参与融合的书（共享素材池）；空数组 = 本章不注入参考书片段。 */
     readonly refIds: readonly string[];
@@ -175,6 +223,9 @@ export async function recallReferencePassages(
   if (query === '') return EMPTY;
   if (input.refIds.length === 0) return EMPTY;
   const limit = Math.min(Math.max(input.limit ?? REFERENCE_MAX_ITEMS, 1), REFERENCE_MAX_ITEMS);
+  const rerank = deps.rerank ?? null;
+  // 有重排就多召回一截候选；没有则与改造前完全一致（不多烧检索）
+  const candidateLimit = rerank === null ? limit : Math.max(limit, RERANK_CANDIDATE_LIMIT);
   const boostTerms = input.boostTerms ?? [];
 
   const queryEmbedding =
@@ -196,7 +247,7 @@ export async function recallReferencePassages(
     query,
     queryEmbedding,
     boostTerms,
-    k: limit,
+    k: candidateLimit,
     ...(input.terms === undefined ? {} : { terms: input.terms }),
   };
   const scoped =
@@ -214,6 +265,18 @@ export async function recallReferencePassages(
     if (fallback !== null) hits = mergeHits(scoped.hits, fallback.hits);
   }
 
+  let reranked = false;
+  let rerankNote: string | null = null;
+  if (rerank !== null && hits.length > 1) {
+    // 失败只降级：重排查不到、超时、返回脏数据都不许把异常抛进章节生成
+    try {
+      hits = await rerankHits(rerank, query, hits, limit);
+      reranked = true;
+    } catch (error) {
+      rerankNote = `重排失败（${(error as Error).message}），已回退 RRF 顺序`;
+    }
+  }
+
   const passages: ReferencePassage[] = hits.slice(0, limit).map((hit, index) => ({
     id: `ref-${hit.chunkId}`,
     content: hit.body,
@@ -222,13 +285,16 @@ export async function recallReferencePassages(
     refId: hit.refId,
   }));
 
+  const notes = [note, rerankNote].filter((item): item is string => item !== null);
+
   return {
     passages,
     degraded: scoped.degraded,
     coarseChapters: chapterIds.length,
     query,
     refIds: [...new Set(passages.map((passage) => passage.refId))],
-    note,
+    note: notes.length === 0 ? null : notes.join('；'),
+    reranked,
   };
 }
 
@@ -240,6 +306,8 @@ export async function recallReferencesForChapter(
   deps: {
     readonly pool: PgPool | null;
     readonly embedding: EmbeddingProvider | null;
+    /** 重排器：不给 = 不重排（与改造前一致）。 */
+    readonly rerank?: RerankProvider | null;
     readonly warn?: (message: string) => void;
   },
   input: {
@@ -261,7 +329,11 @@ export async function recallReferencesForChapter(
   if (query === '') return EMPTY;
   try {
     return await recallReferencePassages(
-      { db: asSqlDb(deps.pool), embedding: deps.embedding },
+      {
+        db: asSqlDb(deps.pool),
+        embedding: deps.embedding,
+        rerank: deps.rerank ?? null,
+      },
       {
         refIds: input.refIds,
         ...(input.workId === undefined ? {} : { workId: input.workId }),

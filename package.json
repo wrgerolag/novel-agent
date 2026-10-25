@@ -34,6 +34,7 @@
     "ops:reindex-vectors": "tsx ops/reindex-vectors.ts",
     "ops:embed-versions": "tsx ops/embed-versions.ts",
     "ops:embed-all-refs": "tsx ops/embed-all-refs.ts",
+    "bench:rerank": "tsx ops/bench-rerank.ts",
     "verify": "depcruise --config .dependency-cruiser.cjs --output-type err packages apps",
     "db:verify-schema": "tsx ops/verify-schema.ts",
     "ops:reconcile": "tsx ops/reconcile.ts",

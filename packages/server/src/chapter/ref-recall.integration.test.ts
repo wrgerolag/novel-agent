@@ -370,3 +370,56 @@ describe('⑤ 参与融合的书集合（PRD FR-05「参考书数量」的执行
     await authoring.setRefParticipate(workId, refB, true);
   });
 });
+
+describe('⑥ 重排层（召回 50 → 重排 → top-12）', () => {
+  const scope = () => ({ db: asSqlDb(db.pool as never), embedding });
+
+  it('注入重排器后顺序由重排分数决定，reranked=true', async () => {
+    const outcome = await recallReferencePassages(
+      {
+        ...scope(),
+        // 把「含 MARKER_B 的块」打满分、其余 0 分：顺序必须由 cross-encoder 说了算
+        rerank: {
+          name: 'fake',
+          model: 'fake',
+          rerank: async ({ documents }) =>
+            documents.map((doc, index) => ({
+              index,
+              score: doc.includes(MARKER_B) ? 1 : 0,
+            })),
+        },
+      },
+      { refIds: [refA, refB], workId, query: `${MARKER_A}\n塔门开启` },
+    );
+    expect(outcome.reranked).toBe(true);
+    expect(outcome.passages[0]?.content).toContain(MARKER_B);
+    // 仍然受组装器上限约束
+    expect(outcome.passages.length).toBeLessThanOrEqual(12);
+  });
+
+  it('重排报错/超时 → 回退 RRF 顺序、留痕，且不抛错', async () => {
+    const plain = await recallReferencePassages(scope(), {
+      refIds: [refA, refB],
+      workId,
+      query: `${MARKER_A}\n塔门开启`,
+    });
+    const failed = await recallReferencePassages(
+      {
+        ...scope(),
+        rerank: {
+          name: 'broken',
+          model: 'broken',
+          rerank: async () => {
+            throw new Error('connect ECONNREFUSED 127.0.0.1:8080');
+          },
+        },
+      },
+      { refIds: [refA, refB], workId, query: `${MARKER_A}\n塔门开启` },
+    );
+    expect(failed.reranked).toBe(false);
+    expect(failed.note).toContain('重排失败');
+    expect(failed.passages.map((passage) => passage.chunkId)).toEqual(
+      plain.passages.map((passage) => passage.chunkId),
+    );
+  });
+});

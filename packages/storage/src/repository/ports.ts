@@ -381,11 +381,14 @@ export interface RepositorySet {
 }
 
 /** 模型配置行（Key 只出密文与末四位，明文永不出库——ADR-13）。 */
+/** 模型角色：`chat`/`embedding` 走任务路由（`model_task_routes`），`rerank` 只服务召回链路。 */
+export type ModelKind = 'chat' | 'embedding' | 'rerank';
+
 export interface ModelConfigRecord {
   readonly id: string;
   readonly mode: 'byok' | 'platform';
   readonly provider: string;
-  readonly kind: 'chat' | 'embedding';
+  readonly kind: ModelKind;
   readonly modelName: string;
   readonly baseUrl: string | null;
   readonly keyLast4: string | null;
@@ -398,7 +401,7 @@ export interface ModelConfigsRepository {
   create(input: {
     mode: 'byok' | 'platform';
     provider: string;
-    kind: 'chat' | 'embedding';
+    kind: ModelKind;
     modelName: string;
     baseUrl?: string | null;
     keyCipher?: string | null;
@@ -412,13 +415,13 @@ export interface ModelConfigsRepository {
   findByUnique(input: {
     mode: 'byok' | 'platform';
     provider: string;
-    kind: 'chat' | 'embedding';
+    kind: ModelKind;
     modelName: string;
   }): Promise<ModelConfigRecord | null>;
   /** 管理页列表：全部配置（不返回 key_cipher）。 */
   listAll(): Promise<ModelConfigRecord[]>;
   /** 按类型列候选（status 缺省 = 不筛；'disabled' 永不参与路由）。 */
-  listByKind(kind: 'chat' | 'embedding', status?: 'unverified' | 'verified' | 'disabled'): Promise<ModelConfigRecord[]>;
+  listByKind(kind: ModelKind, status?: 'unverified' | 'verified' | 'disabled'): Promise<ModelConfigRecord[]>;
   update(
     id: string,
     patch: {

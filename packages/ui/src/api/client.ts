@@ -822,7 +822,7 @@ export interface ModelConfigView {
   readonly id: string;
   readonly mode: 'byok' | 'platform';
   readonly provider: string;
-  readonly kind: 'chat' | 'embedding';
+  readonly kind: 'chat' | 'embedding' | 'rerank';
   readonly modelName: string;
   readonly baseUrl: string | null;
   readonly keyLast4: string | null;
@@ -1022,7 +1022,7 @@ export const api = {
   saveModel(input: {
     mode: 'byok' | 'platform';
     provider: string;
-    kind: 'chat' | 'embedding';
+    kind: 'chat' | 'embedding' | 'rerank';
     modelName: string;
     baseUrl?: string;
     key?: string;
@@ -1367,7 +1367,7 @@ export const api = {
     return request('GET', '/settings');
   },
   testModel(input: {
-    kind: 'chat' | 'embedding';
+    kind: 'chat' | 'embedding' | 'rerank';
     provider: string;
     baseUrl: string;
     model: string;

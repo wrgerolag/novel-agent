@@ -33,6 +33,7 @@ import type {
   GenerationsRepository,
   MemoryFileState,
   ModelConfigRecord,
+  ModelKind,
   ModelConfigsRepository,
   ModelRouteRecord,
   ModelRoutesRepository,
@@ -363,7 +364,7 @@ interface ModelRow extends Record<string, unknown> {
   id: string;
   mode: 'byok' | 'platform';
   provider: string;
-  kind: 'chat' | 'embedding';
+  kind: ModelKind;
   model_name: string;
   base_url: string | null;
   key_last4: string | null;
