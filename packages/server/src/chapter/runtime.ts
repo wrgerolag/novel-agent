@@ -796,13 +796,15 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       ...(bible?.characters ?? []).map((character) => character.name),
       ...(bible?.world ?? []).map((rule) => rule.name),
     ].filter((name) => name.trim() !== '' && outlineText.includes(name));
+    // 真实嵌入优先：fake 模式只替身「正文生成」，召回仍要打真模型——
+    // 否则查询向量会退化成 hash，与库里的真向量不在同一空间（分数是噪声）。
     const embedding =
       options.embedding ??
-      (config.fakeModel ? createHashEmbeddingProvider() : null) ??
       (await resolveEmbeddingProvider(repos, options.vault ?? null, {
         platformKeys: config.platformKeys,
         onWarn: (message) => logger.warn(message),
-      }).catch(() => null));
+      }).catch(() => null)) ??
+      (config.fakeModel ? createHashEmbeddingProvider() : null);
     const refRecall = await recallReferencesForChapter(
       { pool, embedding, warn: (message) => logger.warn(message) },
       {
