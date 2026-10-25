@@ -819,6 +819,8 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
           sizeBytes: item.sizeBytes,
           wordCount: item.wordCount,
           chapterCount: item.chapterCount,
+          // 非正文章数（上架感言/书籍信息）：UI 用它解释「为什么 80 章只召回 78 章」
+          excludedChapters: item.excludedChapters,
           status: item.status,
           errorCode: item.errorCode,
           createdAt: item.createdAt,
