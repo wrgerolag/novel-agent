@@ -69,6 +69,7 @@
     "fault:ratelimit": "tsx ops/fault/ratelimit.ts",
     "fault:crash": "tsx ops/ai08-crash.ts",
     "trial2": "tsx ops/trial-run-v2.ts",
+    "qa:sample": "tsx ops/qa-sample.ts",
     "qa:prepare-04": "tsx ops/qa04-prepare.ts",
     "qa:collect": "tsx ops/qa02-collect.ts",
     "qa:report": "tsx ops/qa02-report.ts",

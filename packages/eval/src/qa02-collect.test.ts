@@ -126,6 +126,31 @@ describe('QA-05 一致性与校准', () => {
     expect(judgeMetric(slope).conclusion).toBe('pass');
   });
 
+  it('预填表（矛盾数四列全空）不报错，只给 observe —— qa:sample 的产物要能直接跑收集器', () => {
+    const rows = chapterNos.map((chapterNo) => [chapterNo, 3000, '', '', '', '']);
+    const { density, slope } = buildConsistencyMetrics(
+      csv(
+        ['chapter_no', 'words', 'character_issues', 'timeline_issues', 'foreshadow_issues', 'outline_issues'],
+        rows,
+      ),
+    );
+    expect(density.value).toBeNull();
+    expect(density.n).toBe(0);
+    expect(judgeMetric(density).conclusion).toBe('observe');
+    expect(slope.value).toBeNull();
+  });
+
+  it('只填了一部分矛盾列 → 仍按漏填报错（不能静默少算）', () => {
+    expect(() =>
+      buildConsistencyMetrics(
+        csv(
+          ['chapter_no', 'words', 'character_issues', 'timeline_issues', 'foreshadow_issues', 'outline_issues'],
+          [[1, 3000, 1, '', '', '']],
+        ),
+      ),
+    ).toThrow();
+  });
+
   it('未覆盖第 50 章 → 斜率不可判定 observe', () => {
     const rows = chapterNos
       .filter((chapterNo) => chapterNo !== 50)

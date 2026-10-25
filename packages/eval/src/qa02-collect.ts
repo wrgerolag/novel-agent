@@ -313,7 +313,15 @@ export function parseConsistencyRows(csv: string): ChapterConsistency[] {
     'QA-05 一致性工作表',
   );
   const seen = new Set<number>();
-  return rows.map((row) => {
+  // 预填表里判定列本来就是空的（章号/字数由 qa:sample 填好，矛盾数等人填）。
+  // 「四列全空 = 这一章还没判读」必须跳过，否则预填表一跑收集器就炸；
+  // 但「只填了一两列」仍按漏填报错——那才是真的算错。
+  const judged = rows.filter((row) =>
+    [row.character_issues, row.timeline_issues, row.foreshadow_issues, row.outline_issues].some(
+      (cell) => (cell ?? '').trim() !== '',
+    ),
+  );
+  return judged.map((row) => {
     const chapterNo = parseNonNegativeInt(requireValue(row, 'chapter_no', 'QA-05 一致性工作表'), 'chapter_no');
     if (chapterNo < 1) throw new Error(`chapter_no 必须 ≥1：${String(chapterNo)}`);
     if (seen.has(chapterNo)) throw new Error(`QA-05 一致性工作表 chapter_no 重复：${String(chapterNo)}`);
@@ -410,10 +418,11 @@ function parseCalibrationPairs(csv: string): CalibrationPair[] {
     const category = requireValue(row, 'category', `校准条目 ${id}`);
     const human = parseFlag(row.human_label ?? '', `${id} human_label`);
     const model = parseFlag(row.model_label ?? '', `${id} model_label`);
-    if (human === null && model === null) throw new Error(`校准条目 ${id} 未标注（human_label/model_label 不能同时为空）`);
+    // 校对表同样是「预填 issue 清单 + 人逐条标」：两个标签都空 = 还没标，跳过
+    if (human === null && model === null) return null;
     if (human === null || model === null) throw new Error(`校准条目 ${id} 只标了一半，必须同时填写 human_label 与 model_label`);
     return { category, a: human ? '1' : '0', b: model ? '1' : '0' };
-  });
+  }).filter((pair): pair is CalibrationPair => pair !== null);
 }
 
 function kappaOf(pairs: readonly { a: string; b: string }[]): number | null {
