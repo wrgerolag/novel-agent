@@ -59,7 +59,7 @@ async function main(): Promise<void> {
     });
   }
   if (provider === null) {
-    process.stderr.write('❌ 没有可用的嵌入模型（或维度与库内 vector(1024) 不符）；先配 model_configs kind=embedding\n');
+    process.stderr.write('❌ 没有可用的嵌入模型（或维度与库内 halfvec(2560) 不符）；先配 model_configs kind=embedding\n');
     await pool.end();
     process.exitCode = 2;
     return;

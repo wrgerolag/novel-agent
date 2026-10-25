@@ -3,7 +3,7 @@
  *
  * 为什么不是「随机向量」：随机向量下 recall@5 与 POC-01 的对照实验全是噪声，
  * 只能测延迟，测不出「向量路与词法路互补」。这里用**有符号特征哈希**：
- * 字符 1/2/3-gram + 拉丁词，哈希到 1024 维后 L2 归一化。相同词/短语共享桶，
+ * 字符 1/2/3-gram + 拉丁词，哈希到 2560 维后 L2 归一化。相同词/短语共享桶，
  * 余弦相似度随文本重叠单调上升——足以让「检索是否真的工作」可观测。
  *
  * **它不是语义模型**：同义改写（玉佩 vs 那块玉）不会相似。验收报告必须
@@ -15,7 +15,7 @@
 import { cosineSimilarity, l2Normalize } from '../sql/vector';
 import type { EmbeddingProvider, EmbeddingResult } from './types';
 
-export const HASH_EMBEDDING_DIM = 1024;
+export const HASH_EMBEDDING_DIM = 2560;
 
 const LETTER_OR_NUMBER = /[\p{L}\p{N}]/u;
 const LATIN_WORD = /[a-z0-9]+/gu;

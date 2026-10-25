@@ -71,8 +71,8 @@ class FakeVectorDb implements SqlDb {
   ) {}
 
   private handle(sql: string): { rows: Record<string, unknown>[]; rowCount: number | null } {
-    if (sql.includes('schema_meta')) return { rows: [{ value: '1024' }], rowCount: 1 };
-    if (sql.includes('pg_attribute')) return { rows: [{ type: 'vector(1024)' }], rowCount: 1 };
+    if (sql.includes('schema_meta')) return { rows: [{ value: '2560' }], rowCount: 1 };
+    if (sql.includes('pg_attribute')) return { rows: [{ type: 'halfvec(2560)' }], rowCount: 1 };
     if (sql.startsWith('SHOW hnsw.iterative_scan')) {
       return { rows: [{ 'hnsw.iterative_scan': 'off' }], rowCount: 1 };
     }
@@ -103,7 +103,7 @@ class FakeVectorDb implements SqlDb {
 }
 
 describe('向量路短返回金丝雀（E_RETRIEVAL_SHORTFALL）', () => {
-  const embedding = new Array<number>(1024).fill(0.01);
+  const embedding = new Array<number>(2560).fill(0.01);
 
   it('返回 0 条但同 scope 有 100 条 → 必须报错（禁止静默截断）', async () => {
     const db = new FakeVectorDb([], 100);

@@ -527,7 +527,7 @@ async function main(): Promise<void> {
     } catch (error) {
       dimGuard = (error as { code?: string }).code === 'E_VECTOR_DIM_MISMATCH';
     } finally {
-      await pool.query("UPDATE schema_meta SET value = '1024' WHERE key = 'vector_dim'");
+      await pool.query("UPDATE schema_meta SET value = '2560' WHERE key = 'vector_dim'");
     }
     gates.push(
       gate('A10', 'vector_dim 不一致时显式报错（不静默）', dimGuard, 'schema_meta=1536 vs 列/嵌入 1024 → E_VECTOR_DIM_MISMATCH'),

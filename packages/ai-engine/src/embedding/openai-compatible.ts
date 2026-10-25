@@ -18,7 +18,7 @@ export interface OpenAiEmbeddingOptions {
   readonly apiKey: string;
   readonly model: string;
   readonly provider?: string;
-  /** 输出维度；必须与 `vector(1024)` 一致（落库前还会三向校验）。 */
+  /** 输出维度；必须与 `halfvec(2560)` 一致（落库前还会三向校验）。 */
   readonly dim?: number;
   /** 单次请求的输入条数（默认 32；厂商上限通常 64–2048）。 */
   readonly batchSize?: number;

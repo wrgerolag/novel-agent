@@ -155,7 +155,11 @@ async function main(): Promise<void> {
     const uxGen = await indexDef(pool, 'ux_active_generation');
     const uxTask = await indexDef(pool, 'ux_active_task');
     const hnswOk =
-      hnsw !== null && /USING\s+hnsw/i.test(hnsw) && /m='?16'?/.test(hnsw) && /ef_construction='?64'?/.test(hnsw);
+      hnsw !== null &&
+      /USING\s+hnsw/i.test(hnsw) &&
+      /halfvec_cosine_ops/i.test(hnsw) &&
+      /m='?16'?/.test(hnsw) &&
+      /ef_construction='?128'?/.test(hnsw);
     const trgmOk = trgm !== null && /USING\s+gin/i.test(trgm) && /gin_trgm_ops/i.test(trgm);
     const uxGenOk = uxGen !== null && /WHERE/i.test(uxGen) && /kind\s*=\s*'chapter'/i.test(uxGen);
     const uxTaskOk = uxTask !== null && /WHERE/i.test(uxTask) && /queued/.test(uxTask);
@@ -163,7 +167,7 @@ async function main(): Promise<void> {
       '③',
       'HNSW / trigram / 两个 partial unique 索引存在且参数正确',
       hnswOk && trgmOk && uxGenOk && uxTaskOk,
-      `chunk_vec_hnsw: ${hnswOk ? 'hnsw m=16 ef_construction=64' : String(hnsw)}；` +
+      `chunk_vec_hnsw: ${hnswOk ? 'hnsw halfvec_cosine_ops m=16 ef_construction=128' : String(hnsw)}；` +
         `ref_chunks_body_trgm: ${trgmOk ? 'gin_trgm_ops' : String(trgm)}；` +
         `ux_active_generation: ${uxGenOk ? 'partial(kind=chapter)' : String(uxGen)}；` +
         `ux_active_task: ${uxTaskOk ? 'partial(active)' : String(uxTask)}`,

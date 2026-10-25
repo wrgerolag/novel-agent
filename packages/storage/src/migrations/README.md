@@ -20,6 +20,7 @@
 | `0020_exports_print_format.sql` | 批次 7.1：`exports.format` 放宽到 `txt/docx/epub/print`（A4 打印稿；只改 CHECK，表数不变） | 是 |
 | `0021_refs_participate.sql` | 参考书多本融合：`refs.participate`（本书是否参与档案抽取与生成期召回），让 PRD FR-05 的「参考书数量」成为真约束；默认 true，存量行为不变（表数不变） | 是 |
 | `0022_archives_per_ref.sql` | 参考书多本融合：`archives.ref_id` 归属 + 唯一键改 `(work_id, COALESCE(ref_id,零值), version)`，档案按书分档、版本号按本独立计数；存量 NULL 行（合并档案/自有稿件）与旧约束等价（表数不变） | 是 |
+| `0023_embedding_halfvec_2560.sql` | 嵌入升级：`chunk_vec.embedding` `vector(1024)`→`halfvec(2560)`（pgvector 索引上限 vector 2000 / halfvec 4000，2560 维只能 halfvec），`dim` 约束/DEFAULT、HNSW `halfvec_cosine_ops`（ef_construction 64→128）、`schema_meta.vector_dim` 四处同步；有存量向量时主动 RAISE（表数不变） | 是 |
 
 - 由 `src/migrator.ts` 按文件名排序逐条执行，每条一个事务（PG 的 DDL 可回滚），并把
   `id / checksum / app_version / duration_ms` 写入 `schema_migrations` 账本。

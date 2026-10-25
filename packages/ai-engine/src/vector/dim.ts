@@ -1,14 +1,27 @@
 /**
  * 向量维度三向校验（ADR-05「维度可配置」的落地守卫）。
  *
- * `vector(n)` 的维度是列类型的一部分；`schema_meta.vector_dim` 是启动口径。
+ * 维度是列类型的一部分（`halfvec(2560)`）；`schema_meta.vector_dim` 是启动口径。
  * 两者与嵌入提供者的输出维度必须一致——不一致时**明确报错**，
  * 不允许「先写进去再让查询报 operator does not exist」。
+ *
+ * 为什么是 `halfvec` 而不是 `vector`：pgvector 的 HNSW 索引上限为
+ * `vector` 2000 维 / `halfvec` 4000 维（8KB page），2560 维只有 halfvec 能建索引。
  */
 'use strict';
 
 import type { SqlDb } from '../sql/db';
 import { RetrievalError } from './errors';
+
+/** 库内向量列维度（与 `0023_embedding_halfvec_2560.sql` 同口径）。 */
+export const VECTOR_COLUMN_DIM = 2560;
+/**
+ * SQL 侧显式转换类型。
+ *
+ * 每条 `<=>` 与 INSERT 都必须写这个 cast，且要与列类型逐字一致——opclass 只认
+ * `halfvec_cosine_ops`，写成 `::vector` 会退化成 Seq Scan 且**不报错**。
+ */
+export const VECTOR_SQL_TYPE = `halfvec(${String(VECTOR_COLUMN_DIM)})`;
 
 export interface VectorDimInfo {
   readonly meta: number;
@@ -24,11 +37,13 @@ interface ColumnRow extends Record<string, unknown> {
 }
 
 function parseVectorDim(columnType: string): number {
-  const match = /vector\((\d+)\)/u.exec(columnType);
+  const match = /^(?:halfvec|vector)\((\d+)\)/u.exec(columnType);
   if (match === null) {
-    throw new RetrievalError('E_VECTOR_DIM_MISMATCH', `chunk_vec.embedding 不是定长 vector(n)：${columnType}`, {
-      columnType,
-    });
+    throw new RetrievalError(
+      'E_VECTOR_DIM_MISMATCH',
+      `chunk_vec.embedding 不是定长 vector(n)/halfvec(n)：${columnType}`,
+      { columnType },
+    );
   }
   return Number.parseInt(match[1] ?? '', 10);
 }

@@ -2,7 +2,7 @@
  * 向量文本化与相似度工具。
  *
  * 约束：
- * - `pgvector` 的参数是文本形式 `'[0.1,0.2,...]'`，必须显式 `$n::vector`；
+ * - `pgvector` 的参数是文本形式 `'[0.1,0.2,...]'`，必须显式 `$n::halfvec(2560)`；
  * - **拒绝 NaN/Infinity**：它们会被 PG 当成非法向量，报错文案离调用点很远；
  * - 归一化是哈希嵌入的硬要求（否则余弦会被长文本的字数放大）。
  */
@@ -11,7 +11,7 @@
 /**
  * 转成 pgvector 文本字面量；任何非有限值立即失败（不静默替换成 0）。
  *
- * 量化到 6 位小数：`vector` 列本身是 float4（约 7 位有效数字），
+ * 量化到 6 位小数：pgvector 的 vector/halfvec 都是 float4/float2 精度（约 7/3 位有效数字），
  * 保留 18 位只会把 5 万块的 INSERT 文本膨胀近一倍（实测对建索引时间影响明显）。
  */
 export function toVectorLiteral(values: readonly number[]): string {

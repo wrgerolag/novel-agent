@@ -12,14 +12,14 @@
 import type { Executor } from '@novel/storage';
 import type { SqlDb, SqlSession } from '../sql/db';
 import { toVectorLiteral } from '../sql/vector';
-import { assertVectorDim } from './dim';
+import { assertVectorDim, VECTOR_SQL_TYPE } from './dim';
 import { RetrievalError } from './errors';
 import { withVectorSession, type IterativeScanMode, type VectorSessionInfo } from './session';
 
 export const DEFAULT_ROUTE_LIMIT = 20;
 export const HNSW_INDEX_NAME = 'chunk_vec_hnsw';
 export const HNSW_INDEX_DEFINITION =
-  'USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)';
+  'USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 128)';
 
 export type VectorSearchMode = 'hnsw' | 'exact';
 
@@ -133,12 +133,12 @@ function buildVectorQuery(options: VectorSearchOptions): QueryParts {
                       rch.idx AS chapter_idx,
                       rch.title AS chapter_title,
                       rc.body AS body,
-                      1 - (cv.embedding <=> $1::vector) AS score
+                      1 - (cv.embedding <=> $1::${VECTOR_SQL_TYPE}) AS score
                  FROM chunk_vec cv
                  JOIN ref_chunks rc ON rc.id = cv.chunk_id
                  JOIN ref_chapters rch ON rch.id = rc.ref_chapter_id
                 WHERE ${conditions.join(' AND ')}
-                ORDER BY cv.embedding <=> $1::vector
+                ORDER BY cv.embedding <=> $1::${VECTOR_SQL_TYPE}
                 LIMIT $3`;
 
   const countSql = `SELECT count(*)::int AS n
@@ -219,10 +219,14 @@ function collectPlan(node: PlanNode, acc: { types: string[]; indexes: string[]; 
   for (const child of node.Plans ?? []) collectPlan(child, acc);
 }
 
-/** 在指定会话模式下跑 `EXPLAIN (ANALYZE, FORMAT JSON)`，返回计划摘要。 */
+/**
+ * 在指定会话模式下跑 `EXPLAIN (ANALYZE, FORMAT JSON)`，返回计划摘要。
+ * `forceIndex:true` 会关掉 Seq Scan——小表上 planner 本来会选 Seq Scan，
+ * 不关就证明不了 cast/opclass 真能命中 HNSW。
+ */
 export async function explainVectorPlan(
   db: SqlDb,
-  options: VectorSearchOptions,
+  options: VectorSearchOptions & { readonly forceIndex?: boolean },
 ): Promise<PlanReport> {
   const mode = options.mode ?? 'hnsw';
   await assertVectorDim(db, options.embedding.length);
@@ -233,6 +237,7 @@ export async function explainVectorPlan(
       ...(options.efSearch === undefined ? {} : { efSearch: options.efSearch }),
       ...(options.iterativeScan === undefined ? {} : { iterativeScan: options.iterativeScan }),
       exact: mode === 'exact',
+      ...(options.forceIndex === undefined ? {} : { forceIndex: options.forceIndex }),
     },
     async (session, info) => {
       const result = await session.query(
@@ -272,7 +277,7 @@ export interface ChunkVectorRow {
   readonly scopeId?: string;
 }
 
-/** 多值 upsert（默认 100 行/批；1024 维文本很大，批不宜再大）。 */
+/** 多值 upsert（默认 100 行/批；2560 维的文本字面量很大，批不宜再大）。 */
 export async function upsertChunkVectors(
   db: Executor,
   dim: number,
@@ -296,7 +301,7 @@ export async function upsertChunkVectors(
       }
       const base = params.length;
       tuples.push(
-        `($${String(base + 1)}::uuid, $${String(base + 2)}::vector, $${String(base + 3)}::uuid, $${String(base + 4)}::int, $${String(base + 5)}::text, $${String(base + 6)}::uuid, $${String(base + 7)}::uuid)`,
+        `($${String(base + 1)}::uuid, $${String(base + 2)}::${VECTOR_SQL_TYPE}, $${String(base + 3)}::uuid, $${String(base + 4)}::int, $${String(base + 5)}::text, $${String(base + 6)}::uuid, $${String(base + 7)}::uuid)`,
       );
       params.push(
         row.chunkId,

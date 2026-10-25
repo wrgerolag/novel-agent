@@ -144,7 +144,7 @@ describe('① 嵌入落库与幂等', () => {
     const ghost = '00000000-0000-0000-0000-00000000dead';
     await pool.query(
       `INSERT INTO chunk_vec (chunk_id, embedding, dim, scope, scope_id, work_id)
-         VALUES ($1::uuid, $2::vector, $3, 'ref', $4::uuid, $5::uuid)`,
+         VALUES ($1::uuid, $2::halfvec(2560), $3, 'ref', $4::uuid, $5::uuid)`,
       [ghost, toVectorLiteral(new Array<number>(HASH_EMBEDDING_DIM).fill(0.01)), HASH_EMBEDDING_DIM, refId, workId],
     );
     await embedRefChunks(db, { refId, provider, batchSize: 4, concurrency: 2 });
@@ -177,18 +177,38 @@ describe('② 向量检索 / GUC 自证 / 计划断言', () => {
     expect(plan.indexNames).not.toContain('chunk_vec_hnsw');
   });
 
-  it('精确扫描与 HNSW 的 top-5 重叠率 ≥0.9（小库上通常为 1）', async () => {
+  it('HNSW 计划真能选中 chunk_vec_hnsw（cast 与 halfvec opclass 匹配）', async () => {
+    if (!dbUp) return;
+    const queryVector = await embedQuery(provider, '归雁塔');
+    // 小表上 planner 会理性地选 Seq Scan；关掉它才能证明「索引真的可用」。
+    // 写错 opclass（如 halfvec 列配 vector_cosine_ops）或 cast 不匹配时，这里会退化成 Seq Scan。
+    const plan = await explainVectorPlan(db, {
+      workId,
+      embedding: queryVector,
+      limit: 3,
+      forceIndex: true,
+    });
+    expect(plan.indexNames).toContain('chunk_vec_hnsw');
+  });
+
+  it('HNSW 与精确扫描排序一致：top-1 相同、分数序列偏差 ≤0.02', async () => {
     if (!dbUp) return;
     const queryVector = await embedQuery(provider, '青石桥');
+    // 对拍口径：iterative_scan 关掉（relaxed_order 允许返回近似顺序，
+    // 会把「召回率」测成「排序抖动」）；ef_search 放大到覆盖全库，排除截断因素。
     const [hnsw, exact] = await Promise.all([
-      vectorSearch(db, { workId, embedding: queryVector, limit: 5 }),
+      vectorSearch(db, { workId, embedding: queryVector, limit: 5, efSearch: 200, iterativeScan: 'off' }),
       vectorSearch(db, { workId, embedding: queryVector, limit: 5, mode: 'exact' }),
     ]);
-    const hnswIds = new Set(hnsw.rows.map((row) => row.chunkId));
-    const intersection = exact.rows.filter((row) => hnswIds.has(row.chunkId)).length;
-    const denominator = Math.min(exact.rows.length, hnsw.rows.length);
-    expect(denominator).toBeGreaterThan(0);
-    expect(intersection / denominator).toBeGreaterThanOrEqual(0.9);
+    // 语料里 FILLER 段落整段重复，多个块向量逐字相同 → 距离并列。
+    // 用 id 集合比较尾部名次，测的是「并列怎么破」而不是召回质量（1024 维时曾侥幸通过），
+    // 所以这里比 **top-1 与分数序列**：索引坏掉/opclass 不匹配时分数会明显偏离。
+    expect(hnsw.rows[0]?.chunkId).toBe(exact.rows[0]?.chunkId);
+    const width = Math.min(hnsw.rows.length, exact.rows.length);
+    expect(width).toBeGreaterThan(0);
+    for (let i = 0; i < width; i += 1) {
+      expect(Math.abs((hnsw.rows[i]?.score ?? 0) - (exact.rows[i]?.score ?? 0))).toBeLessThan(0.02);
+    }
   });
 });
 
@@ -294,7 +314,7 @@ describe('⑤ 维度守卫', () => {
         embedRefChunks(db, { refId, provider, batchSize: 2, concurrency: 1 }),
       ).rejects.toMatchObject({ code: 'E_VECTOR_DIM_MISMATCH' });
     } finally {
-      await pool.query("UPDATE schema_meta SET value = '1024' WHERE key = 'vector_dim'");
+      await pool.query("UPDATE schema_meta SET value = '2560' WHERE key = 'vector_dim'");
     }
   });
 });

@@ -1631,7 +1631,6 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
             apiKey: key,
             model,
             provider,
-            dim: 1024,
             timeoutMs: 10_000,
           });
           await embedding.embed(['ping']);
@@ -1883,7 +1882,6 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
             apiKey: key,
             model: record.modelName,
             provider: record.provider,
-            dim: 1024,
             timeoutMs: 10_000,
           });
           await embedding.embed(['ping']);

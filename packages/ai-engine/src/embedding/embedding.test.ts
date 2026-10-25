@@ -25,9 +25,9 @@ describe('① 确定性 hash(text) 嵌入', () => {
     expect(hashEmbedding(TARGET)).toEqual(hashEmbedding(TARGET));
   });
 
-  it('1024 维、L2 归一化（余弦与点积同口径）', () => {
+  it('2560 维、L2 归一化（余弦与点积同口径）', () => {
     const vector = hashEmbedding(TARGET);
-    expect(vector).toHaveLength(1024);
+    expect(vector).toHaveLength(2560);
     const norm = Math.sqrt(vector.reduce((sum, value) => sum + value * value, 0));
     expect(norm).toBeCloseTo(1, 10);
   });
@@ -49,7 +49,7 @@ describe('① 确定性 hash(text) 嵌入', () => {
   it('provider 接口：批内顺序与 tokens 估算', async () => {
     const provider = createHashEmbeddingProvider();
     const result = await provider.embed(['甲', '乙', '甲']);
-    expect(provider.dim).toBe(1024);
+    expect(provider.dim).toBe(2560);
     expect(result.vectors).toHaveLength(3);
     expect(result.vectors[0]).toEqual(result.vectors[2]);
     expect(result.tokensIn).toBeGreaterThan(0);

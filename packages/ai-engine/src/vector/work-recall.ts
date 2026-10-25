@@ -17,7 +17,7 @@
 import type { SqlDb } from '../sql/db';
 import { escapeLike, normalizeQuery } from '../sql/like';
 import { toVectorLiteral } from '../sql/vector';
-import { assertVectorDim } from './dim';
+import { assertVectorDim, VECTOR_SQL_TYPE } from './dim';
 import { RetrievalError } from './errors';
 import { reciprocalRankFusion, type RankedItem, type RankedList } from './rrf';
 import { withVectorSession, type IterativeScanMode, type VectorSessionInfo } from './session';
@@ -113,12 +113,12 @@ async function vectorTrack(
                       c.chapter_no AS chapter_no,
                       c.title AS chapter_title,
                       v.body AS body,
-                      1 - (cv.embedding <=> $${String(params.length - 1)}::vector) AS score
+                      1 - (cv.embedding <=> $${String(params.length - 1)}::${VECTOR_SQL_TYPE}) AS score
                  FROM chunk_vec cv
                  JOIN chapter_versions v ON v.id = cv.chunk_id
                  JOIN chapters c ON c.id = v.chapter_id
                 WHERE ${conditions.join(' AND ')}
-                ORDER BY cv.embedding <=> $${String(params.length - 1)}::vector
+                ORDER BY cv.embedding <=> $${String(params.length - 1)}::${VECTOR_SQL_TYPE}
                 LIMIT $${String(params.length)}`;
   const countSql = `SELECT count(*)::int AS n
                       FROM chunk_vec cv

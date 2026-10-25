@@ -4,7 +4,7 @@
  * 守卫与 `gateway/from-config` 同口径：
  * - `kind` 必须是 `embedding`（chat 配置不能拿来算向量）；
  * - `baseUrl` 必填、Key 不能为空；
- * - 维度取 `capabilities_json.embedding_dim`（或 `dim`），缺省 1024。
+ * - 维度取 `capabilities_json.embedding_dim`（或 `dim`），缺省与列类型同口径（2560）。
  */
 'use strict';
 

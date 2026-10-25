@@ -360,9 +360,9 @@ export function SettingsPage(): ReactElement {
           modelName: draft.model.trim(),
           baseUrl: draft.baseUrl.trim(),
           ...(draft.key.trim() === '' ? {} : { key: draft.key.trim() }),
-          ...(kind === 'chat'
-            ? { capabilities: { context_len: 128000, file_reference: false } }
-            : { capabilities: { dim: 1024 } }),
+          // 嵌入维度不在前端写死：装配侧以 chunk_vec 列类型（2560）为准，
+          // 前端一旦写错（如 1024）会让提供者在装配阶段被静默降级。
+          ...(kind === 'chat' ? { capabilities: { context_len: 128000, file_reference: false } } : {}),
         });
       }
       const chatRecord = saved.chat;

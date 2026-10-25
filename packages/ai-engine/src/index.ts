@@ -96,7 +96,7 @@ export type {
   VectorSearchOptions,
   VectorSearchResult,
 } from './vector/chunk-vec';
-export { assertVectorDim, readVectorDim } from './vector/dim';
+export { assertVectorDim, readVectorDim, VECTOR_COLUMN_DIM, VECTOR_SQL_TYPE } from './vector/dim';
 export type { VectorDimInfo } from './vector/dim';
 export { RetrievalError } from './vector/errors';
 export type { RetrievalErrorCode, RetrievalErrorDetail } from './vector/errors';

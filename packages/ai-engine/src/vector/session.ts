@@ -21,6 +21,13 @@ export interface VectorSessionOptions {
   readonly iterativeScan?: IterativeScanMode;
   /** true = 走精确扫描（关闭三类索引），不设置 HNSW GUC。 */
   readonly exact?: boolean;
+  /**
+   * true = 关闭 Seq Scan（`enable_seqscan=off`）。
+   *
+   * 只给「索引可选择性」验收用：小表上 planner 会理性地选 Seq Scan，
+   * 但那样就无法证明 cast 与 opclass 匹配（写错 opclass 时同样静默退化）。
+   */
+  readonly forceIndex?: boolean;
 }
 
 export interface VectorSessionInfo {
@@ -56,6 +63,7 @@ export async function withVectorSession<T>(
   const efSearch = assertEfSearch(options.efSearch ?? DEFAULT_EF_SEARCH);
   const iterativeScan = options.iterativeScan ?? DEFAULT_ITERATIVE_SCAN;
   const exact = options.exact === true;
+  const forceIndex = options.forceIndex === true && !exact;
   const session = await db.connect();
 
   let gucReady = false;
@@ -105,6 +113,11 @@ export async function withVectorSession<T>(
           },
         );
       }
+      if (forceIndex) {
+        // 排序关掉：只留 HNSW 一条「已排序」访问路径，计划断言才有确定性
+        await session.query('SET enable_seqscan = off');
+        await session.query('SET enable_sort = off');
+      }
       info = { efSearch, iterativeScan: verifiedIterativeScan, exact: false };
     }
 
@@ -117,6 +130,10 @@ export async function withVectorSession<T>(
         await session.query('RESET enable_bitmapscan').catch(() => undefined);
         await session.query('RESET enable_indexonlyscan').catch(() => undefined);
       } else {
+        if (forceIndex) {
+          await session.query('RESET enable_seqscan').catch(() => undefined);
+          await session.query('RESET enable_sort').catch(() => undefined);
+        }
         await session.query('RESET hnsw.ef_search').catch(() => undefined);
         await session.query('RESET hnsw.iterative_scan').catch(() => undefined);
       }
