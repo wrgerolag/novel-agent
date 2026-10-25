@@ -29,10 +29,11 @@ describe('normalizeRerankCandidateLimit', () => {
 });
 
 describe('rerankTimeoutMs', () => {
-  it('按 0.6s/条推导，且夹在 15–60s', () => {
-    expect(rerankTimeoutMs(12)).toBe(15000);
-    expect(rerankTimeoutMs(30)).toBe(18000);
-    expect(rerankTimeoutMs(50)).toBe(30000);
-    expect(rerankTimeoutMs(100)).toBe(60000);
+  it('按 1.5s/条推导，且夹在 20–120s', () => {
+    expect(rerankTimeoutMs(12)).toBe(20000);
+    expect(rerankTimeoutMs(20)).toBe(30000);
+    expect(rerankTimeoutMs(30)).toBe(45000);
+    expect(rerankTimeoutMs(50)).toBe(75000);
+    expect(rerankTimeoutMs(100)).toBe(120000);
   });
 });

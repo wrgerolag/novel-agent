@@ -32,10 +32,10 @@ export const RERANK_CANDIDATE_LIMIT_MIN = 12;
 /** 上限与 `hybridSearch` 的 perRouteLimit 上限（100）对齐，超过没有实际收益。 */
 export const RERANK_CANDIDATE_LIMIT_MAX = 100;
 
-/** 重排超时：CPU 实测约 0.38s/条，按 0.6s/条留余量；至少 15s、最多 60s。 */
-export const RERANK_TIMEOUT_MIN_MS = 15_000;
-export const RERANK_TIMEOUT_PER_CANDIDATE_MS = 600;
-export const RERANK_TIMEOUT_MAX_MS = 60_000;
+/** 重排超时：CPU 实测约 1s/条（qwen3 嵌入 + 50 块约 49s），按 1.5s/条留余量；至少 20s、最多 120s。 */
+export const RERANK_TIMEOUT_MIN_MS = 20_000;
+export const RERANK_TIMEOUT_PER_CANDIDATE_MS = 1_500;
+export const RERANK_TIMEOUT_MAX_MS = 120_000;
 
 /**
  * 上下文 manifest 的段类型白名单（架构 §9.6 / UI-05「会发送哪些内容」同源）。

@@ -852,7 +852,7 @@ export function SettingsPage(): ReactElement {
                               />
                               <span className="muted">
                                 送进重排的块数（{RERANK_CANDIDATE_LIMIT_MIN}–{RERANK_CANDIDATE_LIMIT_MAX}）。CPU
-                                实测 50≈20s/查询、30≈12s；越大越准也越慢。
+                                实测 50≈49s/查询、30≈30s、20≈20s；越大越准也越慢。
                               </span>
                             </div>
                           ) : null}

@@ -362,7 +362,7 @@ describe('S1-UI-05 设置页', () => {
     const rerankPost = modelPosts.find((post) => post.kind === 'rerank') as {
       capabilities: { candidateLimit: number; timeout_ms: number };
     };
-    expect(rerankPost.capabilities).toMatchObject({ candidateLimit: 30, timeout_ms: 18000 });
+    expect(rerankPost.capabilities).toMatchObject({ candidateLimit: 30, timeout_ms: 45000 });
 
     const savedCount = modelPosts.filter((post) => post.kind === 'rerank').length;
     await fill(document.querySelector<HTMLInputElement>('#rerank-candidates') as HTMLInputElement, '5');

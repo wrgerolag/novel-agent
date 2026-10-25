@@ -30,8 +30,8 @@ export interface ResolvedRerank {
 function timeoutOf(config: ModelConfigRecord): number | undefined {
   const raw = config.capabilities?.timeout_ms ?? config.capabilities?.timeoutMs;
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
-  // 上限 60s：再长就不该在章节生成链路里同步等，宁可降级
-  return Math.min(Math.round(raw), 60_000);
+  // 上限 120s：50 块 CPU 实测约 49s，60s 会把默认档误判成超时
+  return Math.min(Math.round(raw), 120_000);
 }
 
 function rank(config: ModelConfigRecord, preferredMode: 'byok' | 'platform'): number {
@@ -62,7 +62,8 @@ export async function resolveRerank(
   const apiKey = vault === null ? null : await vault.get(config.id).catch(() => null);
   const candidateLimit = normalizeRerankCandidateLimit(config.capabilities?.candidateLimit);
   // 没配 timeout_ms 就按候选数推导：固定 15s 会把默认 50 条（CPU 约 20s）判成超时
-  const timeoutMs = timeoutOf(config) ?? rerankTimeoutMs(candidateLimit);
+  // 旧配置可能还写着 15s；按候选数保底，避免静默回退 RRF
+  const timeoutMs = Math.max(timeoutOf(config) ?? 0, rerankTimeoutMs(candidateLimit));
   try {
     const provider = createHttpRerankProvider({
       baseUrl: config.baseUrl as string,
