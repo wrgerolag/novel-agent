@@ -327,6 +327,14 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(typeof (dataOf(parse) as { taskId: string }).taskId).toBe('string');
     await runtime.drain();
 
+    // 嵌入也记账：role=embedding，token 可观测（价目表暂无 embedding 价目，cost=0）
+    const embeddingUsage = await db.pool.query<{ calls: number; tokens: number }>(
+      `SELECT count(*)::int AS calls, COALESCE(SUM(tokens_in), 0)::int AS tokens
+         FROM usage_ledger WHERE role = 'embedding'`,
+    );
+    expect(Number(embeddingUsage.rows[0]?.calls ?? 0)).toBeGreaterThan(0);
+    expect(Number(embeddingUsage.rows[0]?.tokens ?? 0)).toBeGreaterThan(0);
+
     const refs = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/refs` });
     expect(refs.statusCode).toBe(200);
     const refsData = dataOf(refs) as { items: { id: string; status: string; chapterCount: number }[]; count: number };
@@ -1034,6 +1042,21 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(data.degraded).toBe(false);
     expect(data.items.length).toBeGreaterThan(0);
     expect(data.items.some((item) => item.kind === 'ref' || item.kind === 'bible' || item.kind === 'material')).toBe(true);
+
+    // 按书过滤：只返回该书片段；未挂到本作的 id 不越权（返回空）
+    const scoped = await app.inject({
+      method: 'GET',
+      url: `/api/v1/search?work_id=${workId}&q=${encodeURIComponent('林晚')}&kinds=ref&ref_id=${refWithChaptersId}`,
+    });
+    const scopedData = dataOf(scoped) as { items: { source: { refId?: string } }[] };
+    expect(scopedData.items.length).toBeGreaterThan(0);
+    expect(scopedData.items.every((item) => item.source.refId === refWithChaptersId)).toBe(true);
+
+    const foreign = await app.inject({
+      method: 'GET',
+      url: `/api/v1/search?work_id=${workId}&q=林晚&kinds=ref&ref_id=${randomUUID()}`,
+    });
+    expect((dataOf(foreign) as { items: unknown[] }).items).toHaveLength(0);
 
     const missingQ = await app.inject({ method: 'GET', url: `/api/v1/search?work_id=${workId}` });
     expect(missingQ.statusCode).toBe(400);

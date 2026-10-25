@@ -13,6 +13,7 @@ import {
   api,
   ApiError,
   type BibleEntityKind,
+  type RefItem,
   type SearchItemView,
 } from '../api/client';
 import { Button, Chip, Drawer, Skeleton } from '../components';
@@ -69,23 +70,33 @@ export function QuickSearchDrawer({
   const [searched, setSearched] = useState(false);
   const [editing, setEditing] = useState<{ id: string; value: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [refs, setRefs] = useState<readonly RefItem[]>([]);
+  /** `''` = 全部参考书；否则只搜这一本。 */
+  const [refFilter, setRefFilter] = useState('');
+  const refFilterRef = useRef('');
   const lastSeed = useRef('');
 
-  const run = useCallback(async (text: string): Promise<void> => {
-    if (workId === '' || text.trim() === '') return;
-    setLoading(true);
-    setError('');
-    try {
-      const result = await api.searchWork(workId, text.trim(), { k: 12 });
-      setItems(result.items);
-      setDegraded(result.degraded);
-      setSearched(true);
-    } catch (catchError) {
-      setError(catchError instanceof ApiError ? catchError.message : '检索失败');
-    } finally {
-      setLoading(false);
-    }
-  }, [workId]);
+  const run = useCallback(
+    async (text: string, refId = refFilterRef.current): Promise<void> => {
+      if (workId === '' || text.trim() === '') return;
+      setLoading(true);
+      setError('');
+      try {
+        const result = await api.searchWork(workId, text.trim(), {
+          k: 12,
+          ...(refId === '' ? {} : { refId }),
+        });
+        setItems(result.items);
+        setDegraded(result.degraded);
+        setSearched(true);
+      } catch (catchError) {
+        setError(catchError instanceof ApiError ? catchError.message : '检索失败');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [workId],
+  );
 
   // 打开抽屉时按选区词自动检索一次；之后只在回车/按钮时再查，避免逐字符打接口。
   useEffect(() => {
@@ -100,6 +111,16 @@ export function QuickSearchDrawer({
       void run(seedQuery);
     }
   }, [open, seedQuery, run]);
+
+  useEffect(() => {
+    if (!open || workId === '') return;
+    setRefFilter('');
+    refFilterRef.current = '';
+    void api
+      .listRefs(workId)
+      .then((result) => setRefs(result.items))
+      .catch(() => setRefs([]));
+  }, [open, workId]);
 
   const insert = (item: SearchItemView): void => {
     onInsert(`${item.snippet}\n（来源：${sourceLabel(item)}）`);
@@ -141,6 +162,28 @@ export function QuickSearchDrawer({
             检索
           </Button>
         </div>
+        {refs.length === 0 ? null : (
+          <div className="field">
+            <label htmlFor="search-ref-filter">参考书</label>
+            <select
+              id="search-ref-filter"
+              value={refFilter}
+              onChange={(event) => {
+                const value = event.target.value;
+                refFilterRef.current = value;
+                setRefFilter(value);
+                if (query.trim() !== '') void run(query, value);
+              }}
+            >
+              <option value="">全部参考书</option>
+              {refs.map((ref) => (
+                <option key={ref.id} value={ref.id}>
+                  {ref.title}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         {error !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p> : null}
         {degraded ? <p className="muted" data-testid="search-degraded">向量检索已降级，本次只按关键词匹配。</p> : null}
         {loading ? <Skeleton lines={4} label="正在检索" /> : null}

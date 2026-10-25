@@ -61,8 +61,10 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
   const [archive, setArchive] = useState<ArchiveView | null>(null);
   /** 每本的最新档案清单；多于一条时才给按书切换。 */
   const [archiveSummaries, setArchiveSummaries] = useState<readonly ArchiveSummary[]>([]);
-  /** 当前查看的参考书；`null` = 全局最新一份。 */
+  /** 当前查看的参考书；`null` = 全局最新一份（`selectedOwn` 时为自有稿件最新版）。 */
   const [selectedRefId, setSelectedRefId] = useState<string | null>(null);
+  /** 是否查看自有稿件档案（它与 ref_id=NULL 的全局最新是两回事）。 */
+  const [selectedOwn, setSelectedOwn] = useState(false);
   const [refs, setRefs] = useState<readonly RefItem[]>([]);
   /** 参与中的本数与「参考书数量」上限（列表页要解释为什么开不了下一本）。 */
   const [refStats, setRefStats] = useState({ participating: 0, refCount: 3 });
@@ -88,6 +90,13 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
 
   const perBookArchives = useMemo(
     () => archiveSummaries.filter((item) => item.refId !== null),
+    [archiveSummaries],
+  );
+  const ownArchive = useMemo(
+    () =>
+      archiveSummaries.find(
+        (item) => item.refId === null && item.sourceKind === 'own_manuscript',
+      ),
     [archiveSummaries],
   );
 
@@ -116,8 +125,11 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     setLoading(true);
     setError('');
     try {
+      const latestPromise = selectedOwn
+        ? api.getLatestOwnArchive(resolved.id)
+        : api.getLatestArchive(resolved.id, selectedRefId ?? undefined);
       const [latest, refsResult, proposalResult, summaries, latestExtraction] = await Promise.all([
-        api.getLatestArchive(resolved.id, selectedRefId ?? undefined),
+        latestPromise,
         api.listRefs(resolved.id),
         api.listEntityProposals(resolved.id).catch(() => ({ items: [] as readonly EntityProposalView[] })),
         api.listArchives(resolved.id).catch(() => ({ items: [] as readonly ArchiveSummary[] })),
@@ -136,7 +148,7 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     } finally {
       setLoading(false);
     }
-  }, [resolved.id, selectedRefId, applyArchive]);
+  }, [resolved.id, selectedRefId, selectedOwn, applyArchive]);
 
   useEffect(() => {
     void load();
@@ -175,8 +187,16 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
       const detail = await api.getExtractionRun(resolved.id, runId).catch(() => null);
       setRunSummary(detail?.run ?? null);
       setLatestSource(source);
-      // 自有档案不挂书：正在看某本书的档案时，切回「最新一份」才能看到刚抽出的结果
-      if (source === 'own' && selectedRefId !== null) {
+      // 抽完切到对应来源：自有→自有最新；参考书→全局最新，否则会停在旧选择上看不到结果
+      if (source === 'own') {
+        if (!selectedOwn || selectedRefId !== null) {
+          setSelectedOwn(true);
+          setSelectedRefId(null);
+        } else {
+          await load();
+        }
+      } else if (selectedOwn || selectedRefId !== null) {
+        setSelectedOwn(false);
         setSelectedRefId(null);
       } else {
         await load();
@@ -351,16 +371,37 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
             ]}
           />
           <Panel title="档案编辑">
-            {perBookArchives.length < 2 ? null : (
+            {archiveSummaries.length < 2 ? null : (
               <div className="chip-row" role="group" aria-label="按书切换档案">
-                <Chip selected={selectedRefId === null} onClick={() => setSelectedRefId(null)}>
+                <Chip
+                  selected={!selectedOwn && selectedRefId === null}
+                  onClick={() => {
+                    setSelectedOwn(false);
+                    setSelectedRefId(null);
+                  }}
+                >
                   最新一份
                 </Chip>
+                {ownArchive === undefined ? null : (
+                  <Chip
+                    selected={selectedOwn}
+                    onClick={() => {
+                      setSelectedOwn(true);
+                      setSelectedRefId(null);
+                    }}
+                  >
+                    自有稿件 v{String(ownArchive.version)} · {String(ownArchive.characters)} 人物 /{' '}
+                    {String(ownArchive.samples)} 样本
+                  </Chip>
+                )}
                 {perBookArchives.map((item) => (
                   <Chip
                     key={item.id}
-                    selected={item.refId === selectedRefId}
-                    onClick={() => setSelectedRefId(item.refId)}
+                    selected={!selectedOwn && item.refId === selectedRefId}
+                    onClick={() => {
+                      setSelectedOwn(false);
+                      setSelectedRefId(item.refId);
+                    }}
                   >
                     {item.refTitle} v{String(item.version)} · {String(item.characters)} 人物 /{' '}
                     {String(item.samples)} 样本

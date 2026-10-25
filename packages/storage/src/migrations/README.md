@@ -24,10 +24,13 @@
 | `0024_shared_refs.sql` | 参考书共享素材池：`refs` 去 `work_id`（书是库级资产，`file_hash` 全库唯一）、新增 `work_refs(work_id, ref_id, participate)` 承载「哪个作品挂了哪本书」、`ref_chunks` 去冗余 `work_id`、`chunk_vec.work_id` 允许 NULL；存量数据回填关联表（**表数 +1 = 57**） | 是 |
 | `0025_ref_chapter_roles.sql` | 参考书章节角色：`ref_chapters.role`（`content`/`notice`/`front_matter` + CHECK）。`notice`=上架感言/请假/求票，`front_matter`=番茄等导出的「书籍信息+简介」；召回只取 `content`（**表数不变**，存量书需重解析才有标记） | 是 |
 | `0026_model_kind_rerank.sql` | 模型配置 `kind` 增加 `rerank`（重排器不是任务类型，不进 `model_task_routes`；走独立的 `/rerank` 端点，本地服务可无 Key）。**表数不变** | 是 |
+| `0027_entity_proposals_per_ref.sql` | 实体提案按书区分：`entity_proposals.ref_id`（自有稿件 NULL，`ON DELETE CASCADE`）+ 唯一键 `(work_id, ref_id, kind, name) NULLS NOT DISTINCT`（**表数不变**） | 是 |
+| `0028_extraction_run_source.sql` | 抽取运行来源：`archive_extraction_runs.source`（reference/own）。书删除后收据 `ref_id` 会变 NULL，不能再用它判断来源（**表数不变**） | 是 |
+| `0029_usage_role_embedding.sql` | 嵌入计费：`usage_ledger.role` 增加 `embedding`（token 可观测，价目表暂无 embedding 价目 → cost=0；**表数不变**） | 是 |
 
 - 由 `src/migrator.ts` 按文件名排序逐条执行，每条一个事务（PG 的 DDL 可回滚），并把
   `id / checksum / app_version / duration_ms` 写入 `schema_migrations` 账本。
-- 表数口径：**56 = 55 张业务表 + `schema_migrations`**（v1 基线 47 + `exports` + `review_snapshots` + `recovery_candidates` + 0009 三张 + 0011 一张 + 0016 `style_findings`）。`schema_migrations` 由迁移器建，
+- 表数口径：**57 = 56 张业务表 + `schema_migrations`**（v1 基线 47 + `exports` + `review_snapshots` + `recovery_candidates` + 0009 三张 + 0011 一张 + 0016 `style_findings`）。`schema_migrations` 由迁移器建，
   不写进迁移文件——账本只有一处定义，避免与迁移文件里的 DDL 漂移。
 - 断言表数时排除工具表：`WHERE table_schema = current_schema() AND table_name NOT IN ('__drizzle_migrations')`。
 

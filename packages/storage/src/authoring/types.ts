@@ -441,6 +441,8 @@ export interface AuthoringStore {
   deleteRef(id: string): Promise<string | null>;
 
   getLatestArchive(workId: string, refId?: string | null): Promise<ArchiveRecord | null>;
+  /** 自有稿件档案的最新版本（`ref_id IS NULL` 且 `source_kind='own_manuscript'`）。 */
+  getLatestOwnArchive(workId: string): Promise<ArchiveRecord | null>;
   /** 每本参考书的最新档案（`ref_id IS NULL` 的合并/自有档案各算一份），按最近更新排序。 */
   listLatestArchives(workId: string): Promise<readonly ArchiveRecord[]>;
   getArchive(id: string): Promise<ArchiveRecord | null>;

@@ -634,7 +634,9 @@ export interface UsageTotalsView {
 
 export interface UsageView {
   readonly totals: UsageTotalsView;
-  readonly byRole: readonly (UsageTotalsView & { readonly role: 'memory' | 'writer' | 'auditor' })[];
+  readonly byRole: readonly (UsageTotalsView & {
+    readonly role: 'memory' | 'writer' | 'auditor' | 'embedding';
+  })[];
   readonly byModel: readonly (UsageTotalsView & {
     readonly modelId: string | null;
     readonly modelName: string | null;
@@ -1294,6 +1296,14 @@ export const api = {
       throw error;
     }
   },
+  async getLatestOwnArchive(workId: string): Promise<ArchiveView | null> {
+    try {
+      return await request<ArchiveView>('GET', `/works/${workId}/archives/latest?source=own`);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+  },
   /** 每本参考书的最新档案清单（按书分档后档案页用它做切换）。 */
   listArchives(workId: string): Promise<{ items: readonly ArchiveSummary[] }> {
     return request('GET', `/works/${workId}/archives`);
@@ -1465,11 +1475,12 @@ export const api = {
   searchWork(
     workId: string,
     q: string,
-    input: { readonly kinds?: readonly string[]; readonly k?: number } = {},
+    input: { readonly kinds?: readonly string[]; readonly k?: number; readonly refId?: string } = {},
   ): Promise<SearchResponse> {
     const params = new URLSearchParams({ work_id: workId, q });
     if (input.kinds !== undefined) params.set('kinds', input.kinds.join(','));
     if (input.k !== undefined) params.set('k', String(input.k));
+    if (input.refId !== undefined) params.set('ref_id', input.refId);
     return request('GET', `/search?${params.toString()}`);
   },
   /** #17 设定圣经：无圣经时后端 404，速查卡按「尚无设定」处理。 */

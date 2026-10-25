@@ -873,6 +873,19 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         note: ownRecall.note ?? '无查询向量，走词法+实体',
       });
     }
+    // 嵌入也进成本看板：价目表暂无 embedding 价目，cost=0，但 token 可观测
+    if (ownRecall.embedTokensIn > 0 && repos !== null) {
+      await repos.usage
+        .record({
+          workId: chapter.workId,
+          chapterId: chapter.id,
+          role: 'embedding',
+          tokensIn: ownRecall.embedTokensIn,
+          tokensOut: 0,
+          costMicro: 0n,
+        })
+        .catch(() => undefined);
+    }
 
     const context: Parameters<typeof generateChapter>[1]['context'] = {
       modelWindow: MODEL_WINDOW,

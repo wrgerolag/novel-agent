@@ -8,7 +8,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
-import type { ArchiveView, OutlineDetailView, OutlineView } from '../api/client';
+import type { ArchiveSummary, ArchiveView, OutlineDetailView, OutlineView } from '../api/client';
 
 let archive: ArchiveView;
 let outlines: OutlineView[];
@@ -33,6 +33,8 @@ function refRow(id: string, title: string, participate: boolean): Record<string,
 let refRows: Record<string, unknown>[] = [];
 /** 按书分档桩数据：`refId → 该书最新档案`；为空表示没有按书归档的档案。 */
 let archivesByRef: Record<string, ArchiveView> = {};
+/** 自有稿件档案（`ref_id=null` 且 `source_kind=own_manuscript`）。 */
+let ownArchive: ArchiveView | null = null;
 let root: Root | null = null;
 let container: HTMLElement;
 
@@ -70,6 +72,9 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
   const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null;
 
   if (method === 'GET' && path === '/works/w1/archives/latest') {
+    if (url.searchParams.get('source') === 'own') {
+      return ownArchive === null ? failure('E_NOT_FOUND', '尚无自有档案', 404) : json(ownArchive);
+    }
     const refId = url.searchParams.get('ref_id');
     const perBook = refId === null ? null : archivesByRef[refId];
     return json(perBook ?? archive);
@@ -89,20 +94,33 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     });
   }
   if (method === 'GET' && path === '/works/w1/archives') {
-    return json({
-      items: Object.entries(archivesByRef).map(([refId, item]) => ({
-        id: item.id,
-        refId,
-        refTitle: refRows.find((row) => row.id === refId)?.title ?? refId,
-        version: item.version,
+    const items: ArchiveSummary[] = Object.entries(archivesByRef).map(([refId, item]) => ({
+      id: item.id,
+      refId,
+      refTitle: String(refRows.find((row) => row.id === refId)?.title ?? refId),
+      version: item.version,
+      status: 'draft',
+      sourceKind: item.sourceKind,
+      updatedAt: now,
+      characters: item.characters.length,
+      world: item.world.length,
+      samples: 0,
+    }));
+    if (ownArchive !== null) {
+      items.unshift({
+        id: ownArchive.id,
+        refId: null,
+        refTitle: '自有稿件',
+        version: ownArchive.version,
         status: 'draft',
-        sourceKind: item.sourceKind,
+        sourceKind: 'own_manuscript',
         updatedAt: now,
-        characters: item.characters.length,
-        world: item.world.length,
+        characters: ownArchive.characters.length,
+        world: ownArchive.world.length,
         samples: 0,
-      })),
-    });
+      });
+    }
+    return json({ items });
   }
   if (method === 'GET' && path === '/works/w1/refs') {
     return json({
@@ -132,8 +150,8 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     const source =
       body?.source === 'own' || body?.source_kind === 'own_manuscript' ? 'own' : 'reference';
     if (source === 'own') {
-      // 自有档案不挂书：抽完后「最新一份」换成它
-      archive = {
+      // 自有档案不挂书：抽完后走 latest?source=own
+      ownArchive = {
         ...archive,
         id: 'a-own',
         refId: null,
@@ -299,6 +317,7 @@ beforeEach(() => {
     style: { avgSentenceLen: 18.5, sentenceCv: 0.5, dialogueRatio: 0.3, pov: '第三人称', paragraphRhythm: '短句' },
   };
   archivesByRef = {};
+  ownArchive = null;
   refRows = [];
   const payload = {
     genre: '悬疑',
@@ -424,6 +443,41 @@ describe('S1-UI-03 档案页 / 大纲页', () => {
       (call) => call[1]?.method === 'POST' && String(call[0]).endsWith('/works/w1/archives'),
     );
     expect(JSON.parse(String(post?.[1]?.body))).toEqual({ source: 'own' });
+  });
+
+  it('自有稿件档案可按来源切回，不被参考书最新版遮住', async () => {
+    refRows = [refRow('r1', '甲书', true), refRow('r2', '乙书', true)];
+    archivesByRef = {
+      r1: { ...archive, id: 'a-r1', refId: 'r1', plotSummary: '甲书的梗概' },
+      r2: { ...archive, id: 'a-r2', refId: 'r2', plotSummary: '乙书的梗概' },
+    };
+    ownArchive = {
+      ...archive,
+      id: 'a-own',
+      refId: null,
+      sourceKind: 'own_manuscript',
+      plotSummary: '自有梗概',
+    };
+    await renderApp('#/works/w1/archive');
+    await waitFor(
+      () => (document.querySelector<HTMLTextAreaElement>('#archive-plot')?.value ?? '') === '初始梗概',
+    );
+    await waitFor(() =>
+      [...document.querySelectorAll<HTMLButtonElement>('button')].some((button) =>
+        (button.textContent ?? '').includes('自有稿件 v1'),
+      ),
+    );
+
+    await click(chipByText('自有稿件 v1'));
+    await waitFor(
+      () => (document.querySelector<HTMLTextAreaElement>('#archive-plot')?.value ?? '') === '自有梗概',
+    );
+    expect(fetchMock.mock.calls.some((call) => String(call[0]).includes('source=own'))).toBe(true);
+
+    await click(chipByText('最新一份'));
+    await waitFor(
+      () => (document.querySelector<HTMLTextAreaElement>('#archive-plot')?.value ?? '') === '初始梗概',
+    );
   });
 
   it('断点续跑：显示剩余章数，请求带 resume_run_id', async () => {

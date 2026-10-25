@@ -207,6 +207,14 @@ describe('①②③ 生产者补齐 + 召回片段进请求体', () => {
     const row = vectors.rows[0];
     expect(row?.n, '前四章的当前版本都应被嵌入（第 5 章此刻还没有正文）').toBe(4);
     expect(row?.chunk_ids).toContain(versionIds[2]);
+
+    const usage = await db.pool.query<{ calls: number; tokens: number }>(
+      `SELECT count(*)::int AS calls, COALESCE(SUM(tokens_in), 0)::int AS tokens
+         FROM usage_ledger WHERE work_id = $1 AND role = 'embedding'`,
+      [workId],
+    );
+    expect(Number(usage.rows[0]?.calls ?? 0), '补嵌前文要记 usage，否则成本看板看不到').toBeGreaterThan(0);
+    expect(Number(usage.rows[0]?.tokens ?? 0)).toBeGreaterThan(0);
   });
 
   it('召回第 1–3 章的章尾进请求体，且排除上一章第 4 章', async () => {

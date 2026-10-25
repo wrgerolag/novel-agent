@@ -571,7 +571,7 @@ export interface UsageAggregate {
 }
 
 export interface UsageAggregateByRole extends UsageAggregate {
-  readonly role: 'memory' | 'writer' | 'auditor';
+  readonly role: 'memory' | 'writer' | 'auditor' | 'embedding';
 }
 
 export interface UsageAggregateByModel extends UsageAggregate {
@@ -587,7 +587,7 @@ export interface UsageRecordInput {
   readonly generationId?: string | null;
   readonly modelId?: string | null;
   readonly mode?: 'byok' | 'platform' | null;
-  readonly role?: 'memory' | 'writer' | 'auditor' | null;
+  readonly role?: 'memory' | 'writer' | 'auditor' | 'embedding' | null;
   readonly tokensIn: number;
   readonly tokensOut: number;
   readonly cacheHitInputTokens?: number;

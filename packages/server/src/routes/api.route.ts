@@ -420,6 +420,10 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     const query = queryOf(request);
     const refId = typeof query.ref_id === 'string' && query.ref_id !== '' ? query.ref_id : undefined;
     const id = params(request).id ?? '';
+    // `source=own`：取自有稿件档案（ref_id=NULL 的全局最新可能是参考书档案）
+    if (query.source === 'own') {
+      return send(reply, request, await runtime.getLatestOwnArchive(id));
+    }
     return send(
       reply,
       request,
@@ -638,6 +642,7 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
       typeof query.kinds === 'string' && query.kinds !== ''
         ? query.kinds.split(',').map((kind) => kind.trim())
         : undefined;
+    const refId = typeof query.ref_id === 'string' && query.ref_id !== '' ? query.ref_id : undefined;
     return send(
       reply,
       request,
@@ -646,6 +651,7 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
         q: query.q,
         ...(kinds === undefined ? {} : { kinds }),
         ...(intQuery(query.k, 'k') === undefined ? {} : { k: Number(query.k) }),
+        ...(refId === undefined ? {} : { refIds: [refId] }),
       }),
     );
   });

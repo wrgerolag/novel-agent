@@ -152,6 +152,15 @@ describe('从本书章节抽档案', () => {
       [workId],
     );
     expect(characters.rows.map((row) => row.name)).toContain('沈砚');
+
+    const ownLatest = await app.inject({
+      method: 'GET',
+      url: `/api/v1/works/${workId}/archives/latest?source=own`,
+    });
+    expect(ownLatest.statusCode).toBe(200);
+    const ownData = parse(ownLatest).data as { sourceKind: string; refId: string | null };
+    expect(ownData.sourceKind).toBe('own_manuscript');
+    expect(ownData.refId).toBeNull();
   });
 
   it('② 没有正文时 409（source_kind=own_manuscript 同样归一），不落空档案', async () => {

@@ -35,7 +35,12 @@ function rangeTo(option: 'all' | '7d' | '30d'): string | undefined {
   return new Date(Date.now() - days * 24 * 3600 * 1000).toISOString();
 }
 
-const ROLE_LABEL: Record<string, string> = { memory: '记忆官', writer: '主笔', auditor: '巡检官' };
+const ROLE_LABEL: Record<string, string> = {
+  memory: '记忆官',
+  writer: '主笔',
+  auditor: '巡检官',
+  embedding: '嵌入',
+};
 
 export function StatsPage(): ReactElement {
   const { notify } = useToast();

@@ -188,6 +188,8 @@ export interface AuthoringRuntime {
     patch?: Record<string, unknown>,
   ): Promise<Record<string, unknown>>;
   getLatestArchive(workId: string, refId?: string | null): Promise<ArchiveRecord>;
+  /** 自有稿件档案的最新版本（不依赖 ref_id=null 的全局最新）。 */
+  getLatestOwnArchive(workId: string): Promise<ArchiveRecord>;
   /** 每本参考书的最新档案（按书分档）。 */
   listArchives(workId: string): Promise<Record<string, unknown>>;
   saveArchiveVersion(
@@ -245,6 +247,8 @@ export interface AuthoringRuntime {
     q: string;
     kinds?: readonly string[];
     k?: number;
+    /** 只搜这些参考书（仍会与「本作品挂着的书」取交集，不能越权搜别人的书）。 */
+    refIds?: readonly string[];
   }): Promise<{ items: readonly SearchResultItem[]; degraded: boolean; routes: Record<string, unknown> }>;
 
   getAppSettings(): Promise<Record<string, unknown>>;
@@ -995,12 +999,23 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
             logger.warn(`参考书 ${refId} 解析完成但未生成向量（无可用嵌入模型或维度不符）`);
           } else if (pool !== null) {
             try {
-              await embedRefChunks(asSqlDb(pool), {
+              const embedded = await embedRefChunks(asSqlDb(pool), {
                 refId,
                 provider,
                 batchSize: 64,
                 concurrency: 4,
               });
+              if (embedded.tokensIn > 0) {
+                await repos.usage
+                  .record({
+                    workId,
+                    role: 'embedding',
+                    tokensIn: embedded.tokensIn,
+                    tokensOut: 0,
+                    costMicro: 0n,
+                  })
+                  .catch(() => undefined);
+              }
             } catch (error) {
               // 解析本身成功但向量失败：不能把书留在 ready —— 否则 UI 显示可用，
               // 检索却静默降级成词法+实体。标 failed 让人能看见并重试解析。
@@ -1516,6 +1531,15 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       return archive;
     },
 
+    async getLatestOwnArchive(workId) {
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const archive = await store.getLatestOwnArchive(workId);
+      if (archive === null) throw notFoundError(`作品 ${workId} 尚无自有稿件档案`);
+      return archive;
+    },
+
     async listArchives(workId) {
       const store = requireStore();
       const work = await store.getWork(workId);
@@ -1832,10 +1856,14 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       if (kinds.includes('ref')) {
         // 参考书是共享池：全局搜索收窄到「本作品挂着的书」（不限参与开关，搜索是探索性的）
         const attachedRefIds = (await store.listRefs(input.workId)).map((item) => item.id);
-        if (pool !== null && attachedRefIds.length > 0) {
+        const scopedRefIds =
+          input.refIds === undefined
+            ? attachedRefIds
+            : attachedRefIds.filter((refId) => input.refIds?.includes(refId));
+        if (pool !== null && scopedRefIds.length > 0) {
           const queryEmbedding = embedding === null ? null : await embedQuery(embedding, q);
           const result = await hybridSearch(asSqlDb(pool), {
-            refIds: attachedRefIds,
+            refIds: scopedRefIds,
             workId: input.workId,
             query: q,
             ...(queryEmbedding === null ? {} : { queryEmbedding }),

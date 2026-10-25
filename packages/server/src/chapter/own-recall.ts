@@ -38,9 +38,17 @@ export interface OwnRecallOutcome {
   /** 命中的版本 id（写进 manifest 的来源标识）。 */
   readonly versionIds: readonly string[];
   readonly note: string | null;
+  /** 本次补嵌前文消耗的输入 token（调用方写 usage_ledger，role=embedding）。 */
+  readonly embedTokensIn: number;
 }
 
-const EMPTY: OwnRecallOutcome = { items: [], degraded: false, versionIds: [], note: null };
+const EMPTY: OwnRecallOutcome = {
+  items: [],
+  degraded: false,
+  versionIds: [],
+  note: null,
+  embedTokensIn: 0,
+};
 
 /**
  * 章尾片段前缀上「第 N 章」，让模型知道这是前文而不是本章内容。
@@ -74,14 +82,16 @@ export async function recallOwnPassages(
   const db = asSqlDb(deps.pool);
 
   let embedNote: string | null = null;
+  let embedTokensIn = 0;
   if (deps.embedding !== null) {
     try {
       // 只补缺口：刚写完的章节在这里进向量库，下一次生成就召得回
-      await embedCurrentVersions(db, {
+      const embedded = await embedCurrentVersions(db, {
         workId: input.workId,
         provider: deps.embedding,
         limit: EMBED_VERSIONS_PER_RUN,
       });
+      embedTokensIn = embedded.tokensIn;
     } catch (error) {
       embedNote = `本章前文向量补齐失败：${(error as Error).message}`;
       deps.warn?.(embedNote);
@@ -109,10 +119,11 @@ export async function recallOwnPassages(
       degraded: result.degraded,
       versionIds: result.hits.map((hit) => hit.versionId),
       note: embedNote ?? (result.degraded ? '无查询向量，前文召回走词法+实体' : null),
+      embedTokensIn,
     };
   } catch (error) {
     const note = `前文召回失败（已降级，不影响生成）：${(error as Error).message}`;
     deps.warn?.(note);
-    return { ...EMPTY, note };
+    return { ...EMPTY, note, embedTokensIn };
   }
 }

@@ -1235,6 +1235,18 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
       return id === undefined ? null : readArchive(pool, id);
     },
 
+    async getLatestOwnArchive(workId) {
+      const result = await pool.query<{ id: string }>(
+        `SELECT id FROM archives
+          WHERE work_id = $1 AND ref_id IS NULL AND source_kind = 'own_manuscript'
+          ORDER BY version DESC
+          LIMIT 1`,
+        [workId],
+      );
+      const id = result.rows[0]?.id;
+      return id === undefined ? null : readArchive(pool, id);
+    },
+
     async listLatestArchives(workId) {
       const none = `'00000000-0000-0000-0000-000000000000'::uuid`;
       const result = await pool.query<{ id: string }>(

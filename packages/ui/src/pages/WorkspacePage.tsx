@@ -2034,7 +2034,7 @@ export function WorkspacePage({
                             <li><span>总成本</span><span className="mono">{yuan(usage.totals.costMicro)}</span></li>
                             {usage.byRole.map((row) => (
                               <li key={row.role}>
-                                <span>{ROLE_LABELS[row.role]}</span>
+                                <span>{row.role === 'embedding' ? '嵌入' : ROLE_LABELS[row.role]}</span>
                                 <span className="mono">{yuan(row.costMicro)} · {String(row.calls)} 次</span>
                               </li>
                             ))}

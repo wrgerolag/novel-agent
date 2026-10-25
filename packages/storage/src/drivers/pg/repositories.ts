@@ -1298,7 +1298,9 @@ export function createPgRepositories(pool: Pool): {
     },
 
     async aggregateByRole(workId, range) {
-      const result = await db.query<AggregateRow & { role: 'memory' | 'writer' | 'auditor' }>(
+      const result = await db.query<
+        AggregateRow & { role: 'memory' | 'writer' | 'auditor' | 'embedding' }
+      >(
         `SELECT role,
                 COALESCE(SUM(tokens_in), 0)::int AS tokens_in,
                 COALESCE(SUM(tokens_out), 0)::int AS tokens_out,
