@@ -65,6 +65,12 @@ export type { OpenAiEmbeddingOptions } from './embedding/openai-compatible';
 export type { EmbeddingProvider, EmbeddingResult } from './embedding/types';
 export { embedQuery, embedRefChunks } from './embedding/embed-refs';
 export type { EmbedRefsOptions, EmbedRefsResult } from './embedding/embed-refs';
+export {
+  embedCurrentVersions,
+  listVersionsMissingVectors,
+  EMBED_VERSIONS_PER_RUN,
+} from './embedding/embed-versions';
+export type { EmbedVersionsOptions, EmbedVersionsResult } from './embedding/embed-versions';
 
 // ── 检索 / 向量索引（S1-AI-03；ADR-05） ──
 export {
@@ -99,6 +105,17 @@ export type { EntitySearchOptions, EntitySearchResult } from './vector/entity';
 export { coarseChapterSearch } from './vector/coarse';
 export type { CoarseChapterOptions } from './vector/coarse';
 export { hybridSearch } from './vector/hybrid';
+export {
+  workRecallSearch,
+  tailSnippet,
+  RECALL_SNIPPET_CHARS,
+} from './vector/work-recall';
+export type {
+  WorkRecallHit,
+  WorkRecallOptions,
+  WorkRecallResult,
+  WorkRecallRoute,
+} from './vector/work-recall';
 export type {
   HybridHit,
   HybridSearchOptions,

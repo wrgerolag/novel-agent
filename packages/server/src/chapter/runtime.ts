@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import {
   createFakeGateway,
   createFailoverGateway,
+  createHashEmbeddingProvider,
   constraintBundleSections,
   runLlmConsistencyCheck,
   LLM_CHECK_DETECTOR_VERSION,
@@ -27,6 +28,7 @@ import {
   type AiStyleCalibration,
   type AiStyleReport,
   type ChatGateway,
+  type EmbeddingProvider,
   type FailoverCandidate,
   type PriceRule,
 } from '@novel/ai-engine';
@@ -51,6 +53,7 @@ import type { ModelTaskType } from '@novel/shared-types';
 
 import {
   checkPurity,
+  L4_CONTINUATION_TEMPLATE_V2,
   L4_SUGGEST_TEMPLATES,
   negativeListForWorkSetting,
   renderNegativeListByWorkSetting,
@@ -67,11 +70,14 @@ import { budgetView, createBudgetGuard, type BudgetGuard } from '../budget/guard
 import type { AppConfig } from '../config';
 import type { Logger } from '../logger';
 import { resolveChatCandidates } from '../models/resolver';
+import { resolveEmbeddingProvider } from '../models/embedding-factory';
 import {
   createPipelineRuntime,
   type MemoryFileAdapter,
   type PipelineRuntime,
 } from './pipeline';
+import { outlineRecallTerms, recallReferencesForChapter } from './ref-recall';
+import { recallOwnPassages } from './own-recall';
 import { createGenerationHub, type GenerationHub } from './sse-hub';
 
 const MODEL_WINDOW = 128_000;
@@ -110,8 +116,12 @@ export interface ChapterRuntimeOptions {
   readonly llmCheckerGatewayFactory?: () => ChatGateway | null | Promise<ChatGateway | null>;
   /** 文风修订网关（S2-AI-04）：不注入 = 修订接口 503（测试可注入 Fake）。 */
   readonly reviserGatewayFactory?: () => ChatGateway | null | Promise<ChatGateway | null>;
+  /** 续写网关（批次 7 补 3.3）：走 writer 任务路由；不注入 = 续写接口 503。 */
+  readonly continuationGatewayFactory?: () => ChatGateway | null | Promise<ChatGateway | null>;
   /** AI 文风风险校准包（S3-AI-02）：缺省读 `dataDir/style/calibration-v1.json`。 */
   readonly aiStyleCalibrationProvider?: () => AiStyleCalibration | null;
+  /** 嵌入提供方（生成期参考书召回用）：不注入 = 按 `model_configs` 解析；无可用模型则检索降级为词法+实体。 */
+  readonly embedding?: EmbeddingProvider;
 }
 
 export interface StartGenerationResult {
@@ -203,6 +213,10 @@ export interface ChapterRuntime {
   ): Promise<Record<string, unknown>>;
   /** 设定实体 → 章节反查（批次 6.4）：只读影响面，不触发重算。 */
   getEntityImpact(workId: string, input?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** 6.4 补漏：把反查到的章节标为待复核（用户触发，不改正文）。 */
+  markEntityImpactStale(workId: string, input?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** 续写（3.3 消费端）：前情/改变/下一拍/结尾 + 字数，结果不入版本。 */
+  continueScene(chapterId: string, input?: Record<string, unknown>): Promise<Record<string, unknown>>;
   /** 通读模式（批次 7.2）：按章号分页取当前版本正文。 */
   getManuscript(
     workId: string,
@@ -752,16 +766,87 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     const workSettings = await authoringStore.getWorkSettings(chapter.workId).catch(() => null);
     const strength = strengthFromWorkSetting(workSettings?.imitationStrength ?? 'medium');
 
+    // 参与融合的书（勾选 ∩ 已解析 ∩ 按导入顺序前 ref_count 本）：档案样本与片段召回共用同一口径。
+    const participatingRefIds = await authoringStore
+      .listParticipatingRefIds(chapter.workId)
+      .catch(() => [] as readonly string[]);
+
     // L3 样本（FR-05「轻 1–2 / 中 2–3 / 重 3–5」+ P-04 voice anchor + ADR-11「先减样本」）：
-    // 取自参考书档案的文风抽取（S1-AI-04 已约定只出特征与样本、不复述情节）。
-    // 档案缺失或没抽出样本 → 该段为空，空段不写 manifest，不会谎报「用了样本」。
-    const archive = await authoringStore.getLatestArchive(chapter.workId).catch(() => null);
-    const sampleItems = selectSamplesByStrength(archiveStyleSamples(archive?.style?.samples), strength).map(
-      (text, index) => ({
-        id: `sample-${archive?.id ?? 'none'}-${String(index)}`,
-        content: `参考样本 ${String(index + 1)}：${text}`,
-      }),
+    // 档案按书分档后，样本按导入顺序取「参与中的各本最新档案」再截断——
+    // 多本书各有声线，不会被合并端平均成一条。`ref_id IS NULL` 的存量档案仍可用。
+    const latestArchives = await authoringStore
+      .listLatestArchives(chapter.workId)
+      .catch(() => []);
+    const orderedArchives = [
+      ...participatingRefIds.flatMap((refId) => latestArchives.filter((item) => item.refId === refId)),
+      ...latestArchives.filter((item) => item.refId === null),
+    ];
+    const sampleSourceIds = orderedArchives.map((item) => item.id);
+    const sampleItems = selectSamplesByStrength(
+      archiveStyleSamples(orderedArchives.flatMap((item) => item.style?.samples ?? [])),
+      strength,
+    ).map((text, index) => ({
+      id: `sample-${sha256Hex(text).slice(0, 12)}-${String(index)}`,
+      content: `参考样本 ${String(index + 1)}：${text}`,
+    }));
+
+    // 参考书片段（PRD 7.3-B 可选段 + 架构 §8.1 三层检索）：铁律同记忆官——
+    // 嵌入/粗召回/混合检索任何一步失败都只让该段变空，绝不让章节生成失败。
+    const boostTerms = [
+      ...(bible?.characters ?? []).map((character) => character.name),
+      ...(bible?.world ?? []).map((rule) => rule.name),
+    ].filter((name) => name.trim() !== '' && outlineText.includes(name));
+    const embedding =
+      options.embedding ??
+      (config.fakeModel ? createHashEmbeddingProvider() : null) ??
+      (await resolveEmbeddingProvider(repos, options.vault ?? null, {
+        platformKeys: config.platformKeys,
+        onWarn: (message) => logger.warn(message),
+      }).catch(() => null));
+    const refRecall = await recallReferencesForChapter(
+      { pool, embedding, warn: (message) => logger.warn(message) },
+      {
+        workId: chapter.workId,
+        outline: outlineText,
+        summaries: summaryItems.map((item) => item.content),
+        boostTerms,
+        terms: [...outlineRecallTerms(outlineChapter ?? {}), ...boostTerms],
+        refIds: participatingRefIds,
+      },
     );
+    if (refRecall.note !== null || refRecall.degraded) {
+      logger.info('本章参考书片段降级', {
+        chapterNo: chapter.chapterNo,
+        degraded: refRecall.degraded,
+        note: refRecall.note ?? '无查询向量，走词法+实体',
+      });
+    }
+    const referenceItems = refRecall.passages.map((passage) => ({
+      id: passage.id,
+      content: passage.content,
+      priority: passage.priority,
+    }));
+
+    // 召回片段（自有作品前文，PRD 7.3-B 可选段）：排除本章与上一章
+    //（上一章已作为必需段全文注入，再召回一次只会重复占预算）。
+    const ownRecall = await recallOwnPassages(
+      { pool, embedding, warn: (message) => logger.warn(message) },
+      {
+        workId: chapter.workId,
+        outline: outlineText,
+        summaries: summaryItems.map((item) => item.content),
+        terms: [...outlineRecallTerms(outlineChapter ?? {}), ...boostTerms],
+        boostTerms,
+        excludeChapterIds: [chapter.id, previous?.chapterId ?? ''].filter((id) => id !== ''),
+      },
+    );
+    if (ownRecall.note !== null || ownRecall.degraded) {
+      logger.info('本章召回片段降级', {
+        chapterNo: chapter.chapterNo,
+        degraded: ownRecall.degraded,
+        note: ownRecall.note ?? '无查询向量，走词法+实体',
+      });
+    }
 
     const context: Parameters<typeof generateChapter>[1]['context'] = {
       modelWindow: MODEL_WINDOW,
@@ -772,8 +857,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       threads: threadItems,
       summaryDetail: summaryItems,
       material: materialItems,
-      recall: [],
-      reference: [],
+      recall: ownRecall.items,
+      reference: referenceItems,
       samples: sampleItems,
       promptCore: [],
       sourceIds: {
@@ -781,7 +866,9 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         outline: l2.id,
         previous_chapter: previous?.versionId ?? 'none',
         threads: bible?.id ?? 'none',
-        sample: archive?.id ?? 'none',
+        sample: sampleSourceIds.length === 0 ? 'none' : sampleSourceIds.join(','),
+        reference: refRecall.refIds.length === 0 ? 'none' : refRecall.refIds.join(','),
+        recall: ownRecall.versionIds.length === 0 ? 'none' : ownRecall.versionIds.join(','),
       },
     };
 
@@ -2281,6 +2368,32 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       };
     },
 
+    async markEntityImpactStale(workId, input) {
+      const raw = Array.isArray(input?.entities) ? (input.entities as unknown[]) : [];
+      const entities = raw
+        .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+        .map((item) => ({
+          id: typeof item.id === 'string' ? item.id : '',
+          name: typeof item.name === 'string' ? item.name.trim() : '',
+        }))
+        .filter((item) => item.id !== '' && item.name !== '')
+        .slice(0, 100);
+      if (entities.length === 0) throw validationError('entities 至少给一个 {id,name}');
+      const records = await requireStore().findEntityMentions({ workId, entities });
+      const chapterIds = records.flatMap((record) =>
+        record.chapters
+          .filter((chapter) => chapter.chapterId !== null)
+          .map((chapter) => chapter.chapterId as string),
+      );
+      const names = entities.slice(0, 3).map((item) => item.name).join('、');
+      const marked = await requireStore().markChaptersStaleByIds(
+        workId,
+        chapterIds,
+        `设定「${names}${entities.length > 3 ? ' 等' : ''}」变更，需复核`,
+      );
+      return { marked };
+    },
+
     async getManuscript(workId, input) {
       const limit = Math.min(Math.max(input?.limit ?? 20, 1), 200);
       const items = await requireStore().listManuscript({
@@ -2293,6 +2406,70 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         items,
         // 少于要求条数 = 已经到底
         nextFromChapterNo: items.length < limit || last === undefined ? null : last.chapterNo + 1,
+      };
+    },
+
+    async continueScene(chapterId, input) {
+      const store = requireStore();
+      const detail = await store.getChapterDetail(chapterId);
+      if (detail === null) throw notFoundError(`章节 ${chapterId} 不存在`);
+      const current = detail.currentVersion;
+      if (current === null || current.body.trim() === '') {
+        throw new ApiError(409, 'E_STATE_CONFLICT', '本章还没有正文，先写一点再续写');
+      }
+
+      const gatewayFactory = options.continuationGatewayFactory ?? options.gatewayFactory;
+      const gateway = gatewayFactory === undefined ? null : await gatewayFactory();
+      if (gateway === null) {
+        throw new ApiError(503, 'E_KEY_MISSING', '未配置写作模型（chapter_write 任务路由），无法续写', {
+          actionUrl: '/settings/models',
+        });
+      }
+
+      const tail = String(input?.tail ?? '').trim() || current.body.slice(-1200);
+      if (tail.length < 20) throw validationError('结尾片段至少 20 字（或让本章正文更长一些）');
+      const wordTarget = Math.min(Math.max(Number(input?.wordTarget ?? 800), 100), 3000);
+      const summary = String(input?.summary ?? '').trim() || '（作者未填，按上文推断）';
+      const sceneChange = String(input?.sceneChange ?? '').trim() || '（作者未填，按上文推断）';
+      const nextBeat = String(input?.nextBeat ?? '').trim() || '（作者未填，按上文推断）';
+
+      // 模板走版本库（work > global），缺失回落内置 v2
+      const fallback = L4_CONTINUATION_TEMPLATE_V2;
+      const template = await (async (): Promise<string> => {
+        try {
+          const { items } = await requirePrompt().listTemplates(detail.chapter.workId);
+          const candidates = items.filter((item) => item.key === 'L4.continuation');
+          const chosen = candidates.find((item) => item.scope === 'work') ?? candidates.find((item) => item.scope === 'global');
+          const content = chosen?.currentVersion?.content;
+          return typeof content === 'string' && content.trim() !== '' ? content : fallback;
+        } catch {
+          return fallback;
+        }
+      })();
+
+      const content = renderTemplate(
+        template,
+        { summary, sceneChange, nextBeat, tail: tail.slice(-4000), wordTarget },
+        { strict: false },
+      );
+      const startedAt = Date.now();
+      const result = await gateway.streamChat({
+        messages: [
+          { role: 'system', content },
+          { role: 'user', content: `请从下面这段之后继续写，目标约 ${String(wordTarget)} 字：\n${tail.slice(-1200)}` },
+        ],
+        temperature: 0.8,
+      });
+      const text = result.text.trim();
+      if (text === '') {
+        throw new ApiError(502, 'E_CONTINUATION_EMPTY', '模型没有给出续写内容，请重试');
+      }
+      return {
+        text,
+        wordTarget,
+        durationMs: Date.now() - startedAt,
+        // 与局部建议同口径：不入版本、不建 generation（因此也不计费）
+        versionId: null,
       };
     },
 

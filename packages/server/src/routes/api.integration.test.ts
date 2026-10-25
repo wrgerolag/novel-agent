@@ -409,6 +409,91 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(afterVectors.rows[0]?.n ?? 0).toBe(0);
   });
 
+  it('参考书参与融合：逐本开关、数量上限、参数与缺失校验', async () => {
+    // 两本新书：验证「参与中」计数与上限，用例结束时删除，不影响后续检索/档案断言
+    const ids: string[] = [];
+    for (const [index, name] of ['cap-a.txt', 'cap-b.txt'].entries()) {
+      const form = multipartFile({
+        filename: name,
+        content: `第一章 参与测试${String(index)}\n\n这是用于参与融合开关的书${String(index)}。`,
+      });
+      const uploaded = await app.inject({
+        method: 'POST',
+        url: `/api/v1/works/${workId}/refs`,
+        payload: form.payload,
+        headers: form.headers,
+      });
+      const refId = (dataOf(uploaded) as { refId: string }).refId;
+      ids.push(refId);
+      await app.inject({ method: 'POST', url: `/api/v1/refs/${refId}/parse` });
+      await runtime.drain();
+    }
+
+    // 上限压到 1：关掉一本再打开，应被拒（另一本仍占着名额）
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/works/${workId}/settings`,
+      payload: { ref_count: 1 },
+    });
+    const turnOff = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/refs/${ids[0]}`,
+      payload: { participate: false },
+    });
+    expect(turnOff.statusCode).toBe(200);
+    const blocked = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/refs/${ids[0]}`,
+      payload: { participate: true },
+    });
+    expect(blocked.statusCode).toBe(422);
+    expect(errorCode(blocked)).toBe('E_LIMIT_EXCEEDED');
+    const stillList = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/refs` });
+    const still = dataOf(stillList) as {
+      items: { id: string; participate: boolean }[];
+      participating: number;
+      refCount: number;
+    };
+    expect(still.refCount, '列表要回显数量上限，UI 才能解释为什么开不了').toBe(1);
+    expect(still.items.find((item) => item.id === ids[0])?.participate).toBe(false);
+
+    const invalid = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/refs/${ids[1]}`,
+      payload: { participate: 'yes' },
+    });
+    expect(invalid.statusCode).toBe(400);
+    expect(errorCode(invalid)).toBe('E_VALIDATION');
+    const missing = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/refs/${randomUUID()}`,
+      payload: { participate: true },
+    });
+    expect(missing.statusCode).toBe(404);
+
+    // 收尾：恢复上限与主参考书的参与状态，删除两本测试书
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/works/${workId}/settings`,
+      payload: { ref_count: 3 },
+    });
+    const reopened = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/refs/${ids[0]}`,
+      payload: { participate: true },
+    });
+    expect(reopened.statusCode).toBe(200);
+    for (const id of ids) {
+      await app.inject({ method: 'DELETE', url: `/api/v1/refs/${id}` });
+    }
+    const mainRef = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/refs` });
+    const mainData = dataOf(mainRef) as { items: { id: string; participate: boolean }[] };
+    expect(
+      mainData.items.find((item) => item.id === refWithChaptersId)?.participate,
+      '主参考书必须仍在融合集合里，否则后续档案与检索用例的前提就变了',
+    ).toBe(true);
+  });
+
   it('参考书上限：第 11 本返回 422（EX-02）', async () => {
     const created = await app.inject({
       method: 'POST',
@@ -485,6 +570,16 @@ describe('S1-API-01 /api/v1（真库）', () => {
     const extract = await app.inject({ method: 'POST', url: `/api/v1/works/${workId}/archives` });
     expect(extract.statusCode).toBe(202);
     await runtime.drain();
+
+    // 章级归类：逐章梗概必须回填 ref_chapters.summary（架构 §8.1 粗召回此前没有生产者）
+    const summarized = await db.pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n
+         FROM ref_chapters rch
+         JOIN refs r ON r.id = rch.ref_id
+        WHERE r.work_id = $1 AND rch.summary IS NOT NULL AND rch.summary <> ''`,
+      [workId],
+    );
+    expect(Number(summarized.rows[0]?.n ?? 0), '应有章节拿到摘要').toBeGreaterThan(0);
 
     const latest = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/archives/latest` });
     expect(latest.statusCode).toBe(200);

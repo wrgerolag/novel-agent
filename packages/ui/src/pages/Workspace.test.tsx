@@ -30,6 +30,7 @@ let materialPosts: Record<string, unknown>[] = [];
 let materialList: Record<string, unknown>[] = [];
 let suggestRequests: Record<string, unknown>[] = [];
 let replaceRequests: Record<string, unknown>[] = [];
+let continuationRequests: Record<string, unknown>[] = [];
 
 const now = new Date().toISOString();
 
@@ -285,6 +286,10 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     replaceRequests.push(body as Record<string, unknown>);
     return json({ replaced: 1, version: { versionNo: 2, body: '新版正文。' } });
   }
+  if (method === 'POST' && path === '/chapters/c1/continuation') {
+    continuationRequests.push(body as Record<string, unknown>);
+    return json({ text: '她合上抽屉，转身走进雨里。', wordTarget: 800, durationMs: 12 });
+  }
   if (method === 'POST' && path === '/chapters/c1/suggestions') {
     suggestRequests.push(body as Record<string, unknown>);
     return json({
@@ -431,6 +436,7 @@ beforeEach(() => {
   materialPosts = [];
   suggestRequests = [];
   replaceRequests = [];
+  continuationRequests = [];
   materialList = [
     {
       id: 'm1',
@@ -500,6 +506,17 @@ describe('S1-UI-04 工作台', () => {
     expect(outlineLine).toContain('初始正文被改写');
     expect(outlineLine).toContain('章功能 爆发');
     expect(document.querySelector('[data-testid="merge-plan"]')?.textContent).toContain('守夜人第一次察觉潮汐');
+
+    // 6.3 补漏：作者可以手动改「这条挂到哪个章纲条目」，也可以不挂
+    const anchorSelect = document.querySelector<HTMLSelectElement>('select[aria-label="改动 1 的章纲归属"]') as HTMLSelectElement;
+    expect(anchorSelect).not.toBeNull();
+    await act(async () => {
+      anchorSelect.value = 'none';
+      anchorSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await Promise.resolve();
+    });
+    await flush();
+    expect(document.querySelector('[data-testid="merge-outline"]')?.textContent).toContain('章纲未对应');
     const select = document.querySelector<HTMLSelectElement>('select[aria-label="改动 1 的选择"]') as HTMLSelectElement;
     expect(select).not.toBeNull();
     select.value = 'original';
@@ -808,6 +825,35 @@ describe('S1-UI-04 工作台', () => {
     await click(box);
     expect(localStorage.getItem('novel:typewriter')).toBe('1');
     expect(box.checked).toBe(true);
+  }, 20000);
+
+  it('3.3 消费端：续写面板生成预览，插入只走编辑器（不直接写库）', async () => {
+    await renderWorkspace();
+    await click(buttonByText('续写'));
+    await waitFor(() => document.querySelector('#cont-tail') !== null);
+    // 默认带上正文结尾
+    expect((document.querySelector<HTMLTextAreaElement>('#cont-tail') as HTMLTextAreaElement).value).toContain('初始正文');
+    await fill(document.querySelector<HTMLTextAreaElement>('#cont-tail') as HTMLTextAreaElement, '雨落在旧档案馆的瓦上，林晚把最后一封信收进抽屉，她记得这封信的字迹。');
+    await fill(document.querySelector<HTMLInputElement>('#cont-change') as HTMLInputElement, '林晚决定离开');
+    await fill(document.querySelector<HTMLInputElement>('#cont-next') as HTMLInputElement, '让钥匙出现');
+    await click(buttonByText('生成续写'));
+
+    await waitFor(() => document.querySelector('[data-testid="continuation-text"]') !== null);
+    expect(continuationRequests[0]).toMatchObject({
+      sceneChange: '林晚决定离开',
+      nextBeat: '让钥匙出现',
+      wordTarget: 800,
+    });
+    expect(document.body.textContent).toContain('她合上抽屉');
+    // 生成阶段不写版本
+    expect(savedBodies).toHaveLength(0);
+
+    await click(buttonByText('插入到末尾'));
+    const editor = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="章节正文"]') as HTMLTextAreaElement;
+    await waitFor(() => editor.value.includes('她合上抽屉'));
+    expect(editor.value).toContain('初始正文');
+    await waitFor(() => savedBodies.length > 0, 3000);
+    expect(savedBodies[savedBodies.length - 1]).toContain('她合上抽屉');
   }, 20000);
 
   it('批次 5：选中正文唤出局部建议，采纳后写回正文', async () => {

@@ -357,6 +357,16 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     );
   });
 
+  app.patch('/refs/:id', async (request, reply) => {
+    const body = bodyOf(request);
+    if (typeof body.participate !== 'boolean') throw validationError('participate 必须是布尔');
+    return send(
+      reply,
+      request,
+      await runtime.setRefParticipate(params(request).id ?? '', body.participate),
+    );
+  });
+
   app.delete('/refs/:id', async (request, reply) => {
     return send(reply, request, await runtime.deleteRef(params(request).id ?? ''));
   });
@@ -366,8 +376,19 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     return send(reply, request, await runtime.startArchiveExtraction(params(request).id ?? ''), 202);
   });
 
+  app.get('/works/:id/archives', async (request, reply) => {
+    return send(reply, request, await runtime.listArchives(params(request).id ?? ''));
+  });
+
   app.get('/works/:id/archives/latest', async (request, reply) => {
-    return send(reply, request, await runtime.getLatestArchive(params(request).id ?? ''));
+    const query = queryOf(request);
+    const refId = typeof query.ref_id === 'string' && query.ref_id !== '' ? query.ref_id : undefined;
+    const id = params(request).id ?? '';
+    return send(
+      reply,
+      request,
+      refId === undefined ? await runtime.getLatestArchive(id) : await runtime.getLatestArchive(id, refId),
+    );
   });
 
   // ── 抽取运行 / 实体提案（S1-AI-04） ────────────────────────────────────

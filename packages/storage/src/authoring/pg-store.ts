@@ -174,7 +174,11 @@ interface RefRow extends Record<string, unknown> {
   status: string;
   error_code: string | null;
   created_at: Date;
+  participate: boolean;
 }
+
+/** 缺省参与上限（`work_settings` 行不存在时用）；与 PRD FR-05 的 1–10 同口径。 */
+const MAX_PARTICIPATING_REFS = 10;
 
 const toRef = (row: RefRow): RefListRecord => ({
   id: row.id,
@@ -188,11 +192,13 @@ const toRef = (row: RefRow): RefListRecord => ({
   status: row.status,
   errorCode: row.error_code,
   createdAt: row.created_at,
+  participate: row.participate,
 });
 
 interface ArchiveRow extends Record<string, unknown> {
   id: string;
   work_id: string;
+  ref_id: string | null;
   version: number;
   source_kind: ArchiveRecord['sourceKind'];
   status: ArchiveRecord['status'];
@@ -283,6 +289,20 @@ const toArchiveStyle = (row: ArchiveStyleRow | undefined): ArchiveStyleRecord | 
         samples: row.samples_json,
       };
 
+/**
+ * 本书的下一版本号：跨本不互相占号。
+ * `IS NOT DISTINCT FROM` 让 `ref_id IS NULL`（合并档案/自有稿件）也自成序列。
+ */
+async function nextArchiveVersion(q: Queryable, workId: string, refId: string | null): Promise<number> {
+  const result = await q.query<{ version: number }>(
+    `SELECT COALESCE(MAX(version), 0) + 1 AS version
+       FROM archives
+      WHERE work_id = $1 AND ref_id IS NOT DISTINCT FROM $2::uuid`,
+    [workId, refId],
+  );
+  return result.rows[0]?.version ?? 1;
+}
+
 async function readArchive(q: Queryable, id: string): Promise<ArchiveRecord | null> {
   const base = await q.query<ArchiveRow>('SELECT * FROM archives WHERE id = $1', [id]);
   const row = base.rows[0];
@@ -304,6 +324,7 @@ async function readArchive(q: Queryable, id: string): Promise<ArchiveRecord | nu
   return {
     id: row.id,
     workId: row.work_id,
+    refId: row.ref_id ?? null,
     version: row.version,
     sourceKind: row.source_kind,
     status: row.status,
@@ -1049,7 +1070,7 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
     async listRefs(workId) {
       const result = await pool.query<RefRow>(
         `SELECT id, work_id, title, format, file_path, size_bytes, word_count, chapter_count,
-                status, error_code, created_at
+                status, error_code, created_at, participate
            FROM refs WHERE work_id = $1 ORDER BY created_at, id`,
         [workId],
       );
@@ -1064,10 +1085,36 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
       return result.rows[0]?.n ?? 0;
     },
 
+    async setRefParticipate(refId, participate) {
+      const result = await pool.query<{ id: string }>(
+        'UPDATE refs SET participate = $2, updated_at = now() WHERE id = $1 RETURNING id',
+        [refId, participate],
+      );
+      return result.rows[0] !== undefined;
+    },
+
+    async listParticipatingRefIds(workId) {
+      // ref_count 是硬上限：勾选超过上限时按导入顺序取前 N 本，
+      // 而不是悄悄关掉某本书的开关（用户自己的选择不能被程序改掉）。
+      const capResult = await pool.query<{ ref_count: number }>(
+        'SELECT ref_count FROM work_settings WHERE work_id = $1',
+        [workId],
+      );
+      const cap = capResult.rows[0]?.ref_count ?? MAX_PARTICIPATING_REFS;
+      const result = await pool.query<{ id: string }>(
+        `SELECT id FROM refs
+          WHERE work_id = $1 AND participate AND status = 'ready'
+          ORDER BY created_at, id
+          LIMIT ${String(Math.max(1, cap))}`,
+        [workId],
+      );
+      return result.rows.map((row) => row.id);
+    },
+
     async getRef(id) {
       const result = await pool.query<RefRow>(
         `SELECT id, work_id, title, format, file_path, size_bytes, word_count, chapter_count,
-                status, error_code, created_at
+                status, error_code, created_at, participate
            FROM refs WHERE id = $1`,
         [id],
       );
@@ -1127,13 +1174,43 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
       });
     },
 
-    async getLatestArchive(workId) {
-      const result = await pool.query<{ id: string }>(
-        'SELECT id FROM archives WHERE work_id = $1 ORDER BY version DESC LIMIT 1',
-        [workId],
-      );
+    async getLatestArchive(workId, refId) {
+      // 按书分档后 `version` 只在同本内可比，跨本的「最新」必须按时间取
+      const result =
+        refId === undefined
+          ? await pool.query<{ id: string }>(
+              `SELECT id FROM archives
+                WHERE work_id = $1
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1`,
+              [workId],
+            )
+          : await pool.query<{ id: string }>(
+              `SELECT id FROM archives
+                WHERE work_id = $1 AND ref_id IS NOT DISTINCT FROM $2::uuid
+                ORDER BY version DESC
+                LIMIT 1`,
+              [workId, refId],
+            );
       const id = result.rows[0]?.id;
       return id === undefined ? null : readArchive(pool, id);
+    },
+
+    async listLatestArchives(workId) {
+      const none = `'00000000-0000-0000-0000-000000000000'::uuid`;
+      const result = await pool.query<{ id: string }>(
+        `SELECT DISTINCT ON (COALESCE(ref_id, ${none})) id
+           FROM archives
+          WHERE work_id = $1
+          ORDER BY COALESCE(ref_id, ${none}), version DESC`,
+        [workId],
+      );
+      const out: ArchiveRecord[] = [];
+      for (const row of result.rows) {
+        const archive = await readArchive(pool, row.id);
+        if (archive !== null) out.push(archive);
+      }
+      return out.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
     },
 
     async getArchive(id) {
@@ -1142,15 +1219,12 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
 
     async createArchive(workId, input: ArchiveInput) {
       return inTransaction(pool, async (client) => {
-        const versionResult = await client.query<{ version: number }>(
-          'SELECT COALESCE(MAX(version), 0) + 1 AS version FROM archives WHERE work_id = $1',
-          [workId],
-        );
-        const version = versionResult.rows[0]?.version ?? 1;
+        const refId = input.refId ?? null;
+        const version = await nextArchiveVersion(client, workId, refId);
         const inserted = await client.query<{ id: string }>(
-          `INSERT INTO archives (work_id, version, source_kind, status, plot_summary)
-           VALUES ($1, $2, $3, 'draft', $4) RETURNING id`,
-          [workId, version, input.sourceKind ?? 'reference', input.plotSummary ?? null],
+          `INSERT INTO archives (work_id, ref_id, version, source_kind, status, plot_summary)
+           VALUES ($1, $2, $3, $4, 'draft', $5) RETURNING id`,
+          [workId, refId, version, input.sourceKind ?? 'reference', input.plotSummary ?? null],
         );
         const id = inserted.rows[0]?.id;
         if (id === undefined) throw new StateConflictError('archives', '档案插入未返回 id');
@@ -1172,16 +1246,13 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
         if (base.row_version !== expectedRowVersion) {
           throw new RowVersionConflictError('archives', archiveId, expectedRowVersion);
         }
-        const versionResult = await client.query<{ version: number }>(
-          'SELECT COALESCE(MAX(version), 0) + 1 AS version FROM archives WHERE work_id = $1',
-          [base.work_id],
-        );
-        const version = versionResult.rows[0]?.version ?? base.version + 1;
+        const version = await nextArchiveVersion(client, base.work_id, base.ref_id ?? null);
         const inserted = await client.query<{ id: string }>(
-          `INSERT INTO archives (work_id, version, source_kind, status, plot_summary)
-           VALUES ($1, $2, $3, 'draft', $4) RETURNING id`,
+          `INSERT INTO archives (work_id, ref_id, version, source_kind, status, plot_summary)
+           VALUES ($1, $2, $3, $4, 'draft', $5) RETURNING id`,
           [
             base.work_id,
+            base.ref_id ?? null,
             version,
             input.sourceKind ?? base.source_kind,
             input.plotSummary === undefined ? base.plot_summary : input.plotSummary,

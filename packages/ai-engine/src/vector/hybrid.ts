@@ -37,6 +37,13 @@ export interface HybridSearchOptions {
   readonly refId?: string;
   /** 当前章纲命中的人物/地点（融合后加权 1.2）。 */
   readonly boostTerms?: readonly string[];
+  /**
+   * 词项：只喂给词法与实体两路（整串章纲永远不会是正文/实体名的子串，
+   * 不传词项时生成期这两路必然为空）；向量路仍用整串取语义。
+   */
+  readonly terms?: readonly string[];
+  /** 参与融合的书集合（PRD FR-05「参考书数量」的执行位）；不给 = 该作品全部已解析书。 */
+  readonly refIds?: readonly string[];
   readonly skipEntity?: boolean;
   /** 显式要求向量路（未给查询向量时抛 E_EMBEDDING_MISSING，而不是降级）。 */
   readonly requireEmbedding?: boolean;
@@ -124,6 +131,7 @@ export async function hybridSearch(
             ...(options.vectorMode === undefined ? {} : { mode: options.vectorMode }),
             ...(options.chapterIds === undefined ? {} : { chapterIds: options.chapterIds }),
             ...(options.refId === undefined ? {} : { refId: options.refId }),
+            ...(options.refIds === undefined ? {} : { refIds: options.refIds }),
           });
           vectorMs = now() - start;
           return result;
@@ -135,8 +143,10 @@ export async function hybridSearch(
       workId: options.workId,
       query,
       limit: perRouteLimit,
+      ...(options.terms === undefined ? {} : { terms: options.terms }),
       ...(options.chapterIds === undefined ? {} : { chapterIds: options.chapterIds }),
       ...(options.refId === undefined ? {} : { refId: options.refId }),
+      ...(options.refIds === undefined ? {} : { refIds: options.refIds }),
     });
     trigramMs = now() - start;
     return hits;
@@ -149,8 +159,10 @@ export async function hybridSearch(
       workId: options.workId,
       query,
       limit: perRouteLimit,
+      ...(options.terms === undefined ? {} : { terms: options.terms }),
       ...(options.chapterIds === undefined ? {} : { chapterIds: options.chapterIds }),
       ...(options.refId === undefined ? {} : { refId: options.refId }),
+      ...(options.refIds === undefined ? {} : { refIds: options.refIds }),
     });
     entityMs = now() - start;
     return result;

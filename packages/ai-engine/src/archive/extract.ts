@@ -80,6 +80,7 @@ export async function extractArchive(options: ExtractArchiveOptions): Promise<Ex
         tokensOut: 0,
         durationMs: 0,
         errorCode: 'E_ARCHIVE_EMPTY',
+        summary: null,
       };
       receipts.push(receipt);
       skipped.push(chapter.chapterNo);
@@ -153,6 +154,7 @@ export async function extractArchive(options: ExtractArchiveOptions): Promise<Ex
       tokensOut,
       durationMs: Date.now() - startedAt,
       errorCode: ok ? null : (errorCode ?? 'E_ARCHIVE_PARSE'),
+      summary: ok && chapterAcc.plotSummary !== null ? chapterAcc.plotSummary : null,
     };
     receipts.push(receipt);
     await options.onStep?.(receipt);

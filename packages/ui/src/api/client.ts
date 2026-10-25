@@ -91,6 +91,8 @@ export interface RefItem {
   readonly status: 'pending' | 'parsing' | 'ready' | 'failed';
   readonly errorCode: string | null;
   readonly createdAt: string;
+  /** 是否参与融合（档案抽取 + 生成期召回）；数量受设置页「参考书数量」约束。 */
+  readonly participate: boolean;
 }
 
 export interface ArchiveStyle {
@@ -119,6 +121,8 @@ export interface ArchiveWorld {
 export interface ArchiveView {
   readonly id: string;
   readonly workId: string;
+  /** 归属的参考书；`null` = 未按书归档（存量档案或自有稿件档案）。 */
+  readonly refId: string | null;
   readonly version: number;
   readonly rowVersion: number;
   readonly sourceKind: 'reference' | 'own_manuscript';
@@ -126,6 +130,20 @@ export interface ArchiveView {
   readonly characters: readonly ArchiveCharacter[];
   readonly world: readonly ArchiveWorld[];
   readonly style: ArchiveStyle | null;
+}
+
+/** 档案页的按书切换清单（每本一条：本书的最新档案）。 */
+export interface ArchiveSummary {
+  readonly id: string;
+  readonly refId: string | null;
+  readonly refTitle: string;
+  readonly version: number;
+  readonly status: string;
+  readonly sourceKind: 'reference' | 'own_manuscript';
+  readonly updatedAt: string;
+  readonly characters: number;
+  readonly world: number;
+  readonly samples: number;
 }
 
 export interface ChapterItem {
@@ -738,6 +756,25 @@ export interface ManuscriptChapterView {
   readonly body: string;
 }
 
+/** 续写（3.3 消费端）：结果只用于预览插入，不入版本。 */
+export interface ContinuationView {
+  readonly text: string;
+  readonly wordTarget: number;
+  readonly durationMs: number;
+}
+
+/** 备份账本（批次 7 补漏：设置页可见可操作）。 */
+export interface BackupView {
+  readonly id: string;
+  readonly kind: 'manual' | 'daily' | 'pre_upgrade' | 'pre_delete' | string;
+  readonly path: string;
+  readonly sizeBytes: number | null;
+  readonly schemaVersion: number;
+  readonly encrypted: boolean;
+  readonly sha256: string | null;
+  readonly createdAt: string;
+}
+
 /** 9 类任务路由（S2-API-02）。 */
 export interface ModelRouteView {
   readonly taskType: string;
@@ -1030,6 +1067,12 @@ export const api = {
   ): Promise<SuggestView> {
     return request('POST', `/chapters/${chapterId}/suggestions`, input);
   },
+  continueScene(
+    chapterId: string,
+    input: { tail?: string; summary?: string; sceneChange?: string; nextBeat?: string; wordTarget?: number },
+  ): Promise<ContinuationView> {
+    return request('POST', `/chapters/${chapterId}/continuation`, input);
+  },
   proofreadChapter(chapterId: string): Promise<ProofreadView> {
     return request('POST', `/chapters/${chapterId}/proofread`);
   },
@@ -1050,6 +1093,12 @@ export const api = {
     entities: readonly { readonly id: string; readonly name: string }[],
   ): Promise<EntityImpactView> {
     return request('POST', `/works/${workId}/entity-impact`, { entities });
+  },
+  markEntityImpactStale(
+    workId: string,
+    entities: readonly { readonly id: string; readonly name: string }[],
+  ): Promise<{ marked: number }> {
+    return request('POST', `/works/${workId}/entity-impact/mark-stale`, { entities });
   },
   getManuscript(
     workId: string,
@@ -1146,15 +1195,27 @@ export const api = {
     return `${API_BASE}/exports/${id}/download`;
   },
   /** 可读全量导出（批次 7.4）：JSON + Markdown 结构包，直接下载。 */
-  readableExportUrl(workId: string): string {
-    return `${API_BASE}/works/${workId}/readable-export`;
+  readableExportUrl(workId: string, options: { allVersions?: boolean } = {}): string {
+    const suffix = options.allVersions === true ? '?allVersions=1' : '';
+    return `${API_BASE}/works/${workId}/readable-export${suffix}`;
   },
   setArchived(id: string, archived: boolean): Promise<WorkItem> {
     return request('POST', `/works/${id}/${archived ? 'archive' : 'restore'}`);
   },
 
-  listRefs(workId: string): Promise<{ items: readonly RefItem[]; count: number; limit: number }> {
+  listRefs(workId: string): Promise<{
+    items: readonly RefItem[];
+    count: number;
+    limit: number;
+    /** 参与融合且已解析的本数（不是导入总数）。 */
+    participating: number;
+    /** 设置页的「参考书数量」上限。 */
+    refCount: number;
+  }> {
     return request('GET', `/works/${workId}/refs`);
+  },
+  setRefParticipate(refId: string, participate: boolean): Promise<{ refId: string; participate: boolean }> {
+    return request('PATCH', `/refs/${refId}`, { participate });
   },
   uploadRef(workId: string, file: File): Promise<{ refId: string; status: string }> {
     const form = new FormData();
@@ -1191,13 +1252,22 @@ export const api = {
   ): Promise<{ proposal: EntityProposalView; bible: Record<string, unknown> | null }> {
     return request('POST', `/entity-proposals/${id}/${decision}`, patch === undefined ? {} : { patch });
   },
-  async getLatestArchive(workId: string): Promise<ArchiveView | null> {
+  async getLatestArchive(workId: string, refId?: string): Promise<ArchiveView | null> {
     try {
-      return await request<ArchiveView>('GET', `/works/${workId}/archives/latest`);
+      return await request<ArchiveView>(
+        'GET',
+        refId === undefined
+          ? `/works/${workId}/archives/latest`
+          : `/works/${workId}/archives/latest?ref_id=${encodeURIComponent(refId)}`,
+      );
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) return null;
       throw error;
     }
+  },
+  /** 每本参考书的最新档案清单（按书分档后档案页用它做切换）。 */
+  listArchives(workId: string): Promise<{ items: readonly ArchiveSummary[] }> {
+    return request('GET', `/works/${workId}/archives`);
   },
   saveArchive(
     workId: string,
@@ -1313,6 +1383,23 @@ export const api = {
   },
   updateSettings(patch: Record<string, unknown>): Promise<Record<string, unknown>> {
     return request('PUT', '/settings', patch);
+  },
+
+  /** 备份账本列表（含 daily / manual / pre_upgrade / pre_delete）。 */
+  listBackups(): Promise<{ items: readonly BackupView[] }> {
+    return request('GET', '/backups');
+  },
+  createBackup(input: {
+    kind?: 'manual' | 'daily';
+    label?: string;
+    encrypt?: boolean;
+    passphrase?: string;
+  }): Promise<BackupView> {
+    return request('POST', '/backup', input);
+  },
+  /** 整库恢复：用该备份文件覆盖当前全部数据（加密备份必须带口令）。 */
+  restoreBackup(input: { backupId: string; passphrase?: string }): Promise<Record<string, unknown>> {
+    return request('POST', '/restore', input);
   },
 
   createImport(file: File, title?: string): Promise<{ importId: string; workId: string; status: string }> {

@@ -13,6 +13,25 @@ import type { ArchiveView, OutlineDetailView, OutlineView } from '../api/client'
 let archive: ArchiveView;
 let outlines: OutlineView[];
 let l2Detail: OutlineDetailView;
+/** 参考书面板的假数据：`participate` 由 PATCH 改写，用来验逐本开关与数量上限提示。 */
+const REF_CAP = 2;
+function refRow(id: string, title: string, participate: boolean): Record<string, unknown> {
+  return {
+    id,
+    title,
+    format: 'txt',
+    sizeBytes: 1024,
+    wordCount: 1000,
+    chapterCount: 3,
+    status: 'ready',
+    errorCode: null,
+    createdAt: '2026-10-01T00:00:00.000Z',
+    participate,
+  };
+}
+let refRows: Record<string, unknown>[] = [];
+/** 按书分档桩数据：`refId → 该书最新档案`；为空表示没有按书归档的档案。 */
+let archivesByRef: Record<string, ArchiveView> = {};
 let root: Root | null = null;
 let container: HTMLElement;
 
@@ -49,8 +68,51 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
   const method = init?.method ?? 'GET';
   const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null;
 
-  if (method === 'GET' && path === '/works/w1/archives/latest') return json(archive);
-  if (method === 'GET' && path === '/works/w1/refs') return json({ items: [], count: 0, limit: 10 });
+  if (method === 'GET' && path === '/works/w1/archives/latest') {
+    const refId = url.searchParams.get('ref_id');
+    const perBook = refId === null ? null : archivesByRef[refId];
+    return json(perBook ?? archive);
+  }
+  if (method === 'GET' && path === '/works/w1/archives') {
+    return json({
+      items: Object.entries(archivesByRef).map(([refId, item]) => ({
+        id: item.id,
+        refId,
+        refTitle: refRows.find((row) => row.id === refId)?.title ?? refId,
+        version: item.version,
+        status: 'draft',
+        sourceKind: item.sourceKind,
+        updatedAt: now,
+        characters: item.characters.length,
+        world: item.world.length,
+        samples: 0,
+      })),
+    });
+  }
+  if (method === 'GET' && path === '/works/w1/refs') {
+    return json({
+      items: refRows,
+      count: refRows.length,
+      limit: 10,
+      participating: refRows.filter((row) => row.participate === true).length,
+      refCount: REF_CAP,
+    });
+  }
+  const refToggle = /^\/refs\/(r\d)$/u.exec(path);
+  if (method === 'PATCH' && refToggle !== null) {
+    const id = refToggle[1] as string;
+    const next = body?.participate === true;
+    const current = refRows.find((row) => row.id === id);
+    if (next && current?.participate !== true && refRows.filter((row) => row.participate === true).length >= REF_CAP) {
+      return failure(
+        'E_LIMIT_EXCEEDED',
+        `参与融合的参考书已达上限 ${String(REF_CAP)} 本（当前 ${String(REF_CAP)} 本）：先关掉另一本，或到设置页调整「参考书数量」`,
+        422,
+      );
+    }
+    refRows = refRows.map((row) => (row.id === id ? { ...row, participate: next } : row));
+    return json({ refId: id, participate: next });
+  }
   if (method === 'POST' && path === '/works/w1/archives/a1/versions') {
     archive = {
       ...archive,
@@ -134,6 +196,14 @@ function buttonByText(text: string): HTMLButtonElement {
   return button;
 }
 
+function chipByText(fragment: string): HTMLButtonElement {
+  const button = [...document.querySelectorAll<HTMLButtonElement>('button')].find((item) =>
+    (item.textContent ?? '').includes(fragment),
+  );
+  if (button === undefined) throw new Error(`找不到含「${fragment}」的按钮`);
+  return button;
+}
+
 async function click(element: HTMLElement): Promise<void> {
   await act(async () => {
     element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
@@ -176,6 +246,7 @@ beforeEach(() => {
   archive = {
     id: 'a1',
     workId: 'w1',
+    refId: null,
     version: 1,
     rowVersion: 0,
     sourceKind: 'reference',
@@ -184,6 +255,8 @@ beforeEach(() => {
     world: [{ id: 'w1', name: '记忆档案馆', rule: '记忆可存档', taboo: null }],
     style: { avgSentenceLen: 18.5, sentenceCv: 0.5, dialogueRatio: 0.3, pov: '第三人称', paragraphRhythm: '短句' },
   };
+  archivesByRef = {};
+  refRows = [];
   const payload = {
     genre: '悬疑',
     theme: '记忆与身份',
@@ -245,6 +318,46 @@ describe('S1-UI-03 档案页 / 大纲页', () => {
     expect(body.characters[0]?.identity).toBe('记忆档案员');
     expect(body.style.pov).toBe('第一人称');
     expect(archive.version).toBe(2);
+  });
+
+  it('参考书逐本开关参与融合，超出「参考书数量」上限时显示后端原因', async () => {
+    refRows = [refRow('r1', '甲书', true), refRow('r2', '乙书', false), refRow('r3', '丙书', false)];
+    await renderApp('#/works/w1/archive');
+    await waitFor(() => document.body.textContent?.includes('初始梗概') === true);
+    await click(buttonByText('参考书'));
+    expect(document.body.textContent).toContain('参与融合 1/2 本');
+
+    await click(buttonByText('未参与'));
+    await waitFor(() => document.body.textContent?.includes('参与融合 2/2 本') === true);
+
+    // 第三本再开就超上限：原因必须显示出来，不能静默失败
+    await click(buttonByText('未参与'));
+    await waitFor(() => document.body.textContent?.includes('已达上限 2 本') === true);
+    expect(refRows.find((row) => row.id === 'r3')?.participate).toBe(false);
+  });
+
+  it('档案按书分档：每本各一份档案，切书后编辑区换成那本书的档案', async () => {
+    refRows = [refRow('r1', '甲书', true), refRow('r2', '乙书', true)];
+    archivesByRef = {
+      r1: { ...archive, id: 'a-r1', refId: 'r1', plotSummary: '甲书的梗概' },
+      r2: { ...archive, id: 'a-r2', refId: 'r2', plotSummary: '乙书的梗概' },
+    };
+    await renderApp('#/works/w1/archive');
+    await waitFor(() => document.body.textContent?.includes('初始梗概') === true);
+    // 默认展示「最新一份」，两本书的档案各占一个切换位
+    expect(document.querySelector<HTMLTextAreaElement>('#archive-plot')?.value).toBe('初始梗概');
+    await waitFor(() => chipByText('甲书 v1') !== null);
+
+    await click(chipByText('乙书 v1'));
+    await waitFor(
+      () => (document.querySelector<HTMLTextAreaElement>('#archive-plot')?.value ?? '') === '乙书的梗概',
+    );
+    expect(fetchMock.mock.calls.some((call) => String(call[0]).includes('ref_id=r2'))).toBe(true);
+
+    await click(chipByText('甲书 v1'));
+    await waitFor(
+      () => (document.querySelector<HTMLTextAreaElement>('#archive-plot')?.value ?? '') === '甲书的梗概',
+    );
   });
 
   it('L0 十字段必填；改上级使 L2 失效；L2 确认前不可进入创作', async () => {

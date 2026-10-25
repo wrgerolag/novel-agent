@@ -12,6 +12,7 @@ import {
   ApiError,
   type ArchiveCharacter,
   type ArchiveStyle,
+  type ArchiveSummary,
   type ArchiveView,
   type EntityProposalView,
   type ExtractionRunView,
@@ -58,7 +59,13 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
   const { notify } = useToast();
   const resolved = useResolvedWorkId(workId);
   const [archive, setArchive] = useState<ArchiveView | null>(null);
+  /** 每本的最新档案清单；多于一条时才给按书切换。 */
+  const [archiveSummaries, setArchiveSummaries] = useState<readonly ArchiveSummary[]>([]);
+  /** 当前查看的参考书；`null` = 全局最新一份。 */
+  const [selectedRefId, setSelectedRefId] = useState<string | null>(null);
   const [refs, setRefs] = useState<readonly RefItem[]>([]);
+  /** 参与中的本数与「参考书数量」上限（列表页要解释为什么开不了下一本）。 */
+  const [refStats, setRefStats] = useState({ participating: 0, refCount: 3 });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -74,6 +81,11 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     avgSentenceLen: '',
     dialogueRatio: '',
   });
+
+  const perBookArchives = useMemo(
+    () => archiveSummaries.filter((item) => item.refId !== null),
+    [archiveSummaries],
+  );
 
   const applyArchive = useCallback((value: ArchiveView | null): void => {
     setArchive(value);
@@ -93,24 +105,42 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     setLoading(true);
     setError('');
     try {
-      const [latest, refsResult, proposalResult] = await Promise.all([
-        api.getLatestArchive(resolved.id),
+      const [latest, refsResult, proposalResult, summaries] = await Promise.all([
+        api.getLatestArchive(resolved.id, selectedRefId ?? undefined),
         api.listRefs(resolved.id),
         api.listEntityProposals(resolved.id).catch(() => ({ items: [] as readonly EntityProposalView[] })),
+        api.listArchives(resolved.id).catch(() => ({ items: [] as readonly ArchiveSummary[] })),
       ]);
       applyArchive(latest);
+      setArchiveSummaries(summaries.items);
       setRefs(refsResult.items);
+      setRefStats({ participating: refsResult.participating, refCount: refsResult.refCount });
       setProposals(proposalResult.items);
     } catch (catchError) {
       setError(errorText(catchError, '档案加载失败'));
     } finally {
       setLoading(false);
     }
-  }, [resolved.id, applyArchive]);
+  }, [resolved.id, selectedRefId, applyArchive]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  /** 逐本开关是否参与融合；超出「参考书数量」上限时后端返回明确原因，这里原样显示。 */
+  const toggleRef = async (ref: RefItem): Promise<void> => {
+    if (resolved.id === '') return;
+    setError('');
+    try {
+      await api.setRefParticipate(ref.id, !ref.participate);
+      const result = await api.listRefs(resolved.id);
+      setRefs(result.items);
+      setRefStats({ participating: result.participating, refCount: result.refCount });
+      notify('参与状态已更新', `《${ref.title}》已${ref.participate ? '退出' : '加入'}融合`);
+    } catch (catchError) {
+      setError(errorText(catchError, '参与状态更新失败'));
+    }
+  };
 
   const extract = async (): Promise<void> => {
     if (resolved.id === '') return;
@@ -273,6 +303,23 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
             ]}
           />
           <Panel title="档案编辑">
+            {perBookArchives.length < 2 ? null : (
+              <div className="chip-row" role="group" aria-label="按书切换档案">
+                <Chip selected={selectedRefId === null} onClick={() => setSelectedRefId(null)}>
+                  最新一份
+                </Chip>
+                {perBookArchives.map((item) => (
+                  <Chip
+                    key={item.id}
+                    selected={item.refId === selectedRefId}
+                    onClick={() => setSelectedRefId(item.refId)}
+                  >
+                    {item.refTitle} v{String(item.version)} · {String(item.characters)} 人物 /{' '}
+                    {String(item.samples)} 样本
+                  </Chip>
+                ))}
+              </div>
+            )}
             <Tabs
               label="档案分类"
               items={[
@@ -376,11 +423,27 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
                   id: 'refs',
                   label: '参考书',
                   content: refs.length === 0 ? <p>当前作品没有参考书。</p> : (
-                    <ul className="list-plain">
-                      {refs.map((ref) => (
-                        <li key={ref.id}><span>{ref.title}</span><span className="muted">{ref.status === 'ready' ? '已解析' : ref.status} · {ref.chapterCount} 章</span></li>
-                      ))}
-                    </ul>
+                    <>
+                      <p className="muted">
+                        参与融合 {String(refStats.participating)}/{String(refStats.refCount)} 本；上限来自设置页「参考书数量」，只有参与中的书才进档案抽取与生成召回
+                      </p>
+                      <ul className="list-plain">
+                        {refs.map((ref) => (
+                          <li key={ref.id}>
+                            <span>{ref.title}</span>
+                            <span className="muted">{ref.status === 'ready' ? '已解析' : ref.status} · {ref.chapterCount} 章</span>
+                            <Button
+                              size="sm"
+                              variant={ref.participate ? 'primary' : 'ghost'}
+                              disabled={ref.status !== 'ready'}
+                              onClick={() => void toggleRef(ref)}
+                            >
+                              {ref.participate ? '参与中' : '未参与'}
+                            </Button>
+                          </li>
+                        ))}
+                      </ul>
+                    </>
                   ),
                 },
               ]}

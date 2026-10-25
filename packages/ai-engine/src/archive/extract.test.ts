@@ -79,6 +79,9 @@ describe('① 跨章合并', () => {
 
     expect(receipts).toHaveLength(2);
     expect(receipts.every((receipt) => receipt.status === 'done')).toBe(true);
+    // 逐章梗概随收据带出：它是 `ref_chapters.summary`（架构 §8.1 粗召回）唯一零成本生产者
+    expect(receipts[0]?.summary).toBe('林晚到档案馆见沈鸦');
+    expect(receipts[1]?.summary).toBe('两人在档案馆对坐');
 
     const lin = extraction.characters.find((character) => character.name === '林晚');
     expect(lin?.aliases).toEqual(['晚丫头']);
@@ -120,6 +123,8 @@ describe('③ 连续失败跳过整章', () => {
     expect(receipts[0]?.status).toBe('skipped');
     expect(receipts[0]?.errorCode).toBe('E_ARCHIVE_PARSE');
     expect(receipts[0]?.characters).toBe(0);
+    // 失败章不产出梗概：否则 server 会拿脏数据覆盖该章原有 summary
+    expect(receipts[0]?.summary).toBeNull();
     expect(skippedChapters).toEqual([1]);
     // 第 1 章失败不入库：只剩第 2 章的人物
     expect(extraction.characters.every((character) => character.firstChapterNo === 2 || character.firstChapterNo === null)).toBe(true);

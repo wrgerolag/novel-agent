@@ -394,6 +394,11 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     );
   });
 
+  // 续写（3.3 消费端）：结果只回面板，不写版本、不建 generation。
+  app.post('/chapters/:id/continuation', async (request, reply) => {
+    return send(reply, request, await runtime.continueScene(params(request).id ?? '', bodyOf(request)));
+  });
+
   // 通读模式（批次 7.2）：按章号分页取当前版本正文，只读。
   app.get('/works/:id/manuscript', async (request, reply) => {
     const query = queryOf(request);
@@ -412,6 +417,11 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
   // 设定实体 → 章节反查（批次 6.4）：改设定前先看这处改动会碰到哪几章。
   app.post('/works/:id/entity-impact', async (request, reply) => {
     return send(reply, request, await runtime.getEntityImpact(params(request).id ?? '', bodyOf(request)));
+  });
+
+  // 6.4 补漏：把反查到的章节标为待复核（用户点击才执行，不自动改稿）。
+  app.post('/works/:id/entity-impact/mark-stale', async (request, reply) => {
+    return send(reply, request, await runtime.markEntityImpactStale(params(request).id ?? '', bodyOf(request)));
   });
 
   // 确定性校对（批次 6.1）：零 token，结果进 style_findings

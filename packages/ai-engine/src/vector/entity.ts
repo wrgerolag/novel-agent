@@ -20,6 +20,17 @@ export interface EntitySearchOptions {
   readonly chapterIds?: readonly string[];
   readonly refId?: string;
   readonly maxNames?: number;
+  /**
+   * 词项（生成期传整段章纲时必需）。
+   *
+   * 实体名匹配补一个反方向：**查询/词项里包含实体名**。原口径「名字包含整串查询」
+   * 只适合用户打关键词（打「沈」命中「沈砚」），章纲整段永远不包含在任何一个名字里，
+   * 于是生成期实体路必然为空。用 `strpos` 而不是 `ILIKE`：实体名是数据侧，
+   * 名字里出现 `%`/`_` 不能被当成模式。
+   */
+  readonly terms?: readonly string[];
+  /** 参与融合的书集合（`refs.participate`）。 */
+  readonly refIds?: readonly string[];
 }
 
 export interface EntitySearchResult {
@@ -56,17 +67,25 @@ export async function entitySearch(
           FROM bible_characters bc
           JOIN story_bible sb ON sb.id = bc.bible_id
          WHERE sb.work_id = $1::uuid
-           AND bc.name ILIKE '%' || $2 || '%' ESCAPE '\\'
+           AND bc.name <> ''
+           AND (bc.name ILIKE '%' || $2 || '%' ESCAPE '\\' OR strpos($4, lower(bc.name)) > 0)
         UNION
         SELECT ac.name AS name
           FROM archive_characters ac
           JOIN archives a ON a.id = ac.archive_id
          WHERE a.work_id = $1::uuid
-           AND ac.name ILIKE '%' || $2 || '%' ESCAPE '\\'
+           AND ac.name <> ''
+           AND (ac.name ILIKE '%' || $2 || '%' ESCAPE '\\' OR strpos($4, lower(ac.name)) > 0)
      ) matched
      ORDER BY length(name) DESC, name ASC
      LIMIT $3`,
-    [options.workId, escapeLike(query), maxNames],
+    [
+      options.workId,
+      escapeLike(query),
+      maxNames,
+      // 反方向匹配的「串」：整段查询 + 词项，原样小写（strpos 不做模式解析）
+      normalizeQuery([query, ...(options.terms ?? [])].join(' ')).toLowerCase(),
+    ],
   );
   const names = namesResult.rows.map((row) => row.name);
   if (names.length === 0) return { names: [], hits: [] };
@@ -85,6 +104,10 @@ export async function entitySearch(
     if (options.refId !== undefined) {
       params.push(options.refId);
       conditions.push(`rc.ref_id = $${String(params.length)}::uuid`);
+    }
+    if (options.refIds !== undefined) {
+      params.push(options.refIds);
+      conditions.push(`rc.ref_id = ANY($${String(params.length)}::uuid[])`);
     }
 
     const result = await db.query<EntityChunkRow>(

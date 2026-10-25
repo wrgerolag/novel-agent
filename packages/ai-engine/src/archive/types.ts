@@ -76,6 +76,12 @@ export interface ExtractionStepReceipt {
   readonly tokensOut: number;
   readonly durationMs: number;
   readonly errorCode: string | null;
+  /**
+   * 本章剧情梗概（段级 `plotSummary` 拼接结果）。
+   * 带它出来是为了零额外调用地回填 `ref_chapters.summary`——架构 §8.1 的
+   * 「章节摘要粗召回」缺的就是这个生产者。
+   */
+  readonly summary: string | null;
 }
 
 export interface ExtractArchiveOptions {

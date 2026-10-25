@@ -194,6 +194,23 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
     void loadImpact();
   }, [tab, loadImpact]);
 
+  const markImpactStale = async (): Promise<void> => {
+    const entities = [...(bible?.characters ?? []), ...(bible?.world ?? [])].map((item) => ({
+      id: item.id,
+      name: item.name,
+    }));
+    if (entities.length === 0) return;
+    try {
+      const result = await api.markEntityImpactStale(resolved.id, entities);
+      notify(
+        `已标记 ${String(result.marked)} 章待复核`,
+        '只加待复核标记，不改正文；工作台章节树会显示红点',
+      );
+    } catch (catchError) {
+      notify('标记失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
+    }
+  };
+
   const characters = bible?.characters ?? [];
   const world = bible?.world ?? [];
   const timeline = bible?.timeline ?? [];
@@ -440,6 +457,13 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
                     <Button disabled={impactBusy} onClick={() => void loadImpact()}>
                       {impactBusy ? '扫描中…' : '重新扫描'}
                     </Button>
+                    <Button
+                      disabled={impactBusy || characters.length + world.length === 0}
+                      onClick={() => void markImpactStale()}
+                    >
+                      标记受影响章节待复核
+                    </Button>
+                    <p className="muted">只加「待复核」标记（工作台章节树红点），不会自动改正文或重算章纲。</p>
                   </div>
                 ),
               },

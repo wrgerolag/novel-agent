@@ -28,6 +28,7 @@ const patches: Record<string, unknown>[] = [];
 const created: Record<string, unknown>[] = [];
 const deleted: string[] = [];
 const impactRequests: Record<string, unknown>[] = [];
+const staleRequests: Record<string, unknown>[] = [];
 
 function bible(): Record<string, unknown> {
   const stamp = `v${String(version)}`;
@@ -49,6 +50,7 @@ function seed(): void {
   created.length = 0;
   deleted.length = 0;
   impactRequests.length = 0;
+  staleRequests.length = 0;
   threads = [
     // 第 3 章埋、计划第 10 章回收，但已经写到第 12 章还没回收 → 逾期
     { id: 't1', label: '一箱记号浮标', setChapterNo: 3, plannedPayoffChapterNo: 10, status: 'open', notes: '父亲失踪前最后一次补给的可疑物品' },
@@ -85,6 +87,10 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     return json({ id: WORK, title: '灯塔守夜人', genre: '悬疑', status: 'writing', rowVersion: 0 });
   }
   if (method === 'GET' && path === `/works/${WORK}/bible`) return json(bible());
+  if (method === 'POST' && path === `/works/${WORK}/entity-impact/mark-stale`) {
+    staleRequests.push(body as Record<string, unknown>);
+    return json({ marked: 2 });
+  }
   if (method === 'POST' && path === `/works/${WORK}/entity-impact`) {
     impactRequests.push(body as Record<string, unknown>);
     return json({
@@ -319,5 +325,16 @@ describe('线索板（设定圣经）', () => {
     expect(links.some((anchor) => anchor.getAttribute('href')?.endsWith('/workspace/5'))).toBe(true);
     expect(container.textContent ?? '').toContain('（章纲）');
     expect(container.textContent ?? '').toContain('正文与章纲里都还没出现这个名字');
+  });
+
+  it('6.4 补漏：一键把受影响章节标为待复核', async () => {
+    await click(buttonByText('依赖'));
+    await waitFor(() => impactRequests.length === 1);
+    await waitFor(() => (container.textContent ?? '').includes('影响 2 章'));
+    await click(buttonByText('标记受影响章节待复核'));
+    await waitFor(() => staleRequests.length === 1);
+    expect((staleRequests[0]?.entities as { name: string }[]).map((item) => item.name).sort()).toEqual(['沈砚', '灯塔运转']);
+    await waitFor(() => (container.textContent ?? '').includes('已标记 2 章待复核'));
+    expect(container.textContent ?? '').toContain('不会自动改正文或重算章纲');
   });
 });

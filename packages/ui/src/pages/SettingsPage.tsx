@@ -15,6 +15,7 @@ import {
   api,
   ApiError,
   type AbTestView,
+  type BackupView,
   type ChapterItem,
   type ModelConfigView,
   type PipelineView,
@@ -32,6 +33,13 @@ import {
   missingCapabilities,
 } from '../lib/pipeline-capabilities';
 import { diffLines, similarityOf } from '../lib/line-diff';
+
+const BACKUP_KIND_LABEL: Record<string, string> = {
+  manual: '手动备份',
+  daily: '每日自动',
+  pre_upgrade: '升级前',
+  pre_delete: '删除前',
+};
 
 const SEGMENT_LABELS: Record<string, string> = {
   bible: '设定圣经（人物/世界观/时间线/伏笔）',
@@ -151,6 +159,13 @@ export function SettingsPage(): ReactElement {
 
   const [exfiltrationAck, setExfiltrationAck] = useState(false);
   const [backupEncrypt, setBackupEncrypt] = useState(false);
+  /** 批次 7 补漏：备份列表 / 手动备份 / 恢复入口（此前只有 API，界面上看不到）。 */
+  const [backups, setBackups] = useState<readonly BackupView[]>([]);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupError, setBackupError] = useState('');
+  const [backupPassphrase, setBackupPassphrase] = useState('');
+  const [restoreTarget, setRestoreTarget] = useState<BackupView | null>(null);
+  const [restoreConfirm, setRestoreConfirm] = useState('');
   const [workSettings, setWorkSettings] = useState<WorkSettingsView | null>(null);
   const [refCount, setRefCount] = useState('3');
   const [strength, setStrength] = useState<'light' | 'medium' | 'heavy'>('medium');
@@ -558,6 +573,67 @@ export function SettingsPage(): ReactElement {
       notify('保存失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
     }
   };
+
+  const loadBackups = useCallback(async (): Promise<void> => {
+    setBackupBusy(true);
+    setBackupError('');
+    try {
+      const { items } = await api.listBackups();
+      setBackups(items);
+    } catch (catchError) {
+      setBackupError(catchError instanceof ApiError ? catchError.message : '备份列表读取失败');
+    } finally {
+      setBackupBusy(false);
+    }
+  }, []);
+
+  const makeBackup = useCallback(async (encrypt: boolean): Promise<void> => {
+    if (encrypt && backupPassphrase.trim() === '') {
+      setBackupError('加密备份要先填口令；口令丢失等于数据丢失');
+      return;
+    }
+    setBackupBusy(true);
+    setBackupError('');
+    try {
+      await api.createBackup({
+        kind: 'manual',
+        label: '手动备份',
+        ...(encrypt ? { encrypt: true, passphrase: backupPassphrase } : {}),
+      });
+      const { items } = await api.listBackups();
+      setBackups(items);
+      notify('备份完成', encrypt ? '加密备份已生成；口令请另行保存' : '已生成手动备份');
+    } catch (catchError) {
+      setBackupError(catchError instanceof ApiError ? catchError.message : '备份失败');
+    } finally {
+      setBackupBusy(false);
+    }
+  }, [backupPassphrase, notify]);
+
+  const runRestore = useCallback(async (): Promise<void> => {
+    if (restoreTarget === null || restoreConfirm !== '恢复') return;
+    setBackupBusy(true);
+    setBackupError('');
+    try {
+      await api.restoreBackup({
+        backupId: restoreTarget.id,
+        ...(backupPassphrase.trim() === '' ? {} : { passphrase: backupPassphrase }),
+      });
+      setRestoreTarget(null);
+      setRestoreConfirm('');
+      notify('恢复完成', '界面数据已按该备份替换，请重新打开作品确认');
+      await loadBackups();
+    } catch (catchError) {
+      setBackupError(catchError instanceof ApiError ? catchError.message : '恢复失败（当前库未被改动）');
+    } finally {
+      setBackupBusy(false);
+    }
+  }, [backupPassphrase, loadBackups, notify, restoreConfirm, restoreTarget]);
+
+  // 进「数据」Tab 才拉备份列表：首屏不为它多打一次接口
+  useEffect(() => {
+    if (tab === 'data') void loadBackups();
+  }, [tab, loadBackups]);
 
   const commands = useMemo(
     () => [
@@ -1156,6 +1232,85 @@ export function SettingsPage(): ReactElement {
                         备份加密（默认关闭；口令丢失=数据丢失）
                       </label>
                     </div>
+
+                    <h3>备份与恢复</h3>
+                    <p className="muted">
+                      每日自动备份只保留最近 7 份；升级前与删除前的备份不参与这个保留数，不会被自动清掉。
+                    </p>
+                    <div className="row">
+                      <Button variant="ghost" disabled={backupBusy} onClick={() => void loadBackups()}>
+                        刷新列表
+                      </Button>
+                      <Button variant="primary" disabled={backupBusy} onClick={() => void makeBackup(false)}>
+                        {backupBusy ? '处理中…' : '立即备份'}
+                      </Button>
+                      <input
+                        aria-label="加密备份口令"
+                        type="password"
+                        value={backupPassphrase}
+                        onChange={(event) => setBackupPassphrase(event.target.value)}
+                        placeholder="留空则不加密"
+                      />
+                      <Button
+                        variant="ghost"
+                        disabled={backupBusy || backupPassphrase.trim() === ''}
+                        onClick={() => void makeBackup(true)}
+                      >
+                        加密备份
+                      </Button>
+                    </div>
+                    {backupError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{backupError}</p> : null}
+                    {backups.length === 0 ? (
+                      <p className="muted">还没有备份记录。</p>
+                    ) : (
+                      <ul className="list-plain" aria-label="备份列表">
+                        {backups.map((item) => (
+                          <li key={item.id} data-testid="backup-item">
+                            <span>{BACKUP_KIND_LABEL[item.kind] ?? item.kind}</span>
+                            <span className="muted mono">{item.createdAt.slice(0, 16).replace('T', ' ')}</span>
+                            <span className="muted mono">
+                              {item.sizeBytes === null ? '—' : `${(item.sizeBytes / 1024).toFixed(0)} KB`}
+                              {item.encrypted ? ' · 已加密' : ''}
+                            </span>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={restoreTarget !== null}
+                              onClick={() => {
+                                setRestoreTarget(item);
+                                setRestoreConfirm('');
+                                setBackupError('');
+                              }}
+                            >
+                              恢复到此份
+                            </Button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {restoreTarget === null ? null : (
+                      <div className="stack" role="dialog" aria-label="恢复确认">
+                        <p style={{ color: 'var(--accent-ink)' }}>
+                          恢复会**覆盖当前全部作品与设定**。输入「恢复」两字确认。
+                        </p>
+                        <input
+                          aria-label="恢复确认词"
+                          value={restoreConfirm}
+                          onChange={(event) => setRestoreConfirm(event.target.value)}
+                          placeholder="恢复"
+                        />
+                        <div className="row">
+                          <Button variant="ghost" onClick={() => setRestoreTarget(null)}>取消</Button>
+                          <Button
+                            variant="primary"
+                            disabled={restoreConfirm !== '恢复' || backupBusy}
+                            onClick={() => void runRestore()}
+                          >
+                            确认恢复
+                          </Button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ),
               },

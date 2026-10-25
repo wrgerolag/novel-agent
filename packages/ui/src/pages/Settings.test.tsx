@@ -58,6 +58,10 @@ const promptTemplate: any = {
 const workPatches: Record<string, unknown>[] = [];
 const modelTests: Record<string, unknown>[] = [];
 let modelsStore: Record<string, unknown>[] = [];
+/** 备份管理（批次 7 补漏）：账本、POST /backup 与 POST /restore 的请求记录。 */
+const backupPosts: Record<string, unknown>[] = [];
+const restorePosts: Record<string, unknown>[] = [];
+let backupsStore: Record<string, unknown>[] = [];
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify({ code: 0, data, message: '' }), {
@@ -193,6 +197,31 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     }
     return json({ ok: true, violations: [] });
   }
+  if (method === 'GET' && path === '/backups') {
+    return json({ items: backupsStore });
+  }
+  if (method === 'POST' && path === '/backup') {
+    backupPosts.push(body ?? {});
+    backupsStore = [
+      {
+        id: `bk-${String(backupPosts.length)}`,
+        kind: String(body?.kind ?? 'manual'),
+        path: '/data/backups/dump.dump',
+        sizeBytes: 2048,
+        schemaVersion: 2,
+        encrypted: body?.encrypt === true,
+        sha256: 'ab'.repeat(32),
+        createdAt: '2026-10-24T09:00:00.000Z',
+      },
+      ...backupsStore,
+    ];
+    return json(backupsStore[0], 201);
+  }
+  if (method === 'POST' && path === '/restore') {
+    restorePosts.push(body ?? {});
+    if (String(body?.backupId ?? '') === '') return failure('E_VALIDATION', 'backupId 必传', 400);
+    return json({ restored: true, backupId: String(body?.backupId ?? '') });
+  }
   return failure('E_NOT_FOUND', `未覆盖的 mock 路由：${method} ${path}`, 404);
 });
 
@@ -270,6 +299,20 @@ beforeEach(() => {
   settingsPuts.length = 0;
   workPatches.length = 0;
   modelTests.length = 0;
+  backupPosts.length = 0;
+  restorePosts.length = 0;
+  backupsStore = [
+    {
+      id: 'bk-daily',
+      kind: 'daily',
+      path: '/data/backups/daily-1.dump',
+      sizeBytes: 1024,
+      schemaVersion: 2,
+      encrypted: false,
+      sha256: 'cd'.repeat(32),
+      createdAt: '2026-10-23T01:00:00.000Z',
+    },
+  ];
   modelsStore = [];
   vi.stubGlobal('fetch', fetchMock);
   fetchMock.mockClear();
@@ -347,5 +390,29 @@ describe('S1-UI-05 设置页', () => {
     expect(kinds).toEqual([...CONTEXT_SEGMENT_KINDS]);
     await click(document.querySelector<HTMLInputElement>('#exfiltration-ack') as HTMLInputElement);
     await waitFor(() => settingsPuts.some((put) => put.exfiltrationAck === true));
+  });
+
+  it('数据页能列备份、手动备份并刷新；恢复要先输入确认词', async () => {
+    await renderSettings();
+    await click(buttonByText('数据'));
+    // 进 Tab 自动拉一次账本
+    await waitFor(() => document.querySelectorAll('[data-testid="backup-item"]').length === 1);
+    expect(document.body.textContent).toContain('每日自动');
+
+    await click(buttonByText('立即备份'));
+    await waitFor(() => backupPosts.length === 1);
+    expect(backupPosts[0]).toMatchObject({ kind: 'manual', label: '手动备份' });
+    await waitFor(() => document.querySelectorAll('[data-testid="backup-item"]').length === 2);
+
+    // 恢复必须显式确认：按钮先禁用，输入「恢复」后才可点
+    await click(buttonByText('恢复到此份'));
+    const confirmInput = document.querySelector<HTMLInputElement>('input[aria-label="恢复确认词"]') as HTMLInputElement;
+    const confirmButton = buttonByText('确认恢复');
+    expect(confirmButton.disabled).toBe(true);
+    await fill(confirmInput, '恢复');
+    await waitFor(() => (buttonByText('确认恢复').disabled as boolean) === false);
+    await click(buttonByText('确认恢复'));
+    await waitFor(() => restorePosts.length === 1);
+    expect(restorePosts[0]?.backupId).toBe('bk-1');
   });
 });

@@ -18,6 +18,8 @@
 | `0018_prompt_layers_v2.sql` | 批次 3.2/3.3：`L4.outline` / `L4.continuation` 模板 v2——只新增版本并切指针，旧版保留可回滚（表数不变） | 是 |
 | `0019_prompt_suggest_templates.sql` | 批次 5.3：局部建议三模板 `L4.suggest_next_beats / rewrite_dialogue / add_action`（输出 JSON items；表数不变） | 是 |
 | `0020_exports_print_format.sql` | 批次 7.1：`exports.format` 放宽到 `txt/docx/epub/print`（A4 打印稿；只改 CHECK，表数不变） | 是 |
+| `0021_refs_participate.sql` | 参考书多本融合：`refs.participate`（本书是否参与档案抽取与生成期召回），让 PRD FR-05 的「参考书数量」成为真约束；默认 true，存量行为不变（表数不变） | 是 |
+| `0022_archives_per_ref.sql` | 参考书多本融合：`archives.ref_id` 归属 + 唯一键改 `(work_id, COALESCE(ref_id,零值), version)`，档案按书分档、版本号按本独立计数；存量 NULL 行（合并档案/自有稿件）与旧约束等价（表数不变） | 是 |
 
 - 由 `src/migrator.ts` 按文件名排序逐条执行，每条一个事务（PG 的 DDL 可回滚），并把
   `id / checksum / app_version / duration_ms` 写入 `schema_migrations` 账本。

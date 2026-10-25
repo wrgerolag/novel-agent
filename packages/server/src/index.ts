@@ -29,6 +29,7 @@ export { createLogger, digestText, redact } from './logger';
 export type { LogFields, Logger } from './logger';
 export { dbUnavailableError } from './errors';
 export { createOpsRuntime, OpsDbUnavailableError } from './ops/runtime';
+export { resolveEmbeddingProvider, VECTOR_COLUMN_DIM } from './models/embedding-factory';
 export type { OpsRuntime, ReconcileRequest } from './ops/runtime';
 export type { ApiErrorBody } from './errors';
 

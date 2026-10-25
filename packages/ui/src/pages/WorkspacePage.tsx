@@ -271,6 +271,16 @@ export function WorkspacePage({
   const [suggestItems, setSuggestItems] = useState<readonly string[]>([]);
   const [suggestError, setSuggestError] = useState('');
   const [suggestRange, setSuggestRange] = useState({ start: 0, end: 0 });
+  /** 3.3 消费端：续写面板（结果只预览，不自动写库）。 */
+  const [contOpen, setContOpen] = useState(false);
+  const [contBusy, setContBusy] = useState(false);
+  const [contText, setContText] = useState('');
+  const [contError, setContError] = useState('');
+  const [contTail, setContTail] = useState('');
+  const [contSummary, setContSummary] = useState('');
+  const [contChange, setContChange] = useState('');
+  const [contBeat, setContBeat] = useState('');
+  const [contWords, setContWords] = useState('800');
   /** 批次 6：校对与全文替换。 */
   const [proofOpen, setProofOpen] = useState(false);
   const [proofBusy, setProofBusy] = useState(false);
@@ -306,6 +316,8 @@ export function WorkspacePage({
   const [mergeOps, setMergeOps] = useState<readonly ParagraphOp[]>([]);
   const [mergeChoices, setMergeChoices] = useState<Record<string, HunkChoice>>({});
   const [mergeManual, setMergeManual] = useState<Record<string, string>>({});
+  /** 6.3 补漏：推断可能挂错段，允许作者手动改归属（'none' 或章纲条目下标）。 */
+  const [mergeAnchorOverride, setMergeAnchorOverride] = useState<Record<string, number | 'none'>>({});
   const [merging, setMerging] = useState(false);
   const [mergeError, setMergeError] = useState('');
 
@@ -823,6 +835,47 @@ export function WorkspacePage({
     setSuggestError('');
   }, [detail?.chapter.id]);
 
+  const openContinuation = useCallback((): void => {
+    setContTail(editorValue.current.slice(-800));
+    setContSummary('');
+    setContChange('');
+    setContBeat('');
+    setContWords('800');
+    setContText('');
+    setContError('');
+    setContOpen(true);
+  }, []);
+
+  const runContinuation = useCallback(async (): Promise<void> => {
+    if (detail === null) return;
+    setContBusy(true);
+    setContError('');
+    setContText('');
+    try {
+      const view = await api.continueScene(detail.chapter.id, {
+        tail: contTail.trim(),
+        ...(contSummary.trim() === '' ? {} : { summary: contSummary.trim() }),
+        ...(contChange.trim() === '' ? {} : { sceneChange: contChange.trim() }),
+        ...(contBeat.trim() === '' ? {} : { nextBeat: contBeat.trim() }),
+        wordTarget: Number(contWords) || 800,
+      });
+      setContText(view.text);
+    } catch (catchError) {
+      setContError(catchError instanceof ApiError ? catchError.message : '续写失败，请稍后重试');
+    } finally {
+      setContBusy(false);
+    }
+  }, [detail, contTail, contSummary, contChange, contBeat, contWords]);
+
+  const insertContinuation = (): void => {
+    if (contText.trim() === '') return;
+    const next = `${editorValue.current.trimEnd()}\n\n${contText.trim()}\n`;
+    onEditorChange(next);
+    setContOpen(false);
+    setContText('');
+    notify('续写已插入正文', '尚未保存为新版本前，可继续修改；自动保存 1.5 秒后落库');
+  };
+
   const runProofread = useCallback(async (): Promise<void> => {
     if (detail === null) return;
     setProofOpen(true);
@@ -1150,6 +1203,7 @@ export function WorkspacePage({
     setMergeOps(ops);
     setMergeChoices(choices);
     setMergeManual({});
+    setMergeAnchorOverride({});
     setMergeError('');
     setMergeOpen(true);
   }, [detail]);
@@ -1560,6 +1614,9 @@ export function WorkspacePage({
                 <span className="muted mono">{saveState === '' ? `${String(focusWords)} 字` : saveState}</span>
               ) : (
                 <div className="row">
+                  <Button size="sm" variant="ghost" onClick={openContinuation} disabled={detail === null || generating}>
+                    续写
+                  </Button>
                   <Button size="sm" variant="ghost" onClick={openSuggest} disabled={detail === null || generating}>
                     建议
                   </Button>
@@ -2036,7 +2093,17 @@ export function WorkspacePage({
             {mergeOps.map((op, index) => {
               if (op.kind === 'same') return null;
               const choice = mergeChoices[op.key] ?? 'revised';
-              const outlineAnchor = mergeHunkAnchors.get(op.key);
+              const autoAnchor = mergeHunkAnchors.get(op.key);
+              const override = mergeAnchorOverride[op.key];
+              const outlineAnchor = override === undefined
+                ? autoAnchor
+                : override === 'none'
+                  ? { kind: 'none' as const, labels: [], confidence: 'manual' }
+                  : {
+                      kind: 'event' as const,
+                      labels: [mergeOutline[override]?.text ?? ''],
+                      confidence: 'manual',
+                    };
               return (
                 <li key={op.key} data-testid="merge-hunk" style={{ display: 'block', borderTop: '1px solid var(--line)', paddingTop: 8 }}>
                   <div className="row">
@@ -2072,11 +2139,35 @@ export function WorkspacePage({
                   <p className="muted" data-testid="merge-outline">
                     {outlineAnchor === undefined || outlineAnchor.kind === 'none'
                       ? '章纲未对应（可能是在补过渡段）'
-                      : `章纲${outlineAnchor.confidence === 'high' ? '' : '（推断）'}：${outlineAnchor.labels.join(' → ')}`}
+                      : `章纲${outlineAnchor.confidence === 'high' || outlineAnchor.confidence === 'manual' ? '' : '（推断）'}：${outlineAnchor.labels.join(' → ')}`}
                     {mergePlan?.chapterFunction === null || mergePlan?.chapterFunction === undefined
                       ? ''
                       : ` · 章功能 ${mergePlan.chapterFunction}`}
                   </p>
+                  {mergeOutline.length === 0 ? null : (
+                    <label className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      章纲归属
+                      <select
+                        aria-label={`改动 ${String(index + 1)} 的章纲归属`}
+                        value={override === undefined ? 'auto' : String(override)}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setMergeAnchorOverride((current) => {
+                            const next = { ...current };
+                            if (value === 'auto') delete next[op.key];
+                            else next[op.key] = value === 'none' ? 'none' : Number(value);
+                            return next;
+                          });
+                        }}
+                      >
+                        <option value="auto">自动{autoAnchor === undefined || autoAnchor.kind === 'none' ? '（未对上）' : `（${autoAnchor.labels.join(' → ')}）`}</option>
+                        <option value="none">不挂章纲</option>
+                        {mergeOutline.map((event) => (
+                          <option key={event.index} value={event.index}>{event.text}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
                 </li>
               );
             })}
@@ -2146,8 +2237,9 @@ export function WorkspacePage({
             换工具或长期存档时用
             {' '}
             <a href={api.readableExportUrl(resolved.id)} download>可读备份（JSON + Markdown）</a>
-            {' '}
-            ——不加密、任何编辑器都能打开，但不能用来恢复数据库。
+            {' '}（默认只含里程碑版本；
+            <a href={api.readableExportUrl(resolved.id, { allVersions: true })} download>含全部历史版本</a>
+            ）——不加密、任何编辑器都能打开，但不能用来恢复数据库。
           </p>
           {exportRecord !== null ? (
             <p role="status" className="mono">
@@ -2155,6 +2247,87 @@ export function WorkspacePage({
             </p>
           ) : null}
           {exportError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{exportError}</p> : null}
+        </div>
+      </Dialog>
+
+      <Dialog
+        open={contOpen}
+        title="续写"
+        onClose={() => setContOpen(false)}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setContOpen(false)}>关闭</Button>
+            <Button
+              variant={contText === '' ? 'primary' : 'ghost'}
+              onClick={() => void runContinuation()}
+              disabled={contBusy || contTail.trim().length < 20}
+            >
+              {contBusy ? '生成中…' : contText === '' ? '生成续写' : '重新生成'}
+            </Button>
+            <Button variant="primary" onClick={insertContinuation} disabled={contText.trim() === ''}>
+              插入到末尾
+            </Button>
+          </>
+        }
+      >
+        <div className="stack">
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="cont-words">目标字数</label>
+              <input
+                id="cont-words"
+                type="number"
+                min={100}
+                max={3000}
+                step={100}
+                value={contWords}
+                onChange={(event) => setContWords(event.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="cont-change">这场戏要改变什么</label>
+              <input
+                id="cont-change"
+                value={contChange}
+                onChange={(event) => setContChange(event.target.value)}
+                placeholder="例：林晚决定不再等周沉"
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="cont-next">下一拍要求</label>
+              <input
+                id="cont-next"
+                value={contBeat}
+                onChange={(event) => setContBeat(event.target.value)}
+                placeholder="例：让钥匙第一次出现"
+              />
+            </div>
+          </div>
+          <div className="field">
+            <label htmlFor="cont-summary">前情摘要（可选）</label>
+            <input
+              id="cont-summary"
+              value={contSummary}
+              onChange={(event) => setContSummary(event.target.value)}
+              placeholder="一两句交代读者已知的信息"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="cont-tail">从这段之后续写（默认取正文结尾）</label>
+            <textarea
+              id="cont-tail"
+              rows={4}
+              value={contTail}
+              onChange={(event) => setContTail(event.target.value)}
+            />
+          </div>
+          {contError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{contError}</p> : null}
+          {contTail.trim().length < 20 ? <p className="muted">结尾片段至少 20 字才能续写。</p> : null}
+          {contBusy ? <Skeleton lines={4} label="正在续写" /> : null}
+          {!contBusy && contText !== '' ? (
+            <div className="editor-sheet" data-testid="continuation-text" style={{ whiteSpace: 'pre-wrap' }}>{contText}</div>
+          ) : null}
+          <p className="muted">续写结果不会自动入库；点「插入到末尾」后走正常自动保存。本次调用暂不计费。</p>
         </div>
       </Dialog>
 

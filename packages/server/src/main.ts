@@ -180,6 +180,16 @@ async function main(): Promise<void> {
       }).catch(() => null);
       return resolved?.gateway ?? null;
     },
+    // 3.3 消费端：续写走写作任务路由（chapter_write），与章正文同一模型档。
+    continuationGatewayFactory: async () => {
+      if (doctor.pool === null) return null;
+      const repos = createRepositories(doctor.pool, { dataDir: config.dataDir });
+      const resolved = await resolveChatModel(repos, vault, {
+        taskType: 'chapter_write',
+        platformKeys: config.platformKeys,
+      }).catch(() => null);
+      return resolved?.gateway ?? null;
+    },
   });
   const authoring = createAuthoringRuntime({
     config,

@@ -129,4 +129,30 @@ describe('批次 6.4 设定影响面', () => {
     });
     expect(response.statusCode).toBe(400);
   });
+
+  it('6.4 补漏：标记受影响章节待复核，只加 stale 标记不改正文', async () => {
+    const before = await db.pool.query<{ id: string; body: string }>(
+      `SELECT c.id, v.body FROM chapters c JOIN chapter_versions v ON v.id = c.current_version_id
+        WHERE c.work_id = $1 ORDER BY c.chapter_no`,
+      [workId],
+    );
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/entity-impact/mark-stale`,
+      payload: { entities: [{ id: 'e-lin', name: '林晚' }, { id: 'e-zhou', name: '周沉' }] },
+    });
+    expect(response.statusCode).toBe(200);
+    expect((JSON.parse(response.body) as { data: { marked: number } }).data.marked).toBe(2);
+
+    const chapters = await createChapterStore(db.pool as never).listChapters(workId);
+    expect(chapters.items.filter((chapter) => chapter.staleAt != null).map((chapter) => chapter.chapterNo)).toEqual([1, 2]);
+
+    // 正文一个字节都没变
+    const after = await db.pool.query<{ id: string; body: string }>(
+      `SELECT c.id, v.body FROM chapters c JOIN chapter_versions v ON v.id = c.current_version_id
+        WHERE c.work_id = $1 ORDER BY c.chapter_no`,
+      [workId],
+    );
+    expect(after.rows).toEqual(before.rows);
+  });
 });

@@ -20,6 +20,16 @@ export interface TrigramSearchOptions {
   readonly chapterIds?: readonly string[];
   readonly refId?: string;
   /**
+   * 词项通道（生成期用整段章纲查询时必需）。
+   *
+   * 谓词是「整串查询必须是正文的子串」，长自然语言查询永远不成立 → 词法路静默返回空。
+   * 给了 `terms` 时按「整串 OR 任一词项」匹配，排序仍用整串与正文的 `word_similarity`。
+   * `/search` 不传它，行为与延迟口径完全不变。
+   */
+  readonly terms?: readonly string[];
+  /** 参与融合的书集合（`refs.participate`）。 */
+  readonly refIds?: readonly string[];
+  /**
    * 2 字查询的候选上限（默认 100）。
    *
    * 2 字走不了 trigram GIN，且常见词可能命中上千块；对每块都算 `word_similarity`
@@ -34,6 +44,9 @@ export interface TrigramSearchOptions {
 function isTwoCharQuery(query: string): boolean {
   return Array.from(query).length === 2;
 }
+
+/** 词项上限：再多就是拿词法通道当多轮全表扫描用。 */
+export const TRIGRAM_MAX_TERMS = 8;
 
 interface TrigramRow extends Record<string, unknown> {
   chunk_id: string;
@@ -58,10 +71,22 @@ export async function trigramSearch(
   }
 
   const params: unknown[] = [options.workId, escapeLike(query), limit];
-  const conditions: string[] = [
-    'rc.work_id = $1::uuid',
-    "rc.body ILIKE '%' || $2 || '%' ESCAPE '\\'",
-  ];
+  const conditions: string[] = ['rc.work_id = $1::uuid'];
+  const termList = [...new Set((options.terms ?? []).map((term) => normalizeQuery(term)).filter((term) => term !== ''))].slice(
+    0,
+    TRIGRAM_MAX_TERMS,
+  );
+  if (termList.length === 0) {
+    conditions.push("rc.body ILIKE '%' || $2 || '%' ESCAPE '\\'");
+  } else {
+    // 整串永远匹配不上长章纲，词项才是生成期的实际通道
+    const orParts = [`rc.body ILIKE '%' || $2 || '%' ESCAPE '\\'`];
+    for (const term of termList) {
+      params.push(escapeLike(term));
+      orParts.push(`rc.body ILIKE '%' || $${String(params.length)} || '%' ESCAPE '\\'`);
+    }
+    conditions.push(`(${orParts.join(' OR ')})`);
+  }
   if (options.chapterIds !== undefined && options.chapterIds.length > 0) {
     params.push(options.chapterIds);
     conditions.push(`rc.ref_chapter_id = ANY($${String(params.length)}::uuid[])`);
@@ -69,6 +94,10 @@ export async function trigramSearch(
   if (options.refId !== undefined) {
     params.push(options.refId);
     conditions.push(`rc.ref_id = $${String(params.length)}::uuid`);
+  }
+  if (options.refIds !== undefined) {
+    params.push(options.refIds);
+    conditions.push(`rc.ref_id = ANY($${String(params.length)}::uuid[])`);
   }
 
   const selectColumns = `rc.id AS chunk_id,

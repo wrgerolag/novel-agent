@@ -29,6 +29,7 @@ import {
   computeStyleMetrics,
   type ChatGateway,
   type EmbeddingProvider,
+  type ExtractionStepReceipt,
 } from '@novel/ai-engine';
 import { checkPurity, L4_OUTLINE_TEMPLATE_V2, renderTemplate, type PromptSegmentKey } from '@novel/prompt-kit';
 import { MODEL_TASK_LABELS, MODEL_TASK_TYPES, type ModelTaskType } from '@novel/shared-types';
@@ -59,6 +60,7 @@ import {
 import type { AppConfig } from '../config';
 import type { Logger } from '../logger';
 import { resolveChatModel } from '../models/resolver';
+import { resolveEmbeddingProvider } from '../models/embedding-factory';
 import { ApiError, limitError, notFoundError, validationError } from '../api/errors';
 
 export const MAX_REF_WORDS = 1_000_000;
@@ -147,6 +149,8 @@ export interface AuthoringRuntime {
   startRefParse(refId: string): Promise<{ taskId: string }>;
   listRefChapters(refId: string, input: { cursor?: string; limit?: number }): Promise<Page<RefChapterRecord>>;
   deleteRef(refId: string): Promise<{ deleted: true }>;
+  /** 开关某本书是否参与融合（PRD FR-05 的「参考书数量」在这里成为真约束）。 */
+  setRefParticipate(refId: string, participate: boolean): Promise<Record<string, unknown>>;
 
   startArchiveExtraction(workId: string): Promise<{ taskId: string; runId: string; totalChapters: number }>;
   getExtractionRun(runId: string): Promise<{ run: Record<string, unknown>; steps: readonly Record<string, unknown>[] }>;
@@ -156,7 +160,9 @@ export interface AuthoringRuntime {
     decision: 'approve' | 'reject',
     patch?: Record<string, unknown>,
   ): Promise<Record<string, unknown>>;
-  getLatestArchive(workId: string): Promise<ArchiveRecord>;
+  getLatestArchive(workId: string, refId?: string | null): Promise<ArchiveRecord>;
+  /** 每本参考书的最新档案（按书分档）。 */
+  listArchives(workId: string): Promise<Record<string, unknown>>;
   saveArchiveVersion(
     workId: string,
     archiveId: string,
@@ -300,9 +306,19 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
   const store = options.store ?? (pool === null ? null : createAuthoringStore(pool));
   const repos: RepositorySet | null = pool === null ? null : createRepositories(pool, { dataDir: config.dataDir });
   const executor = pool === null ? null : createPoolExecutor(pool);
-  const embedding =
-    options.embedding ??
-    (config.fakeModel ? createHashEmbeddingProvider() : undefined);
+  /**
+   * 嵌入提供方：显式注入（测试）> 假模型哈希嵌入（离线自测）> 按 `model_configs` 解析（真实部署）。
+   * 每次调用现取，不缓存明文 Key；解析失败一律 `null` = 检索降级，不抛到路由层。
+   */
+  const resolveEmbedding = async (): Promise<EmbeddingProvider | null> => {
+    if (options.embedding !== undefined) return options.embedding;
+    if (config.fakeModel) return createHashEmbeddingProvider();
+    const provider = await resolveEmbeddingProvider(repos, options.vault ?? null, {
+      platformKeys: config.platformKeys,
+      onWarn: (message) => logger.warn(message),
+    });
+    return provider;
+  };
 
   /**
    * 批次 3.2：章纲模板走提示词版本库（作品模板 > 全局模板），库缺失或读取失败回落内置 v2。
@@ -792,6 +808,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const work = await store.getWork(workId);
       if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
       const items = await store.listRefs(workId);
+      const settings = await store.getWorkSettings(workId).catch(() => null);
       return {
         items: items.map((item) => ({
           id: item.id,
@@ -803,9 +820,13 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
           status: item.status,
           errorCode: item.errorCode,
           createdAt: item.createdAt,
+          participate: item.participate,
         })),
         count: items.length,
         limit: MAX_REFS_PER_WORK,
+        // 「参与中 / 数量上限」分开给：UI 才能解释为什么第 N 本开不了
+        participating: items.filter((item) => item.participate && item.status === 'ready').length,
+        refCount: settings?.refCount ?? MAX_REFS_PER_WORK,
       };
     },
 
@@ -875,10 +896,14 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
             );
             throw new Error(`E_LIMIT_EXCEEDED: 单本超过 ${String(MAX_REF_WORDS)} 字`);
           }
-          if (embedding !== undefined && pool !== null) {
+          const provider = await resolveEmbedding();
+          if (provider === null) {
+            // 不静默：书标成 ready 但库里没有它的向量，后续检索只能走词法+实体
+            logger.warn(`参考书 ${refId} 解析完成但未生成向量（无可用嵌入模型或维度不符）`);
+          } else if (pool !== null) {
             await embedRefChunks(asSqlDb(pool), {
               refId,
-              provider: embedding,
+              provider,
               batchSize: 64,
               concurrency: 4,
             });
@@ -903,6 +928,30 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       return { deleted: true };
     },
 
+    async setRefParticipate(refId, participate) {
+      const store = requireStore();
+      const ref = await store.getRef(refId);
+      if (ref === null) throw notFoundError(`参考书 ${refId} 不存在`);
+      if (ref.participate === participate) return { refId, participate, unchanged: true };
+      if (participate && ref.status !== 'ready') {
+        throw new ApiError(409, 'E_STATE_CONFLICT', '只有解析成功的参考书才能参与融合');
+      }
+      if (participate) {
+        const settings = await store.getWorkSettings(ref.workId).catch(() => null);
+        const cap = settings?.refCount ?? MAX_REFS_PER_WORK;
+        const refs = await store.listRefs(ref.workId);
+        const current = refs.filter((item) => item.participate && item.status === 'ready').length;
+        if (current >= cap) {
+          throw limitError(
+            `参与融合的参考书已达上限 ${String(cap)} 本（当前 ${String(current)} 本）：先关掉另一本，或到设置页调整「参考书数量」`,
+          );
+        }
+      }
+      const updated = await store.setRefParticipate(refId, participate);
+      if (!updated) throw notFoundError(`参考书 ${refId} 不存在`);
+      return { refId, participate };
+    },
+
     async startArchiveExtraction(workId) {
       const store = requireStore();
       const repos = requireRepos();
@@ -915,31 +964,35 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         });
       }
       await requireExfiltrationAck();
-      const readyRefs = await requireExecutor().query<{ n: number }>(
-        `SELECT count(*)::int AS n FROM refs WHERE work_id = $1 AND status = 'ready'`,
-        [workId],
-      );
-      if ((readyRefs.rows[0]?.n ?? 0) === 0) {
-        throw new ApiError(409, 'E_STATE_CONFLICT', '没有已解析的参考书，无法抽取档案');
+      // 参与集合的唯一口径：勾选 + ref_count 上限 + 已解析（与生成期召回同一个函数）
+      const participating = await store.listParticipatingRefIds(workId);
+      if (participating.length === 0) {
+        throw new ApiError(409, 'E_STATE_CONFLICT', '没有参与融合的已解析参考书，无法抽取档案（在参考书面板开启参与）');
       }
 
-      // 逐章正文：ref_chunks 按章拼接（不读原文件）；上限保护避免一次抽整本书。
+      // 逐章正文：ref_chunks 按章拼接（不读原文件）。
+      // 单次运行的章节总量是成本天花板（PRD「别一次抽整本书」），多本时**按本均分**：
+      // 此前只按整表 LIMIT 200，第二、三本会被整本截掉，且排序键是随机 uuid，谁被截掉都不可复现。
+      const perBookCap = Math.max(1, Math.floor(MAX_ARCHIVE_CHAPTERS / participating.length));
       const chapterRows = await requireExecutor().query<{
         ref_id: string;
         chapter_no: number;
         title: string | null;
         body: string;
       }>(
-        `SELECT rc.ref_id, rch.idx + 1 AS chapter_no, rch.title,
-                string_agg(rc.body, '' ORDER BY rc.idx) AS body
-           FROM ref_chunks rc
-           JOIN ref_chapters rch ON rch.id = rc.ref_chapter_id
-           JOIN refs r ON r.id = rc.ref_id
-          WHERE r.work_id = $1 AND r.status = 'ready'
-          GROUP BY rc.ref_id, rch.idx, rch.title
-          ORDER BY rc.ref_id, rch.idx
-          LIMIT ${String(MAX_ARCHIVE_CHAPTERS)}`,
-        [workId],
+        `SELECT ref_id, chapter_no, title, body
+           FROM (
+             SELECT rc.ref_id, rch.idx + 1 AS chapter_no, rch.title,
+                    string_agg(rc.body, '' ORDER BY rc.idx) AS body,
+                    ROW_NUMBER() OVER (PARTITION BY rc.ref_id ORDER BY rch.idx) AS rn
+               FROM ref_chunks rc
+               JOIN ref_chapters rch ON rch.id = rc.ref_chapter_id
+              WHERE rc.ref_id = ANY($1::uuid[])
+              GROUP BY rc.ref_id, rch.idx, rch.title
+           ) t
+          WHERE rn <= $2
+          ORDER BY ref_id, chapter_no`,
+        [participating, perBookCap],
       );
       if (chapterRows.rows.length === 0) {
         throw new ApiError(409, 'E_STATE_CONFLICT', '参考书没有可用章节，无法抽取档案');
@@ -961,119 +1014,154 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       track(
         executeTask(task.id, null, async () => {
           try {
-            const result = await extractArchive({
-              gateway,
-              chapters: chapterRows.rows.map((row) => ({
-                refId: row.ref_id,
-                chapterNo: row.chapter_no,
-                title: row.title,
-                body: row.body,
-              })),
-              onStep: async (receipt) => {
-                await store.recordExtractionStep({
-                  runId: run.id,
-                  refId: receipt.refId,
-                  chapterNo: receipt.chapterNo,
-                  status: receipt.status,
-                  attempt: receipt.attempts,
-                  items: {
-                    characters: receipt.characters,
-                    relations: receipt.relations,
-                    world: receipt.world,
-                  },
-                  tokensIn: receipt.tokensIn,
-                  tokensOut: receipt.tokensOut,
-                  durationMs: receipt.durationMs,
-                  errorCode: receipt.errorCode,
-                });
+            const onStep = async (receipt: ExtractionStepReceipt): Promise<void> => {
+              await store.recordExtractionStep({
+                runId: run.id,
+                refId: receipt.refId,
+                chapterNo: receipt.chapterNo,
+                status: receipt.status,
+                attempt: receipt.attempts,
+                items: {
+                  characters: receipt.characters,
+                  relations: receipt.relations,
+                  world: receipt.world,
+                },
+                tokensIn: receipt.tokensIn,
+                tokensOut: receipt.tokensOut,
+                durationMs: receipt.durationMs,
+                errorCode: receipt.errorCode,
+              });
+              const chapterSummary = receipt.summary?.trim() ?? '';
+              if (chapterSummary !== '') {
+                // 章级归类：本章梗概回填 summary（架构 §8.1 粗召回缺的就是这个生产者）；
+                // 失败只留痕，绝不把已成功的抽取拖成失败。
                 await requireExecutor()
                   .query(
-                    `UPDATE tasks
-                        SET done_units = LEAST(total_units, done_units + 1),
-                            current_unit = $2, heartbeat_at = now(), updated_at = now()
-                      WHERE id = $1`,
-                    [task.id, `ch${String(receipt.chapterNo)}`],
+                    `UPDATE ref_chapters
+                        SET summary = $3, updated_at = now()
+                      WHERE ref_id = $1 AND idx = $2`,
+                    [receipt.refId, receipt.chapterNo - 1, chapterSummary],
                   )
-                  .catch(() => undefined);
-              },
-            });
+                  .catch((error: unknown) =>
+                    logger.warn(
+                      `章节摘要回填失败（不影响抽取）：ref=${receipt.refId} ch=${String(receipt.chapterNo)} ${(error as Error).message}`,
+                    ),
+                  );
+              }
+              await requireExecutor()
+                .query(
+                  `UPDATE tasks
+                      SET done_units = LEAST(total_units, done_units + 1),
+                          current_unit = $2, heartbeat_at = now(), updated_at = now()
+                    WHERE id = $1`,
+                  [task.id, `ch${String(receipt.chapterNo)}`],
+                )
+                .catch(() => undefined);
+            };
 
-            const extraction = result.extraction;
-            const styleSamples = extraction.style?.samples.join('\n') ?? '';
-            const styleMetrics =
-              styleSamples.trim() === ''
-                ? null
-                : computeStyleMetrics(styleSamples).metrics;
+            /**
+             * 每本参考书各得一份档案。
+             * 合并端 `merge.ts` 按同名去重：跨本一起抽会把 A 书的「沈砚」与 B 书的「沈砚」
+             * 并成一条，文风特征与样本也被跨本平均——按书分档才能各本声线独立可溯。
+             */
+            let doneChapters = 0;
+            let skippedChapters = 0;
+            for (const refId of participating) {
+              const rows = chapterRows.rows.filter((row) => row.ref_id === refId);
+              if (rows.length === 0) continue;
+              const result = await extractArchive({
+                gateway,
+                chapters: rows.map((row) => ({
+                  refId: row.ref_id,
+                  chapterNo: row.chapter_no,
+                  title: row.title,
+                  body: row.body,
+                })),
+                onStep,
+              });
 
-            await store.createArchive(workId, {
-              sourceKind: 'reference',
-              plotSummary: extraction.plotSummary,
-              characters: extraction.characters.map((character) => ({
-                name: character.name,
-                aliases: character.aliases.length === 0 ? null : character.aliases,
-                role: character.role,
-                identity: character.identity,
-                traits: character.traits,
-                speech: character.speech,
-                firstChapterNo: character.firstChapterNo,
-                confidence: character.confidence,
-                evidence: character.evidence,
-              })),
-              relations: extraction.relations.map((relation) => ({
-                fromName: relation.fromName,
-                relation: relation.relation,
-                toName: relation.toName,
-                confidence: relation.confidence,
-                evidence: relation.evidence,
-              })),
-              world: extraction.world.map((item) => ({
-                name: item.name,
-                rule: item.rule,
-                taboo: item.taboo,
-                evidence: item.evidence,
-              })),
-              style:
-                extraction.style === null
+              const extraction = result.extraction;
+              const styleSamples = extraction.style?.samples.join('\n') ?? '';
+              const styleMetrics =
+                styleSamples.trim() === ''
                   ? null
-                  : {
-                      avgSentenceLen: styleMetrics?.avgSentenceLen ?? null,
-                      sentenceCv: styleMetrics?.sentenceCv ?? null,
-                      dialogueRatio: styleMetrics?.dialogueRatio ?? null,
-                      metaphorDensity: extraction.style.metaphorDensity,
-                      idiomDensity: extraction.style.idiomDensity,
-                      pov: extraction.style.pov,
-                      paragraphRhythm: extraction.style.paragraphRhythm,
-                      features: extraction.style.features,
-                      samples: extraction.style.samples,
-                    },
-            });
+                  : computeStyleMetrics(styleSamples).metrics;
 
-            // 新实体进「待确认」：审批后才写入设定圣经（A-08 最小版）。
-            await store.createEntityProposals({
-              workId,
-              runId: run.id,
-              characters: extraction.characters.map((character) => ({
-                name: character.name,
-                payload: {
+              await store.createArchive(workId, {
+                refId,
+                sourceKind: 'reference',
+                plotSummary: extraction.plotSummary,
+                characters: extraction.characters.map((character) => ({
                   name: character.name,
-                  aliases: character.aliases,
+                  aliases: character.aliases.length === 0 ? null : character.aliases,
                   role: character.role,
                   identity: character.identity,
                   traits: character.traits,
                   speech: character.speech,
                   firstChapterNo: character.firstChapterNo,
-                },
-              })),
-              world: extraction.world.map((item) => ({
-                name: item.name,
-                payload: { name: item.name, rule: item.rule, taboo: item.taboo },
-              })),
-            });
+                  confidence: character.confidence,
+                  evidence: character.evidence,
+                })),
+                relations: extraction.relations.map((relation) => ({
+                  fromName: relation.fromName,
+                  relation: relation.relation,
+                  toName: relation.toName,
+                  confidence: relation.confidence,
+                  evidence: relation.evidence,
+                })),
+                world: extraction.world.map((item) => ({
+                  name: item.name,
+                  rule: item.rule,
+                  taboo: item.taboo,
+                  evidence: item.evidence,
+                })),
+                style:
+                  extraction.style === null
+                    ? null
+                    : {
+                        avgSentenceLen: styleMetrics?.avgSentenceLen ?? null,
+                        sentenceCv: styleMetrics?.sentenceCv ?? null,
+                        dialogueRatio: styleMetrics?.dialogueRatio ?? null,
+                        metaphorDensity: extraction.style.metaphorDensity,
+                        idiomDensity: extraction.style.idiomDensity,
+                        pov: extraction.style.pov,
+                        paragraphRhythm: extraction.style.paragraphRhythm,
+                        features: extraction.style.features,
+                        samples: extraction.style.samples,
+                      },
+              });
+
+              // 新实体进「待确认」：审批后才写入设定圣经（A-08 最小版）。
+              // 同名跨本仍是一条提案（`UNIQUE(work_id, kind, name)`）——设定圣经是作品级的。
+              await store.createEntityProposals({
+                workId,
+                runId: run.id,
+                characters: extraction.characters.map((character) => ({
+                  name: character.name,
+                  payload: {
+                    name: character.name,
+                    aliases: character.aliases,
+                    role: character.role,
+                    identity: character.identity,
+                    traits: character.traits,
+                    speech: character.speech,
+                    firstChapterNo: character.firstChapterNo,
+                  },
+                })),
+                world: extraction.world.map((item) => ({
+                  name: item.name,
+                  payload: { name: item.name, rule: item.rule, taboo: item.taboo },
+                })),
+              });
+
+              doneChapters += result.receipts.filter((receipt) => receipt.status === 'done').length;
+              skippedChapters += result.skippedChapters.length;
+            }
 
             await store.finishExtractionRun(run.id, {
               status: 'completed',
-              doneChapters: result.receipts.filter((receipt) => receipt.status === 'done').length,
-              skippedChapters: result.skippedChapters.length,
+              doneChapters,
+              skippedChapters,
             });
           } catch (error) {
             await store
@@ -1110,13 +1198,44 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       return result as unknown as Record<string, unknown>;
     },
 
-    async getLatestArchive(workId) {
+    async getLatestArchive(workId, refId) {
       const store = requireStore();
       const work = await store.getWork(workId);
       if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
-      const archive = await store.getLatestArchive(workId);
+      const archive =
+        refId === undefined
+          ? await store.getLatestArchive(workId)
+          : await store.getLatestArchive(workId, refId);
       if (archive === null) throw notFoundError(`作品 ${workId} 尚无档案`);
       return archive;
+    },
+
+    async listArchives(workId) {
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const [archives, refs] = await Promise.all([
+        store.listLatestArchives(workId),
+        store.listRefs(workId),
+      ]);
+      const titleById = new Map(refs.map((ref) => [ref.id, ref.title]));
+      return {
+        items: archives.map((archive) => ({
+          id: archive.id,
+          refId: archive.refId,
+          refTitle:
+            archive.refId === null
+              ? '（未按书归档）'
+              : titleById.get(archive.refId) ?? '（本书已从参考书列表移除）',
+          version: archive.version,
+          status: archive.status,
+          sourceKind: archive.sourceKind,
+          updatedAt: archive.updatedAt,
+          characters: archive.characters.length,
+          world: archive.world.length,
+          samples: Array.isArray(archive.style?.samples) ? archive.style.samples.length : 0,
+        })),
+      };
     },
 
     async saveArchiveVersion(workId, archiveId, rowVersion, input) {
@@ -1400,13 +1519,13 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const kinds = input.kinds === undefined ? ['ref', 'bible', 'material'] : [...input.kinds];
       const k = Math.min(Math.max(input.k ?? 10, 1), 50);
       const items: SearchResultItem[] = [];
-      let degraded = embedding === undefined;
+      const embedding = await resolveEmbedding();
+      let degraded = embedding === null;
       const routes: Record<string, unknown> = {};
 
       if (kinds.includes('ref')) {
         if (pool !== null) {
-          const queryEmbedding =
-            embedding === undefined ? null : await embedQuery(embedding, q);
+          const queryEmbedding = embedding === null ? null : await embedQuery(embedding, q);
           const result = await hybridSearch(asSqlDb(pool), {
             workId: input.workId,
             query: q,

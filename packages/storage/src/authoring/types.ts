@@ -89,6 +89,8 @@ export interface RefListRecord {
   readonly status: string;
   readonly errorCode: string | null;
   readonly createdAt: Date;
+  /** 本书是否参与档案抽取与生成期召回（PRD FR-05「参考书数量」的执行位）。 */
+  readonly participate: boolean;
 }
 
 export interface RefChapterRecord {
@@ -143,6 +145,8 @@ export interface ArchiveStyleRecord {
 export interface ArchiveRecord {
   readonly id: string;
   readonly workId: string;
+  /** 归属的参考书；`null` = 合并档案（存量）或自有稿件档案。 */
+  readonly refId: string | null;
   readonly version: number;
   readonly sourceKind: 'reference' | 'own_manuscript';
   readonly status: 'draft' | 'confirmed';
@@ -157,6 +161,8 @@ export interface ArchiveRecord {
 }
 
 export interface ArchiveInput {
+  /** 档案归属的参考书（按书分档）；不给 = 跨本合并档案（存量口径）。 */
+  readonly refId?: string | null;
   readonly sourceKind?: 'reference' | 'own_manuscript';
   readonly plotSummary?: string | null;
   readonly characters?: readonly Omit<ArchiveCharacterRecord, 'id'>[];
@@ -411,12 +417,18 @@ export interface AuthoringStore {
 
   listRefs(workId: string): Promise<readonly RefListRecord[]>;
   countRefs(workId: string): Promise<number>;
+  /** 开关某本书是否参与融合（返回 false = 书不存在）。 */
+  setRefParticipate(refId: string, participate: boolean): Promise<boolean>;
+  /** 参与融合且已解析成功的书 id；生成期召回与档案抽取都以此为准。 */
+  listParticipatingRefIds(workId: string): Promise<readonly string[]>;
   getRef(id: string): Promise<RefListRecord | null>;
   setRefParsing(id: string): Promise<void>;
   listRefChapters(refId: string, input?: { cursor?: string; limit?: number }): Promise<Page<RefChapterRecord>>;
   deleteRef(id: string): Promise<string | null>;
 
-  getLatestArchive(workId: string): Promise<ArchiveRecord | null>;
+  getLatestArchive(workId: string, refId?: string | null): Promise<ArchiveRecord | null>;
+  /** 每本参考书的最新档案（`ref_id IS NULL` 的合并/自有档案各算一份），按最近更新排序。 */
+  listLatestArchives(workId: string): Promise<readonly ArchiveRecord[]>;
   getArchive(id: string): Promise<ArchiveRecord | null>;
   createArchive(workId: string, input: ArchiveInput): Promise<ArchiveRecord>;
   saveArchiveVersion(

@@ -58,6 +58,8 @@ export interface VectorSearchOptions {
   readonly mode?: VectorSearchMode;
   readonly chapterIds?: readonly string[];
   readonly refId?: string;
+  /** 参与融合的书集合（`refs.participate`）；与 `refId` 同时给时取交集语义（两个条件都加）。 */
+  readonly refIds?: readonly string[];
 }
 
 export interface VectorSearchResult {
@@ -116,6 +118,12 @@ function buildVectorQuery(options: VectorSearchOptions): QueryParts {
     conditions.push(`rc.ref_id = $${String(params.length)}::uuid`);
     countParams.push(options.refId);
     countConditions.push(`rc.ref_id = $${String(countParams.length)}::uuid`);
+  }
+  if (options.refIds !== undefined) {
+    params.push(options.refIds);
+    conditions.push(`rc.ref_id = ANY($${String(params.length)}::uuid[])`);
+    countParams.push(options.refIds);
+    countConditions.push(`rc.ref_id = ANY($${String(countParams.length)}::uuid[])`);
   }
 
   const sql = `SELECT cv.chunk_id AS chunk_id,
@@ -255,6 +263,13 @@ export interface ChunkVectorRow {
   readonly workId: string;
   readonly embedding: readonly number[];
   readonly modelId?: string | null;
+  /**
+   * 缺省 `'ref'`（`scope_id = refId`，参考书分块）。
+   * 自有作品向量传 `'work'` + `scopeId = chapter_id`：`chunk_id` 多态指向
+   * `chapter_versions.id`（`0001_schema_v1.sql` 的既有约定），一个章节只保留当前版本的向量。
+   */
+  readonly scope?: 'ref' | 'work';
+  readonly scopeId?: string;
 }
 
 /** 多值 upsert（默认 100 行/批；1024 维文本很大，批不宜再大）。 */
@@ -281,14 +296,15 @@ export async function upsertChunkVectors(
       }
       const base = params.length;
       tuples.push(
-        `($${String(base + 1)}::uuid, $${String(base + 2)}::vector, $${String(base + 3)}::uuid, $${String(base + 4)}::int, 'ref', $${String(base + 5)}::uuid, $${String(base + 6)}::uuid)`,
+        `($${String(base + 1)}::uuid, $${String(base + 2)}::vector, $${String(base + 3)}::uuid, $${String(base + 4)}::int, $${String(base + 5)}::text, $${String(base + 6)}::uuid, $${String(base + 7)}::uuid)`,
       );
       params.push(
         row.chunkId,
         toVectorLiteral(row.embedding),
         row.modelId ?? null,
         dim,
-        row.refId,
+        row.scope ?? 'ref',
+        row.scopeId ?? row.refId,
         row.workId,
       );
     }
@@ -316,6 +332,25 @@ export async function deleteStaleRefVectors(db: Executor, refId: string): Promis
       WHERE cv.scope = 'ref' AND cv.scope_id = $1::uuid
         AND NOT EXISTS (SELECT 1 FROM ref_chunks rc WHERE rc.id = cv.chunk_id)`,
     [refId],
+  );
+  return result.rowCount ?? 0;
+}
+
+/**
+ * 删除不属于「各章当前版本」的 work 作用域向量。
+ *
+ * 召回必须对齐正文现状：被回退或废弃的历史版本留在库里，
+ * 会让模型接到一段实际上不存在的前文。每次嵌入后清一次即可收敛。
+ */
+export async function deleteStaleWorkVectors(db: Executor, workId: string): Promise<number> {
+  const result = await db.query(
+    `DELETE FROM chunk_vec cv
+      WHERE cv.scope = 'work' AND cv.work_id = $1::uuid
+        AND NOT EXISTS (
+          SELECT 1 FROM chapters c
+           WHERE c.work_id = $1::uuid AND c.current_version_id = cv.chunk_id
+        )`,
+    [workId],
   );
   return result.rowCount ?? 0;
 }
