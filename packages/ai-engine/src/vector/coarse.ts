@@ -49,6 +49,8 @@ export async function coarseChapterSearch(
     'rch.ref_id = ANY($1::uuid[])',
     'rch.summary IS NOT NULL',
     "rch.summary <> ''",
+    // 只召回正文章节（见 0025_ref_chapter_roles.sql）
+    "rch.role = 'content'",
   ];
   if (terms.length === 0) {
     // 原口径：整串子串匹配（/search 的关键词行为不变）

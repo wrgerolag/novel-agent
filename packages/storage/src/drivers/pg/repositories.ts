@@ -1388,21 +1388,29 @@ export function createPgRepositories(pool: Pool): {
         const params: unknown[] = [refId];
         const tuples: string[] = [];
         slice.forEach((row, k) => {
-          const base = k * 5;
-          // ref_id 是 $1（整批共用），其余 5 列逐行排到 $2..
+          const base = k * 6;
+          // ref_id 是 $1（整批共用），其余 6 列逐行排到 $2..
           tuples.push(
-            `($1, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6})`,
+            `($1, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7})`,
           );
-          params.push(row.idx, row.title, row.charStart, row.charEnd, row.wordCount);
+          params.push(
+            row.idx,
+            row.title,
+            row.charStart,
+            row.charEnd,
+            row.wordCount,
+            row.role ?? 'content',
+          );
         });
         const result = await tx.executor.query<{ id: string; idx: number }>(
-          `INSERT INTO ref_chapters (ref_id, idx, title, char_start, char_end, word_count)
+          `INSERT INTO ref_chapters (ref_id, idx, title, char_start, char_end, word_count, role)
              VALUES ${tuples.join(', ')}
              ON CONFLICT (ref_id, idx) DO UPDATE
                SET title = EXCLUDED.title,
                    char_start = EXCLUDED.char_start,
                    char_end = EXCLUDED.char_end,
                    word_count = EXCLUDED.word_count,
+                   role = EXCLUDED.role,
                    updated_at = now()
              RETURNING id, idx`,
           params,

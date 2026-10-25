@@ -71,7 +71,8 @@ export async function trigramSearch(
 
   if (options.refIds.length === 0) return [];
   const params: unknown[] = [options.refIds, escapeLike(query), limit];
-  const conditions: string[] = ['rc.ref_id = ANY($1::uuid[])'];
+  // 只召回正文章节（见 0025_ref_chapter_roles.sql）
+  const conditions: string[] = ['rc.ref_id = ANY($1::uuid[])', "rch.role = 'content'"];
   const termList = [...new Set((options.terms ?? []).map((term) => normalizeQuery(term)).filter((term) => term !== ''))].slice(
     0,
     TRIGRAM_MAX_TERMS,
@@ -120,6 +121,7 @@ export async function trigramSearch(
              FROM (
                SELECT rc.id, rc.ref_id, rc.ref_chapter_id, rc.idx, rc.body
                  FROM ref_chunks rc
+                 JOIN ref_chapters rch ON rch.id = rc.ref_chapter_id
                 WHERE ${conditions.join(' AND ')}
                 ORDER BY rc.id
                 LIMIT ${capParam}

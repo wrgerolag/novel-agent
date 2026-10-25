@@ -335,3 +335,103 @@ describe('⑥ HNSW 索引可重入重建', () => {
     expect(info.definition).toContain('USING hnsw');
   });
 });
+
+describe('⑦ 章节角色过滤：非正文不进召回', () => {
+  it('上架感言 / 扉页元数据被标记，且四路都搜不到', async () => {
+    if (!dbUp) return;
+    const dir = join(__dirname, '../../../../data/tmp');
+    await mkdir(dir, { recursive: true });
+    const path = join(dir, 'roles-book.txt');
+    const text = [
+      '书籍信息',
+      '书名：角色过滤测试',
+      '作者：测试',
+      '字数：2000 字',
+      '章节数：3 章',
+      '【简介】一份用于验证的样本。',
+      '',
+      '第一章 雨夜',
+      '雨落在青瓷盏沿上，他把盏子推回桌心。',
+      '上架感言',
+      '本书明天上架，求首订与月票。',
+      '第二章 灯下',
+      '铁锁挂在门上，钥匙在他手里。',
+    ].join('\n');
+    await writeFile(path, new TextEncoder().encode(text));
+
+    const imported = await importReferenceBook(repos, {
+      workId,
+      filePath: path,
+      title: '角色过滤测试本',
+    });
+    if (!imported.ok) throw new Error(`导入失败：${imported.code} ${imported.message}`);
+    const rolesRefId = imported.refId;
+
+    const roles = await pool.query<{ idx: number; title: string | null; role: string }>(
+      'SELECT idx, title, role FROM ref_chapters WHERE ref_id = $1 ORDER BY idx',
+      [rolesRefId],
+    );
+    expect(roles.rows.map((row) => row.role)).toEqual([
+      'front_matter',
+      'content',
+      'notice',
+      'content',
+    ]);
+
+    // 仍然照常嵌入（标记只控制召回，不改数据；误判可逆）
+    await embedRefChunks(db, { refId: rolesRefId, provider, batchSize: 4, concurrency: 1 });
+    const vectors = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM chunk_vec WHERE scope = 'ref' AND scope_id = $1",
+      [rolesRefId],
+    );
+    expect(vectors.rows[0]?.n ?? 0).toBeGreaterThan(0);
+
+    // 词法：notice 独有词搜不到，正文独有词搜得到
+    const noticeHit = await trigramSearch(db, { refIds: [rolesRefId], query: '首订', limit: 10 });
+    expect(noticeHit).toHaveLength(0);
+    const contentHit = await trigramSearch(db, {
+      refIds: [rolesRefId],
+      query: '青瓷盏',
+      limit: 10,
+    });
+    expect(contentHit.length).toBeGreaterThan(0);
+    expect(contentHit.every((hit) => hit.chapterTitle?.includes('上架感言') !== true)).toBe(true);
+
+    // 向量：即使查询词就来自 notice 段，也不返回非正文块
+    const queryEmbedding = await embedQuery(provider, '首订 月票 上架');
+    const vec = await vectorSearch(db, {
+      refIds: [rolesRefId],
+      embedding: queryEmbedding,
+      limit: 20,
+    });
+    expect(vec.rows.length).toBeGreaterThan(0);
+    expect(
+      vec.rows.every(
+        (row) => row.chapterTitle !== '上架感言' && row.chapterTitle !== '开篇',
+      ),
+    ).toBe(true);
+
+    // 摘要粗召回：notice 章的摘要里有「首订」，也不该被选回
+    await pool.query(
+      `UPDATE ref_chapters rch
+          SET summary = (
+            SELECT left(rc.body, 120) FROM ref_chunks rc
+             WHERE rc.ref_chapter_id = rch.id ORDER BY rc.idx LIMIT 1
+          )
+        WHERE rch.ref_id = $1`,
+      [rolesRefId],
+    );
+    const coarse = await coarseChapterSearch(db, {
+      refIds: [rolesRefId],
+      query: '首订',
+      limit: 10,
+    });
+    expect(coarse).toHaveLength(0);
+    const coarseContent = await coarseChapterSearch(db, {
+      refIds: [rolesRefId],
+      query: '青瓷盏',
+      limit: 10,
+    });
+    expect(coarseContent.length).toBeGreaterThan(0);
+  });
+});

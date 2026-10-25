@@ -98,6 +98,8 @@ export async function entitySearch(
     const conditions: string[] = [
       'rc.ref_id = ANY($1::uuid[])',
       "rc.body ILIKE '%' || $2 || '%' ESCAPE '\\'",
+      // 只召回正文章节（见 0025_ref_chapter_roles.sql）
+      "rch.role = 'content'",
     ];
     if (options.chapterIds !== undefined && options.chapterIds.length > 0) {
       params.push(options.chapterIds);

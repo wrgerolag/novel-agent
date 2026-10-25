@@ -85,6 +85,8 @@ export interface RefListRecord {
   readonly sizeBytes: number;
   readonly wordCount: number;
   readonly chapterCount: number;
+  /** 被标记为非正文（上架感言/书籍信息）而不参与召回的章数（见 0025 迁移）。 */
+  readonly excludedChapters: number;
   readonly status: string;
   readonly errorCode: string | null;
   readonly createdAt: Date;
@@ -97,6 +99,8 @@ export interface RefChapterRecord {
   readonly idx: number;
   readonly title: string | null;
   readonly wordCount: number;
+  /** `content` 参与召回；`notice`/`front_matter` 只存不召回（见 0025 迁移）。 */
+  readonly role: 'content' | 'notice' | 'front_matter';
 }
 
 export interface ArchiveCharacterRecord {

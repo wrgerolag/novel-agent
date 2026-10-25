@@ -88,6 +88,8 @@ export interface RefItem {
   readonly sizeBytes: number;
   readonly wordCount: number;
   readonly chapterCount: number;
+  /** 被标为非正文（上架感言/书籍信息）而不进召回的章数。 */
+  readonly excludedChapters: number;
   readonly status: 'pending' | 'parsing' | 'ready' | 'failed';
   readonly errorCode: string | null;
   readonly createdAt: string;

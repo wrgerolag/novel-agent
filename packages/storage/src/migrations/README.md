@@ -22,6 +22,7 @@
 | `0022_archives_per_ref.sql` | 参考书多本融合：`archives.ref_id` 归属 + 唯一键改 `(work_id, COALESCE(ref_id,零值), version)`，档案按书分档、版本号按本独立计数；存量 NULL 行（合并档案/自有稿件）与旧约束等价（表数不变） | 是 |
 | `0023_embedding_halfvec_2560.sql` | 嵌入升级：`chunk_vec.embedding` `vector(1024)`→`halfvec(2560)`（pgvector 索引上限 vector 2000 / halfvec 4000，2560 维只能 halfvec），`dim` 约束/DEFAULT、HNSW `halfvec_cosine_ops`（ef_construction 64→128）、`schema_meta.vector_dim` 四处同步；有存量向量时主动 RAISE（表数不变） | 是 |
 | `0024_shared_refs.sql` | 参考书共享素材池：`refs` 去 `work_id`（书是库级资产，`file_hash` 全库唯一）、新增 `work_refs(work_id, ref_id, participate)` 承载「哪个作品挂了哪本书」、`ref_chunks` 去冗余 `work_id`、`chunk_vec.work_id` 允许 NULL；存量数据回填关联表（**表数 +1 = 57**） | 是 |
+| `0025_ref_chapter_roles.sql` | 参考书章节角色：`ref_chapters.role`（`content`/`notice`/`front_matter` + CHECK）。`notice`=上架感言/请假/求票，`front_matter`=番茄等导出的「书籍信息+简介」；召回只取 `content`（**表数不变**，存量书需重解析才有标记） | 是 |
 
 - 由 `src/migrator.ts` 按文件名排序逐条执行，每条一个事务（PG 的 DDL 可回滚），并把
   `id / checksum / app_version / duration_ms` 写入 `schema_migrations` 账本。

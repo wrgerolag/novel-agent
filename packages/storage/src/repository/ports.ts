@@ -284,6 +284,8 @@ export interface RefChapterUpsertRow {
   readonly charStart: number;
   readonly charEnd: number;
   readonly wordCount: number;
+  /** 缺省 `content`；见 `0025_ref_chapter_roles.sql`。 */
+  readonly role?: 'content' | 'notice' | 'front_matter';
 }
 
 export interface RefChunkUpsertRow {

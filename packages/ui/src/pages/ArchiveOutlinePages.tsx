@@ -431,7 +431,12 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
                         {refs.map((ref) => (
                           <li key={ref.id}>
                             <span>{ref.title}</span>
-                            <span className="muted">{ref.status === 'ready' ? '已解析' : ref.status} · {ref.chapterCount} 章</span>
+                            <span className="muted">
+                              {ref.status === 'ready' ? '已解析' : ref.status} · {ref.chapterCount} 章
+                              {ref.excludedChapters > 0
+                                ? `（${String(ref.excludedChapters)} 章非正文，不进召回）`
+                                : ''}
+                            </span>
                             <Button
                               size="sm"
                               variant={ref.participate ? 'primary' : 'ghost'}

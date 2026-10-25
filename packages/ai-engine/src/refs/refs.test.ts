@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { detectChapters, matchHeading, MAX_TITLE_LEN } from './chapter-split';
+import { detectChapters, matchHeading, matchNoticeHeading, MAX_TITLE_LEN } from './chapter-split';
 import { chunkDocument, DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE } from './chunk';
 import { countWords, normalizeText, xmlToText } from './text';
 import { writeZip } from './zip';
@@ -60,6 +60,52 @@ describe('① 章节标题判定', () => {
     expect(withPrelude).toHaveLength(2);
     expect(withPrelude[0]?.title).toBe('开篇');
     expect(withPrelude[1]?.title).toBe('第一章 夜雨');
+  });
+
+  it('运营性标题单独成章，不再并进上一章尾部', () => {
+    const text = '第一章 夜雨\n雨下了一夜。\n上架感言\n这本书要上架了，求月票。\n第二章 归途\n他回来了。';
+    const chapters = detectChapters(text, countWords);
+    expect(chapters.map((c) => c.title)).toEqual(['第一章 夜雨', '上架感言', '第二章 归途']);
+    expect(chapters.map((c) => c.role)).toEqual(['content', 'notice', 'content']);
+    // 关键：正文章不再吞掉感言（并进去就再也过滤不掉了）
+    const first = chapters[0] as { charStart: number; charEnd: number };
+    expect(text.slice(first.charStart, first.charEnd)).not.toContain('求月票');
+  });
+
+  it('运营性标题的判据：带章号/带句末标点/番外后记 一律不算', () => {
+    expect(matchNoticeHeading('上架感言')).toBe('上架感言');
+    expect(matchNoticeHeading('请假条')).toBe('请假条');
+    expect(matchNoticeHeading('关于更新的说明')).toBe('关于更新的说明');
+    expect(matchNoticeHeading('完本感言')).toBe('完本感言');
+    // 下列都是正文/不该切
+    expect(matchNoticeHeading('第3章 通知')).toBeNull();
+    expect(matchNoticeHeading('求月票！')).toBeNull(); // 正文中间常独立成行
+    expect(matchNoticeHeading('番外 小猫')).toBeNull();
+    expect(matchNoticeHeading('后记')).toBeNull();
+    expect(matchNoticeHeading('他收到通知了吗？')).toBeNull();
+  });
+
+  it('扉页元数据判 front_matter，真楔子仍是正文', () => {
+    const info =
+      '书籍信息\n书名：某书\n作者：某人\n字数：16.4 万字\n章节数：78 章\n【简介】\n一个故事。';
+    const withInfo = detectChapters(`${info}\n\n第一章 夜雨\n雨。`, countWords);
+    expect(withInfo[0]?.role).toBe('front_matter');
+    expect(withInfo[1]?.role).toBe('content');
+
+    const withPrologue = detectChapters('那年冬天很冷。\n\n第一章 夜雨\n雨。', countWords);
+    expect(withPrologue[0]?.role).toBe('content');
+  });
+
+  it('整本无标题不判 front_matter（否则整本书被排除在召回外）', () => {
+    const chapters = detectChapters('书名：某书\n作者：某人\n正文也在这里。', countWords);
+    expect(chapters).toHaveLength(1);
+    expect(chapters[0]?.role).toBe('content');
+  });
+
+  it('超长「感言」按正文处理（误判兜底：正文被划成 notice 才是真损失）', () => {
+    const text = `第 1 章 起\n正文。\n上架感言\n${'字'.repeat(4000)}\n第 2 章 承\n正文。`;
+    const chapters = detectChapters(text, countWords);
+    expect(chapters.find((c) => c.title === '上架感言')?.role).toBe('content');
   });
 
   it('偏移严格递增且不越界，slice 后能拼回原文', () => {

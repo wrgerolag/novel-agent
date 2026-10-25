@@ -130,6 +130,7 @@ export async function importReferenceBook(
           charStart: chapter.charStart,
           charEnd: chapter.charEnd,
           wordCount: chapter.wordCount,
+          role: chapter.role ?? 'content',
         })),
         { batchSize: input.batchSize ?? 500 },
       );

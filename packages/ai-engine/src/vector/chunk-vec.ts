@@ -105,9 +105,18 @@ interface QueryParts {
 function buildVectorQuery(options: VectorSearchOptions): QueryParts {
   const limit = assertLimit(options.limit ?? DEFAULT_ROUTE_LIMIT);
   const params: unknown[] = [toVectorLiteral(options.embedding), options.refIds, limit];
-  const conditions: string[] = ["cv.scope = 'ref'", 'cv.scope_id = ANY($2::uuid[])'];
+  // 只召回正文章节：`notice`（上架感言/请假/求票）与 `front_matter`（书籍信息）不参与
+  const conditions: string[] = [
+    "cv.scope = 'ref'",
+    'cv.scope_id = ANY($2::uuid[])',
+    "rch.role = 'content'",
+  ];
   const countParams: unknown[] = [options.refIds];
-  const countConditions: string[] = ["cv.scope = 'ref'", 'cv.scope_id = ANY($1::uuid[])'];
+  const countConditions: string[] = [
+    "cv.scope = 'ref'",
+    'cv.scope_id = ANY($1::uuid[])',
+    "rch.role = 'content'",
+  ];
 
   if (options.chapterIds !== undefined && options.chapterIds.length > 0) {
     params.push(options.chapterIds);
@@ -140,6 +149,7 @@ function buildVectorQuery(options: VectorSearchOptions): QueryParts {
   const countSql = `SELECT count(*)::int AS n
                       FROM chunk_vec cv
                       JOIN ref_chunks rc ON rc.id = cv.chunk_id
+                      JOIN ref_chapters rch ON rch.id = rc.ref_chapter_id
                      WHERE ${countConditions.join(' AND ')}`;
 
   return { sql, params, countSql, countParams };

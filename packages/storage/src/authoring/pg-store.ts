@@ -165,6 +165,7 @@ const toSettings = (row: SettingsRow): WorkSettingsRecord => ({
 interface RefRow extends Record<string, unknown> {
   id: string;
   title: string;
+  excluded_chapters?: number;
   format: string;
   file_path: string;
   size_bytes: string;
@@ -182,6 +183,7 @@ const MAX_PARTICIPATING_REFS = 10;
 const toRef = (row: RefRow): RefListRecord => ({
   id: row.id,
   title: row.title,
+  excludedChapters: Number(row.excluded_chapters ?? 0),
   format: row.format,
   filePath: row.file_path,
   sizeBytes: Number(row.size_bytes),
@@ -1085,7 +1087,9 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
     async listRefs(workId) {
       const result = await pool.query<RefRow>(
         `SELECT r.id, r.title, r.format, r.file_path, r.size_bytes, r.word_count, r.chapter_count,
-                r.status, r.error_code, r.created_at, wr.participate
+                r.status, r.error_code, r.created_at, wr.participate,
+                (SELECT count(*)::int FROM ref_chapters rc
+                  WHERE rc.ref_id = r.id AND rc.role <> 'content') AS excluded_chapters
            FROM work_refs wr
            JOIN refs r ON r.id = wr.ref_id
           WHERE wr.work_id = $1
@@ -1137,7 +1141,8 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
       // participate 属于「作品×书」：这里不带上，调用方要用时走 listRefs/setRefParticipate
       const result = await pool.query<RefRow>(
         `SELECT r.id, r.title, r.format, r.file_path, r.size_bytes, r.word_count, r.chapter_count,
-                r.status, r.error_code, r.created_at, false AS participate
+                r.status, r.error_code, r.created_at, false AS participate,
+                0 AS excluded_chapters
            FROM refs r WHERE r.id = $1`,
         [id],
       );
@@ -1156,8 +1161,14 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
       const limit = Math.min(Math.max(input.limit ?? 50, 1), 200);
       const cursor = decodeCursor(input.cursor);
       const after = cursor === null ? -1 : Number(cursor[0]);
-      const result = await pool.query<{ id: string; idx: number; title: string | null; word_count: number }>(
-        `SELECT id, idx, title, word_count FROM ref_chapters
+      const result = await pool.query<{
+        id: string;
+        idx: number;
+        title: string | null;
+        word_count: number;
+        role: 'content' | 'notice' | 'front_matter';
+      }>(
+        `SELECT id, idx, title, word_count, role FROM ref_chapters
           WHERE ref_id = $1 AND idx > $2
           ORDER BY idx LIMIT $3`,
         [refId, Number.isFinite(after) ? after : -1, limit],
@@ -1170,6 +1181,7 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
             idx: row.idx,
             title: row.title,
             wordCount: row.word_count,
+            role: row.role,
           }),
         ),
         nextCursor:
