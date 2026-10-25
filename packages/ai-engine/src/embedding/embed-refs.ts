@@ -33,7 +33,6 @@ export interface EmbedRefsOptions {
 
 export interface EmbedRefsResult {
   readonly refId: string;
-  readonly workId: string;
   readonly dim: number;
   readonly chunkCount: number;
   readonly embedded: number;
@@ -47,7 +46,7 @@ export interface EmbedRefsResult {
 
 interface RefRow extends Record<string, unknown> {
   id: string;
-  work_id: string;
+  work_id: string | null;
 }
 interface ChunkRow extends Record<string, unknown> {
   id: string;
@@ -64,13 +63,12 @@ export async function embedRefChunks(
   if (batchSize < 1) throw new Error(`batchSize 非法：${String(batchSize)}`);
 
   const refResult = await db.query<RefRow>(
-    'SELECT id, work_id FROM refs WHERE id = $1::uuid',
+    'SELECT id FROM refs WHERE id = $1::uuid',
     [options.refId],
   );
   const ref = refResult.rows[0];
   if (ref === undefined) throw new Error(`参考书不存在：${options.refId}`);
   const refId = ref.id;
-  const workId = ref.work_id;
 
   await assertVectorDim(db, options.provider.dim);
 
@@ -82,7 +80,6 @@ export async function embedRefChunks(
   if (chunks.length === 0) {
     return {
       refId,
-      workId,
       dim: options.provider.dim,
       chunkCount: 0,
       embedded: 0,
@@ -137,7 +134,8 @@ export async function embedRefChunks(
       const rows: ChunkVectorRow[] = batch.map((chunk, index) => ({
         chunkId: chunk.id,
         refId,
-        workId,
+        // 共享素材池：参考书向量不归属任何作品（chunk_vec.work_id = NULL）
+        workId: null,
         embedding: result.vectors[index] ?? [],
         modelId: options.modelId ?? null,
       }));
@@ -160,7 +158,6 @@ export async function embedRefChunks(
 
   return {
     refId,
-    workId,
     dim: options.provider.dim,
     chunkCount: chunks.length,
     embedded,

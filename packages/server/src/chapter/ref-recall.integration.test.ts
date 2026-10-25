@@ -264,7 +264,7 @@ describe('① 无嵌入模型时的降级召回', () => {
 
     const outcome = await recallReferencePassages(
       { db: asSqlDb(db.pool as never), embedding: null },
-      { workId, query: MARKER_A },
+      { refIds: [refA, refB], workId, query: MARKER_A },
     );
     expect(outcome.degraded, '无查询向量必须标降级，而不是假装三路跑过').toBe(true);
     expect(outcome.passages[0]?.content, '字面命中的块应排第一').toContain(MARKER_A);
@@ -278,7 +278,7 @@ describe('② 有嵌入模型时的三路召回', () => {
 
     const outcome = await recallReferencePassages(
       { db: asSqlDb(db.pool as never), embedding },
-      { workId, query: `${MARKER_A}\n塔门开启` },
+      { refIds: [refA, refB], workId, query: `${MARKER_A}\n塔门开启` },
     );
     expect(outcome.passages.length).toBeLessThanOrEqual(12);
     expect(outcome.degraded).toBe(false);
@@ -301,7 +301,7 @@ describe('③ 章节摘要粗召回（架构 §8.1 第一层）', () => {
     );
     const outcome = await recallReferencePassages(
       { db: asSqlDb(db.pool as never), embedding: null },
-      { workId, query: MARKER_A },
+      { refIds: [refA, refB], workId, query: MARKER_A },
     );
     expect(outcome.coarseChapters, '有摘要的章应被粗召回选中').toBeGreaterThan(0);
     expect(outcome.passages.some((passage) => passage.content.includes(MARKER_A))).toBe(true);
@@ -313,11 +313,11 @@ describe('③ 章节摘要粗召回（架构 §8.1 第一层）', () => {
     });
     const withoutTerms = await recallReferencePassages(
       { db: asSqlDb(db.pool as never), embedding: null },
-      { workId, query: longQuery },
+      { refIds: [refA, refB], workId, query: longQuery },
     );
     const withTerms = await recallReferencePassages(
       { db: asSqlDb(db.pool as never), embedding: null },
-      { workId, query: longQuery, terms: [MARKER_A, '塔门开启'] },
+      { refIds: [refA, refB], workId, query: longQuery, terms: [MARKER_A, '塔门开启'] },
     );
     expect(withoutTerms.coarseChapters, '整串匹配对长查询必然为 0').toBe(0);
     expect(withTerms.coarseChapters, '词项匹配应选出候选章').toBeGreaterThan(0);
@@ -336,14 +336,14 @@ describe('⑤ 参与融合的书集合（PRD FR-05「参考书数量」的执行
   it('refIds 收窄后另一本不进入结果；空集合直接不检索', async () => {
     const onlyB = await recallReferencePassages(
       { db: asSqlDb(db.pool as never), embedding: null },
-      { workId, query: MARKER_A, terms: [MARKER_A], refIds: [refB] },
+      { refIds: [refB], workId, query: MARKER_A, terms: [MARKER_A] },
     );
     expect(onlyB.refIds.every((id) => id === refB), '命中只能来自被允许的那本').toBe(true);
     expect(onlyB.passages.some((passage) => passage.content.includes(MARKER_A))).toBe(false);
 
     const none = await recallReferencePassages(
       { db: asSqlDb(db.pool as never), embedding: null },
-      { workId, query: MARKER_A, refIds: [] },
+      { refIds: [], workId, query: MARKER_A },
     );
     expect(none.passages).toEqual([]);
   });
@@ -359,14 +359,14 @@ describe('⑤ 参与融合的书集合（PRD FR-05「参考书数量」的执行
     expect(widened).toHaveLength(2);
 
     // 关掉一本：集合立刻变窄，生成期召回不再看到它
-    await authoring.setRefParticipate(refB, false);
+    await authoring.setRefParticipate(workId, refB, false);
     const afterOff = await authoring.listParticipatingRefIds(workId);
     expect(afterOff).toEqual([refA]);
     const outcome = await recallReferencePassages(
       { db: asSqlDb(db.pool as never), embedding: null },
-      { workId, query: MARKER_B, terms: [MARKER_B], refIds: afterOff },
+      { refIds: afterOff, workId, query: MARKER_B, terms: [MARKER_B] },
     );
     expect(outcome.passages.some((passage) => passage.content.includes(MARKER_B))).toBe(false);
-    await authoring.setRefParticipate(refB, true);
+    await authoring.setRefParticipate(workId, refB, true);
   });
 });

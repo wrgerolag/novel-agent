@@ -285,12 +285,12 @@ async function main(): Promise<void> {
     const planEmbedding = hashEmbedding(planQuery);
 
     const hnswPlan = await explainVectorPlan(db, {
-      workId: fifty.workId,
+      refIds: [fifty.refId],
       embedding: planEmbedding,
       limit: 8,
     });
     const exactPlan = await explainVectorPlan(db, {
-      workId: fifty.workId,
+      refIds: [fifty.refId],
       embedding: planEmbedding,
       limit: 8,
       mode: 'exact',
@@ -313,7 +313,7 @@ async function main(): Promise<void> {
     );
 
     const gucProbe = await vectorSearch(db, {
-      workId: fifty.workId,
+      refIds: [fifty.refId],
       embedding: planEmbedding,
       limit: 5,
     });
@@ -331,7 +331,8 @@ async function main(): Promise<void> {
     const hybridLatency = await evaluateLatency('5万块混合', latencySet, async (query) => {
       const embedding = hashEmbedding(query);
       return hybridSearch(db, {
-        workId: fifty.workId,
+        refIds: [fifty.refId],
+      workId: fifty.workId,
         query,
         queryEmbedding: embedding,
         k: 8,
@@ -340,7 +341,7 @@ async function main(): Promise<void> {
     });
     const vectorLatency = await evaluateLatency('5万块向量', latencySet, async (query) => {
       const embedding = hashEmbedding(query);
-      return vectorSearch(db, { workId: fifty.workId, embedding, limit: 20 });
+      return vectorSearch(db, { refIds: [fifty.refId], embedding, limit: 20 });
     });
     gates.push(
       gate(
@@ -356,7 +357,8 @@ async function main(): Promise<void> {
     const twoCharLatency = await evaluateLatency('5万块2字观察', twoCharObserve, async (query) => {
       const embedding = hashEmbedding(query);
       return hybridSearch(db, {
-        workId: fifty.workId,
+        refIds: [fifty.refId],
+      workId: fifty.workId,
         query,
         queryEmbedding: embedding,
         k: 8,
@@ -377,13 +379,13 @@ async function main(): Promise<void> {
       const embedding = hashEmbedding(query);
       const [hnsw, exact] = await Promise.all([
         vectorSearch(db, {
-          workId: fifty.workId,
+          refIds: [fifty.refId],
           embedding,
           limit: 8,
           efSearch: 100,
           iterativeScan: 'off',
         }),
-        vectorSearch(db, { workId: fifty.workId, embedding, limit: 8, mode: 'exact' }),
+        vectorSearch(db, { refIds: [fifty.refId], embedding, limit: 8, mode: 'exact' }),
       ]);
       const exactIds = new Set(exact.rows.map((row) => row.chunkId));
       const hit = hnsw.rows.filter((row) => exactIds.has(row.chunkId)).length;
@@ -408,6 +410,7 @@ async function main(): Promise<void> {
     const crossWorkLatency = await evaluateLatency('跨作品过滤观察', crossWorkQueries, async (query) => {
       const embedding = hashEmbedding(query);
       return hybridSearch(db, {
+        refIds: [poc.refId],
         workId: poc.workId,
         query,
         queryEmbedding: embedding,
@@ -449,14 +452,16 @@ async function main(): Promise<void> {
 
     // ── POC-01 四列 ────────────────────────────────────────────────────────
     const pocWorkId = poc.workId;
+    const pocRefIds = [poc.refId];
     const modeA = await evaluatePocMode('(a) 仅向量 HNSW', querySet, async (query) => {
       const embedding = hashEmbedding(query);
-      const result = await vectorSearch(db, { workId: pocWorkId, embedding, limit: 5 });
+      const result = await vectorSearch(db, { refIds: pocRefIds, embedding, limit: 5 });
       return result.rows;
     });
     const modeB = await evaluatePocMode('(b) 向量+trgm+RRF', querySet, async (query) => {
       const embedding = hashEmbedding(query);
       const result = await hybridSearch(db, {
+        refIds: pocRefIds,
         workId: pocWorkId,
         query,
         queryEmbedding: embedding,
@@ -466,10 +471,11 @@ async function main(): Promise<void> {
       return result.hits;
     });
     const modeC = await evaluatePocMode('(c) (b)+摘要粗召回', querySet, async (query) => {
-      const chapters = await coarseChapterSearch(db, { workId: pocWorkId, query, limit: 10 });
+      const chapters = await coarseChapterSearch(db, { refIds: pocRefIds, query, limit: 10 });
       if (chapters.length === 0) return [];
       const embedding = hashEmbedding(query);
       const result = await hybridSearch(db, {
+        refIds: pocRefIds,
         workId: pocWorkId,
         query,
         queryEmbedding: embedding,
@@ -500,7 +506,8 @@ async function main(): Promise<void> {
     // ── 降级 / 维度守卫 ────────────────────────────────────────────────────
     const firstPocQuery = querySet.queries[0]?.query ?? '';
     const degraded = await hybridSearch(db, {
-      workId: pocWorkId,
+      refIds: pocRefIds,
+        workId: pocWorkId,
       query: firstPocQuery,
       queryEmbedding: null,
     });
@@ -520,7 +527,7 @@ async function main(): Promise<void> {
     let dimGuard = false;
     try {
       await vectorSearch(db, {
-        workId: pocWorkId,
+        refIds: pocRefIds,
         embedding: hashEmbedding(firstPocQuery),
         limit: 3,
       });

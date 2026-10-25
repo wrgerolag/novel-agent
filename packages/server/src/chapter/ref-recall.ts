@@ -130,23 +130,24 @@ export function mergeHits(base: readonly HybridHit[], extra: readonly HybridHit[
 async function runHybrid(
   db: SqlDb,
   input: {
-    readonly workId: string;
+    readonly refIds: readonly string[];
+    /** 仅实体路取本作品的圣经/档案实体名。 */
+    readonly workId?: string;
     readonly query: string;
     readonly queryEmbedding: readonly number[] | null;
     readonly boostTerms: readonly string[];
     readonly k: number;
     readonly terms?: readonly string[];
-    readonly refIds?: readonly string[];
     readonly chapterIds?: readonly string[];
   },
 ) {
   return hybridSearch(db, {
-    workId: input.workId,
+    refIds: input.refIds,
+    ...(input.workId === undefined ? {} : { workId: input.workId }),
     query: input.query,
     ...(input.queryEmbedding === null ? {} : { queryEmbedding: input.queryEmbedding }),
     ...(input.boostTerms.length === 0 ? {} : { boostTerms: input.boostTerms }),
     ...(input.terms === undefined || input.terms.length === 0 ? {} : { terms: input.terms }),
-    ...(input.refIds === undefined ? {} : { refIds: input.refIds }),
     k: input.k,
     ...(input.chapterIds === undefined ? {} : { chapterIds: input.chapterIds }),
   });
@@ -159,19 +160,20 @@ async function runHybrid(
 export async function recallReferencePassages(
   deps: { readonly db: SqlDb; readonly embedding: EmbeddingProvider | null },
   input: {
-    readonly workId: string;
+    /** 参与融合的书（共享素材池）；空数组 = 本章不注入参考书片段。 */
+    readonly refIds: readonly string[];
+    /** 仅实体路取本作品的实体名；不给 = 实体路跳过。 */
+    readonly workId?: string;
     readonly query: string;
     readonly boostTerms?: readonly string[];
     readonly limit?: number;
     /** 粗召回词项（章纲标题/钩子/事件）；整段章纲永远不是摘要的子串，要靠词项。 */
     readonly terms?: readonly string[];
-    /** 参与融合的书；给了空数组 = 没有书参与，直接不检索。 */
-    readonly refIds?: readonly string[];
   },
 ): Promise<RefRecallOutcome> {
   const query = input.query.trim();
   if (query === '') return EMPTY;
-  if (input.refIds !== undefined && input.refIds.length === 0) return EMPTY;
+  if (input.refIds.length === 0) return EMPTY;
   const limit = Math.min(Math.max(input.limit ?? REFERENCE_MAX_ITEMS, 1), REFERENCE_MAX_ITEMS);
   const boostTerms = input.boostTerms ?? [];
 
@@ -181,23 +183,21 @@ export async function recallReferencePassages(
       : await embedQuery(deps.embedding, query).catch(() => null);
   const note = deps.embedding !== null && queryEmbedding === null ? '查询嵌入失败，本次走词法+实体' : null;
 
-  const scope = input.refIds === undefined ? {} : { refIds: input.refIds };
   const chapterIds = await coarseChapterSearch(deps.db, {
-    workId: input.workId,
+    refIds: input.refIds,
     query,
     limit: COARSE_CHAPTER_LIMIT,
     ...(input.terms === undefined ? {} : { terms: input.terms }),
-    ...scope,
   }).catch(() => [] as readonly string[]);
 
   const base = {
-    workId: input.workId,
+    refIds: input.refIds,
+    ...(input.workId === undefined ? {} : { workId: input.workId }),
     query,
     queryEmbedding,
     boostTerms,
     k: limit,
     ...(input.terms === undefined ? {} : { terms: input.terms }),
-    ...scope,
   };
   const scoped =
     chapterIds.length === 0
@@ -243,13 +243,14 @@ export async function recallReferencesForChapter(
     readonly warn?: (message: string) => void;
   },
   input: {
-    readonly workId: string;
+    /** 参与融合的书 id 列表（`work_refs.participate`）；空数组 = 本章不注入参考书片段。 */
+    readonly refIds: readonly string[];
+    /** 仅实体路取本作品的实体名。 */
+    readonly workId?: string;
     readonly outline: string;
     readonly summaries?: readonly string[];
     readonly boostTerms?: readonly string[];
     readonly terms?: readonly string[];
-    /** 参与融合的书 id 列表（`refs.participate`）；空数组 = 本章不注入参考书片段。 */
-    readonly refIds?: readonly string[];
   },
 ): Promise<RefRecallOutcome> {
   if (deps.pool === null) return EMPTY;
@@ -262,11 +263,11 @@ export async function recallReferencesForChapter(
     return await recallReferencePassages(
       { db: asSqlDb(deps.pool), embedding: deps.embedding },
       {
-        workId: input.workId,
+        refIds: input.refIds,
+        ...(input.workId === undefined ? {} : { workId: input.workId }),
         query,
         ...(input.boostTerms === undefined ? {} : { boostTerms: input.boostTerms }),
         ...(input.terms === undefined ? {} : { terms: input.terms }),
-        ...(input.refIds === undefined ? {} : { refIds: input.refIds }),
       },
     );
   } catch (error) {

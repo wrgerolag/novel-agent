@@ -322,7 +322,7 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(uploaded.statusCode).toBe(201);
     refWithChaptersId = (dataOf(uploaded) as { refId: string }).refId;
 
-    const parse = await app.inject({ method: 'POST', url: `/api/v1/refs/${refWithChaptersId}/parse` });
+    const parse = await app.inject({ method: 'POST', url: `/api/v1/works/${workId}/refs/${refWithChaptersId}/parse` });
     expect(parse.statusCode).toBe(202);
     expect(typeof (dataOf(parse) as { taskId: string }).taskId).toBe('string');
     await runtime.drain();
@@ -361,7 +361,7 @@ describe('S1-API-01 /api/v1（真库）', () => {
 
     const parsedMissing = await app.inject({
       method: 'POST',
-      url: `/api/v1/refs/${randomUUID()}/parse`,
+      url: `/api/v1/works/${workId}/refs/${randomUUID()}/parse`,
     });
     expect(parsedMissing.statusCode).toBe(404);
     expect(errorCode(parsedMissing)).toBe('E_NOT_FOUND');
@@ -376,9 +376,9 @@ describe('S1-API-01 /api/v1（真库）', () => {
       headers: secondForm.headers,
     });
     const secondId = (dataOf(secondUpload) as { refId: string }).refId;
-    const deleted = await app.inject({ method: 'DELETE', url: `/api/v1/refs/${secondId}` });
+    const deleted = await app.inject({ method: 'DELETE', url: `/api/v1/works/${workId}/refs/${secondId}` });
     expect(deleted.statusCode).toBe(200);
-    const missingDelete = await app.inject({ method: 'DELETE', url: `/api/v1/refs/${secondId}` });
+    const missingDelete = await app.inject({ method: 'DELETE', url: `/api/v1/works/${workId}/refs/${secondId}` });
     expect(missingDelete.statusCode).toBe(404);
 
     // 删除已解析参考书必须连带 chunk_vec（无外键，孤儿向量会让检索命中已删内容）
@@ -393,14 +393,14 @@ describe('S1-API-01 /api/v1（真库）', () => {
       headers: thirdForm.headers,
     });
     const thirdId = (dataOf(thirdUpload) as { refId: string }).refId;
-    await app.inject({ method: 'POST', url: `/api/v1/refs/${thirdId}/parse` });
+    await app.inject({ method: 'POST', url: `/api/v1/works/${workId}/refs/${thirdId}/parse` });
     await runtime.drain();
     const beforeVectors = await db.pool.query<{ n: number }>(
       `SELECT count(*)::int AS n FROM chunk_vec WHERE scope = 'ref' AND scope_id = $1`,
       [thirdId],
     );
     expect(beforeVectors.rows[0]?.n ?? 0).toBeGreaterThan(0);
-    const deleteThird = await app.inject({ method: 'DELETE', url: `/api/v1/refs/${thirdId}` });
+    const deleteThird = await app.inject({ method: 'DELETE', url: `/api/v1/works/${workId}/refs/${thirdId}` });
     expect(deleteThird.statusCode).toBe(200);
     const afterVectors = await db.pool.query<{ n: number }>(
       `SELECT count(*)::int AS n FROM chunk_vec WHERE scope = 'ref' AND scope_id = $1`,
@@ -425,7 +425,7 @@ describe('S1-API-01 /api/v1（真库）', () => {
       });
       const refId = (dataOf(uploaded) as { refId: string }).refId;
       ids.push(refId);
-      await app.inject({ method: 'POST', url: `/api/v1/refs/${refId}/parse` });
+      await app.inject({ method: 'POST', url: `/api/v1/works/${workId}/refs/${refId}/parse` });
       await runtime.drain();
     }
 
@@ -437,13 +437,13 @@ describe('S1-API-01 /api/v1（真库）', () => {
     });
     const turnOff = await app.inject({
       method: 'PATCH',
-      url: `/api/v1/refs/${ids[0]}`,
+      url: `/api/v1/works/${workId}/refs/${ids[0]}`,
       payload: { participate: false },
     });
     expect(turnOff.statusCode).toBe(200);
     const blocked = await app.inject({
       method: 'PATCH',
-      url: `/api/v1/refs/${ids[0]}`,
+      url: `/api/v1/works/${workId}/refs/${ids[0]}`,
       payload: { participate: true },
     });
     expect(blocked.statusCode).toBe(422);
@@ -459,14 +459,14 @@ describe('S1-API-01 /api/v1（真库）', () => {
 
     const invalid = await app.inject({
       method: 'PATCH',
-      url: `/api/v1/refs/${ids[1]}`,
+      url: `/api/v1/works/${workId}/refs/${ids[1]}`,
       payload: { participate: 'yes' },
     });
     expect(invalid.statusCode).toBe(400);
     expect(errorCode(invalid)).toBe('E_VALIDATION');
     const missing = await app.inject({
       method: 'PATCH',
-      url: `/api/v1/refs/${randomUUID()}`,
+      url: `/api/v1/works/${workId}/refs/${randomUUID()}`,
       payload: { participate: true },
     });
     expect(missing.statusCode).toBe(404);
@@ -479,12 +479,12 @@ describe('S1-API-01 /api/v1（真库）', () => {
     });
     const reopened = await app.inject({
       method: 'PATCH',
-      url: `/api/v1/refs/${ids[0]}`,
+      url: `/api/v1/works/${workId}/refs/${ids[0]}`,
       payload: { participate: true },
     });
     expect(reopened.statusCode).toBe(200);
     for (const id of ids) {
-      await app.inject({ method: 'DELETE', url: `/api/v1/refs/${id}` });
+      await app.inject({ method: 'DELETE', url: `/api/v1/works/${workId}/refs/${id}` });
     }
     const mainRef = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/refs` });
     const mainData = dataOf(mainRef) as { items: { id: string; participate: boolean }[] };
@@ -502,11 +502,16 @@ describe('S1-API-01 /api/v1（真库）', () => {
     });
     const limitWorkId = (dataOf(created) as { work: { id: string } }).work.id;
     for (let i = 0; i < 10; i += 1) {
-      await db.pool.query(
-        `INSERT INTO refs (work_id, title, format, file_path, file_hash, size_bytes)
-         VALUES ($1, $2, 'txt', $3, $4, 10)`,
-        [limitWorkId, `ref-${String(i)}`, `C:/tmp/ref-${String(i)}.txt`, `hash-${String(i)}`],
+      // 书是库级资产：先建书，再挂到本作品（上限按挂载数算）
+      const inserted = await db.pool.query<{ id: string }>(
+        `INSERT INTO refs (title, format, file_path, file_hash, size_bytes)
+         VALUES ($1, 'txt', $2, $3, 10) RETURNING id`,
+        [`ref-${String(i)}`, `C:/tmp/ref-${String(i)}.txt`, `hash-${String(i)}`],
       );
+      await db.pool.query('INSERT INTO work_refs (work_id, ref_id) VALUES ($1, $2)', [
+        limitWorkId,
+        inserted.rows[0]?.id,
+      ]);
     }
     const form = multipartFile({ filename: 'eleventh.txt', content: '第一章 第十一本\n\n超出上限。' });
     const rejected = await app.inject({
@@ -528,7 +533,7 @@ describe('S1-API-01 /api/v1（真库）', () => {
       headers: form.headers,
     });
     const emptyRefId = (dataOf(uploaded) as { refId: string }).refId;
-    await app.inject({ method: 'POST', url: `/api/v1/refs/${emptyRefId}/parse` });
+    await app.inject({ method: 'POST', url: `/api/v1/works/${workId}/refs/${emptyRefId}/parse` });
     await runtime.drain();
     const refs = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/refs` });
     const failed = (dataOf(refs) as { items: { id: string; status: string; errorCode: string | null }[] }).items.find(
@@ -537,7 +542,7 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(failed?.status).toBe('failed');
     expect(failed?.errorCode).toBe('E_REF_EMPTY');
 
-    const retry = await app.inject({ method: 'POST', url: `/api/v1/refs/${emptyRefId}/parse` });
+    const retry = await app.inject({ method: 'POST', url: `/api/v1/works/${workId}/refs/${emptyRefId}/parse` });
     expect(retry.statusCode).toBe(202);
     await runtime.drain();
     const afterRetry = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/refs` });
@@ -575,8 +580,8 @@ describe('S1-API-01 /api/v1（真库）', () => {
     const summarized = await db.pool.query<{ n: number }>(
       `SELECT count(*)::int AS n
          FROM ref_chapters rch
-         JOIN refs r ON r.id = rch.ref_id
-        WHERE r.work_id = $1 AND rch.summary IS NOT NULL AND rch.summary <> ''`,
+         JOIN work_refs wr ON wr.ref_id = rch.ref_id
+        WHERE wr.work_id = $1 AND rch.summary IS NOT NULL AND rch.summary <> ''`,
       [workId],
     );
     expect(Number(summarized.rows[0]?.n ?? 0), '应有章节拿到摘要').toBeGreaterThan(0);

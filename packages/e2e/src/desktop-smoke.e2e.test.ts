@@ -280,7 +280,7 @@ describe('S3-APP-01 ⑦ 桌面/Web 一致性的 12 项冒烟清单', () => {
   });
 
   it('4 解析：切章成功且章数≥3', async () => {
-    const parsed = await app.inject({ method: 'POST', url: `/api/v1/refs/${state.refId}/parse` });
+    const parsed = await app.inject({ method: 'POST', url: `/api/v1/works/${state.workId}/refs/${state.refId}/parse` });
     expect(parsed.statusCode).toBe(202);
     await drainAll();
     const refs = await app.inject({ method: 'GET', url: `/api/v1/works/${state.workId}/refs` });

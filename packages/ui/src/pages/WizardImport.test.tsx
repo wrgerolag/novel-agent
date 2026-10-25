@@ -145,9 +145,9 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
   if (refsMatch !== null && method === 'GET') {
     return json({ items: refs, count: refs.length, limit: 10 });
   }
-  const parseMatch = /^\/refs\/([^/]+)\/parse$/u.exec(path);
+  const parseMatch = /^\/works\/([^/]+)\/refs\/([^/]+)\/parse$/u.exec(path);
   if (method === 'POST' && parseMatch !== null) {
-    const ref = refs.find((item) => item.id === parseMatch[1]);
+    const ref = refs.find((item) => item.id === parseMatch[2]);
     if (ref === undefined) return failure('E_NOT_FOUND', '参考书不存在', 404);
     if (failParseOnce) {
       failParseOnce = false;

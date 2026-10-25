@@ -109,7 +109,7 @@ describe('向量路短返回金丝雀（E_RETRIEVAL_SHORTFALL）', () => {
     const db = new FakeVectorDb([], 100);
     await expect(
       vectorSearch(db, {
-        workId: '00000000-0000-0000-0000-000000000001',
+        refIds: ['00000000-0000-0000-0000-0000000000aa'],
         embedding,
         limit: 20,
         efSearch: 1,
@@ -125,7 +125,7 @@ describe('向量路短返回金丝雀（E_RETRIEVAL_SHORTFALL）', () => {
   it('库里本来就不足 k 条 → 正常返回，不报错', async () => {
     const db = new FakeVectorDb([], 10);
     const result = await vectorSearch(db, {
-      workId: '00000000-0000-0000-0000-000000000001',
+      refIds: ['00000000-0000-0000-0000-0000000000aa'],
       embedding,
       limit: 20,
       efSearch: 1,

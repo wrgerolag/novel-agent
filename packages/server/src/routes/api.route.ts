@@ -341,8 +341,13 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     }
   });
 
-  app.post('/refs/:id/parse', async (request, reply) => {
-    return send(reply, request, await runtime.startRefParse(params(request).id ?? ''), 202);
+  app.post('/works/:id/refs/:refId/parse', async (request, reply) => {
+    return send(
+      reply,
+      request,
+      await runtime.startRefParse(params(request).id ?? '', params(request).refId ?? ''),
+      202,
+    );
   });
 
   app.get('/refs/:id/chapters', async (request, reply) => {
@@ -357,18 +362,26 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     );
   });
 
-  app.patch('/refs/:id', async (request, reply) => {
+  app.patch('/works/:id/refs/:refId', async (request, reply) => {
     const body = bodyOf(request);
     if (typeof body.participate !== 'boolean') throw validationError('participate 必须是布尔');
     return send(
       reply,
       request,
-      await runtime.setRefParticipate(params(request).id ?? '', body.participate),
+      await runtime.setRefParticipate(
+        params(request).id ?? '',
+        params(request).refId ?? '',
+        body.participate,
+      ),
     );
   });
 
-  app.delete('/refs/:id', async (request, reply) => {
-    return send(reply, request, await runtime.deleteRef(params(request).id ?? ''));
+  app.delete('/works/:id/refs/:refId', async (request, reply) => {
+    return send(
+      reply,
+      request,
+      await runtime.deleteRef(params(request).id ?? '', params(request).refId ?? ''),
+    );
   });
 
   // ── 档案（#14–#16） ────────────────────────────────────────────────────

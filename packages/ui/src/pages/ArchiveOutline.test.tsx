@@ -98,9 +98,9 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
       refCount: REF_CAP,
     });
   }
-  const refToggle = /^\/refs\/(r\d)$/u.exec(path);
+  const refToggle = /^\/works\/(w\d+)\/refs\/(r\d)$/u.exec(path);
   if (method === 'PATCH' && refToggle !== null) {
-    const id = refToggle[1] as string;
+    const id = refToggle[2] as string;
     const next = body?.participate === true;
     const current = refRows.find((row) => row.id === id);
     if (next && current?.participate !== true && refRows.filter((row) => row.participate === true).length >= REF_CAP) {

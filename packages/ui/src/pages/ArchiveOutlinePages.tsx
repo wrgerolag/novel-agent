@@ -132,7 +132,7 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     if (resolved.id === '') return;
     setError('');
     try {
-      await api.setRefParticipate(ref.id, !ref.participate);
+      await api.setRefParticipate(resolved.id, ref.id, !ref.participate);
       const result = await api.listRefs(resolved.id);
       setRefs(result.items);
       setRefStats({ participating: result.participating, refCount: result.refCount });

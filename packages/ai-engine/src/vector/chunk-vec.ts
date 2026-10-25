@@ -50,7 +50,11 @@ interface CountRow extends Record<string, unknown> {
 }
 
 export interface VectorSearchOptions {
-  readonly workId: string;
+  /**
+   * 参考书范围（共享素材池：按挂载的书检索，不再按作品）。
+   * 空数组 = 没有书参与 → 结果为空，不报错。
+   */
+  readonly refIds: readonly string[];
   readonly embedding: readonly number[];
   readonly limit?: number;
   readonly efSearch?: number;
@@ -58,8 +62,6 @@ export interface VectorSearchOptions {
   readonly mode?: VectorSearchMode;
   readonly chapterIds?: readonly string[];
   readonly refId?: string;
-  /** 参与融合的书集合（`refs.participate`）；与 `refId` 同时给时取交集语义（两个条件都加）。 */
-  readonly refIds?: readonly string[];
 }
 
 export interface VectorSearchResult {
@@ -102,10 +104,10 @@ interface QueryParts {
  */
 function buildVectorQuery(options: VectorSearchOptions): QueryParts {
   const limit = assertLimit(options.limit ?? DEFAULT_ROUTE_LIMIT);
-  const params: unknown[] = [toVectorLiteral(options.embedding), options.workId, limit];
-  const conditions: string[] = ["cv.work_id = $2::uuid", "cv.scope = 'ref'"];
-  const countParams: unknown[] = [options.workId];
-  const countConditions: string[] = ["cv.work_id = $1::uuid", "cv.scope = 'ref'"];
+  const params: unknown[] = [toVectorLiteral(options.embedding), options.refIds, limit];
+  const conditions: string[] = ["cv.scope = 'ref'", 'cv.scope_id = ANY($2::uuid[])'];
+  const countParams: unknown[] = [options.refIds];
+  const countConditions: string[] = ["cv.scope = 'ref'", 'cv.scope_id = ANY($1::uuid[])'];
 
   if (options.chapterIds !== undefined && options.chapterIds.length > 0) {
     params.push(options.chapterIds);
@@ -115,15 +117,9 @@ function buildVectorQuery(options: VectorSearchOptions): QueryParts {
   }
   if (options.refId !== undefined) {
     params.push(options.refId);
-    conditions.push(`rc.ref_id = $${String(params.length)}::uuid`);
+    conditions.push(`cv.scope_id = $${String(params.length)}::uuid`);
     countParams.push(options.refId);
-    countConditions.push(`rc.ref_id = $${String(countParams.length)}::uuid`);
-  }
-  if (options.refIds !== undefined) {
-    params.push(options.refIds);
-    conditions.push(`rc.ref_id = ANY($${String(params.length)}::uuid[])`);
-    countParams.push(options.refIds);
-    countConditions.push(`rc.ref_id = ANY($${String(countParams.length)}::uuid[])`);
+    countConditions.push(`cv.scope_id = $${String(countParams.length)}::uuid`);
   }
 
   const sql = `SELECT cv.chunk_id AS chunk_id,
@@ -265,7 +261,8 @@ export async function explainVectorPlan(
 export interface ChunkVectorRow {
   readonly chunkId: string;
   readonly refId: string;
-  readonly workId: string;
+  /** 作品向量必填；参考书向量为 null（共享素材池，不随作品删除）。 */
+  readonly workId: string | null;
   readonly embedding: readonly number[];
   readonly modelId?: string | null;
   /**

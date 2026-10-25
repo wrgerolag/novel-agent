@@ -14,7 +14,8 @@ import { escapeLike, normalizeQuery } from '../sql/like';
 import { DEFAULT_ROUTE_LIMIT, type ChunkHit } from './chunk-vec';
 
 export interface TrigramSearchOptions {
-  readonly workId: string;
+  /** 参考书范围（共享素材池）；空数组 = 无命中。 */
+  readonly refIds: readonly string[];
   readonly query: string;
   readonly limit?: number;
   readonly chapterIds?: readonly string[];
@@ -27,8 +28,6 @@ export interface TrigramSearchOptions {
    * `/search` 不传它，行为与延迟口径完全不变。
    */
   readonly terms?: readonly string[];
-  /** 参与融合的书集合（`refs.participate`）。 */
-  readonly refIds?: readonly string[];
   /**
    * 2 字查询的候选上限（默认 100）。
    *
@@ -70,8 +69,9 @@ export async function trigramSearch(
     throw new Error(`词法检索 limit 非法：${String(limit)}`);
   }
 
-  const params: unknown[] = [options.workId, escapeLike(query), limit];
-  const conditions: string[] = ['rc.work_id = $1::uuid'];
+  if (options.refIds.length === 0) return [];
+  const params: unknown[] = [options.refIds, escapeLike(query), limit];
+  const conditions: string[] = ['rc.ref_id = ANY($1::uuid[])'];
   const termList = [...new Set((options.terms ?? []).map((term) => normalizeQuery(term)).filter((term) => term !== ''))].slice(
     0,
     TRIGRAM_MAX_TERMS,
@@ -94,10 +94,6 @@ export async function trigramSearch(
   if (options.refId !== undefined) {
     params.push(options.refId);
     conditions.push(`rc.ref_id = $${String(params.length)}::uuid`);
-  }
-  if (options.refIds !== undefined) {
-    params.push(options.refIds);
-    conditions.push(`rc.ref_id = ANY($${String(params.length)}::uuid[])`);
   }
 
   const selectColumns = `rc.id AS chunk_id,

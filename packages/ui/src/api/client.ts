@@ -1214,16 +1214,20 @@ export const api = {
   }> {
     return request('GET', `/works/${workId}/refs`);
   },
-  setRefParticipate(refId: string, participate: boolean): Promise<{ refId: string; participate: boolean }> {
-    return request('PATCH', `/refs/${refId}`, { participate });
+  setRefParticipate(
+    workId: string,
+    refId: string,
+    participate: boolean,
+  ): Promise<{ refId: string; participate: boolean }> {
+    return request('PATCH', `/works/${workId}/refs/${refId}`, { participate });
   },
   uploadRef(workId: string, file: File): Promise<{ refId: string; status: string }> {
     const form = new FormData();
     form.append('file', file, file.name);
     return request('POST', `/works/${workId}/refs`, form);
   },
-  parseRef(refId: string): Promise<{ taskId: string }> {
-    return request('POST', `/refs/${refId}/parse`);
+  parseRef(workId: string, refId: string): Promise<{ taskId: string | null; reused?: boolean }> {
+    return request('POST', `/works/${workId}/refs/${refId}/parse`);
   },
   async waitForRefs(workId: string, options: { intervalMs?: number; timeoutMs?: number } = {}): Promise<readonly RefItem[]> {
     const interval = options.intervalMs ?? 700;

@@ -146,11 +146,13 @@ export interface AuthoringRuntime {
     sizeBytes: number;
     title?: string;
   }): Promise<Record<string, unknown>>;
-  startRefParse(refId: string): Promise<{ taskId: string }>;
+  /** 解析一本书。书已在库里 ready 时直接复用，不重跑解析/嵌入。 */
+  startRefParse(workId: string, refId: string): Promise<{ taskId: string | null; reused?: boolean }>;
   listRefChapters(refId: string, input: { cursor?: string; limit?: number }): Promise<Page<RefChapterRecord>>;
-  deleteRef(refId: string): Promise<{ deleted: true }>;
+  /** 从作品上摘书；若这是最后一个挂载，连带删除库中书与文件。 */
+  deleteRef(workId: string, refId: string): Promise<{ deleted: true; detached: boolean }>;
   /** 开关某本书是否参与融合（PRD FR-05 的「参考书数量」在这里成为真约束）。 */
-  setRefParticipate(refId: string, participate: boolean): Promise<Record<string, unknown>>;
+  setRefParticipate(workId: string, refId: string, participate: boolean): Promise<Record<string, unknown>>;
 
   startArchiveExtraction(workId: string): Promise<{ taskId: string; runId: string; totalChapters: number }>;
   getExtractionRun(runId: string): Promise<{ run: Record<string, unknown>; steps: readonly Record<string, unknown>[] }>;
@@ -844,31 +846,37 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       if (format === null) {
         throw new ApiError(415, 'E_UNSUPPORTED_FORMAT', `不支持的格式：${ext || '(无扩展名)'}（仅 txt/docx/epub）`);
       }
-      const targetDir = join(config.dataDir, 'refs', input.workId);
+      // 书是库级资产：文件放 library/，同一本书全库只存一份
+      const targetDir = join(config.dataDir, 'refs', 'library');
       await mkdir(targetDir, { recursive: true });
       const targetPath = join(targetDir, `${randomUUID()}${format === 'txt' ? '.txt' : `.${format}`}`);
       await copyFile(input.filePath, targetPath);
       const fileHash = await hashFile(targetPath);
       const created = await repos.refs.create({
-        workId: input.workId,
         title: input.title ?? basename(input.fileName) ?? basename(targetPath),
         format,
         filePath: targetPath,
         fileHash,
         sizeBytes: input.sizeBytes,
       });
-      return { refId: created.id, status: created.status };
+      const reused = created.filePath !== targetPath;
+      // 库里已有同一本：刚复制的副本丢掉，直接复用（不重解析、不重嵌入）
+      if (reused) await unlink(targetPath).catch(() => undefined);
+      await repos.refs.attach(input.workId, created.id);
+      return { refId: created.id, status: created.status, reused };
     },
 
-    async startRefParse(refId) {
+    async startRefParse(workId, refId) {
       const store = requireStore();
       const repos = requireRepos();
       const ref = await store.getRef(refId);
       if (ref === null) throw notFoundError(`参考书 ${refId} 不存在`);
-      await prepareTask(ref.workId, 'ref_parse');
+      // 同一本书被第二个作品挂载：库里已解析好，直接复用（解析+嵌入都不重跑）
+      if (ref.status === 'ready') return { taskId: null, reused: true };
+      await prepareTask(workId, 'ref_parse');
       await store.setRefParsing(refId);
       const task = await repos.tasks.create({
-        workId: ref.workId,
+        workId,
         type: 'ref_parse',
         totalUnits: 1,
         payload: { refId },
@@ -878,7 +886,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
           const outcome = await importReferenceBook(
             { refs: repos.refs, uow: repos.uow },
             {
-              workId: ref.workId,
+              workId,
               filePath: ref.filePath,
               refId,
               ...(ref.title === '' ? {} : { title: ref.title }),
@@ -920,35 +928,39 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       return store.listRefChapters(refId, input);
     },
 
-    async deleteRef(refId) {
-      const store = requireStore();
-      const filePath = await store.deleteRef(refId);
-      if (filePath === null) throw notFoundError(`参考书 ${refId} 不存在`);
-      await unlink(filePath).catch(() => undefined);
-      return { deleted: true };
-    },
-
-    async setRefParticipate(refId, participate) {
+    async deleteRef(workId, refId) {
       const store = requireStore();
       const ref = await store.getRef(refId);
       if (ref === null) throw notFoundError(`参考书 ${refId} 不存在`);
-      if (ref.participate === participate) return { refId, participate, unchanged: true };
+      const refs = requireRepos().refs;
+      const { otherWorks } = await refs.detach(workId, refId);
+      // 还有别的作品挂着 → 只摘不删；最后一本才把库中书与文件一起清掉
+      if (otherWorks > 0) return { deleted: true, detached: true };
+      const filePath = await store.deleteRef(refId);
+      if (filePath !== null) await unlink(filePath).catch(() => undefined);
+      return { deleted: true, detached: false };
+    },
+
+    async setRefParticipate(workId, refId, participate) {
+      const store = requireStore();
+      const ref = await store.getRef(refId);
+      if (ref === null) throw notFoundError(`参考书 ${refId} 不存在`);
       if (participate && ref.status !== 'ready') {
         throw new ApiError(409, 'E_STATE_CONFLICT', '只有解析成功的参考书才能参与融合');
       }
       if (participate) {
-        const settings = await store.getWorkSettings(ref.workId).catch(() => null);
+        const settings = await store.getWorkSettings(workId).catch(() => null);
         const cap = settings?.refCount ?? MAX_REFS_PER_WORK;
-        const refs = await store.listRefs(ref.workId);
-        const current = refs.filter((item) => item.participate && item.status === 'ready').length;
+        const items = await store.listRefs(workId);
+        const current = items.filter((item) => item.participate && item.status === 'ready').length;
         if (current >= cap) {
           throw limitError(
             `参与融合的参考书已达上限 ${String(cap)} 本（当前 ${String(current)} 本）：先关掉另一本，或到设置页调整「参考书数量」`,
           );
         }
       }
-      const updated = await store.setRefParticipate(refId, participate);
-      if (!updated) throw notFoundError(`参考书 ${refId} 不存在`);
+      const updated = await store.setRefParticipate(workId, refId, participate);
+      if (!updated) throw notFoundError(`参考书 ${refId} 未挂在该作品上`);
       return { refId, participate };
     },
 
@@ -1524,9 +1536,12 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const routes: Record<string, unknown> = {};
 
       if (kinds.includes('ref')) {
-        if (pool !== null) {
+        // 参考书是共享池：全局搜索收窄到「本作品挂着的书」（不限参与开关，搜索是探索性的）
+        const attachedRefIds = (await store.listRefs(input.workId)).map((item) => item.id);
+        if (pool !== null && attachedRefIds.length > 0) {
           const queryEmbedding = embedding === null ? null : await embedQuery(embedding, q);
           const result = await hybridSearch(asSqlDb(pool), {
+            refIds: attachedRefIds,
             workId: input.workId,
             query: q,
             ...(queryEmbedding === null ? {} : { queryEmbedding }),

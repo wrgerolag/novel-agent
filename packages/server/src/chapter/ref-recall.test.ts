@@ -130,7 +130,7 @@ describe('recallReferencesForChapter 的前置短路', () => {
   it('PG 不可用（pool=null）直接空返回，不去碰检索', async () => {
     const outcome = await recallReferencesForChapter(
       { pool: null, embedding: null },
-      { workId: 'w1', outline: '第 1 章' },
+      { refIds: ['r1'], workId: 'w1', outline: '第 1 章' },
     );
     expect(outcome.passages).toEqual([]);
     expect(outcome.note).toBeNull();
@@ -139,7 +139,7 @@ describe('recallReferencesForChapter 的前置短路', () => {
   it('章纲为空时空返回', async () => {
     const outcome = await recallReferencesForChapter(
       { pool: {} as never, embedding: null },
-      { workId: 'w1', outline: '  ' },
+      { refIds: ['r1'], workId: 'w1', outline: '  ' },
     );
     expect(outcome.passages).toEqual([]);
   });

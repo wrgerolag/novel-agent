@@ -164,7 +164,6 @@ const toSettings = (row: SettingsRow): WorkSettingsRecord => ({
 
 interface RefRow extends Record<string, unknown> {
   id: string;
-  work_id: string;
   title: string;
   format: string;
   file_path: string;
@@ -182,7 +181,6 @@ const MAX_PARTICIPATING_REFS = 10;
 
 const toRef = (row: RefRow): RefListRecord => ({
   id: row.id,
-  workId: row.work_id,
   title: row.title,
   format: row.format,
   filePath: row.file_path,
@@ -1000,10 +998,27 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
 
     async softDeleteWork(id, expectedRowVersion) {
       return inTransaction(pool, async (client) => {
-        const refs = await client.query<{ file_path: string }>(
-          'SELECT file_path FROM refs WHERE work_id = $1',
+        // 参考书是共享素材池：只收「仅挂在本作品」的书；被别的作品挂着的保留
+        const orphan = await client.query<{ id: string; file_path: string }>(
+          `SELECT r.id, r.file_path
+             FROM work_refs wr
+             JOIN refs r ON r.id = wr.ref_id
+            WHERE wr.work_id = $1
+              AND NOT EXISTS (
+                SELECT 1 FROM work_refs o WHERE o.ref_id = r.id AND o.work_id <> $1
+              )`,
           [id],
         );
+        await client.query('DELETE FROM work_refs WHERE work_id = $1', [id]);
+        if (orphan.rows.length > 0) {
+          const ids = orphan.rows.map((row) => row.id);
+          // chunk_vec 是多态主键（无外键），必须按 scope 清，否则删书后向量变孤儿
+          await client.query(
+            "DELETE FROM chunk_vec WHERE scope = 'ref' AND scope_id = ANY($1::uuid[])",
+            [ids],
+          );
+          await client.query('DELETE FROM refs WHERE id = ANY($1::uuid[])', [ids]);
+        }
         const result = await client.query<{ id: string }>(
           `UPDATE works SET deleted_at = now(), row_version = row_version + 1, updated_at = now()
             WHERE id = $1 AND row_version = $2 AND deleted_at IS NULL RETURNING id`,
@@ -1012,7 +1027,7 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
         if ((result.rowCount ?? 0) === 0) {
           throw new RowVersionConflictError('works', id, expectedRowVersion);
         }
-        return { refFiles: refs.rows.map((row) => row.file_path) };
+        return { refFiles: orphan.rows.map((row) => row.file_path) };
       });
     },
 
@@ -1069,9 +1084,12 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
 
     async listRefs(workId) {
       const result = await pool.query<RefRow>(
-        `SELECT id, work_id, title, format, file_path, size_bytes, word_count, chapter_count,
-                status, error_code, created_at, participate
-           FROM refs WHERE work_id = $1 ORDER BY created_at, id`,
+        `SELECT r.id, r.title, r.format, r.file_path, r.size_bytes, r.word_count, r.chapter_count,
+                r.status, r.error_code, r.created_at, wr.participate
+           FROM work_refs wr
+           JOIN refs r ON r.id = wr.ref_id
+          WHERE wr.work_id = $1
+          ORDER BY r.created_at, r.id`,
         [workId],
       );
       return result.rows.map(toRef);
@@ -1079,16 +1097,18 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
 
     async countRefs(workId) {
       const result = await pool.query<{ n: number }>(
-        'SELECT count(*)::int AS n FROM refs WHERE work_id = $1',
+        'SELECT count(*)::int AS n FROM work_refs WHERE work_id = $1',
         [workId],
       );
       return result.rows[0]?.n ?? 0;
     },
 
-    async setRefParticipate(refId, participate) {
-      const result = await pool.query<{ id: string }>(
-        'UPDATE refs SET participate = $2, updated_at = now() WHERE id = $1 RETURNING id',
-        [refId, participate],
+    async setRefParticipate(workId, refId, participate) {
+      const result = await pool.query<{ ref_id: string }>(
+        `UPDATE work_refs SET participate = $3
+          WHERE work_id = $1 AND ref_id = $2
+          RETURNING ref_id`,
+        [workId, refId, participate],
       );
       return result.rows[0] !== undefined;
     },
@@ -1102,9 +1122,11 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
       );
       const cap = capResult.rows[0]?.ref_count ?? MAX_PARTICIPATING_REFS;
       const result = await pool.query<{ id: string }>(
-        `SELECT id FROM refs
-          WHERE work_id = $1 AND participate AND status = 'ready'
-          ORDER BY created_at, id
+        `SELECT r.id
+           FROM work_refs wr
+           JOIN refs r ON r.id = wr.ref_id
+          WHERE wr.work_id = $1 AND wr.participate AND r.status = 'ready'
+          ORDER BY r.created_at, r.id
           LIMIT ${String(Math.max(1, cap))}`,
         [workId],
       );
@@ -1112,10 +1134,11 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
     },
 
     async getRef(id) {
+      // participate 属于「作品×书」：这里不带上，调用方要用时走 listRefs/setRefParticipate
       const result = await pool.query<RefRow>(
-        `SELECT id, work_id, title, format, file_path, size_bytes, word_count, chapter_count,
-                status, error_code, created_at, participate
-           FROM refs WHERE id = $1`,
+        `SELECT r.id, r.title, r.format, r.file_path, r.size_bytes, r.word_count, r.chapter_count,
+                r.status, r.error_code, r.created_at, false AS participate
+           FROM refs r WHERE r.id = $1`,
         [id],
       );
       const row = result.rows[0];

@@ -296,7 +296,6 @@ export interface RefChunkUpsertRow {
 
 export interface RefRecord {
   readonly id: string;
-  readonly workId: string;
   readonly title: string;
   readonly format: string;
   readonly filePath: string;
@@ -310,8 +309,8 @@ export interface RefRecord {
 }
 
 export interface RefsRepository {
+  /** 建库中书（不归属任何作品）；`file_hash` 全库唯一，重复导入幂等返回同一本。 */
   create(input: {
-    workId: string;
     title: string;
     format: 'txt' | 'docx' | 'epub';
     filePath: string;
@@ -319,6 +318,10 @@ export interface RefsRepository {
     sizeBytes: number;
   }): Promise<RefRecord>;
   getById(id: string): Promise<RefRecord | null>;
+  /** 把库中书挂到作品上（幂等）；`participate` 默认 true。 */
+  attach(workId: string, refId: string, participate?: boolean): Promise<void>;
+  /** 从作品上摘书，不删库中书；返回还剩几个作品在挂。 */
+  detach(workId: string, refId: string): Promise<{ otherWorks: number }>;
   /**
    * 批量 upsert 章节（多值 INSERT，默认 500 行/批）。
    * 必须在事务内调用（`TxContext`）：封面 half-written 的中间态会让 trgm 索引
@@ -334,7 +337,6 @@ export interface RefsRepository {
   upsertChunks(
     tx: TxContext,
     refId: string,
-    workId: string,
     rows: readonly RefChunkUpsertRow[],
     options?: { batchSize?: number },
   ): Promise<number>;

@@ -24,7 +24,10 @@ import { trigramSearch } from './trigram';
 export type RetrievalRoute = 'vector' | 'trigram' | 'entity';
 
 export interface HybridSearchOptions {
-  readonly workId: string;
+  /** 参考书范围（共享素材池：按挂载的书检索）；空数组 = 三路都空。 */
+  readonly refIds: readonly string[];
+  /** 仅实体路用：取本作品的圣经/档案实体名。 */
+  readonly workId?: string;
   readonly query: string;
   /** 没有嵌入模型时传 undefined/null → 词法+实体降级。 */
   readonly queryEmbedding?: readonly number[] | null;
@@ -42,8 +45,6 @@ export interface HybridSearchOptions {
    * 不传词项时生成期这两路必然为空）；向量路仍用整串取语义。
    */
   readonly terms?: readonly string[];
-  /** 参与融合的书集合（PRD FR-05「参考书数量」的执行位）；不给 = 该作品全部已解析书。 */
-  readonly refIds?: readonly string[];
   readonly skipEntity?: boolean;
   /** 显式要求向量路（未给查询向量时抛 E_EMBEDDING_MISSING，而不是降级）。 */
   readonly requireEmbedding?: boolean;
@@ -123,7 +124,7 @@ export async function hybridSearch(
       : (async () => {
           const start = now();
           const result = await vectorSearch(db, {
-            workId: options.workId,
+            refIds: options.refIds,
             embedding,
             limit: perRouteLimit,
             ...(options.efSearch === undefined ? {} : { efSearch: options.efSearch }),
@@ -131,7 +132,6 @@ export async function hybridSearch(
             ...(options.vectorMode === undefined ? {} : { mode: options.vectorMode }),
             ...(options.chapterIds === undefined ? {} : { chapterIds: options.chapterIds }),
             ...(options.refId === undefined ? {} : { refId: options.refId }),
-            ...(options.refIds === undefined ? {} : { refIds: options.refIds }),
           });
           vectorMs = now() - start;
           return result;
@@ -140,13 +140,12 @@ export async function hybridSearch(
   const trigramTask = (async () => {
     const start = now();
     const hits = await trigramSearch(db, {
-      workId: options.workId,
+      refIds: options.refIds,
       query,
       limit: perRouteLimit,
       ...(options.terms === undefined ? {} : { terms: options.terms }),
       ...(options.chapterIds === undefined ? {} : { chapterIds: options.chapterIds }),
       ...(options.refId === undefined ? {} : { refId: options.refId }),
-      ...(options.refIds === undefined ? {} : { refIds: options.refIds }),
     });
     trigramMs = now() - start;
     return hits;
@@ -156,13 +155,13 @@ export async function hybridSearch(
     if (options.skipEntity === true) return { names: [] as readonly string[], hits: [] as readonly ChunkHit[] };
     const start = now();
     const result = await entitySearch(db, {
-      workId: options.workId,
+      refIds: options.refIds,
+      ...(options.workId === undefined ? {} : { workId: options.workId }),
       query,
       limit: perRouteLimit,
       ...(options.terms === undefined ? {} : { terms: options.terms }),
       ...(options.chapterIds === undefined ? {} : { chapterIds: options.chapterIds }),
       ...(options.refId === undefined ? {} : { refId: options.refId }),
-      ...(options.refIds === undefined ? {} : { refIds: options.refIds }),
     });
     entityMs = now() - start;
     return result;

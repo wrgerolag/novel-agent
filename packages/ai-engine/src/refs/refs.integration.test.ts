@@ -102,7 +102,7 @@ describe('参考书落库（真库）', () => {
       [first.refId],
     );
     expect(rowsAgain.rows.map((r) => r.id)).toEqual(rows.rows.map((r) => r.id));
-    expect(await count('refs', 'work_id = $1', [work.id])).toBe(1); // 同一 hash 不重复建行
+    expect(await count('work_refs', 'work_id = $1', [work.id])).toBe(1); // 同一 hash 只挂一次
   });
 
   it('③ 章节数变少：旧章与其分块被级联清掉', async () => {
@@ -153,7 +153,13 @@ describe('参考书落库（真库）', () => {
       expect(row.rows[0]?.error_message).toContain('docx');
     }
     // 好的那本不受影响
-    expect(await count('refs', "work_id = $1 AND status = 'ready'", [work.id])).toBe(1);
+    expect(
+      await count(
+        'work_refs wr JOIN refs r ON r.id = wr.ref_id',
+        "wr.work_id = $1 AND r.status = 'ready'",
+        [work.id],
+      ),
+    ).toBe(1);
   });
 
   it('⑤ docx/epub 也能端到端落库（容器路径不被 plaintext 路径污染）', async () => {

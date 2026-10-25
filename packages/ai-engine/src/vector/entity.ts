@@ -14,7 +14,10 @@ import { escapeLike, normalizeQuery } from '../sql/like';
 import { DEFAULT_ROUTE_LIMIT, type ChunkHit } from './chunk-vec';
 
 export interface EntitySearchOptions {
-  readonly workId: string;
+  /** 参考书范围（共享素材池）；空数组 = 无命中。 */
+  readonly refIds: readonly string[];
+  /** 仅用于取本作品的圣经/档案实体名；不给 = 实体路跳过（不起作用域过滤）。 */
+  readonly workId?: string;
   readonly query: string;
   readonly limit?: number;
   readonly chapterIds?: readonly string[];
@@ -29,8 +32,6 @@ export interface EntitySearchOptions {
    * 名字里出现 `%`/`_` 不能被当成模式。
    */
   readonly terms?: readonly string[];
-  /** 参与融合的书集合（`refs.participate`）。 */
-  readonly refIds?: readonly string[];
 }
 
 export interface EntitySearchResult {
@@ -57,7 +58,8 @@ export async function entitySearch(
   options: EntitySearchOptions,
 ): Promise<EntitySearchResult> {
   const query = normalizeQuery(options.query);
-  if (query === '') return { names: [], hits: [] };
+  if (query === '' || options.refIds.length === 0) return { names: [], hits: [] };
+  if (options.workId === undefined) return { names: [], hits: [] };
   const maxNames = options.maxNames ?? 5;
   const limit = options.limit ?? DEFAULT_ROUTE_LIMIT;
 
@@ -92,9 +94,9 @@ export async function entitySearch(
 
   const byChunk = new Map<string, ChunkHit>();
   for (const name of names) {
-    const params: unknown[] = [options.workId, escapeLike(name), limit];
+    const params: unknown[] = [options.refIds, escapeLike(name), limit];
     const conditions: string[] = [
-      'rc.work_id = $1::uuid',
+      'rc.ref_id = ANY($1::uuid[])',
       "rc.body ILIKE '%' || $2 || '%' ESCAPE '\\'",
     ];
     if (options.chapterIds !== undefined && options.chapterIds.length > 0) {
@@ -104,10 +106,6 @@ export async function entitySearch(
     if (options.refId !== undefined) {
       params.push(options.refId);
       conditions.push(`rc.ref_id = $${String(params.length)}::uuid`);
-    }
-    if (options.refIds !== undefined) {
-      params.push(options.refIds);
-      conditions.push(`rc.ref_id = ANY($${String(params.length)}::uuid[])`);
     }
 
     const result = await db.query<EntityChunkRow>(

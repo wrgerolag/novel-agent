@@ -17,13 +17,12 @@ import { escapeLike, normalizeQuery } from '../sql/like';
 export const COARSE_MAX_TERMS = 8;
 
 export interface CoarseChapterOptions {
-  readonly workId: string;
+  /** 参考书范围（共享素材池）；空数组 = 无候选。 */
+  readonly refIds: readonly string[];
   readonly query: string;
   readonly limit?: number;
   /** 词项（章纲标题/钩子/事件等）；给了任一项即按「或」匹配摘要。 */
   readonly terms?: readonly string[];
-  /** 参与融合的书集合（`refs.participate`）；不给 = 该作品全部书。 */
-  readonly refIds?: readonly string[];
 }
 
 interface ChapterRow extends Record<string, unknown> {
@@ -44,16 +43,13 @@ export async function coarseChapterSearch(
     COARSE_MAX_TERMS,
   );
 
-  const params: unknown[] = [options.workId, escapeLike(query), limit];
+  if (options.refIds.length === 0) return [];
+  const params: unknown[] = [options.refIds, escapeLike(query), limit];
   const conditions: string[] = [
-    'r.work_id = $1::uuid',
+    'rch.ref_id = ANY($1::uuid[])',
     'rch.summary IS NOT NULL',
     "rch.summary <> ''",
   ];
-  if (options.refIds !== undefined) {
-    params.push(options.refIds);
-    conditions.push(`rch.ref_id = ANY($${String(params.length)}::uuid[])`);
-  }
   if (terms.length === 0) {
     // 原口径：整串子串匹配（/search 的关键词行为不变）
     conditions.push("rch.summary ILIKE '%' || $2 || '%' ESCAPE '\\'");
@@ -69,7 +65,6 @@ export async function coarseChapterSearch(
   const result = await db.query<ChapterRow>(
     `SELECT rch.id AS id, rch.idx AS chapter_idx, word_similarity($2, rch.summary) AS score
        FROM ref_chapters rch
-       JOIN refs r ON r.id = rch.ref_id
       WHERE ${conditions.join(' AND ')}
       ORDER BY score DESC, rch.idx ASC
       LIMIT $3`,

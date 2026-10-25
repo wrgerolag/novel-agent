@@ -193,7 +193,7 @@ const MODEL_COLUMNS =
   'id, mode, provider, kind, model_name, base_url, key_last4, capabilities_json, status, priority';
 
 const REF_COLUMNS =
-  'id, work_id, title, format, file_path, file_hash, size_bytes, word_count, chapter_count, status, error_code, parse_version';
+  'id, title, format, file_path, file_hash, size_bytes, word_count, chapter_count, status, error_code, parse_version';
 
 /**
  * 批量写入的批大小：**500 行/批**（验收硬指标）。
@@ -333,7 +333,6 @@ const toGeneration = (row: GenerationRow): GenerationRecord => ({
 });
 interface RefRow extends Record<string, unknown> {
   id: string;
-  work_id: string;
   title: string;
   format: string;
   file_path: string;
@@ -348,7 +347,6 @@ interface RefRow extends Record<string, unknown> {
 
 const toRef = (row: RefRow): RefRecord => ({
   id: row.id,
-  workId: row.work_id,
   title: row.title,
   format: row.format,
   filePath: row.file_path,
@@ -1345,19 +1343,12 @@ export function createPgRepositories(pool: Pool): {
   const refs: RefsRepository = {
     async create(input) {
       const result = await db.query<RefRow>(
-        `INSERT INTO refs (work_id, title, format, file_path, file_hash, size_bytes)
-           VALUES ($1, $2, $3, $4, $5, $6)
-           ON CONFLICT (work_id, file_hash) DO UPDATE
+        `INSERT INTO refs (title, format, file_path, file_hash, size_bytes)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (file_hash) DO UPDATE
              SET file_path = EXCLUDED.file_path, updated_at = now()
            RETURNING ${REF_COLUMNS}`,
-        [
-          input.workId,
-          input.title,
-          input.format,
-          input.filePath,
-          input.fileHash,
-          input.sizeBytes,
-        ],
+        [input.title, input.format, input.filePath, input.fileHash, input.sizeBytes],
       );
       return toRef(result.rows[0] as RefRow);
     },
@@ -1369,6 +1360,24 @@ export function createPgRepositories(pool: Pool): {
       );
       const row = result.rows[0];
       return row === undefined ? null : toRef(row);
+    },
+
+    async attach(workId, refId, participate) {
+      await db.query(
+        `INSERT INTO work_refs (work_id, ref_id, participate)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (work_id, ref_id) DO NOTHING`,
+        [workId, refId, participate ?? true],
+      );
+    },
+
+    async detach(workId, refId) {
+      await db.query('DELETE FROM work_refs WHERE work_id = $1 AND ref_id = $2', [workId, refId]);
+      const rest = await db.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM work_refs WHERE ref_id = $1',
+        [refId],
+      );
+      return { otherWorks: rest.rows[0]?.n ?? 0 };
     },
 
     async upsertChapters(tx, refId, rows, options) {
@@ -1403,23 +1412,23 @@ export function createPgRepositories(pool: Pool): {
       return out;
     },
 
-    async upsertChunks(tx, refId, workId, rows, options) {
+    async upsertChunks(tx, refId, rows, options) {
       const batch = options?.batchSize ?? REF_BATCH_SIZE;
       let written = 0;
       for (let i = 0; i < rows.length; i += batch) {
         const slice = rows.slice(i, i + batch);
-        const params: unknown[] = [refId, workId];
+        const params: unknown[] = [refId];
         const tuples: string[] = [];
         slice.forEach((row, k) => {
-          const base = 2 + k * 5;
-          // $1=ref_id、$2=work_id 整批共用，其余 5 列逐行
+          const base = 1 + k * 5;
+          // $1=ref_id 整批共用，其余 5 列逐行
           tuples.push(
-            `($1, $2, $${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5})`,
+            `($1, $${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5})`,
           );
           params.push(row.chapterId, row.idx, row.body, row.charLen, row.tokenEst);
         });
         const result = await tx.executor.query(
-          `INSERT INTO ref_chunks (ref_id, work_id, ref_chapter_id, idx, body, char_len, token_est)
+          `INSERT INTO ref_chunks (ref_id, ref_chapter_id, idx, body, char_len, token_est)
              VALUES ${tuples.join(', ')}
              ON CONFLICT (ref_id, idx) DO UPDATE
                SET ref_chapter_id = EXCLUDED.ref_chapter_id,

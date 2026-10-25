@@ -144,8 +144,8 @@ describe('① 嵌入落库与幂等', () => {
     const ghost = '00000000-0000-0000-0000-00000000dead';
     await pool.query(
       `INSERT INTO chunk_vec (chunk_id, embedding, dim, scope, scope_id, work_id)
-         VALUES ($1::uuid, $2::halfvec(2560), $3, 'ref', $4::uuid, $5::uuid)`,
-      [ghost, toVectorLiteral(new Array<number>(HASH_EMBEDDING_DIM).fill(0.01)), HASH_EMBEDDING_DIM, refId, workId],
+         VALUES ($1::uuid, $2::halfvec(2560), $3, 'ref', $4::uuid, NULL)`,
+      [ghost, toVectorLiteral(new Array<number>(HASH_EMBEDDING_DIM).fill(0.01)), HASH_EMBEDDING_DIM, refId],
     );
     await embedRefChunks(db, { refId, provider, batchSize: 4, concurrency: 2 });
     const ghostRow = await pool.query('SELECT 1 FROM chunk_vec WHERE chunk_id = $1::uuid', [ghost]);
@@ -157,7 +157,7 @@ describe('② 向量检索 / GUC 自证 / 计划断言', () => {
   it('连接级 SET 后 SHOW 自证：ef_search=40、iterative_scan=relaxed_order', async () => {
     if (!dbUp) return;
     const queryVector = await embedQuery(provider, '归雁塔');
-    const result = await vectorSearch(db, { workId, embedding: queryVector, limit: 5 });
+    const result = await vectorSearch(db, { refIds: [refId], embedding: queryVector, limit: 5 });
     expect(result.session).toEqual({ efSearch: 40, iterativeScan: 'relaxed_order', exact: false });
     expect(result.rows.some((row) => row.chunkId === targetChunkId)).toBe(true);
     expect(result.rows[0]?.body).toContain('归雁塔');
@@ -167,7 +167,7 @@ describe('② 向量检索 / GUC 自证 / 计划断言', () => {
     if (!dbUp) return;
     const queryVector = await embedQuery(provider, '归雁塔');
     const plan = await explainVectorPlan(db, {
-      workId,
+      refIds: [refId],
       embedding: queryVector,
       limit: 3,
       mode: 'exact',
@@ -183,7 +183,7 @@ describe('② 向量检索 / GUC 自证 / 计划断言', () => {
     // 小表上 planner 会理性地选 Seq Scan；关掉它才能证明「索引真的可用」。
     // 写错 opclass（如 halfvec 列配 vector_cosine_ops）或 cast 不匹配时，这里会退化成 Seq Scan。
     const plan = await explainVectorPlan(db, {
-      workId,
+      refIds: [refId],
       embedding: queryVector,
       limit: 3,
       forceIndex: true,
@@ -197,8 +197,8 @@ describe('② 向量检索 / GUC 自证 / 计划断言', () => {
     // 对拍口径：iterative_scan 关掉（relaxed_order 允许返回近似顺序，
     // 会把「召回率」测成「排序抖动」）；ef_search 放大到覆盖全库，排除截断因素。
     const [hnsw, exact] = await Promise.all([
-      vectorSearch(db, { workId, embedding: queryVector, limit: 5, efSearch: 200, iterativeScan: 'off' }),
-      vectorSearch(db, { workId, embedding: queryVector, limit: 5, mode: 'exact' }),
+      vectorSearch(db, { refIds: [refId], embedding: queryVector, limit: 5, efSearch: 200, iterativeScan: 'off' }),
+      vectorSearch(db, { refIds: [refId], embedding: queryVector, limit: 5, mode: 'exact' }),
     ]);
     // 语料里 FILLER 段落整段重复，多个块向量逐字相同 → 距离并列。
     // 用 id 集合比较尾部名次，测的是「并列怎么破」而不是召回质量（1024 维时曾侥幸通过），
@@ -215,20 +215,20 @@ describe('② 向量检索 / GUC 自证 / 计划断言', () => {
 describe('③ 词法 / 实体 / 摘要粗召回', () => {
   it('2 字查询走 work 范围扫描并命中（word_similarity 排序）', async () => {
     if (!dbUp) return;
-    const hits = await trigramSearch(db, { workId, query: '归雁', limit: 10 });
+    const hits = await trigramSearch(db, { refIds: [refId], query: '归雁', limit: 10 });
     expect(hits.some((hit) => hit.chunkId === targetChunkId)).toBe(true);
     expect(hits.length).toBeGreaterThan(0);
   });
 
   it('LIKE 通配符被转义：查询 % 不会变成全表匹配', async () => {
     if (!dbUp) return;
-    const hits = await trigramSearch(db, { workId, query: '%', limit: 10 });
+    const hits = await trigramSearch(db, { refIds: [refId], query: '%', limit: 10 });
     expect(hits).toEqual([]);
   });
 
   it('实体路：圣经人物名 → 正文出现位置', async () => {
     if (!dbUp) return;
-    const result = await entitySearch(db, { workId, query: '沈砚', limit: 10 });
+    const result = await entitySearch(db, { refIds: [refId], workId, query: '沈砚', limit: 10 });
     expect(result.names).toContain('沈砚');
     expect(result.hits.length).toBeGreaterThan(0);
     expect(result.hits.every((hit) => hit.body.includes('沈砚'))).toBe(true);
@@ -236,7 +236,7 @@ describe('③ 词法 / 实体 / 摘要粗召回', () => {
 
   it('摘要粗召回能选回目标章', async () => {
     if (!dbUp) return;
-    const chapters = await coarseChapterSearch(db, { workId, query: '归雁塔', limit: 10 });
+    const chapters = await coarseChapterSearch(db, { refIds: [refId], query: '归雁塔', limit: 10 });
     expect(chapters).toContain(targetChapterId);
   });
 });
@@ -245,7 +245,7 @@ describe('④ 混合检索与降级', () => {
   it('向量+词法+实体 RRF：目标块进入 top-5，GUC 有自证', async () => {
     if (!dbUp) return;
     const queryVector = await embedQuery(provider, '归雁塔');
-    const result = await hybridSearch(db, { workId, query: '归雁塔', queryEmbedding: queryVector });
+    const result = await hybridSearch(db, { refIds: [refId], workId, query: '归雁塔', queryEmbedding: queryVector });
     expect(result.degraded).toBe(false);
     expect(result.hits.some((hit) => hit.chunkId === targetChunkId)).toBe(true);
     expect(result.hits[0]?.routes.length).toBeGreaterThan(0);
@@ -254,7 +254,7 @@ describe('④ 混合检索与降级', () => {
 
   it('embedding=none：显式降级为词法与实体，degraded=true 且仍能命中', async () => {
     if (!dbUp) return;
-    const result = await hybridSearch(db, { workId, query: '归雁塔', queryEmbedding: null });
+    const result = await hybridSearch(db, { refIds: [refId], workId, query: '归雁塔', queryEmbedding: null });
     expect(result.degraded).toBe(true);
     expect(result.degradedReason).toBe('E_EMBEDDING_DEGRADED');
     expect(result.routes.vector.count).toBe(0);
@@ -265,15 +265,16 @@ describe('④ 混合检索与降级', () => {
   it('requireEmbedding=true 且没有向量 → E_EMBEDDING_MISSING', async () => {
     if (!dbUp) return;
     await expect(
-      hybridSearch(db, { workId, query: '归雁塔', queryEmbedding: null, requireEmbedding: true }),
+      hybridSearch(db, { refIds: [refId], workId, query: '归雁塔', queryEmbedding: null, requireEmbedding: true }),
     ).rejects.toMatchObject({ code: 'E_EMBEDDING_MISSING', httpStatus: 409 });
   });
 
   it('章纲 boost：命中词段的块标记 boosted，且分数被 ×1.2', async () => {
     if (!dbUp) return;
     const queryVector = await embedQuery(provider, '归雁塔');
-    const plain = await hybridSearch(db, { workId, query: '归雁塔', queryEmbedding: queryVector });
+    const plain = await hybridSearch(db, { refIds: [refId], workId, query: '归雁塔', queryEmbedding: queryVector });
     const boosted = await hybridSearch(db, {
+      refIds: [refId],
       workId,
       query: '归雁塔',
       queryEmbedding: queryVector,
@@ -290,6 +291,7 @@ describe('④ 混合检索与降级', () => {
     if (!dbUp) return;
     const queryVector = await embedQuery(provider, '归雁塔');
     const result = await hybridSearch(db, {
+      refIds: [refId],
       workId,
       query: '归雁塔',
       queryEmbedding: queryVector,
@@ -306,7 +308,7 @@ describe('⑤ 维度守卫', () => {
     await pool.query("UPDATE schema_meta SET value = '1536' WHERE key = 'vector_dim'");
     try {
       const queryVector = await embedQuery(provider, '归雁塔');
-      await expect(vectorSearch(db, { workId, embedding: queryVector, limit: 3 })).rejects.toMatchObject({
+      await expect(vectorSearch(db, { refIds: [refId], embedding: queryVector, limit: 3 })).rejects.toMatchObject({
         code: 'E_VECTOR_DIM_MISMATCH',
         httpStatus: 422,
       });

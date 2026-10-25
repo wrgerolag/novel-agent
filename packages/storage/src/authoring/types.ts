@@ -79,7 +79,6 @@ export interface UpdateWorkSettingsPatch {
 
 export interface RefListRecord {
   readonly id: string;
-  readonly workId: string;
   readonly title: string;
   readonly format: string;
   readonly filePath: string;
@@ -407,6 +406,10 @@ export interface AuthoringStore {
   getWork(id: string): Promise<WorkDetailRecord | null>;
   updateWork(id: string, expectedRowVersion: number, patch: UpdateWorkPatch): Promise<WorkDetailRecord>;
   setWorkArchived(id: string, archived: boolean): Promise<WorkDetailRecord>;
+  /**
+   * 软删作品。参考书是共享素材池：只删「仅挂在本作品」的书（含文件），
+   * 被别的作品挂着的书保留。
+   */
   softDeleteWork(id: string, expectedRowVersion: number): Promise<{ refFiles: readonly string[] }>;
 
   getWorkSettings(workId: string): Promise<WorkSettingsRecord | null>;
@@ -418,7 +421,7 @@ export interface AuthoringStore {
   listRefs(workId: string): Promise<readonly RefListRecord[]>;
   countRefs(workId: string): Promise<number>;
   /** 开关某本书是否参与融合（返回 false = 书不存在）。 */
-  setRefParticipate(refId: string, participate: boolean): Promise<boolean>;
+  setRefParticipate(workId: string, refId: string, participate: boolean): Promise<boolean>;
   /** 参与融合且已解析成功的书 id；生成期召回与档案抽取都以此为准。 */
   listParticipatingRefIds(workId: string): Promise<readonly string[]>;
   getRef(id: string): Promise<RefListRecord | null>;

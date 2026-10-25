@@ -98,8 +98,8 @@ export async function importReferenceBook(
   let refId = input.refId;
   try {
     if (refId === undefined) {
+      // 书是库级资产：建行不看作品，file_hash 全库唯一 → 同一本书只存一份
       const ref = await refs.create({
-        workId: input.workId,
         title,
         format: guessFormat(input.filePath),
         filePath: input.filePath,
@@ -108,6 +108,8 @@ export async function importReferenceBook(
       });
       refId = ref.id;
     }
+    // 挂到作品上（幂等）：第二部作品导入同一本书时走这条，解析与嵌入都不重跑
+    await refs.attach(input.workId, refId);
 
     const book = await parseBook({ bytes, filePath: input.filePath });
 
@@ -136,7 +138,6 @@ export async function importReferenceBook(
       await refs.upsertChunks(
         tx,
         finalRefId,
-        input.workId,
         book.chunks.map((chunk) => ({
           idx: chunk.idx,
           chapterId: chapterIdByIndex.get(chunk.chapterIdx) ?? '',

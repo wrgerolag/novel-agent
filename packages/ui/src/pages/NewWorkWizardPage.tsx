@@ -130,7 +130,7 @@ export function NewWorkWizardPage(): ReactElement {
     try {
       for (const file of Array.from(files)) {
         const uploaded = await api.uploadRef(workId, file);
-        await api.parseRef(uploaded.refId);
+        await api.parseRef(workId, uploaded.refId);
       }
       await refreshRefs();
       const finalRefs = await api.waitForRefs(workId, { intervalMs: 400, timeoutMs: 30_000 });
@@ -149,7 +149,7 @@ export function NewWorkWizardPage(): ReactElement {
     setRefBusy(true);
     setRefError('');
     try {
-      for (const ref of failed) await api.parseRef(ref.id);
+      for (const ref of failed) await api.parseRef(workId, ref.id);
       const finalRefs = await api.waitForRefs(workId, { intervalMs: 400, timeoutMs: 30_000 });
       setRefs(finalRefs);
     } catch (catchError) {

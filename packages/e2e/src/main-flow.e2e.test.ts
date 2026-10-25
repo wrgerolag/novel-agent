@@ -229,7 +229,7 @@ describe('S1-QA-02 E2E 主流程', () => {
       });
       expect(uploaded.statusCode).toBe(201);
       const refId = (dataOf(uploaded) as { refId: string }).refId;
-      const parsed = await app.inject({ method: 'POST', url: `/api/v1/refs/${refId}/parse` });
+      const parsed = await app.inject({ method: 'POST', url: `/api/v1/works/${workId}/refs/${refId}/parse` });
       expect(parsed.statusCode).toBe(202);
       await drainAll();
       const refs = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/refs` });
