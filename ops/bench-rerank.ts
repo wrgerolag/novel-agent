@@ -280,7 +280,7 @@ async function main(): Promise<void> {
     const baselineRankings: string[][] = [];
     const rerankRankings: string[][] = [];
     const latency: number[] = [];
-    const startedAt = Date.now();
+    let baselineMs = 0;
 
     const rerankProvider =
       rerankUrl === null
@@ -290,6 +290,7 @@ async function main(): Promise<void> {
     // 真实链路（嵌入 + 粗召回 + 三路融合）：无重排 vs 有重排。
     // 注意候选数不同（无重排 12 / 有重排 50），差异同时包含「召回扩大」与「排序改善」，
     // 这正是产品口径；想只看排序，用 --mode=title 的同候选口径做不到，见文件头说明。
+    const baselineStarted = Date.now();
     for (const item of cases) {
       const plain = await recallReferencePassages(
         { db, embedding },
@@ -301,8 +302,12 @@ async function main(): Promise<void> {
         },
       );
       baselineRankings.push(plain.passages.map((passage) => passage.chunkId));
+    }
+    baselineMs = Date.now() - baselineStarted;
 
-      if (rerankProvider !== null) {
+    for (const item of cases) {
+      if (rerankProvider === null) break;
+      {
         const tick = Date.now();
         const boosted = await recallReferencePassages(
           { db, embedding, rerank: rerankProvider },
@@ -318,7 +323,6 @@ async function main(): Promise<void> {
       }
     }
     const baseline = computeMetrics(baselineRankings, cases, topK);
-    const recallMs = Date.now() - startedAt;
 
     let reranked: Metrics | null = null;
     let rerankError: string | null = null;
@@ -327,14 +331,14 @@ async function main(): Promise<void> {
       const avg =
         latency.reduce((sum, value) => sum + value, 0) / Math.max(latency.length, 1) / 1000;
       process.stdout.write(
-        `重排平均 ${avg.toFixed(2)}s/查询（${rerankModel}，含嵌入与检索）\n`,
+        `重排平均 ${avg.toFixed(2)}s/查询（${rerankModel}；含嵌入+检索+50 条候选打分）\n`,
       );
     } else {
       rerankError = '未提供 --rerank-url，只跑了基线';
     }
 
     process.stdout.write(
-      `\n真实链路（无重排，候选 12）耗时 ${(recallMs / 1000).toFixed(1)}s\n` +
+      `\n真实链路（无重排，候选 12）耗时 ${(baselineMs / 1000).toFixed(1)}s\n` +
         `基线   hit@${String(topK)} = ${formatPct(baseline.hitRate)}   MRR = ${baseline.mrr.toFixed(3)}\n`,
     );
     if (reranked !== null) {
