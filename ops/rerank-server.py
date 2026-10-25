@@ -13,6 +13,11 @@
 启动（默认 bge-reranker-v2-m3，0.6B，中文效果好）：
     python ops/rerank-server.py --port 8080
 
+国内网络：huggingface.co 常超时，首次下载权重前先设镜像（huggingface_hub 自动读取）：
+    set HF_ENDPOINT=https://hf-mirror.com          # Windows cmd
+    export HF_ENDPOINT=https://hf-mirror.com       # bash
+权重缓存到 %USERPROFILE%\.cache\huggingface，约 2.2GB（fp32）。
+
 更快的选择（质量略降，CPU 上快 3–4 倍）：
     python ops/rerank-server.py --model BAAI/bge-reranker-base --port 8080
 
