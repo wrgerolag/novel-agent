@@ -931,12 +931,25 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
             // 不静默：书标成 ready 但库里没有它的向量，后续检索只能走词法+实体
             logger.warn(`参考书 ${refId} 解析完成但未生成向量（无可用嵌入模型或维度不符）`);
           } else if (pool !== null) {
-            await embedRefChunks(asSqlDb(pool), {
-              refId,
-              provider,
-              batchSize: 64,
-              concurrency: 4,
-            });
+            try {
+              await embedRefChunks(asSqlDb(pool), {
+                refId,
+                provider,
+                batchSize: 64,
+                concurrency: 4,
+              });
+            } catch (error) {
+              // 解析本身成功但向量失败：不能把书留在 ready —— 否则 UI 显示可用，
+              // 检索却静默降级成词法+实体。标 failed 让人能看见并重试解析。
+              await repos.refs
+                .markFailed(
+                  refId,
+                  'E_REF_EMBED_FAILED',
+                  `解析完成但向量生成失败：${(error as Error).message}`,
+                )
+                .catch(() => undefined);
+              throw error;
+            }
           }
         }),
       );
