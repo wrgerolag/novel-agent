@@ -58,13 +58,13 @@ describe('解析成功但向量失败', () => {
     const path = join(dataDir, 'book.txt');
     await writeFile(path, new TextEncoder().encode(text));
 
-    const created = await runtime.createRef({
+    const created = (await runtime.createRef({
       workId,
       filePath: path,
       fileName: 'book.txt',
       sizeBytes: Buffer.byteLength(text),
       title: '向量失败的书',
-    });
+    })) as { refId: string };
     const started = await runtime.startRefParse(workId, created.refId);
     expect(started.taskId).not.toBeNull();
     await runtime.drain();
