@@ -17,6 +17,9 @@ ops/*.pid
 # 工具与工作区私有目录
 .workbuddy/
 
+# 一次性构建/验证产物（pgvector 源码、临时 PG 副本等，体积大且可重建）
+.tmp/
+
 # 性能基准报告：S1-AI-03 起归档进仓库（可重复执行，报告是证据）
 bench/reports/*.tmp
 
