@@ -72,7 +72,8 @@ import type { AppConfig } from '../config';
 import type { Logger } from '../logger';
 import { resolveChatCandidates } from '../models/resolver';
 import { resolveEmbeddingProvider } from '../models/embedding-factory';
-import { resolveRerankProvider } from '../models/rerank-factory';
+import { resolveRerank } from '../models/rerank-factory';
+import { normalizeRerankCandidateLimit } from '../models/rerank-config';
 import {
   createPipelineRuntime,
   type MemoryFileAdapter,
@@ -126,6 +127,8 @@ export interface ChapterRuntimeOptions {
   readonly embedding?: EmbeddingProvider;
   /** 重排器（召回 50 → 重排 → top-12）：不注入 = 按 `model_configs` 中 `kind='rerank'` 解析；无配置则不重排。 */
   readonly rerank?: RerankProvider;
+  /** 注入重排器时的候选数（12–100，缺省 50）；从模型配置装配时以 `capabilities.candidateLimit` 为准。 */
+  readonly rerankCandidateLimit?: number;
 }
 
 export interface StartGenerationResult {
@@ -811,12 +814,22 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       (config.fakeModel ? createHashEmbeddingProvider() : null);
     // 重排器：没有配置 / 装配失败都返回 null（不重排），绝不阻断生成
     const rerank =
-      options.rerank ??
-      (await resolveRerankProvider(repos, options.vault ?? null, {
-        onWarn: (message) => logger.warn(message),
-      }).catch(() => null));
+      options.rerank === undefined
+        ? await resolveRerank(repos, options.vault ?? null, {
+            onWarn: (message) => logger.warn(message),
+          }).catch(() => null)
+        : {
+            provider: options.rerank,
+            candidateLimit: normalizeRerankCandidateLimit(options.rerankCandidateLimit),
+          };
     const refRecall = await recallReferencesForChapter(
-      { pool, embedding, rerank, warn: (message) => logger.warn(message) },
+      {
+        pool,
+        embedding,
+        rerank: rerank?.provider ?? null,
+        ...(rerank === null ? {} : { rerankCandidateLimit: rerank.candidateLimit }),
+        warn: (message) => logger.warn(message),
+      },
       {
         workId: chapter.workId,
         outline: outlineText,

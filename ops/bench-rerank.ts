@@ -28,7 +28,7 @@
  *   pnpm bench:rerank [--target=dev] [--ref=<refId>] [--mode=next-chapter|title|file]
  *                     [--queries=bench/queries/<name>.json]
  *                     [--top=12] [--candidates=50]
- *                     [--rerank-url=http://127.0.0.1:8080] [--rerank-model=bge-reranker-v2-m3]
+ *                     [--rerank-url=http://127.0.0.1:8090] [--rerank-model=bge-reranker-v2-m3]
  *                     [--max-queries=80] [--dry-run]
  *
  * 重排服务见 `ops/rerank-server.py`（TEI 兼容 `/rerank`）。
@@ -310,7 +310,7 @@ async function main(): Promise<void> {
       {
         const tick = Date.now();
         const boosted = await recallReferencePassages(
-          { db, embedding, rerank: rerankProvider },
+          { db, embedding, rerank: rerankProvider, rerankCandidateLimit: candidates },
           {
             refIds: [book.id],
             ...(workId === undefined ? {} : { workId }),
@@ -331,7 +331,7 @@ async function main(): Promise<void> {
       const avg =
         latency.reduce((sum, value) => sum + value, 0) / Math.max(latency.length, 1) / 1000;
       process.stdout.write(
-        `重排平均 ${avg.toFixed(2)}s/查询（${rerankModel}；含嵌入+检索+50 条候选打分）\n`,
+        `重排平均 ${avg.toFixed(2)}s/查询（${rerankModel}；含嵌入+检索+${String(candidates)} 条候选打分）\n`,
       );
     } else {
       rerankError = '未提供 --rerank-url，只跑了基线';
@@ -353,8 +353,8 @@ async function main(): Promise<void> {
       process.stdout.write(
         '起一个重排服务后可对比：\n' +
           '  pip install fastapi uvicorn sentence-transformers\n' +
-          '  python ops/rerank-server.py --model BAAI/bge-reranker-v2-m3 --port 8080\n' +
-          '  pnpm bench:rerank --rerank-url=http://127.0.0.1:8080\n',
+          '  python ops/rerank-server.py --model BAAI/bge-reranker-v2-m3 --port 8090\n' +
+          '  pnpm bench:rerank --rerank-url=http://127.0.0.1:8090\n',
       );
     }
     process.stdout.write('\n');

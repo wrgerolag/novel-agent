@@ -23,6 +23,21 @@ export type Result<T, E = AppError> =
 export const SCHEMA_VERSION = 1;
 
 /**
+ * 重排候选数（送进 cross-encoder 的块数）。
+ * 下限 = 组装器 top-12，再少就没有「把第 20 位捞上来」的空间；上限只防误填。
+ * 服务端装配与设置页校验共用这一份，禁止各写一套。
+ */
+export const RERANK_CANDIDATE_LIMIT_DEFAULT = 50;
+export const RERANK_CANDIDATE_LIMIT_MIN = 12;
+/** 上限与 `hybridSearch` 的 perRouteLimit 上限（100）对齐，超过没有实际收益。 */
+export const RERANK_CANDIDATE_LIMIT_MAX = 100;
+
+/** 重排超时：CPU 实测约 0.38s/条，按 0.6s/条留余量；至少 15s、最多 60s。 */
+export const RERANK_TIMEOUT_MIN_MS = 15_000;
+export const RERANK_TIMEOUT_PER_CANDIDATE_MS = 600;
+export const RERANK_TIMEOUT_MAX_MS = 60_000;
+
+/**
  * 上下文 manifest 的段类型白名单（架构 §9.6 / UI-05「会发送哪些内容」同源）。
  * AI-05 组装器与设置页都从这里取，禁止各写一份。
  */

@@ -24,6 +24,8 @@ import {
 } from '@novel/ai-engine';
 import type { PgPool } from '@novel/storage';
 
+import { normalizeRerankCandidateLimit } from '../models/rerank-config';
+
 /** 与 `context/budget.ts` 的 `BUDGET_SPECS.reference.maxCount` 同口径。 */
 export const REFERENCE_MAX_ITEMS = 12;
 /** 粗召回候选章上限（架构 §8.1「≤10 章」）。 */
@@ -32,12 +34,8 @@ export const COARSE_CHAPTER_LIMIT = 10;
 export const REFERENCE_QUERY_MAX_CHARS = 400;
 /** 粗召回结果少于该值时补一次全库检索。 */
 export const COARSE_FALLBACK_MIN_HITS = 3;
-/**
- * 有重排时的候选数（召回 50 → 重排 → top-12）。
- * 重排的价值来自「把 RRF 排在第 20 位但语义最相关的块捞上来」，
- * 候选太少等于没重排；50 是方案 §4 的口径，也是 0.6B 在 CPU 上 ~10–20s 的边界。
- */
-export const RERANK_CANDIDATE_LIMIT = 50;
+// 有重排时的候选数（默认 50 → 重排 → top-12）由重排模型配置
+// `capabilities.candidateLimit` 决定，见 `models/rerank-config.ts`。
 
 export interface ReferencePassage {
   readonly id: string;
@@ -60,6 +58,8 @@ export interface RefRecallOutcome {
   readonly note: string | null;
   /** 本次是否真的跑过重排（false = 没配置重排器，或重排失败已回退）。 */
   readonly reranked: boolean;
+  /** 送给重排的候选块数；0 = 本次没有重排。 */
+  readonly rerankCandidates: number;
 }
 
 const EMPTY: RefRecallOutcome = {
@@ -70,6 +70,7 @@ const EMPTY: RefRecallOutcome = {
   refIds: [],
   note: null,
   reranked: false,
+  rerankCandidates: 0,
 };
 
 /**
@@ -180,6 +181,8 @@ async function runHybrid(
     readonly queryEmbedding: readonly number[] | null;
     readonly boostTerms: readonly string[];
     readonly k: number;
+    /** 每路候选上限：必须 ≥ k，否则「召回 50」会被默认的 20 截断。 */
+    readonly perRouteLimit?: number;
     readonly terms?: readonly string[];
     readonly chapterIds?: readonly string[];
   },
@@ -192,6 +195,7 @@ async function runHybrid(
     ...(input.boostTerms.length === 0 ? {} : { boostTerms: input.boostTerms }),
     ...(input.terms === undefined || input.terms.length === 0 ? {} : { terms: input.terms }),
     k: input.k,
+    ...(input.perRouteLimit === undefined ? {} : { perRouteLimit: input.perRouteLimit }),
     ...(input.chapterIds === undefined ? {} : { chapterIds: input.chapterIds }),
   });
 }
@@ -206,6 +210,8 @@ export async function recallReferencePassages(
     readonly embedding: EmbeddingProvider | null;
     /** 不给 = 不重排（保持 RRF 顺序，行为与改造前一致）。 */
     readonly rerank?: RerankProvider | null;
+    /** 送给重排的候选数（12–100）；缺省 50，仅在 `rerank` 存在时生效。 */
+    readonly rerankCandidateLimit?: number;
   },
   input: {
     /** 参与融合的书（共享素材池）；空数组 = 本章不注入参考书片段。 */
@@ -225,7 +231,10 @@ export async function recallReferencePassages(
   const limit = Math.min(Math.max(input.limit ?? REFERENCE_MAX_ITEMS, 1), REFERENCE_MAX_ITEMS);
   const rerank = deps.rerank ?? null;
   // 有重排就多召回一截候选；没有则与改造前完全一致（不多烧检索）
-  const candidateLimit = rerank === null ? limit : Math.max(limit, RERANK_CANDIDATE_LIMIT);
+  const candidateLimit =
+    rerank === null
+      ? limit
+      : Math.max(limit, normalizeRerankCandidateLimit(deps.rerankCandidateLimit));
   const boostTerms = input.boostTerms ?? [];
 
   const queryEmbedding =
@@ -248,6 +257,9 @@ export async function recallReferencePassages(
     queryEmbedding,
     boostTerms,
     k: candidateLimit,
+    // 混合检索每路默认只取 20 条；有重排时把每路上限抬到候选数，
+    // 否则「召回 50」实际最多 20 条，重排拿不到更靠后的候选。
+    ...(rerank === null ? {} : { perRouteLimit: candidateLimit }),
     ...(input.terms === undefined ? {} : { terms: input.terms }),
   };
   const scoped =
@@ -295,6 +307,7 @@ export async function recallReferencePassages(
     refIds: [...new Set(passages.map((passage) => passage.refId))],
     note: notes.length === 0 ? null : notes.join('；'),
     reranked,
+    rerankCandidates: rerank === null ? 0 : candidateLimit,
   };
 }
 
@@ -308,6 +321,8 @@ export async function recallReferencesForChapter(
     readonly embedding: EmbeddingProvider | null;
     /** 重排器：不给 = 不重排（与改造前一致）。 */
     readonly rerank?: RerankProvider | null;
+    /** 重排候选数（12–100）；缺省 50。 */
+    readonly rerankCandidateLimit?: number;
     readonly warn?: (message: string) => void;
   },
   input: {
@@ -333,6 +348,9 @@ export async function recallReferencesForChapter(
         db: asSqlDb(deps.pool),
         embedding: deps.embedding,
         rerank: deps.rerank ?? null,
+        ...(deps.rerankCandidateLimit === undefined
+          ? {}
+          : { rerankCandidateLimit: deps.rerankCandidateLimit }),
       },
       {
         refIds: input.refIds,

@@ -57,6 +57,7 @@ const promptTemplate: any = {
 };
 const workPatches: Record<string, unknown>[] = [];
 const modelTests: Record<string, unknown>[] = [];
+const modelPosts: Record<string, unknown>[] = [];
 let modelsStore: Record<string, unknown>[] = [];
 /** 备份管理（批次 7 补漏）：账本、POST /backup 与 POST /restore 的请求记录。 */
 const backupPosts: Record<string, unknown>[] = [];
@@ -144,7 +145,9 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
   }
   if (method === 'GET' && path === '/models') return json({ items: modelsStore });
   if (method === 'POST' && path === '/models') {
-    const kind = body?.kind === 'embedding' ? 'embedding' : 'chat';
+    if (body !== null) modelPosts.push(body);
+    const kind =
+      body?.kind === 'embedding' ? 'embedding' : body?.kind === 'rerank' ? 'rerank' : 'chat';
     const record = {
       id: `m-${kind}`,
       mode: 'byok',
@@ -299,6 +302,7 @@ beforeEach(() => {
   settingsPuts.length = 0;
   workPatches.length = 0;
   modelTests.length = 0;
+  modelPosts.length = 0;
   backupPosts.length = 0;
   restorePosts.length = 0;
   backupsStore = [
@@ -346,6 +350,25 @@ describe('S1-UI-05 设置页', () => {
     const saved = settingsPuts.find((put) => put.models !== undefined) as { models: { chat: Record<string, unknown> } };
     expect(saved.models.chat.keyLast4).toBe('1234');
     expect(JSON.stringify(saved)).not.toContain('sk-test-secret-1234');
+  });
+
+  it('重排候选数写入 capabilities；越界值被拦截', async () => {
+    await renderSettings();
+    await fill(document.querySelector<HTMLInputElement>('#rerank-base') as HTMLInputElement, 'http://127.0.0.1:8090');
+    await fill(document.querySelector<HTMLInputElement>('#rerank-model') as HTMLInputElement, 'bge-reranker-v2-m3');
+    await fill(document.querySelector<HTMLInputElement>('#rerank-candidates') as HTMLInputElement, '30');
+    await click(buttonByText('保存模型设置'));
+    await waitFor(() => modelPosts.some((post) => post.kind === 'rerank'));
+    const rerankPost = modelPosts.find((post) => post.kind === 'rerank') as {
+      capabilities: { candidateLimit: number; timeout_ms: number };
+    };
+    expect(rerankPost.capabilities).toMatchObject({ candidateLimit: 30, timeout_ms: 18000 });
+
+    const savedCount = modelPosts.filter((post) => post.kind === 'rerank').length;
+    await fill(document.querySelector<HTMLInputElement>('#rerank-candidates') as HTMLInputElement, '5');
+    await click(buttonByText('保存模型设置'));
+    await waitFor(() => (document.body.textContent ?? '').includes('重排候选数必须是 12–100 的整数') === true);
+    expect(modelPosts.filter((post) => post.kind === 'rerank')).toHaveLength(savedCount);
   });
 
   it('11 本被拦、6 本质量提示；参数保存走工作设置', async () => {

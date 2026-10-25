@@ -10,7 +10,15 @@
 'use strict';
 
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
-import { CONTEXT_SEGMENT_KINDS } from '@novel/shared-types';
+import {
+  CONTEXT_SEGMENT_KINDS,
+  RERANK_CANDIDATE_LIMIT_DEFAULT,
+  RERANK_CANDIDATE_LIMIT_MAX,
+  RERANK_CANDIDATE_LIMIT_MIN,
+  RERANK_TIMEOUT_MAX_MS,
+  RERANK_TIMEOUT_MIN_MS,
+  RERANK_TIMEOUT_PER_CANDIDATE_MS,
+} from '@novel/shared-types';
 import {
   api,
   ApiError,
@@ -92,6 +100,8 @@ interface ModelDraft {
   keyLast4: string;
   status: string;
   latencyMs: number | null;
+  /** 仅重排模型使用：送给 cross-encoder 的候选块数（12–100）。 */
+  candidateLimit: string;
 }
 
 function defaultModel(): ModelDraft {
@@ -104,12 +114,18 @@ function defaultModel(): ModelDraft {
     keyLast4: '',
     status: '',
     latencyMs: null,
+    candidateLimit: String(RERANK_CANDIDATE_LIMIT_DEFAULT),
   };
 }
 
 function modelFromSettings(value: unknown, fallback: ModelDraft): ModelDraft {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return fallback;
   const row = value as Record<string, unknown>;
+  const capabilities =
+    typeof row.capabilities === 'object' && row.capabilities !== null && !Array.isArray(row.capabilities)
+      ? (row.capabilities as Record<string, unknown>)
+      : {};
+  const candidateLimit = capabilities.candidateLimit;
   return {
     id: '',
     provider: typeof row.provider === 'string' ? row.provider : fallback.provider,
@@ -119,6 +135,12 @@ function modelFromSettings(value: unknown, fallback: ModelDraft): ModelDraft {
     keyLast4: typeof row.keyLast4 === 'string' ? row.keyLast4 : '',
     status: '',
     latencyMs: null,
+    candidateLimit:
+      typeof candidateLimit === 'number' && Number.isFinite(candidateLimit)
+        ? String(candidateLimit)
+        : typeof candidateLimit === 'string' && candidateLimit.trim() !== ''
+          ? candidateLimit
+          : fallback.candidateLimit,
   };
 }
 
@@ -410,6 +432,19 @@ export function SettingsPage(): ReactElement {
         if (draft.baseUrl.trim() === '' || draft.model.trim() === '') {
           throw new Error(`${MODEL_META[kind].short}模型需要同时填写 Base URL 与模型名`);
         }
+        let rerankCandidates = RERANK_CANDIDATE_LIMIT_DEFAULT;
+        if (kind === 'rerank') {
+          rerankCandidates = Number(draft.candidateLimit.trim());
+          if (
+            !Number.isInteger(rerankCandidates) ||
+            rerankCandidates < RERANK_CANDIDATE_LIMIT_MIN ||
+            rerankCandidates > RERANK_CANDIDATE_LIMIT_MAX
+          ) {
+            throw new Error(
+              `重排候选数必须是 ${String(RERANK_CANDIDATE_LIMIT_MIN)}–${String(RERANK_CANDIDATE_LIMIT_MAX)} 的整数`,
+            );
+          }
+        }
         saved[kind] = await api.saveModel({
           mode: 'byok',
           provider: draft.provider.trim() === '' ? 'openai-compatible' : draft.provider.trim(),
@@ -420,8 +455,19 @@ export function SettingsPage(): ReactElement {
           // 嵌入维度不在前端写死：装配侧以 chunk_vec 列类型（2560）为准，
           // 前端一旦写错（如 1024）会让提供者在装配阶段被静默降级。
           ...(kind === 'chat' ? { capabilities: { context_len: 128000, file_reference: false } } : {}),
-          // 重排超时可调：CPU 上 50 条候选给 15s，超过就降级而不是把章节卡住
-          ...(kind === 'rerank' ? { capabilities: { timeout_ms: 15000 } } : {}),
+          // 重排超时随候选数给（0.6s/条，至少 15s）：CPU 实测 0.38s/条，
+          // 固定 15s 会让默认 50 条（约 20s）必然超时并静默回退 RRF。
+          ...(kind === 'rerank'
+            ? {
+                capabilities: {
+                  timeout_ms: Math.min(
+                    RERANK_TIMEOUT_MAX_MS,
+                    Math.max(RERANK_TIMEOUT_MIN_MS, rerankCandidates * RERANK_TIMEOUT_PER_CANDIDATE_MS),
+                  ),
+                  candidateLimit: rerankCandidates,
+                },
+              }
+            : {}),
         });
       }
       const chatRecord = saved.chat;
@@ -792,6 +838,24 @@ export function SettingsPage(): ReactElement {
                             <label htmlFor={`${kind}-model`}>模型名</label>
                             <input id={`${kind}-model`} value={draft.model} onChange={(event) => setDraft({ ...draft, model: event.target.value })} />
                           </div>
+                          {kind === 'rerank' ? (
+                            <div className="field">
+                              <label htmlFor="rerank-candidates">召回候选数</label>
+                              <input
+                                id="rerank-candidates"
+                                type="number"
+                                min={RERANK_CANDIDATE_LIMIT_MIN}
+                                max={RERANK_CANDIDATE_LIMIT_MAX}
+                                step={1}
+                                value={draft.candidateLimit}
+                                onChange={(event) => setDraft({ ...draft, candidateLimit: event.target.value })}
+                              />
+                              <span className="muted">
+                                送进重排的块数（{RERANK_CANDIDATE_LIMIT_MIN}–{RERANK_CANDIDATE_LIMIT_MAX}）。CPU
+                                实测 50≈20s/查询、30≈12s；越大越准也越慢。
+                              </span>
+                            </div>
+                          ) : null}
                           <div className="field">
                             <label htmlFor={`${kind}-key`}>API Key</label>
                             <input

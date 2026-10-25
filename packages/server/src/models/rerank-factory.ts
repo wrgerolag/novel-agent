@@ -13,10 +13,18 @@
 import { createHttpRerankProvider, type RerankProvider } from '@novel/ai-engine';
 import type { KeyVault, ModelConfigRecord, RepositorySet } from '@novel/storage';
 
+import { normalizeRerankCandidateLimit, rerankTimeoutMs } from './rerank-config';
+
 export interface RerankFactoryOptions {
   readonly preferredMode?: 'byok' | 'platform';
   /** 装配失败/跳过时的留痕口（不抛错——检索必须能无重排继续跑）。 */
   readonly onWarn?: (message: string) => void;
+}
+
+export interface ResolvedRerank {
+  readonly provider: RerankProvider;
+  /** 送给重排的候选块数；来自模型配置 `capabilities.candidateLimit`，缺省 50。 */
+  readonly candidateLimit: number;
 }
 
 function timeoutOf(config: ModelConfigRecord): number | undefined {
@@ -32,11 +40,11 @@ function rank(config: ModelConfigRecord, preferredMode: 'byok' | 'platform'): nu
   return verified + mode;
 }
 
-export async function resolveRerankProvider(
+export async function resolveRerank(
   repos: RepositorySet | null,
   vault: KeyVault | null,
   options: RerankFactoryOptions = {},
-): Promise<RerankProvider | null> {
+): Promise<ResolvedRerank | null> {
   if (repos === null) return null;
   const preferredMode = options.preferredMode ?? 'byok';
 
@@ -52,15 +60,18 @@ export async function resolveRerankProvider(
   const config = candidates[0] as ModelConfigRecord;
   // Key 是可选的：本地服务没有鉴权，不能因为没 Key 就跳过
   const apiKey = vault === null ? null : await vault.get(config.id).catch(() => null);
+  const candidateLimit = normalizeRerankCandidateLimit(config.capabilities?.candidateLimit);
+  // 没配 timeout_ms 就按候选数推导：固定 15s 会把默认 50 条（CPU 约 20s）判成超时
+  const timeoutMs = timeoutOf(config) ?? rerankTimeoutMs(candidateLimit);
   try {
     const provider = createHttpRerankProvider({
       baseUrl: config.baseUrl as string,
       model: config.modelName,
       apiKey,
       provider: config.provider,
-      ...(timeoutOf(config) === undefined ? {} : { timeoutMs: timeoutOf(config) as number }),
+      timeoutMs,
     });
-    return provider;
+    return { provider, candidateLimit };
   } catch (error) {
     options.onWarn?.(`重排装配失败（本次不重排）：${(error as Error).message}`);
     return null;
