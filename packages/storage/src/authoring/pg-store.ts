@@ -464,6 +464,7 @@ interface ExtractionRunRow extends Record<string, unknown> {
   id: string;
   work_id: string;
   task_id: string | null;
+  source: string | null;
   status: string;
   total_chapters: number;
   done_chapters: number;
@@ -477,6 +478,7 @@ const toExtractionRun = (row: ExtractionRunRow): ExtractionRunRecord => ({
   id: row.id,
   workId: row.work_id,
   taskId: row.task_id,
+  source: row.source === 'own' || row.source === 'reference' ? row.source : null,
   status: row.status === 'completed' || row.status === 'failed' ? row.status : 'running',
   totalChapters: row.total_chapters,
   doneChapters: row.done_chapters,
@@ -524,6 +526,7 @@ interface EntityProposalRow extends Record<string, unknown> {
   id: string;
   work_id: string;
   run_id: string | null;
+  ref_id: string | null;
   kind: string;
   name: string;
   payload_json: Record<string, unknown>;
@@ -537,6 +540,7 @@ const toEntityProposal = (row: EntityProposalRow): EntityProposalRecord => ({
   id: row.id,
   workId: row.work_id,
   runId: row.run_id,
+  refId: row.ref_id,
   kind: row.kind === 'world' ? 'world' : 'character',
   name: row.name,
   payload: row.payload_json,
@@ -1318,9 +1322,9 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
 
     async createExtractionRun(input: CreateExtractionRunInput) {
       const result = await pool.query<ExtractionRunRow>(
-        `INSERT INTO archive_extraction_runs (work_id, task_id, total_chapters)
-         VALUES ($1, $2, $3) RETURNING *`,
-        [input.workId, input.taskId ?? null, input.totalChapters],
+        `INSERT INTO archive_extraction_runs (work_id, task_id, source, total_chapters)
+         VALUES ($1, $2, $3, $4) RETURNING *`,
+        [input.workId, input.taskId ?? null, input.source ?? null, input.totalChapters],
       );
       const row = result.rows[0];
       if (row === undefined) throw new StateConflictError('archive_extraction_runs', '抽取运行插入失败');
@@ -1401,6 +1405,32 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
       return { run: toExtractionRun(row), steps: steps.rows.map(toExtractionStep) };
     },
 
+    async getLatestExtractionRun(workId) {
+      const result = await pool.query<ExtractionRunRow>(
+        `SELECT * FROM archive_extraction_runs
+          WHERE work_id = $1
+          ORDER BY created_at DESC
+          LIMIT 1`,
+        [workId],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toExtractionRun(row);
+    },
+
+    async resumeExtractionRun(id, input) {
+      const result = await pool.query<ExtractionRunRow>(
+        `UPDATE archive_extraction_runs
+            SET status = 'running', finished_at = NULL,
+                total_chapters = $2, task_id = $3
+          WHERE id = $1
+          RETURNING *`,
+        [id, input.totalChapters, input.taskId],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('archive_extraction_runs', `抽取运行 ${id} 不存在`);
+      return toExtractionRun(row);
+    },
+
     async createEntityProposals(input: CreateEntityProposalsInput) {
       const rows: EntityProposalRecord[] = [];
       const items = [
@@ -1409,14 +1439,21 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
       ];
       for (const item of items) {
         const result = await pool.query<EntityProposalRow>(
-          `INSERT INTO entity_proposals (work_id, run_id, kind, name, payload_json)
-           VALUES ($1, $2, $3, $4, $5::jsonb)
-           ON CONFLICT (work_id, kind, name) DO UPDATE SET
+          `INSERT INTO entity_proposals (work_id, run_id, ref_id, kind, name, payload_json)
+           VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+           ON CONFLICT (work_id, ref_id, kind, name) DO UPDATE SET
              payload_json = entity_proposals.payload_json || EXCLUDED.payload_json,
              run_id = EXCLUDED.run_id
            WHERE entity_proposals.status = 'pending'
            RETURNING *`,
-          [input.workId, input.runId ?? null, item.kind, item.name, JSON.stringify(item.payload)],
+          [
+            input.workId,
+            input.runId ?? null,
+            input.refId ?? null,
+            item.kind,
+            item.name,
+            JSON.stringify(item.payload),
+          ],
         );
         const row = result.rows[0];
         if (row !== undefined) rows.push(toEntityProposal(row));

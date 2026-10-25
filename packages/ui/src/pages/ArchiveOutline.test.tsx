@@ -74,6 +74,20 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     const perBook = refId === null ? null : archivesByRef[refId];
     return json(perBook ?? archive);
   }
+  if (method === 'GET' && path === '/works/w1/archive-extractions/latest') {
+    return json({
+      run: {
+        id: 'run-1',
+        status: 'completed',
+        totalChapters: 4,
+        doneChapters: 2,
+        skippedChapters: 0,
+        errorCode: null,
+      },
+      source: 'own',
+      remainingChapters: 2,
+    });
+  }
   if (method === 'GET' && path === '/works/w1/archives') {
     return json({
       items: Object.entries(archivesByRef).map(([refId, item]) => ({
@@ -127,7 +141,14 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
         plotSummary: '自有稿件的梗概',
       };
     }
-    return json({ taskId: 't-archive', runId: 'run-archive', totalChapters: 1, source });
+    return json({
+      taskId: 't-archive',
+      runId: 'run-archive',
+      totalChapters: 1,
+      batchChapters: 1,
+      source,
+      resumed: body?.resume_run_id !== undefined,
+    });
   }
   if (method === 'GET' && path === '/tasks/t-archive') {
     return json({ task: { id: 't-archive', status: 'completed', errorCode: null } });
@@ -403,6 +424,25 @@ describe('S1-UI-03 档案页 / 大纲页', () => {
       (call) => call[1]?.method === 'POST' && String(call[0]).endsWith('/works/w1/archives'),
     );
     expect(JSON.parse(String(post?.[1]?.body))).toEqual({ source: 'own' });
+  });
+
+  it('断点续跑：显示剩余章数，请求带 resume_run_id', async () => {
+    await renderApp('#/works/w1/archive');
+    await waitFor(() =>
+      [...document.querySelectorAll<HTMLButtonElement>('button')].some((button) =>
+        (button.textContent ?? '').includes('继续抽取剩余 2 章'),
+      ),
+    );
+    await click(buttonByText('继续抽取剩余 2 章'));
+    await waitFor(() =>
+      fetchMock.mock.calls.some(
+        (call) => call[1]?.method === 'POST' && String(call[0]).endsWith('/works/w1/archives'),
+      ),
+    );
+    const post = fetchMock.mock.calls.find(
+      (call) => call[1]?.method === 'POST' && String(call[0]).endsWith('/works/w1/archives'),
+    );
+    expect(JSON.parse(String(post?.[1]?.body))).toMatchObject({ resume_run_id: 'run-1' });
   });
 
   it('L0 十字段必填；改上级使 L2 失效；L2 确认前不可进入创作', async () => {

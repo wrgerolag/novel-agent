@@ -27,7 +27,9 @@ import {
   hybridSearch,
   importReferenceBook,
   extractArchive,
+  mergeExtraction,
   computeStyleMetrics,
+  type ArchiveExtraction,
   type ChatGateway,
   type EmbeddingProvider,
   type ExtractionStepReceipt,
@@ -161,12 +163,22 @@ export interface AuthoringRuntime {
    */
   startArchiveExtraction(
     workId: string,
-    options?: { readonly source?: 'reference' | 'own' },
+    options?: { readonly source?: 'reference' | 'own'; readonly resumeRunId?: string },
   ): Promise<{
     taskId: string;
     runId: string;
+    /** 本次来源下可抽的章节总数（不只是一批）。 */
     totalChapters: number;
+    /** 本次实际处理的章节数（受单次上限约束）。 */
+    batchChapters: number;
     source: 'reference' | 'own';
+    resumed: boolean;
+  }>;
+  /** 最近一次抽取运行；`remainingChapters > 0` 表示还能继续。 */
+  getLatestArchiveExtraction(workId: string): Promise<{
+    run: Record<string, unknown> | null;
+    source: 'reference' | 'own' | null;
+    remainingChapters: number;
   }>;
   getExtractionRun(runId: string): Promise<{ run: Record<string, unknown>; steps: readonly Record<string, unknown>[] }>;
   listEntityProposals(workId: string): Promise<{ items: readonly Record<string, unknown>[] }>;
@@ -302,6 +314,57 @@ function asStringArray(value: unknown): string[] {
   return Array.isArray(value)
     ? value.filter((item): item is string => typeof item === 'string')
     : [];
+}
+
+function evidenceOf(value: unknown): { chapterNo: number; quote?: string } | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  if (typeof row.chapterNo !== 'number') return null;
+  return typeof row.quote === 'string'
+    ? { chapterNo: row.chapterNo, quote: row.quote }
+    : { chapterNo: row.chapterNo };
+}
+
+/** 把已落库的档案还原成抽取结果，供断点续跑与上一批结果合并（避免新版本只剩最后一批）。 */
+function archiveAsExtraction(archive: ArchiveRecord): ArchiveExtraction {
+  return {
+    plotSummary: archive.plotSummary,
+    characters: archive.characters.map((character) => ({
+      name: character.name,
+      aliases: asStringArray(character.aliases),
+      role: character.role,
+      identity: character.identity,
+      traits: character.traits,
+      speech: character.speech,
+      firstChapterNo: character.firstChapterNo,
+      confidence: character.confidence,
+      evidence: evidenceOf(character.evidence),
+    })),
+    relations: archive.relations.map((relation) => ({
+      fromName: relation.fromName,
+      relation: relation.relation,
+      toName: relation.toName,
+      confidence: relation.confidence,
+      evidence: evidenceOf(relation.evidence),
+    })),
+    world: archive.world.map((item) => ({
+      name: item.name,
+      rule: item.rule,
+      taboo: item.taboo,
+      evidence: evidenceOf(item.evidence),
+    })),
+    style:
+      archive.style === null
+        ? null
+        : {
+            pov: archive.style.pov,
+            paragraphRhythm: archive.style.paragraphRhythm,
+            features: asStringArray(archive.style.features),
+            samples: asStringArray(archive.style.samples),
+            metaphorDensity: archive.style.metaphorDensity,
+            idiomDensity: archive.style.idiomDensity,
+          },
+  };
 }
 
 async function hashFile(path: string): Promise<string> {
@@ -1016,17 +1079,56 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       // - own：本作品自己的章节（当前版本）——这是「先写正文、再反推档案」的路径，
       //   此前只有导入自己的稿件，而那条路径只写**空档案**（characters/relations 都是 []），
       //   等于新作者必须先挂一本参考书才能有档案，说不通。
-      const source: 'reference' | 'own' = options?.source === 'own' ? 'own' : 'reference';
-      // 参与集合的唯一口径：勾选 + ref_count 上限 + 已解析（与生成期召回同一个函数）
-      const participating =
-        source === 'reference' ? await store.listParticipatingRefIds(workId) : [];
-      if (source === 'reference' && participating.length === 0) {
-        throw new ApiError(409, 'E_STATE_CONFLICT', '没有参与融合的已解析参考书，无法抽取档案（在参考书面板开启参与）');
+      const resumeRunId = options?.resumeRunId;
+      const resume =
+        resumeRunId === undefined ? null : await store.getExtractionRun(resumeRunId);
+      if (resumeRunId !== undefined && resume === null) {
+        throw notFoundError(`抽取运行 ${resumeRunId} 不存在`);
+      }
+      if (resume !== null && resume.run.workId !== workId) {
+        throw notFoundError(`抽取运行 ${resume.run.id} 不属于作品 ${workId}`);
+      }
+      if (resume !== null && resume.run.status === 'running') {
+        throw new ApiError(409, 'E_STATE_CONFLICT', '该抽取正在进行中，不能重复续跑');
+      }
+      // 续跑沿用上次的来源。优先读 run.source（书删了收据会变 NULL，不能只靠收据）；
+      // 旧数据没有 source 时再按收据推断。
+      const sourceFromRun =
+        resume === null
+          ? null
+          : (resume.run.source ??
+            (resume.steps.length === 0
+              ? null
+              : resume.steps.every((step) => step.refId === null)
+                ? 'own'
+                : 'reference'));
+      const source: 'reference' | 'own' =
+        sourceFromRun ?? (options?.source === 'own' ? 'own' : 'reference');
+      // 参与集合：首跑取当前勾选；续跑优先用上次收据里的书，避免中途改勾选导致续跑丢书
+      let participating: readonly string[] = [];
+      if (source === 'reference') {
+        const fromSteps =
+          resume === null
+            ? []
+            : [
+                ...new Set(
+                  resume.steps
+                    .map((step) => step.refId)
+                    .filter((refId): refId is string => refId !== null),
+                ),
+              ];
+        participating =
+          fromSteps.length > 0 ? fromSteps : await store.listParticipatingRefIds(workId);
+        if (participating.length === 0) {
+          throw new ApiError(409, 'E_STATE_CONFLICT', '没有参与融合的已解析参考书，无法抽取档案（在参考书面板开启参与）');
+        }
       }
 
       // 逐章正文：ref_chunks 按章拼接（不读原文件）。
       // 单次运行的章节总量是成本天花板（PRD「别一次抽整本书」），多本时**按本均分**：
       // 此前只按整表 LIMIT 200，第二、三本会被整本截掉，且排序键是随机 uuid，谁被截掉都不可复现。
+      // `run.total_chapters` 记**全部可抽章节**（不是本批），剩余 = total - done - skipped，
+      // 这样 200 章上限之外的章节也能通过「继续抽取」看到并处理。
       const perBookCap = Math.max(
         1,
         Math.floor(MAX_ARCHIVE_CHAPTERS / Math.max(participating.length, 1)),
@@ -1037,39 +1139,91 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         title: string | null;
         body: string;
       }
+      const executor = requireExecutor();
+      const totalResult =
+        source === 'own'
+          ? await executor.query<{ n: number }>(
+              `SELECT count(*)::int AS n FROM chapters c
+                WHERE c.work_id = $1 AND c.deleted_at IS NULL AND c.current_version_id IS NOT NULL`,
+              [workId],
+            )
+          : await executor.query<{ n: number }>(
+              `SELECT count(*)::int AS n FROM ref_chapters rch
+                WHERE rch.ref_id = ANY($1::uuid[]) AND rch.role = 'content'`,
+              [participating],
+            );
+      const totalChapters = Number(totalResult.rows[0]?.n ?? 0);
+
       const chapterRows =
         source === 'own'
-          ? await requireExecutor().query<ExtractionSourceRow>(
+          ? await executor.query<ExtractionSourceRow>(
               // 自有稿件：按章号取当前版本；`ref_id` 用 workId 占位（下游只拿它做分组键，
               // 真正的 ref_id 在 createArchive 时按 source 决定是 null 还是书 id）
-              `SELECT $1::uuid AS ref_id, c.chapter_no, c.title, v.body
-                 FROM chapters c
-                 JOIN chapter_versions v ON v.id = c.current_version_id
-                WHERE c.work_id = $1 AND c.deleted_at IS NULL
-                ORDER BY c.chapter_no
-                LIMIT $2`,
-              [workId, MAX_ARCHIVE_CHAPTERS],
+              resume === null
+                ? `SELECT $1::uuid AS ref_id, c.chapter_no, c.title, v.body
+                     FROM chapters c
+                     JOIN chapter_versions v ON v.id = c.current_version_id
+                    WHERE c.work_id = $1 AND c.deleted_at IS NULL
+                    ORDER BY c.chapter_no
+                    LIMIT $2`
+                : `SELECT $1::uuid AS ref_id, c.chapter_no, c.title, v.body
+                     FROM chapters c
+                     JOIN chapter_versions v ON v.id = c.current_version_id
+                    WHERE c.work_id = $1 AND c.deleted_at IS NULL
+                      AND NOT EXISTS (
+                        SELECT 1 FROM archive_extraction_steps s
+                         WHERE s.run_id = $3 AND s.ref_id IS NULL AND s.chapter_no = c.chapter_no
+                           AND (s.status = 'done' OR (s.status = 'skipped' AND s.error_code = 'E_ARCHIVE_EMPTY'))
+                      )
+                    ORDER BY c.chapter_no
+                    LIMIT $2`,
+              resume === null
+                ? [workId, MAX_ARCHIVE_CHAPTERS]
+                : [workId, MAX_ARCHIVE_CHAPTERS, resume.run.id],
             )
-          : await requireExecutor().query<ExtractionSourceRow>(
-              `SELECT ref_id, chapter_no, title, body
-                 FROM (
-                   SELECT rc.ref_id, rch.idx + 1 AS chapter_no, rch.title,
-                          string_agg(rc.body, '' ORDER BY rc.idx) AS body,
-                          ROW_NUMBER() OVER (PARTITION BY rc.ref_id ORDER BY rch.idx) AS rn
-                     FROM ref_chunks rc
-                     JOIN ref_chapters rch ON rch.id = rc.ref_chapter_id
-                    WHERE rc.ref_id = ANY($1::uuid[]) AND rch.role = 'content'
-                    GROUP BY rc.ref_id, rch.idx, rch.title
-                 ) t
-                WHERE rn <= $2
-                ORDER BY ref_id, chapter_no`,
-              [participating, perBookCap],
+          : await executor.query<ExtractionSourceRow>(
+              resume === null
+                ? `SELECT ref_id, chapter_no, title, body
+                     FROM (
+                       SELECT rc.ref_id, rch.idx + 1 AS chapter_no, rch.title,
+                              string_agg(rc.body, '' ORDER BY rc.idx) AS body,
+                              ROW_NUMBER() OVER (PARTITION BY rc.ref_id ORDER BY rch.idx) AS rn
+                         FROM ref_chunks rc
+                         JOIN ref_chapters rch ON rch.id = rc.ref_chapter_id
+                        WHERE rc.ref_id = ANY($1::uuid[]) AND rch.role = 'content'
+                        GROUP BY rc.ref_id, rch.idx, rch.title
+                     ) t
+                    WHERE rn <= $2
+                    ORDER BY ref_id, chapter_no`
+                : `SELECT ref_id, chapter_no, title, body
+                     FROM (
+                       SELECT rc.ref_id, rch.idx + 1 AS chapter_no, rch.title,
+                              string_agg(rc.body, '' ORDER BY rc.idx) AS body,
+                              ROW_NUMBER() OVER (PARTITION BY rc.ref_id ORDER BY rch.idx) AS rn
+                         FROM ref_chunks rc
+                         JOIN ref_chapters rch ON rch.id = rc.ref_chapter_id
+                        WHERE rc.ref_id = ANY($1::uuid[]) AND rch.role = 'content'
+                          AND NOT EXISTS (
+                            SELECT 1 FROM archive_extraction_steps s
+                             WHERE s.run_id = $3 AND s.ref_id = rc.ref_id
+                               AND s.chapter_no = rch.idx + 1
+                               AND (s.status = 'done' OR (s.status = 'skipped' AND s.error_code = 'E_ARCHIVE_EMPTY'))
+                          )
+                        GROUP BY rc.ref_id, rch.idx, rch.title
+                     ) t
+                    WHERE rn <= $2
+                    ORDER BY ref_id, chapter_no`,
+              resume === null ? [participating, perBookCap] : [participating, perBookCap, resume.run.id],
             );
       if (chapterRows.rows.length === 0) {
         throw new ApiError(
           409,
           'E_STATE_CONFLICT',
-          source === 'own' ? '本作品还没有正文，无法抽取档案' : '参考书没有可用章节，无法抽取档案',
+          resume !== null
+            ? '没有剩余章节可继续抽取'
+            : source === 'own'
+              ? '本作品还没有正文，无法抽取档案'
+              : '参考书没有可用章节，无法抽取档案',
         );
       }
 
@@ -1078,16 +1232,35 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         workId,
         type: 'archive_extract',
         totalUnits: chapterRows.rows.length,
-        payload: { workId, chapters: chapterRows.rows.length },
+        payload: {
+          workId,
+          chapters: chapterRows.rows.length,
+          source,
+          ...(resume === null ? {} : { resumeRunId: resume.run.id }),
+        },
       });
-      const run = await store.createExtractionRun({
-        workId,
-        taskId: task.id,
-        totalChapters: chapterRows.rows.length,
-      });
+      const run =
+        resume === null
+          ? await store.createExtractionRun({
+              workId,
+              taskId: task.id,
+              source,
+              totalChapters,
+            })
+          : await store.resumeExtractionRun(resume.run.id, {
+              totalChapters,
+              taskId: task.id,
+            });
+      const resumeStartedAt = resume?.run.createdAt.getTime() ?? null;
 
       track(
         executeTask(task.id, null, async () => {
+          // 续跑时在原有收据上累加；失败章不算「跳过」，否则它永远不会被重试
+          let doneChapters = resume?.steps.filter((step) => step.status === 'done').length ?? 0;
+          let skippedChapters =
+            resume?.steps.filter(
+              (step) => step.status === 'skipped' && step.errorCode === 'E_ARCHIVE_EMPTY',
+            ).length ?? 0;
           try {
             const onStep = async (receipt: ExtractionStepReceipt): Promise<void> => {
               await store.recordExtractionStep({
@@ -1141,8 +1314,6 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
              * 合并端 `merge.ts` 按同名去重：跨本一起抽会把 A 书的「沈砚」与 B 书的「沈砚」
              * 并成一条，文风特征与样本也被跨本平均——按书分档才能各本声线独立可溯。
              */
-            let doneChapters = 0;
-            let skippedChapters = 0;
             // reference 一本一档；own 只有一组（用 workId 作分组键）
             const groups = source === 'own' ? [workId] : participating;
             for (const groupId of groups) {
@@ -1160,7 +1331,24 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
               });
 
               const extraction = result.extraction;
-              const styleSamples = extraction.style?.samples.join('\n') ?? '';
+              // 续跑只抽剩余章节：新档案必须与「本次 run 已产出的上一版」合并，
+              // 否则续跑会把前几批的人物/世界观冲掉（档案版本是增量，不是重放）。
+              const previous =
+                resume === null
+                  ? null
+                  : await store.getLatestArchive(
+                      workId,
+                      source === 'reference' ? groupId : null,
+                    );
+              const baseExtraction =
+                previous !== null &&
+                resumeStartedAt !== null &&
+                previous.createdAt.getTime() >= resumeStartedAt
+                  ? archiveAsExtraction(previous)
+                  : null;
+              const combined =
+                baseExtraction === null ? extraction : mergeExtraction(baseExtraction, extraction);
+              const styleSamples = combined.style?.samples.join('\n') ?? '';
               const styleMetrics =
                 styleSamples.trim() === ''
                   ? null
@@ -1170,8 +1358,8 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
                 // 自有稿件的档案不挂书（`archives.ref_id` 可空，0022 迁移已按此设计）
                 refId: source === 'reference' ? groupId : null,
                 sourceKind: source === 'reference' ? 'reference' : 'own_manuscript',
-                plotSummary: extraction.plotSummary,
-                characters: extraction.characters.map((character) => ({
+                plotSummary: combined.plotSummary,
+                characters: combined.characters.map((character) => ({
                   name: character.name,
                   aliases: character.aliases.length === 0 ? null : character.aliases,
                   role: character.role,
@@ -1182,40 +1370,42 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
                   confidence: character.confidence,
                   evidence: character.evidence,
                 })),
-                relations: extraction.relations.map((relation) => ({
+                relations: combined.relations.map((relation) => ({
                   fromName: relation.fromName,
                   relation: relation.relation,
                   toName: relation.toName,
                   confidence: relation.confidence,
                   evidence: relation.evidence,
                 })),
-                world: extraction.world.map((item) => ({
+                world: combined.world.map((item) => ({
                   name: item.name,
                   rule: item.rule,
                   taboo: item.taboo,
                   evidence: item.evidence,
                 })),
                 style:
-                  extraction.style === null
+                  combined.style === null
                     ? null
                     : {
                         avgSentenceLen: styleMetrics?.avgSentenceLen ?? null,
                         sentenceCv: styleMetrics?.sentenceCv ?? null,
                         dialogueRatio: styleMetrics?.dialogueRatio ?? null,
-                        metaphorDensity: extraction.style.metaphorDensity,
-                        idiomDensity: extraction.style.idiomDensity,
-                        pov: extraction.style.pov,
-                        paragraphRhythm: extraction.style.paragraphRhythm,
-                        features: extraction.style.features,
-                        samples: extraction.style.samples,
+                        metaphorDensity: combined.style.metaphorDensity,
+                        idiomDensity: combined.style.idiomDensity,
+                        pov: combined.style.pov,
+                        paragraphRhythm: combined.style.paragraphRhythm,
+                        features: combined.style.features,
+                        samples: combined.style.samples,
                       },
               });
 
               // 新实体进「待确认」：审批后才写入设定圣经（A-08 最小版）。
-              // 同名跨本仍是一条提案（`UNIQUE(work_id, kind, name)`）——设定圣经是作品级的。
+              // 提案按 (work, 书, kind, 名字) 唯一：两本书的同名人物各留一条，来源可溯。
               await store.createEntityProposals({
                 workId,
                 runId: run.id,
+                // 来源书随提案落库：两本书的同名人物各留一条，审批时能看见出处
+                refId: source === 'reference' ? groupId : null,
                 characters: extraction.characters.map((character) => ({
                   name: character.name,
                   payload: {
@@ -1235,7 +1425,10 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
               });
 
               doneChapters += result.receipts.filter((receipt) => receipt.status === 'done').length;
-              skippedChapters += result.skippedChapters.length;
+              // 只有空正文才算「跳过」；解析失败/超时留在剩余里，下次续跑会重试
+              skippedChapters += result.receipts.filter(
+                (receipt) => receipt.status === 'skipped' && receipt.errorCode === 'E_ARCHIVE_EMPTY',
+              ).length;
             }
 
             await store.finishExtractionRun(run.id, {
@@ -1247,8 +1440,8 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
             await store
               .finishExtractionRun(run.id, {
                 status: 'failed',
-                doneChapters: 0,
-                skippedChapters: 0,
+                doneChapters,
+                skippedChapters,
                 errorCode: errorCodeOf(error),
               })
               .catch(() => undefined);
@@ -1259,8 +1452,36 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       return {
         taskId: task.id,
         runId: run.id,
-        totalChapters: chapterRows.rows.length,
+        totalChapters,
+        batchChapters: chapterRows.rows.length,
         source,
+        resumed: resume !== null,
+      };
+    },
+
+    async getLatestArchiveExtraction(workId) {
+      const store = requireStore();
+      const run = await store.getLatestExtractionRun(workId);
+      if (run === null) return { run: null, source: null, remainingChapters: 0 };
+      const detail = await store.getExtractionRun(run.id);
+      const steps = detail?.steps ?? [];
+      const source =
+        run.source ??
+        (steps.length === 0
+          ? null
+          : steps.every((step) => step.refId === null)
+            ? ('own' as const)
+            : ('reference' as const));
+      // 用收据算剩余，而不是 run 的汇总计数：失败章在旧数据里可能被算进 skipped
+      const terminal = steps.filter(
+        (step) =>
+          step.status === 'done' ||
+          (step.status === 'skipped' && step.errorCode === 'E_ARCHIVE_EMPTY'),
+      ).length;
+      return {
+        run: run as unknown as Record<string, unknown>,
+        source,
+        remainingChapters: Math.max(0, run.totalChapters - terminal),
       };
     },
 

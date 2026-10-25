@@ -178,4 +178,11 @@ describe('从本书章节抽档案', () => {
     expect(res.statusCode).toBe(409);
     expect(parse(res).message).toContain('参考书');
   });
+
+  it('④ 自有稿件的实体提案 refId 为空（不冒充某本书）', async () => {
+    const proposals = await runtime.listEntityProposals(workId);
+    const items = proposals.items as { refId: string | null }[];
+    expect(items.length).toBeGreaterThan(0);
+    expect(items.every((item) => item.refId === null)).toBe(true);
+  });
 });

@@ -865,6 +865,8 @@ export interface ExtractionStepView {
 /** 待确认实体（审批后才进设定圣经）。 */
 export interface EntityProposalView {
   readonly id: string;
+  /** 来源参考书；`null` = 自有稿件抽取。 */
+  readonly refId: string | null;
   readonly kind: 'character' | 'world';
   readonly name: string;
   readonly payload: Record<string, unknown>;
@@ -1245,11 +1247,29 @@ export const api = {
   startArchive(
     workId: string,
     source: 'reference' | 'own' = 'reference',
-  ): Promise<{ taskId: string; runId: string; totalChapters: number; source?: string }> {
-    return request('POST', `/works/${workId}/archives`, source === 'own' ? { source } : {});
+    resumeRunId?: string,
+  ): Promise<{
+    taskId: string;
+    runId: string;
+    totalChapters: number;
+    batchChapters: number;
+    source: 'reference' | 'own';
+    resumed: boolean;
+  }> {
+    return request('POST', `/works/${workId}/archives`, {
+      ...(source === 'own' ? { source } : {}),
+      ...(resumeRunId === undefined ? {} : { resume_run_id: resumeRunId }),
+    });
   },
   getExtractionRun(workId: string, runId: string): Promise<{ run: ExtractionRunView; steps: readonly ExtractionStepView[] }> {
     return request('GET', `/works/${workId}/archive-extractions/${runId}`);
+  },
+  getLatestArchiveExtraction(workId: string): Promise<{
+    run: ExtractionRunView | null;
+    source: 'reference' | 'own' | null;
+    remainingChapters: number;
+  }> {
+    return request('GET', `/works/${workId}/archive-extractions/latest`);
   },
   listEntityProposals(workId: string): Promise<{ items: readonly EntityProposalView[] }> {
     return request('GET', `/works/${workId}/entity-proposals`);

@@ -218,3 +218,12 @@ describe('④ 读取口径', () => {
     expect(runs.rows[0]?.done_chapters).toBe(3);
   });
 });
+
+describe('⑤ 同名实体提案按书区分', () => {
+  it('两本书的「阿晚」各留一条，ref_id 指向各自来源', async () => {
+    const proposals = await store.listEntityProposals(workId, 'pending');
+    const awan = proposals.filter((item) => item.name === '阿晚');
+    expect(awan, '同名提案不能再被 ON CONFLICT 合并掉一条').toHaveLength(2);
+    expect(awan.map((item) => item.refId).sort()).toEqual([refA, refB].sort());
+  });
+});

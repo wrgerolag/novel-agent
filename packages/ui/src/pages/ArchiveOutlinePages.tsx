@@ -74,6 +74,10 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
   const [world, setWorld] = useState<readonly ArchiveView['world'][number][]>([]);
   const [proposals, setProposals] = useState<readonly EntityProposalView[]>([]);
   const [runSummary, setRunSummary] = useState<ExtractionRunView | null>(null);
+  /** 最近一次抽取的来源（续跑要沿用它，不能靠当前页面猜）。 */
+  const [latestSource, setLatestSource] = useState<'reference' | 'own' | null>(null);
+  /** 服务端算的剩余章数（失败章计入剩余，旧数据也正确）。 */
+  const [latestRemaining, setLatestRemaining] = useState(0);
   const [deciding, setDeciding] = useState('');
   const [style, setStyle] = useState({
     pov: '',
@@ -86,6 +90,13 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     () => archiveSummaries.filter((item) => item.refId !== null),
     [archiveSummaries],
   );
+
+  const resumeRemaining = latestRemaining;
+  const canResume =
+    runSummary !== null &&
+    latestSource !== null &&
+    resumeRemaining > 0 &&
+    runSummary.status !== 'running';
 
   const applyArchive = useCallback((value: ArchiveView | null): void => {
     setArchive(value);
@@ -105,17 +116,21 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     setLoading(true);
     setError('');
     try {
-      const [latest, refsResult, proposalResult, summaries] = await Promise.all([
+      const [latest, refsResult, proposalResult, summaries, latestExtraction] = await Promise.all([
         api.getLatestArchive(resolved.id, selectedRefId ?? undefined),
         api.listRefs(resolved.id),
         api.listEntityProposals(resolved.id).catch(() => ({ items: [] as readonly EntityProposalView[] })),
         api.listArchives(resolved.id).catch(() => ({ items: [] as readonly ArchiveSummary[] })),
+        api.getLatestArchiveExtraction(resolved.id).catch(() => null),
       ]);
       applyArchive(latest);
       setArchiveSummaries(summaries.items);
       setRefs(refsResult.items);
       setRefStats({ participating: refsResult.participating, refCount: refsResult.refCount });
       setProposals(proposalResult.items);
+      setRunSummary(latestExtraction?.run ?? null);
+      setLatestSource(latestExtraction?.source ?? null);
+      setLatestRemaining(latestExtraction?.remainingChapters ?? 0);
     } catch (catchError) {
       setError(errorText(catchError, '档案加载失败'));
     } finally {
@@ -142,16 +157,24 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     }
   };
 
-  const extract = async (source: 'reference' | 'own' = 'reference'): Promise<void> => {
+  const extract = async (
+    source: 'reference' | 'own' = 'reference',
+    resumeRunId?: string,
+  ): Promise<void> => {
     if (resolved.id === '') return;
     setSaving(true);
     setError('');
     try {
-      const { taskId, runId } = await api.startArchive(resolved.id, source);
+      const { taskId, runId, resumed } = await api.startArchive(
+        resolved.id,
+        source,
+        resumeRunId,
+      );
       const task = await api.waitForTask(taskId, { intervalMs: 400, timeoutMs: 120_000 });
       if (task.status !== 'completed') throw new Error(task.errorCode ?? `档案抽取未完成（${task.status}）`);
       const detail = await api.getExtractionRun(resolved.id, runId).catch(() => null);
       setRunSummary(detail?.run ?? null);
+      setLatestSource(source);
       // 自有档案不挂书：正在看某本书的档案时，切回「最新一份」才能看到刚抽出的结果
       if (source === 'own' && selectedRefId !== null) {
         setSelectedRefId(null);
@@ -159,7 +182,7 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
         await load();
       }
       notify(
-        '档案已抽取',
+        resumed ? '已继续抽取' : '档案已抽取',
         detail === null
           ? '可继续编辑人物、世界观与文风'
           : `完成 ${String(detail.run.doneChapters)} 章，跳过 ${String(detail.run.skippedChapters)} 章；新实体待确认`,
@@ -249,6 +272,15 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
           {archive !== null ? (
             <Button variant="primary" onClick={() => void save()} disabled={saving}>{saving ? '保存中…' : '保存新版本'}</Button>
           ) : null}
+          {canResume ? (
+            <Button
+              variant="ghost"
+              onClick={() => void extract(latestSource, runSummary?.id)}
+              disabled={saving}
+            >
+              继续抽取剩余 {String(resumeRemaining)} 章
+            </Button>
+          ) : null}
           <Button variant={archive === null ? 'primary' : 'ghost'} onClick={() => void extract('reference')} disabled={saving}>
             从参考书抽取
           </Button>
@@ -274,6 +306,10 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
                 <span>
                   {proposal.kind === 'character' ? '人物' : '世界观'} · {proposal.name}
                   {typeof proposal.payload.role === 'string' ? ` · ${proposal.payload.role}` : ''}
+                  {' · '}
+                  {proposal.refId === null
+                    ? '本书章节'
+                    : (refs.find((ref) => ref.id === proposal.refId)?.title ?? '参考书')}
                 </span>
                 <span className="row">
                   <Button size="sm" onClick={() => void decide(proposal, 'approve')} disabled={deciding === proposal.id}>批准</Button>
@@ -288,6 +324,7 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
       {runSummary !== null ? (
         <p className="muted" data-testid="extraction-summary">
           上次抽取：完成 {runSummary.doneChapters} 章 · 跳过 {runSummary.skippedChapters} 章
+          {resumeRemaining > 0 ? ` · 剩余 ${String(resumeRemaining)} 章` : ''}
           {runSummary.errorCode === null ? '' : ` · ${runSummary.errorCode}`}
         </p>
       ) : null}

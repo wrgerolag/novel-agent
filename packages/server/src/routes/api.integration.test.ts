@@ -574,7 +574,29 @@ describe('S1-API-01 /api/v1（真库）', () => {
 
     const extract = await app.inject({ method: 'POST', url: `/api/v1/works/${workId}/archives` });
     expect(extract.statusCode).toBe(202);
+    const extractData = dataOf(extract) as { runId: string };
     await runtime.drain();
+
+    const latestRun = await app.inject({
+      method: 'GET',
+      url: `/api/v1/works/${workId}/archive-extractions/latest`,
+    });
+    expect(latestRun.statusCode).toBe(200);
+    const latestData = dataOf(latestRun) as {
+      run: { id: string };
+      source: string;
+      remainingChapters: number;
+    };
+    expect(latestData.run.id).toBe(extractData.runId);
+    expect(latestData.source).toBe('reference');
+    expect(typeof latestData.remainingChapters).toBe('number');
+
+    const missingResume = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/archives`,
+      payload: { resume_run_id: '00000000-0000-0000-0000-000000000000' },
+    });
+    expect(missingResume.statusCode).toBe(404);
 
     // 章级归类：逐章梗概必须回填 ref_chapters.summary（架构 §8.1 粗召回此前没有生产者）
     const summarized = await db.pool.query<{ n: number }>(

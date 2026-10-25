@@ -397,10 +397,17 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     // `source=own`：从本作品章节抽（body 同时接受 source_kind=own_manuscript，与档案字段同名）
     const source =
       body.source === 'own' || body.source_kind === 'own_manuscript' ? 'own' : 'reference';
+    const resumeRunId =
+      typeof body.resume_run_id === 'string' && body.resume_run_id.trim() !== ''
+        ? body.resume_run_id
+        : undefined;
     return send(
       reply,
       request,
-      await runtime.startArchiveExtraction(params(request).id ?? '', { source }),
+      await runtime.startArchiveExtraction(params(request).id ?? '', {
+        source,
+        ...(resumeRunId === undefined ? {} : { resumeRunId }),
+      }),
       202,
     );
   });
@@ -421,6 +428,14 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
   });
 
   // ── 抽取运行 / 实体提案（S1-AI-04） ────────────────────────────────────
+  app.get('/works/:id/archive-extractions/latest', async (request, reply) => {
+    return send(
+      reply,
+      request,
+      await runtime.getLatestArchiveExtraction(params(request).id ?? ''),
+    );
+  });
+
   app.get('/works/:id/archive-extractions/:runId', async (request, reply) => {
     return send(reply, request, await runtime.getExtractionRun(params(request).runId ?? ''));
   });

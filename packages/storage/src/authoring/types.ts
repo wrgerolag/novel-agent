@@ -179,6 +179,8 @@ export interface ExtractionRunRecord {
   readonly id: string;
   readonly workId: string;
   readonly taskId: string | null;
+  /** 抽取来源；旧数据为 NULL。 */
+  readonly source: 'reference' | 'own' | null;
   readonly status: 'running' | 'completed' | 'failed';
   readonly totalChapters: number;
   readonly doneChapters: number;
@@ -208,6 +210,8 @@ export interface EntityProposalRecord {
   readonly id: string;
   readonly workId: string;
   readonly runId: string | null;
+  /** 来源参考书；`null` = 自有稿件抽取。 */
+  readonly refId: string | null;
   readonly kind: 'character' | 'world';
   readonly name: string;
   readonly payload: Record<string, unknown>;
@@ -220,6 +224,7 @@ export interface EntityProposalRecord {
 export interface CreateExtractionRunInput {
   readonly workId: string;
   readonly taskId?: string | null;
+  readonly source?: 'reference' | 'own' | null;
   readonly totalChapters: number;
 }
 
@@ -239,6 +244,8 @@ export interface RecordExtractionStepInput {
 export interface CreateEntityProposalsInput {
   readonly workId: string;
   readonly runId?: string | null;
+  /** 来源参考书；`null`/省略 = 自有稿件抽取。 */
+  readonly refId?: string | null;
   readonly characters: readonly { readonly name: string; readonly payload: Record<string, unknown> }[];
   readonly world: readonly { readonly name: string; readonly payload: Record<string, unknown> }[];
 }
@@ -452,6 +459,13 @@ export interface AuthoringStore {
     input: { status: 'completed' | 'failed'; doneChapters: number; skippedChapters: number; errorCode?: string | null },
   ): Promise<ExtractionRunRecord>;
   getExtractionRun(id: string): Promise<{ run: ExtractionRunRecord; steps: readonly ExtractionStepRecord[] } | null>;
+  /** 作品最近一次抽取运行（含已完成/失败），用于「继续上次抽取」。 */
+  getLatestExtractionRun(workId: string): Promise<ExtractionRunRecord | null>;
+  /** 断点续跑：复用原 run，状态回到 running 并换绑新任务。 */
+  resumeExtractionRun(
+    id: string,
+    input: { totalChapters: number; taskId: string },
+  ): Promise<ExtractionRunRecord>;
 
   /** 实体提案（新实体待确认→审批→入设定圣经）。 */
   createEntityProposals(input: CreateEntityProposalsInput): Promise<readonly EntityProposalRecord[]>;
