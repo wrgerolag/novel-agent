@@ -155,7 +155,19 @@ export interface AuthoringRuntime {
   /** 开关某本书是否参与融合（PRD FR-05 的「参考书数量」在这里成为真约束）。 */
   setRefParticipate(workId: string, refId: string, participate: boolean): Promise<Record<string, unknown>>;
 
-  startArchiveExtraction(workId: string): Promise<{ taskId: string; runId: string; totalChapters: number }>;
+  /**
+   * 抽档案。`source='reference'`（默认）从参与融合的参考书抽；
+   * `source='own'` 从本作品自己的章节（当前版本）抽——新写长篇时先给自己建档案，不必先挂参考书。
+   */
+  startArchiveExtraction(
+    workId: string,
+    options?: { readonly source?: 'reference' | 'own' },
+  ): Promise<{
+    taskId: string;
+    runId: string;
+    totalChapters: number;
+    source: 'reference' | 'own';
+  }>;
   getExtractionRun(runId: string): Promise<{ run: Record<string, unknown>; steps: readonly Record<string, unknown>[] }>;
   listEntityProposals(workId: string): Promise<{ items: readonly Record<string, unknown>[] }>;
   decideEntityProposal(
@@ -974,7 +986,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       return { refId, participate };
     },
 
-    async startArchiveExtraction(workId) {
+    async startArchiveExtraction(workId, options) {
       const store = requireStore();
       const repos = requireRepos();
       const work = await store.getWork(workId);
@@ -986,38 +998,66 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         });
       }
       await requireExfiltrationAck();
+      // 两个来源：
+      // - reference：参与融合的参考书（原有口径，一本一档）；
+      // - own：本作品自己的章节（当前版本）——这是「先写正文、再反推档案」的路径，
+      //   此前只有导入自己的稿件，而那条路径只写**空档案**（characters/relations 都是 []），
+      //   等于新作者必须先挂一本参考书才能有档案，说不通。
+      const source: 'reference' | 'own' = options?.source === 'own' ? 'own' : 'reference';
       // 参与集合的唯一口径：勾选 + ref_count 上限 + 已解析（与生成期召回同一个函数）
-      const participating = await store.listParticipatingRefIds(workId);
-      if (participating.length === 0) {
+      const participating =
+        source === 'reference' ? await store.listParticipatingRefIds(workId) : [];
+      if (source === 'reference' && participating.length === 0) {
         throw new ApiError(409, 'E_STATE_CONFLICT', '没有参与融合的已解析参考书，无法抽取档案（在参考书面板开启参与）');
       }
 
       // 逐章正文：ref_chunks 按章拼接（不读原文件）。
       // 单次运行的章节总量是成本天花板（PRD「别一次抽整本书」），多本时**按本均分**：
       // 此前只按整表 LIMIT 200，第二、三本会被整本截掉，且排序键是随机 uuid，谁被截掉都不可复现。
-      const perBookCap = Math.max(1, Math.floor(MAX_ARCHIVE_CHAPTERS / participating.length));
-      const chapterRows = await requireExecutor().query<{
+      const perBookCap = Math.max(
+        1,
+        Math.floor(MAX_ARCHIVE_CHAPTERS / Math.max(participating.length, 1)),
+      );
+      interface ExtractionSourceRow extends Record<string, unknown> {
         ref_id: string;
         chapter_no: number;
         title: string | null;
         body: string;
-      }>(
-        `SELECT ref_id, chapter_no, title, body
-           FROM (
-             SELECT rc.ref_id, rch.idx + 1 AS chapter_no, rch.title,
-                    string_agg(rc.body, '' ORDER BY rc.idx) AS body,
-                    ROW_NUMBER() OVER (PARTITION BY rc.ref_id ORDER BY rch.idx) AS rn
-               FROM ref_chunks rc
-               JOIN ref_chapters rch ON rch.id = rc.ref_chapter_id
-              WHERE rc.ref_id = ANY($1::uuid[])
-              GROUP BY rc.ref_id, rch.idx, rch.title
-           ) t
-          WHERE rn <= $2
-          ORDER BY ref_id, chapter_no`,
-        [participating, perBookCap],
-      );
+      }
+      const chapterRows =
+        source === 'own'
+          ? await requireExecutor().query<ExtractionSourceRow>(
+              // 自有稿件：按章号取当前版本；`ref_id` 用 workId 占位（下游只拿它做分组键，
+              // 真正的 ref_id 在 createArchive 时按 source 决定是 null 还是书 id）
+              `SELECT $1::uuid AS ref_id, c.chapter_no, c.title, v.body
+                 FROM chapters c
+                 JOIN chapter_versions v ON v.id = c.current_version_id
+                WHERE c.work_id = $1 AND c.deleted_at IS NULL
+                ORDER BY c.chapter_no
+                LIMIT $2`,
+              [workId, MAX_ARCHIVE_CHAPTERS],
+            )
+          : await requireExecutor().query<ExtractionSourceRow>(
+              `SELECT ref_id, chapter_no, title, body
+                 FROM (
+                   SELECT rc.ref_id, rch.idx + 1 AS chapter_no, rch.title,
+                          string_agg(rc.body, '' ORDER BY rc.idx) AS body,
+                          ROW_NUMBER() OVER (PARTITION BY rc.ref_id ORDER BY rch.idx) AS rn
+                     FROM ref_chunks rc
+                     JOIN ref_chapters rch ON rch.id = rc.ref_chapter_id
+                    WHERE rc.ref_id = ANY($1::uuid[]) AND rch.role = 'content'
+                    GROUP BY rc.ref_id, rch.idx, rch.title
+                 ) t
+                WHERE rn <= $2
+                ORDER BY ref_id, chapter_no`,
+              [participating, perBookCap],
+            );
       if (chapterRows.rows.length === 0) {
-        throw new ApiError(409, 'E_STATE_CONFLICT', '参考书没有可用章节，无法抽取档案');
+        throw new ApiError(
+          409,
+          'E_STATE_CONFLICT',
+          source === 'own' ? '本作品还没有正文，无法抽取档案' : '参考书没有可用章节，无法抽取档案',
+        );
       }
 
       await prepareTask(workId, 'archive_extract');
@@ -1039,7 +1079,8 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
             const onStep = async (receipt: ExtractionStepReceipt): Promise<void> => {
               await store.recordExtractionStep({
                 runId: run.id,
-                refId: receipt.refId,
+                // 自有稿件的 `ref_id` 占位是 workId，只用于分组；收据表的外键指向 refs，必须写 NULL
+                refId: source === 'reference' ? receipt.refId : null,
                 chapterNo: receipt.chapterNo,
                 status: receipt.status,
                 attempt: receipt.attempts,
@@ -1054,7 +1095,8 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
                 errorCode: receipt.errorCode,
               });
               const chapterSummary = receipt.summary?.trim() ?? '';
-              if (chapterSummary !== '') {
+              // 只有参考书才有 ref_chapters.summary 可回填；自存稿件的章摘要在 chapters 侧，不在这里写
+              if (source === 'reference' && chapterSummary !== '') {
                 // 章级归类：本章梗概回填 summary（架构 §8.1 粗召回缺的就是这个生产者）；
                 // 失败只留痕，绝不把已成功的抽取拖成失败。
                 await requireExecutor()
@@ -1088,8 +1130,10 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
              */
             let doneChapters = 0;
             let skippedChapters = 0;
-            for (const refId of participating) {
-              const rows = chapterRows.rows.filter((row) => row.ref_id === refId);
+            // reference 一本一档；own 只有一组（用 workId 作分组键）
+            const groups = source === 'own' ? [workId] : participating;
+            for (const groupId of groups) {
+              const rows = chapterRows.rows.filter((row) => row.ref_id === groupId);
               if (rows.length === 0) continue;
               const result = await extractArchive({
                 gateway,
@@ -1110,8 +1154,9 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
                   : computeStyleMetrics(styleSamples).metrics;
 
               await store.createArchive(workId, {
-                refId,
-                sourceKind: 'reference',
+                // 自有稿件的档案不挂书（`archives.ref_id` 可空，0022 迁移已按此设计）
+                refId: source === 'reference' ? groupId : null,
+                sourceKind: source === 'reference' ? 'reference' : 'own_manuscript',
                 plotSummary: extraction.plotSummary,
                 characters: extraction.characters.map((character) => ({
                   name: character.name,
@@ -1198,7 +1243,12 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
           }
         }),
       );
-      return { taskId: task.id, runId: run.id, totalChapters: chapterRows.rows.length };
+      return {
+        taskId: task.id,
+        runId: run.id,
+        totalChapters: chapterRows.rows.length,
+        source,
+      };
     },
 
     async getExtractionRun(runId) {

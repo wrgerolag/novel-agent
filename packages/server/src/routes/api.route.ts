@@ -42,6 +42,13 @@ function bodyOf(request: FastifyRequest): Record<string, unknown> {
   return body as Record<string, unknown>;
 }
 
+/** 可选请求体：无 body 时按空对象处理（POST 不带 body = 全部取默认值）。 */
+function optionalBodyOf(request: FastifyRequest): Record<string, unknown> {
+  const body: unknown = request.body;
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return {};
+  return body as Record<string, unknown>;
+}
+
 function queryOf(request: FastifyRequest): Record<string, unknown> {
   return (request.query ?? {}) as Record<string, unknown>;
 }
@@ -386,7 +393,16 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
 
   // ── 档案（#14–#16） ────────────────────────────────────────────────────
   app.post('/works/:id/archives', async (request, reply) => {
-    return send(reply, request, await runtime.startArchiveExtraction(params(request).id ?? ''), 202);
+    const body = optionalBodyOf(request);
+    // `source=own`：从本作品章节抽（body 同时接受 source_kind=own_manuscript，与档案字段同名）
+    const source =
+      body.source === 'own' || body.source_kind === 'own_manuscript' ? 'own' : 'reference';
+    return send(
+      reply,
+      request,
+      await runtime.startArchiveExtraction(params(request).id ?? '', { source }),
+      202,
+    );
   });
 
   app.get('/works/:id/archives', async (request, reply) => {

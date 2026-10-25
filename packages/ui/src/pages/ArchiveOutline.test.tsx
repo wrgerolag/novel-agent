@@ -114,6 +114,27 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     refRows = refRows.map((row) => (row.id === id ? { ...row, participate: next } : row));
     return json({ refId: id, participate: next });
   }
+  if (method === 'POST' && path === '/works/w1/archives') {
+    const source =
+      body?.source === 'own' || body?.source_kind === 'own_manuscript' ? 'own' : 'reference';
+    if (source === 'own') {
+      // 自有档案不挂书：抽完后「最新一份」换成它
+      archive = {
+        ...archive,
+        id: 'a-own',
+        refId: null,
+        sourceKind: 'own_manuscript',
+        plotSummary: '自有稿件的梗概',
+      };
+    }
+    return json({ taskId: 't-archive', runId: 'run-archive', totalChapters: 1, source });
+  }
+  if (method === 'GET' && path === '/tasks/t-archive') {
+    return json({ task: { id: 't-archive', status: 'completed', errorCode: null } });
+  }
+  if (method === 'GET' && path === '/works/w1/archive-extractions/run-archive') {
+    return json({ run: { doneChapters: 1, skippedChapters: 0 }, steps: [] });
+  }
   if (method === 'POST' && path === '/works/w1/archives/a1/versions') {
     archive = {
       ...archive,
@@ -359,6 +380,29 @@ describe('S1-UI-03 档案页 / 大纲页', () => {
     await waitFor(
       () => (document.querySelector<HTMLTextAreaElement>('#archive-plot')?.value ?? '') === '甲书的梗概',
     );
+  });
+
+  it('从本书章节抽档案：请求 source=own，抽完自动切到最新一份', async () => {
+    refRows = [refRow('r1', '甲书', true), refRow('r2', '乙书', true)];
+    archivesByRef = {
+      r1: { ...archive, id: 'a-r1', refId: 'r1', plotSummary: '甲书的梗概' },
+      r2: { ...archive, id: 'a-r2', refId: 'r2', plotSummary: '乙书的梗概' },
+    };
+    await renderApp('#/works/w1/archive');
+    await waitFor(() => document.body.textContent?.includes('初始梗概') === true);
+    await click(chipByText('甲书 v1'));
+    await waitFor(
+      () => (document.querySelector<HTMLTextAreaElement>('#archive-plot')?.value ?? '') === '甲书的梗概',
+    );
+
+    await click(buttonByText('从本书章节抽取'));
+    await waitFor(
+      () => (document.querySelector<HTMLTextAreaElement>('#archive-plot')?.value ?? '') === '自有稿件的梗概',
+    );
+    const post = fetchMock.mock.calls.find(
+      (call) => call[1]?.method === 'POST' && String(call[0]).endsWith('/works/w1/archives'),
+    );
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({ source: 'own' });
   });
 
   it('L0 十字段必填；改上级使 L2 失效；L2 确认前不可进入创作', async () => {

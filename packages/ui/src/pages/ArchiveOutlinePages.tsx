@@ -142,17 +142,22 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     }
   };
 
-  const extract = async (): Promise<void> => {
+  const extract = async (source: 'reference' | 'own' = 'reference'): Promise<void> => {
     if (resolved.id === '') return;
     setSaving(true);
     setError('');
     try {
-      const { taskId, runId } = await api.startArchive(resolved.id);
+      const { taskId, runId } = await api.startArchive(resolved.id, source);
       const task = await api.waitForTask(taskId, { intervalMs: 400, timeoutMs: 120_000 });
       if (task.status !== 'completed') throw new Error(task.errorCode ?? `档案抽取未完成（${task.status}）`);
       const detail = await api.getExtractionRun(resolved.id, runId).catch(() => null);
       setRunSummary(detail?.run ?? null);
-      await load();
+      // 自有档案不挂书：正在看某本书的档案时，切回「最新一份」才能看到刚抽出的结果
+      if (source === 'own' && selectedRefId !== null) {
+        setSelectedRefId(null);
+      } else {
+        await load();
+      }
       notify(
         '档案已抽取',
         detail === null
@@ -241,11 +246,15 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
           <p>四类档案编辑后保存为新版本，仅对后续章节生效；参考书档案与自有稿件分开。</p>
         </div>
         <div className="row">
-          {archive === null ? (
-            <Button variant="primary" onClick={() => void extract()} disabled={saving}>抽取档案</Button>
-          ) : (
+          {archive !== null ? (
             <Button variant="primary" onClick={() => void save()} disabled={saving}>{saving ? '保存中…' : '保存新版本'}</Button>
-          )}
+          ) : null}
+          <Button variant={archive === null ? 'primary' : 'ghost'} onClick={() => void extract('reference')} disabled={saving}>
+            从参考书抽取
+          </Button>
+          <Button variant="ghost" onClick={() => void extract('own')} disabled={saving}>
+            从本书章节抽取
+          </Button>
         </div>
       </header>
 
@@ -287,8 +296,10 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
 
       {!loading && archive === null ? (
         <div className="empty-state">
-          <p>当前作品还没有档案。可先抽取参考书档案，或在新建向导中完成档案确认。</p>
-          <Button variant="primary" onClick={() => void extract()} disabled={saving}>抽取档案</Button>
+          <p>
+            当前作品还没有档案。可以挂一本参考书后从书里抽，也可以直接用本书已写的章节反推
+            （不需要参考书）；入口在右上角。
+          </p>
         </div>
       ) : null}
 

@@ -1242,8 +1242,11 @@ export const api = {
     }
   },
 
-  startArchive(workId: string): Promise<{ taskId: string; runId: string; totalChapters: number }> {
-    return request('POST', `/works/${workId}/archives`);
+  startArchive(
+    workId: string,
+    source: 'reference' | 'own' = 'reference',
+  ): Promise<{ taskId: string; runId: string; totalChapters: number; source?: string }> {
+    return request('POST', `/works/${workId}/archives`, source === 'own' ? { source } : {});
   },
   getExtractionRun(workId: string, runId: string): Promise<{ run: ExtractionRunView; steps: readonly ExtractionStepView[] }> {
     return request('GET', `/works/${workId}/archive-extractions/${runId}`);
