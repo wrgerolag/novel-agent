@@ -29,6 +29,17 @@ describe('① 章节标题判定', () => {
     expect(matchHeading('12、归途')).toBe('12、归途');
   });
 
+  it('标题带句末问号/感叹号仍算标题（网文体例，番茄常见）', () => {
+    expect(matchHeading('第4章 被调成什么样子了？')).toBe('第4章 被调成什么样子了？');
+    expect(matchHeading('第15章 你这是童养夫吧！')).toBe('第15章 你这是童养夫吧！');
+    expect(matchHeading('番外 小猫？')).toBe('番外 小猫？');
+  });
+
+  it('正文句以问号结尾但章单位后无分隔 → 仍不算标题', () => {
+    expect(matchHeading('第二章里说过的事他记得？')).toBeNull();
+    expect(matchHeading('他想起第二章说过的事，是真的吗？')).toBeNull();
+  });
+
   it('负例：正文中提及「第二章」不算标题（不能因为含词组就切章）', () => {
     expect(matchHeading('他忽然想起第二章里那句誓言。')).toBeNull(); // 含句号
     expect(matchHeading('第二章里说过的事，此刻都涌上来。')).toBeNull();

@@ -32,6 +32,15 @@ const EN_HEADING = /^(chapter|part|prologue|epilogue)\s+([0-9ivxlc]+)\b/i;
 /** 网文体例：`1. 夜雨` / `12、归途` —— 命中率高但也最容易误判，故要求行内无终止标点。 */
 const NUM_HEADING = /^\d{1,4}\s*[.、．]\s*\S/;
 const TERMINATORS = /[。！？!?…；;]/;
+/**
+ * 行末标点。网文标题常带问号/感叹号（`第4章 被调成什么样子了？`），
+ * 不能因为句末标点就把整章判成正文；但正文句子也以问号结尾，
+ * 所以「带行末标点的标题」还要过 `CN_HEADING_SEPARATED`（章单位后必须有空白/行尾）。
+ */
+const TRAILING_PUNCT = /[！？!?…；;]+$/;
+const CN_HEADING_SEPARATED = new RegExp(
+  `^第\\s*${CN_NUM}{1,10}\\s*[章节囘回卷篇部集幕](\\s|$)`,
+);
 
 /**
  * 判断一行是否为章节标题，返回标题或 null。
@@ -40,7 +49,18 @@ const TERMINATORS = /[。！？!?…；;]/;
 export function matchHeading(rawLine: string): string | null {
   const line = rawLine.replace(/^\s+/, '').replace(/\s+$/, '');
   if (line.length === 0 || line.length > MAX_TITLE_LEN) return null;
-  if (TERMINATORS.test(line)) return null;
+
+  if (TERMINATORS.test(line)) {
+    // 句末标点只在「明确是标题」时放行：
+    // ① 必须以语气标点收尾（不是句号）；② 去掉它后不能再有终止符；
+    // ③ 章单位后必须有空白或行尾（挡住「第二章里说过的事他记得？」这类正文）。
+    if (!TRAILING_PUNCT.test(line)) return null;
+    const stem = line.replace(TRAILING_PUNCT, '');
+    if (TERMINATORS.test(stem)) return null;
+    const looksLikeHeading =
+      CN_HEADING_SEPARATED.test(line) || SPECIAL_HEADING.test(line) || EN_HEADING.test(line);
+    return looksLikeHeading ? line : null;
+  }
 
   if (CN_HEADING.test(line)) return line;
   if (SPECIAL_HEADING.test(line)) return line;
