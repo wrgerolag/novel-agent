@@ -417,6 +417,87 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(afterVectors.rows[0]?.n ?? 0).toBe(0);
   });
 
+  it('素材池：#9b 清单 → 挂载（幂等）→ 只摘挂载不删书', async () => {
+    // 先造一本「库里有、作品上没挂」的书：上传+解析后把挂载行删掉（等价 ops 导入超 --attach）
+    const poolForm = multipartFile({
+      filename: 'pool-route.txt',
+      content: '第一章 池中的书\n\n这本书只在素材池里，等别的作品来挂。\n\n第二章 等待\n\n它还没有主人。',
+    });
+    const uploaded = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/refs`,
+      payload: poolForm.payload,
+      headers: poolForm.headers,
+    });
+    expect(uploaded.statusCode).toBe(201);
+    const poolId = (dataOf(uploaded) as { refId: string }).refId;
+    await app.inject({ method: 'POST', url: `/api/v1/works/${workId}/refs/${poolId}/parse` });
+    await runtime.drain();
+    await db.pool.query('DELETE FROM work_refs WHERE work_id = $1 AND ref_id = $2', [workId, poolId]);
+
+    const listed = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/ref-library?q=pool-route` });
+    expect(listed.statusCode).toBe(200);
+    const listData = dataOf(listed) as {
+      items: { id: string; attached: boolean; participate: boolean; workCount: number; status: string }[];
+      total: number;
+      limit: number;
+      refCount: number;
+    };
+    expect(listData.total).toBe(1);
+    expect(listData.items[0]).toMatchObject({ id: poolId, attached: false, workCount: 0, status: 'ready' });
+    expect(listData.limit).toBe(10);
+
+    const badLimit = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/ref-library?limit=0` });
+    expect(badLimit.statusCode).toBe(400);
+    expect(errorCode(badLimit)).toBe('E_VALIDATION');
+
+    const missingBody = await app.inject({ method: 'POST', url: `/api/v1/works/${workId}/refs/attach`, payload: {} });
+    expect(missingBody.statusCode).toBe(400);
+    expect(errorCode(missingBody)).toBe('E_VALIDATION');
+
+    const attached = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/refs/attach`,
+      payload: { ref_id: poolId },
+    });
+    expect(attached.statusCode).toBe(201);
+    expect(dataOf(attached)).toMatchObject({ refId: poolId, attached: true, alreadyAttached: false });
+
+    const again = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/refs/attach`,
+      payload: { ref_id: poolId },
+    });
+    expect(again.statusCode).toBe(201);
+    expect(dataOf(again)).toMatchObject({ alreadyAttached: true });
+
+    const unknownRef = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/refs/attach`,
+      payload: { ref_id: randomUUID() },
+    });
+    expect(unknownRef.statusCode).toBe(404);
+
+    const detached = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/refs/${poolId}/detach`,
+    });
+    expect(detached.statusCode).toBe(200);
+    expect(dataOf(detached)).toMatchObject({ refId: poolId, detached: true });
+
+    // 摘除后库中书、章节、向量都还在（DELETE 才会连带删）
+    const kept = await db.pool.query<{ n: number }>(
+      `SELECT ((SELECT count(*) FROM refs WHERE id = $1)::int
+             + (SELECT count(*) FROM ref_chunks WHERE ref_id = $1)::int
+             + (SELECT count(*) FROM chunk_vec WHERE scope = 'ref' AND scope_id = $1)::int) AS n`,
+      [poolId],
+    );
+    expect(Number(kept.rows[0]?.n ?? 0)).toBeGreaterThan(2);
+    const afterDetach = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/refs` });
+    const detachItems = (dataOf(afterDetach) as { items: { id: string }[] }).items;
+    expect(detachItems.some((item) => item.id === poolId)).toBe(false);
+  });
+
   it('参考书参与融合：逐本开关、数量上限、参数与缺失校验', async () => {
     // 两本新书：验证「参与中」计数与上限，用例结束时删除，不影响后续检索/档案断言
     const ids: string[] = [];

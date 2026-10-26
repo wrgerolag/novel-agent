@@ -16,6 +16,7 @@ import {
   type ArchiveView,
   type EntityProposalView,
   type ExtractionRunView,
+  type LibraryRefItem,
   type OutlineDetailView,
   type OutlineView,
   type RefItem,
@@ -54,6 +55,140 @@ function WorkMissing({ loading }: { readonly loading: boolean }): ReactElement {
   );
 }
 
+// ── 素材池挂载面板 ────────────────────────────────────────────────────────
+/**
+ * 库里的书是共享素材池：导入一次，任何作品都能挂上来（不重传、不重解析、不重嵌入）。
+ * 挂载受 PRD「每作品 10 本」硬上限约束；是否参与融合仍由逐本开关 + 设置页「参考书数量」决定。
+ */
+function RefLibraryPanel({
+  workId,
+  attachedCount,
+  limit,
+  onChanged,
+}: {
+  readonly workId: string;
+  readonly attachedCount: number;
+  readonly limit: number;
+  readonly onChanged: () => Promise<void>;
+}): ReactElement {
+  const { notify } = useToast();
+  const [items, setItems] = useState<readonly LibraryRefItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [query, setQuery] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const [opened, setOpened] = useState(false);
+
+  const run = useCallback(
+    async (keyword: string): Promise<void> => {
+      if (workId === '') return;
+      setLoading(true);
+      setError('');
+      try {
+        const result = await api.listRefLibrary(workId, { q: keyword, limit: 30 });
+        setItems(result.items);
+        setTotal(result.total);
+      } catch (catchError) {
+        setError(errorText(catchError, '素材池加载失败'));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [workId],
+  );
+
+  const full = attachedCount >= limit;
+
+  const attach = async (item: LibraryRefItem): Promise<void> => {
+    setBusy(item.id);
+    setError('');
+    try {
+      const result = await api.attachRef(workId, item.id);
+      await onChanged();
+      await run(query);
+      notify(
+        result.alreadyAttached ? '已经在参考书里' : '已挂载到本作品',
+        result.participate
+          ? `《${item.title}》已加入融合`
+          : `《${item.title}》已挂载，但未参与融合${result.reason === undefined ? '' : `：${result.reason}`}`,
+      );
+    } catch (catchError) {
+      setError(errorText(catchError, '挂载失败'));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  if (!opened) {
+    return (
+      <div className="row">
+        <Button size="sm" onClick={() => { setOpened(true); void run(''); }}>
+          从素材池挂载
+        </Button>
+        <span className="muted">
+          库里已有 {String(total)} 本；本作品已挂 {String(attachedCount)}/{String(limit)} 本
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="stack" data-testid="ref-library">
+      <div className="row">
+        <input
+          aria-label="素材池搜索"
+          value={query}
+          placeholder="按书名过滤"
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') void run(query);
+          }}
+          style={{ flex: 1 }}
+        />
+        <Button size="sm" onClick={() => void run(query)} disabled={loading}>
+          查找
+        </Button>
+      </div>
+      {full ? (
+        <p className="muted" data-testid="ref-library-full">
+          本作品已挂满 {String(limit)} 本（PRD 上限）：先在下表「摘除」一本，再挂载新的。
+        </p>
+      ) : null}
+      {error !== '' ? <p role="alert" className="muted">{error}</p> : null}
+      {loading ? <Skeleton lines={3} label="正在读取素材池" /> : null}
+      {!loading && items.length === 0 ? <p className="muted">素材池里还没有书，或没有匹配的书名。</p> : null}
+      {!loading ? (
+        <ul className="list-plain" aria-label="素材池清单">
+          {items.map((item) => (
+            <li key={item.id} data-testid="ref-library-item">
+              <span>{item.title}</span>
+              <span className="muted">
+                {item.wordCount.toLocaleString('zh-CN')} 字 · {item.chapterCount} 章 ·{' '}
+                {item.status === 'ready'
+                  ? '已解析'
+                  : item.status === 'failed'
+                    ? '解析失败'
+                    : '解析中'}
+                {item.attached ? ' · 本作品已挂' : item.workCount > 0 ? ` · 已被 ${String(item.workCount)} 部作品使用` : ''}
+              </span>
+              <Button
+                size="sm"
+                variant={item.attached ? 'ghost' : 'primary'}
+                aria-label={`挂载 ${item.title} 到本作品`}
+                disabled={item.attached || full || busy !== ''}
+                onClick={() => void attach(item)}
+              >
+                {item.attached ? '已挂载' : busy === item.id ? '挂载中…' : '挂载'}
+              </Button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
 // ── 档案页 ────────────────────────────────────────────────────────────────
 export function ArchivePage({ workId }: { readonly workId?: string }): ReactElement {
   const { notify } = useToast();
@@ -66,8 +201,8 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
   /** 是否查看自有稿件档案（它与 ref_id=NULL 的全局最新是两回事）。 */
   const [selectedOwn, setSelectedOwn] = useState(false);
   const [refs, setRefs] = useState<readonly RefItem[]>([]);
-  /** 参与中的本数与「参考书数量」上限（列表页要解释为什么开不了下一本）。 */
-  const [refStats, setRefStats] = useState({ participating: 0, refCount: 3 });
+  /** 参与中的本数、「参考书数量」上限与每作品 10 本硬上限。 */
+  const [refStats, setRefStats] = useState({ participating: 0, refCount: 3, limit: 10 });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -138,7 +273,11 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
       applyArchive(latest);
       setArchiveSummaries(summaries.items);
       setRefs(refsResult.items);
-      setRefStats({ participating: refsResult.participating, refCount: refsResult.refCount });
+      setRefStats({
+        participating: refsResult.participating,
+        refCount: refsResult.refCount,
+        limit: refsResult.limit,
+      });
       setProposals(proposalResult.items);
       setRunSummary(latestExtraction?.run ?? null);
       setLatestSource(latestExtraction?.source ?? null);
@@ -162,10 +301,27 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
       await api.setRefParticipate(resolved.id, ref.id, !ref.participate);
       const result = await api.listRefs(resolved.id);
       setRefs(result.items);
-      setRefStats({ participating: result.participating, refCount: result.refCount });
+      setRefStats({
+        participating: result.participating,
+        refCount: result.refCount,
+        limit: result.limit,
+      });
       notify('参与状态已更新', `《${ref.title}》已${ref.participate ? '退出' : '加入'}融合`);
     } catch (catchError) {
       setError(errorText(catchError, '参与状态更新失败'));
+    }
+  };
+
+  /** 只解除挂载：库中书、章节与向量都保留，以后或别的作品还能挂回来。 */
+  const detach = async (ref: RefItem): Promise<void> => {
+    if (resolved.id === '') return;
+    setError('');
+    try {
+      await api.detachRef(resolved.id, ref.id);
+      await load();
+      notify('已从本作品摘除', `《${ref.title}》仍留在素材池，可随时挂回来`);
+    } catch (catchError) {
+      setError(errorText(catchError, '摘除失败'));
     }
   };
 
@@ -511,32 +667,54 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
                 {
                   id: 'refs',
                   label: '参考书',
-                  content: refs.length === 0 ? <p>当前作品没有参考书。</p> : (
+                  content: (
                     <>
-                      <p className="muted">
-                        参与融合 {String(refStats.participating)}/{String(refStats.refCount)} 本；上限来自设置页「参考书数量」，只有参与中的书才进档案抽取与生成召回
-                      </p>
-                      <ul className="list-plain">
-                        {refs.map((ref) => (
-                          <li key={ref.id}>
-                            <span>{ref.title}</span>
-                            <span className="muted">
-                              {ref.status === 'ready' ? '已解析' : ref.status} · {ref.chapterCount} 章
-                              {ref.excludedChapters > 0
-                                ? `（${String(ref.excludedChapters)} 章非正文，不进召回）`
-                                : ''}
-                            </span>
-                            <Button
-                              size="sm"
-                              variant={ref.participate ? 'primary' : 'ghost'}
-                              disabled={ref.status !== 'ready'}
-                              onClick={() => void toggleRef(ref)}
-                            >
-                              {ref.participate ? '参与中' : '未参与'}
-                            </Button>
-                          </li>
-                        ))}
-                      </ul>
+                      {refs.length === 0 ? (
+                        <p>当前作品没有参考书。可以从素材池挂载，或直接上传新书。</p>
+                      ) : (
+                        <>
+                          <p className="muted">
+                            参与融合 {String(refStats.participating)}/{String(refStats.refCount)} 本；上限来自设置页「参考书数量」，只有参与中的书才进档案抽取与生成召回
+                          </p>
+                          <ul className="list-plain">
+                            {refs.map((ref) => (
+                              <li key={ref.id}>
+                                <span>{ref.title}</span>
+                                <span className="muted">
+                                  {ref.status === 'ready' ? '已解析' : ref.status} · {ref.chapterCount} 章
+                                  {ref.excludedChapters > 0
+                                    ? `（${String(ref.excludedChapters)} 章非正文，不进召回）`
+                                    : ''}
+                                </span>
+                                <Button
+                                  size="sm"
+                                  variant={ref.participate ? 'primary' : 'ghost'}
+                                  disabled={ref.status !== 'ready'}
+                                  onClick={() => void toggleRef(ref)}
+                                >
+                                  {ref.participate ? '参与中' : '未参与'}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  aria-label={`从本作品摘除 ${ref.title}`}
+                                  onClick={() => void detach(ref)}
+                                >
+                                  摘除
+                                </Button>
+                              </li>
+                            ))}
+                          </ul>
+                        </>
+                      )}
+                      <div style={{ marginTop: 12 }}>
+                        <RefLibraryPanel
+                          workId={resolved.id}
+                          attachedCount={refs.length}
+                          limit={refStats.limit}
+                          onChanged={load}
+                        />
+                      </div>
                     </>
                   ),
                 },

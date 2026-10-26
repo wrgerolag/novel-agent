@@ -31,6 +31,21 @@ function refRow(id: string, title: string, participate: boolean): Record<string,
   };
 }
 let refRows: Record<string, unknown>[] = [];
+/** 素材池（全库共享的书）桩数据；`attached` 由 refRows 推导，模拟服务端联表结果。 */
+let libraryRows: Record<string, unknown>[] = [
+  {
+    id: 'r11',
+    title: '池中书',
+    format: 'txt',
+    sizeBytes: 2048,
+    wordCount: 123456,
+    chapterCount: 42,
+    excludedChapters: 1,
+    status: 'ready',
+    errorCode: null,
+    createdAt: '2026-10-01T00:00:00.000Z',
+  },
+];
 /** 按书分档桩数据：`refId → 该书最新档案`；为空表示没有按书归档的档案。 */
 let archivesByRef: Record<string, ArchiveView> = {};
 /** 自有稿件档案（`ref_id=null` 且 `source_kind=own_manuscript`）。 */
@@ -130,6 +145,59 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
       participating: refRows.filter((row) => row.participate === true).length,
       refCount: REF_CAP,
     });
+  }
+  if (method === 'GET' && path === '/works/w1/ref-library') {
+    const q = url.searchParams.get('q');
+    const picked =
+      q === null || q === ''
+        ? libraryRows
+        : libraryRows.filter((row) => String(row.title).includes(q));
+    const items = picked.map((row) => {
+      const mounted = refRows.find((ref) => ref.id === row.id);
+      return {
+        ...row,
+        attached: mounted !== undefined,
+        participate: mounted?.participate === true,
+        workCount: mounted === undefined ? 0 : 1,
+      };
+    });
+    return json({
+      items,
+      total: items.length,
+      attached: refRows.length,
+      limit: 10,
+      refCount: REF_CAP,
+      participating: refRows.filter((row) => row.participate === true).length,
+    });
+  }
+  if (method === 'POST' && path === '/works/w1/refs/attach') {
+    const refId = typeof body?.ref_id === 'string' ? body.ref_id : '';
+    if (refId === '') return failure('E_VALIDATION', 'ref_id 不能为空');
+    const poolRow = libraryRows.find((row) => row.id === refId);
+    if (poolRow === undefined) return failure('E_NOT_FOUND', `参考书 ${refId} 不存在`, 404);
+    const mounted = refRows.find((row) => row.id === refId);
+    if (mounted !== undefined) {
+      return json({ refId, attached: true, alreadyAttached: true, participate: mounted.participate === true });
+    }
+    if (refRows.length >= 10) {
+      return failure('E_LIMIT_EXCEEDED', '每部作品最多 10 本参考书（当前 10 本）：先摘除一本再挂载', 422);
+    }
+    const participating = refRows.filter((row) => row.participate === true).length;
+    const participate = participating < REF_CAP;
+    refRows = [...refRows, refRow(refId, String(poolRow.title), participate)];
+    return json({
+      refId,
+      attached: true,
+      alreadyAttached: false,
+      participate,
+      ...(participate ? {} : { reason: `参与融合已达 ${String(REF_CAP)} 本上限，本书已挂载但未参与` }),
+    });
+  }
+  const refDetach = /^\/works\/(w\d+)\/refs\/(r\d+)\/detach$/u.exec(path);
+  if (method === 'POST' && refDetach !== null) {
+    const id = refDetach[2] as string;
+    refRows = refRows.filter((row) => row.id !== id);
+    return json({ refId: id, detached: true, otherWorks: 0 });
   }
   const refToggle = /^\/works\/(w\d+)\/refs\/(r\d)$/u.exec(path);
   if (method === 'PATCH' && refToggle !== null) {
@@ -254,6 +322,15 @@ function buttonByText(text: string): HTMLButtonElement {
     (item.textContent ?? '').trim() === text,
   );
   if (button === undefined) throw new Error(`找不到按钮：${text}`);
+  return button;
+}
+
+/** 同一列里有多本「摘除」/「挂载」按钮，按 aria-label 才能点到书对应的那一颗。 */
+function buttonByLabel(label: string): HTMLButtonElement {
+  const button = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
+    (item) => item.getAttribute('aria-label') === label,
+  );
+  if (button === undefined) throw new Error(`找不到 aria-label=${label} 的按钮`);
   return button;
 }
 
@@ -396,6 +473,51 @@ describe('S1-UI-03 档案页 / 大纲页', () => {
     await click(buttonByText('未参与'));
     await waitFor(() => document.body.textContent?.includes('已达上限 2 本') === true);
     expect(refRows.find((row) => row.id === 'r3')?.participate).toBe(false);
+  });
+
+  it('素材池挂载：库里已解析的书可挂到本作品；满员时挂载但不参与；摘除只解挂载', async () => {
+    // 参与融合已满（REF_CAP=2）：从池里挂进来的书应当「挂上但不参与」，并给出原因
+    refRows = [refRow('r1', '甲书', true), refRow('r2', '乙书', true)];
+    await renderApp('#/works/w1/archive');
+    await waitFor(() => document.body.textContent?.includes('初始梗概') === true);
+    await click(buttonByText('参考书'));
+    await click(buttonByText('从素材池挂载'));
+    await waitFor(() => document.body.textContent?.includes('池中书') === true);
+    // 清单要能解释这本书的状态与体量，而不是只给一个书名
+    expect(document.body.textContent).toContain('123,456 字');
+    expect(document.body.textContent).toContain('42 章');
+
+    const before = fetchMock.mock.calls.length;
+    await click(buttonByLabel('挂载 池中书 到本作品'));
+    await waitFor(() => refRows.some((row) => row.id === 'r11') === true);
+    const attachCall = fetchMock.mock.calls
+      .slice(before)
+      .find((call) => String(call[0]).includes('/refs/attach'));
+    expect(JSON.parse(String(attachCall?.[1]?.body)) as unknown).toEqual({ ref_id: 'r11' });
+    // 挂上后进入本作品参考书列表，且没有挤掉原本参与的两本
+    expect(document.body.textContent).toContain('参与融合 2/2 本');
+    expect(refRows.find((row) => row.id === 'r11')?.participate).toBe(false);
+
+    // 摘除：只解挂载，书仍留在素材池里（可以再挂回来）
+    await click(buttonByLabel('从本作品摘除 池中书'));
+    await waitFor(() => refRows.some((row) => row.id === 'r11') === false);
+    expect(libraryRows.some((row) => row.id === 'r11')).toBe(true);
+    const detachCall = fetchMock.mock.calls.find((call) =>
+      String(call[0]).includes('/refs/r11/detach'),
+    );
+    expect(detachCall).toBeDefined();
+  });
+
+  it('挂满 10 本时给出可执行提示，而不是静默失败', async () => {
+    refRows = Array.from({ length: 10 }, (_, i) =>
+      refRow(`r${String(i + 1)}`, `书${String(i + 1)}`, i < 2),
+    );
+    await renderApp('#/works/w1/archive');
+    await waitFor(() => document.body.textContent?.includes('初始梗概') === true);
+    await click(buttonByText('参考书'));
+    await click(buttonByText('从素材池挂载'));
+    await waitFor(() => document.body.textContent?.includes('本作品已挂满 10 本') === true);
+    expect(buttonByLabel('挂载 池中书 到本作品').disabled).toBe(true);
   });
 
   it('档案按书分档：每本各一份档案，切书后编辑区换成那本书的档案', async () => {

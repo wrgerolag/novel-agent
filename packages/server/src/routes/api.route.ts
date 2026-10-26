@@ -348,6 +348,38 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     }
   });
 
+  // 素材池：全库共享的书。导入一次后，任何作品都能挂上来（不重传、不重解析）。
+  app.get('/works/:id/ref-library', async (request, reply) => {
+    const query = queryOf(request);
+    const limit = intQuery(query.limit, 'limit');
+    const offset = intQuery(query.offset, 'offset');
+    return send(
+      reply,
+      request,
+      await runtime.listRefLibrary(params(request).id ?? '', {
+        ...(typeof query.q === 'string' ? { q: query.q } : {}),
+        ...(limit === undefined ? {} : { limit: Number(query.limit) }),
+        ...(offset === undefined ? {} : { offset: Number(query.offset) }),
+      }),
+    );
+  });
+
+  app.post('/works/:id/refs/attach', async (request, reply) => {
+    const body = bodyOf(request);
+    const refId = typeof body.ref_id === 'string' ? body.ref_id.trim() : '';
+    if (refId === '') throw validationError('ref_id 不能为空');
+    return send(reply, request, await runtime.attachRef(params(request).id ?? '', refId), 201);
+  });
+
+  // 只摘挂载、不删库中书（DELETE /refs/:refId 会在最后一份挂载时连带删书与文件）
+  app.post('/works/:id/refs/:refId/detach', async (request, reply) => {
+    return send(
+      reply,
+      request,
+      await runtime.detachRef(params(request).id ?? '', params(request).refId ?? ''),
+    );
+  });
+
   app.post('/works/:id/refs/:refId/parse', async (request, reply) => {
     return send(
       reply,

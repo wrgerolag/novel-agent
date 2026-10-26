@@ -32,6 +32,7 @@ import type {
   ExtractionRunRecord,
   ExtractionStepRecord,
   KnowledgeHit,
+  LibraryRefRecord,
   ListMaterialsInput,
   ListWorksInput,
   MaterialRecord,
@@ -193,6 +194,13 @@ const toRef = (row: RefRow): RefListRecord => ({
   errorCode: row.error_code,
   createdAt: row.created_at,
   participate: row.participate,
+});
+
+/** 素材池行 = 书本体 + 挂载状态（`attached` / `work_count`）。 */
+const toLibraryRef = (row: RefRow & { attached: boolean; work_count: number }): LibraryRefRecord => ({
+  ...toRef(row),
+  attached: row.attached,
+  workCount: Number(row.work_count),
 });
 
 interface ArchiveRow extends Record<string, unknown> {
@@ -1109,6 +1117,40 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
         [workId],
       );
       return result.rows[0]?.n ?? 0;
+    },
+
+    async listLibraryRefs(workId, input = {}) {
+      const limit = Math.min(Math.max(input.limit ?? 30, 1), 100);
+      const offset = Math.max(input.offset ?? 0, 0);
+      const q = input.q?.trim();
+      // 标题里的 % 与 _ 是 ILIKE 通配符，必须转义，否则搜「50%」会命中整库
+      const pattern = q === undefined || q === '' ? null : `%${q.replace(/[\\%_]/g, '\\$&')}%`;
+      const countFilter = pattern === null ? '' : `WHERE r.title ILIKE $1 ESCAPE '\\'`;
+      const listFilter = pattern === null ? '' : `WHERE r.title ILIKE $2 ESCAPE '\\'`;
+
+      const countResult = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM refs r ${countFilter}`,
+        pattern === null ? [] : [pattern],
+      );
+      const result = await pool.query<RefRow & { attached: boolean; work_count: number }>(
+        `SELECT r.id, r.title, r.format, r.file_path, r.size_bytes, r.word_count, r.chapter_count,
+                r.status, r.error_code, r.created_at,
+                COALESCE(wr.participate, false) AS participate,
+                (wr.ref_id IS NOT NULL) AS attached,
+                (SELECT count(*)::int FROM work_refs w2 WHERE w2.ref_id = r.id) AS work_count,
+                (SELECT count(*)::int FROM ref_chapters rc
+                  WHERE rc.ref_id = r.id AND rc.role <> 'content') AS excluded_chapters
+           FROM refs r
+           LEFT JOIN work_refs wr ON wr.ref_id = r.id AND wr.work_id = $1
+           ${listFilter}
+          ORDER BY (wr.ref_id IS NOT NULL) DESC, r.created_at DESC, r.id DESC
+          LIMIT ${String(limit)} OFFSET ${String(offset)}`,
+        pattern === null ? [workId] : [workId, pattern],
+      );
+      return {
+        items: result.rows.map(toLibraryRef),
+        total: countResult.rows[0]?.n ?? 0,
+      };
     },
 
     async setRefParticipate(workId, refId, participate) {

@@ -97,6 +97,14 @@ export interface RefItem {
   readonly participate: boolean;
 }
 
+/** 素材池里的一本：书本身 + 相对当前作品的挂载状态。 */
+export interface LibraryRefItem extends RefItem {
+  /** 是否已挂在当前作品上。 */
+  readonly attached: boolean;
+  /** 全库有几部作品挂着这本书。 */
+  readonly workCount: number;
+}
+
 export interface ArchiveStyle {
   readonly avgSentenceLen: number | null;
   readonly sentenceCv: number | null;
@@ -1234,6 +1242,45 @@ export const api = {
   },
   parseRef(workId: string, refId: string): Promise<{ taskId: string | null; reused?: boolean }> {
     return request('POST', `/works/${workId}/refs/${refId}/parse`);
+  },
+  /** 素材池清单（全库共享的书）。 */
+  listRefLibrary(
+    workId: string,
+    input: { q?: string; limit?: number; offset?: number } = {},
+  ): Promise<{
+    items: readonly LibraryRefItem[];
+    total: number;
+    attached: number;
+    limit: number;
+    refCount: number;
+    participating: number;
+  }> {
+    const query = new URLSearchParams();
+    if (input.q !== undefined && input.q !== '') query.set('q', input.q);
+    if (input.limit !== undefined) query.set('limit', String(input.limit));
+    if (input.offset !== undefined) query.set('offset', String(input.offset));
+    const suffix = query.toString() === '' ? '' : `?${query.toString()}`;
+    return request('GET', `/works/${workId}/ref-library${suffix}`);
+  },
+  /** 把库里已有的书挂到本作品（幂等；已 ready 的书不重解析、不重嵌入）。 */
+  attachRef(
+    workId: string,
+    refId: string,
+  ): Promise<{
+    refId: string;
+    attached: boolean;
+    alreadyAttached: boolean;
+    participate: boolean;
+    reason?: string;
+  }> {
+    return request('POST', `/works/${workId}/refs/attach`, { ref_id: refId });
+  },
+  /** 只解除挂载，库中书与向量保留。 */
+  detachRef(
+    workId: string,
+    refId: string,
+  ): Promise<{ refId: string; detached: boolean; otherWorks: number }> {
+    return request('POST', `/works/${workId}/refs/${refId}/detach`);
   },
   async waitForRefs(workId: string, options: { intervalMs?: number; timeoutMs?: number } = {}): Promise<readonly RefItem[]> {
     const interval = options.intervalMs ?? 700;

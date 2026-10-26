@@ -142,6 +142,13 @@ export interface AuthoringRuntime {
   updateWorkSettings(workId: string, patch: Record<string, unknown>): Promise<Record<string, unknown>>;
 
   listRefs(workId: string): Promise<Record<string, unknown>>;
+  /** 素材池清单：全库的书 + 是否已挂在本作品上（挂载入口用）。 */
+  listRefLibrary(
+    workId: string,
+    input?: { q?: string; limit?: number; offset?: number },
+  ): Promise<Record<string, unknown>>;
+  /** 把库里已有的书挂到本作品（不重传、不重解析；已 ready 的书零成本）。 */
+  attachRef(workId: string, refId: string): Promise<Record<string, unknown>>;
   createRef(input: {
     workId: string;
     filePath: string;
@@ -154,6 +161,8 @@ export interface AuthoringRuntime {
   listRefChapters(refId: string, input: { cursor?: string; limit?: number }): Promise<Page<RefChapterRecord>>;
   /** 从作品上摘书；若这是最后一个挂载，连带删除库中书与文件。 */
   deleteRef(workId: string, refId: string): Promise<{ deleted: true; detached: boolean }>;
+  /** 只解除挂载、保留库中书（素材池的书摘下来后仍可被别的作品挂）。 */
+  detachRef(workId: string, refId: string): Promise<{ refId: string; detached: true; otherWorks: number }>;
   /** 开关某本书是否参与融合（PRD FR-05 的「参考书数量」在这里成为真约束）。 */
   setRefParticipate(workId: string, refId: string, participate: boolean): Promise<Record<string, unknown>>;
 
@@ -921,6 +930,83 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       };
     },
 
+    async listRefLibrary(workId, input = {}) {
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const page = await store.listLibraryRefs(workId, {
+        ...(input.q === undefined ? {} : { q: input.q }),
+        limit: input.limit ?? 30,
+        offset: input.offset ?? 0,
+      });
+      const items = await store.listRefs(workId);
+      const settings = await store.getWorkSettings(workId).catch(() => null);
+      return {
+        items: page.items.map((item) => ({
+          id: item.id,
+          title: item.title,
+          format: item.format,
+          sizeBytes: item.sizeBytes,
+          wordCount: item.wordCount,
+          chapterCount: item.chapterCount,
+          excludedChapters: item.excludedChapters,
+          status: item.status,
+          errorCode: item.errorCode,
+          createdAt: item.createdAt,
+          attached: item.attached,
+          participate: item.attached ? items.some((row) => row.id === item.id && row.participate) : false,
+          workCount: item.workCount,
+        })),
+        total: page.total,
+        // 已挂载 / 硬上限 / 参与上限：UI 要能解释「为什么挂不上」和「为什么开了不参与」
+        attached: items.length,
+        limit: MAX_REFS_PER_WORK,
+        refCount: settings?.refCount ?? MAX_REFS_PER_WORK,
+        participating: items.filter((item) => item.participate && item.status === 'ready').length,
+      };
+    },
+
+    async attachRef(workId, refId) {
+      const store = requireStore();
+      const repos = requireRepos();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const ref = await store.getRef(refId);
+      if (ref === null) throw notFoundError(`参考书 ${refId} 不存在`);
+
+      const items = await store.listRefs(workId);
+      const existing = items.find((item) => item.id === refId);
+      if (existing !== undefined) {
+        return { refId, attached: true, alreadyAttached: true, participate: existing.participate };
+      }
+      if (items.length >= MAX_REFS_PER_WORK) {
+        throw limitError(
+          `每部作品最多 ${String(MAX_REFS_PER_WORK)} 本参考书（当前 ${String(items.length)} 本）：先摘除一本再挂载`,
+        );
+      }
+      // 参与开关按设置页的「参考书数量」给：满了就先挂着不参与，
+      // 免得悄悄挤掉用户原本在用的书（参与名单按导入时间取前 N 本）。
+      const settings = await store.getWorkSettings(workId).catch(() => null);
+      const cap = settings?.refCount ?? MAX_REFS_PER_WORK;
+      const participating = items.filter((item) => item.participate && item.status === 'ready').length;
+      const participate = ref.status === 'ready' && participating < cap;
+      await repos.refs.attach(workId, refId, participate);
+      return {
+        refId,
+        attached: true,
+        alreadyAttached: false,
+        participate,
+        ...(participate
+          ? {}
+          : {
+              reason:
+                ref.status !== 'ready'
+                  ? '这本书还没解析完成，先解析后才能参与融合'
+                  : `参与融合已达 ${String(cap)} 本上限，本书已挂载但未参与，可在参考书面板手动开启`,
+            }),
+      };
+    },
+
     async createRef(input) {
       const store = requireStore();
       const repos = requireRepos();
@@ -1052,6 +1138,15 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const filePath = await store.deleteRef(refId);
       if (filePath !== null) await unlink(filePath).catch(() => undefined);
       return { deleted: true, detached: false };
+    },
+
+    async detachRef(workId, refId) {
+      const store = requireStore();
+      const ref = await store.getRef(refId);
+      if (ref === null) throw notFoundError(`参考书 ${refId} 不存在`);
+      const { otherWorks } = await requireRepos().refs.detach(workId, refId);
+      // 与 deleteRef 的区别：库中书与文件一律保留，别的作品（或以后）还能挂
+      return { refId, detached: true, otherWorks };
     },
 
     async setRefParticipate(workId, refId, participate) {

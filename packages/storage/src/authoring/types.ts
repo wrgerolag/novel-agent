@@ -94,8 +94,15 @@ export interface RefListRecord {
   readonly participate: boolean;
 }
 
-export interface RefChapterRecord {
-  readonly id: string;
+/** 素材池（全库共享的书）里的一条：带「是否已挂在本作品上」与被几部作品引用。 */
+export interface LibraryRefRecord extends RefListRecord {
+  /** 是否已挂载到当前作品。 */
+  readonly attached: boolean;
+  /** 全库共有几部作品挂着这本书（摘除时用来判断是否连带删书）。 */
+  readonly workCount: number;
+}
+
+export interface RefChapterRecord {  readonly id: string;
   readonly idx: number;
   readonly title: string | null;
   readonly wordCount: number;
@@ -431,6 +438,11 @@ export interface AuthoringStore {
 
   listRefs(workId: string): Promise<readonly RefListRecord[]>;
   countRefs(workId: string): Promise<number>;
+  /** 素材池清单（按标题过滤 + 分页）；`total` 是过滤后的总数，不受分页影响。 */
+  listLibraryRefs(
+    workId: string,
+    input?: { readonly q?: string; readonly limit?: number; readonly offset?: number },
+  ): Promise<{ readonly items: readonly LibraryRefRecord[]; readonly total: number }>;
   /** 开关某本书是否参与融合（返回 false = 书不存在）。 */
   setRefParticipate(workId: string, refId: string, participate: boolean): Promise<boolean>;
   /** 参与融合且已解析成功的书 id；生成期召回与档案抽取都以此为准。 */
