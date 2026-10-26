@@ -458,7 +458,11 @@ export function SettingsPage(): ReactElement {
           ...(draft.key.trim() === '' ? {} : { key: draft.key.trim() }),
           // 嵌入维度不在前端写死：装配侧以 chunk_vec 列类型（2560）为准，
           // 前端一旦写错（如 1024）会让提供者在装配阶段被静默降级。
-          ...(kind === 'chat' ? { capabilities: { context_len: 128000, file_reference: false } } : {}),
+          // 对话模型必须声明 stream 能力位：主笔（writer）绑定与生成期都按能力位取模型，
+          // 缺它就一直报「主笔缺少 stream 能力」。OpenAI 兼容网关本就实现了 streamChat，所以随卡片写死。
+          ...(kind === 'chat'
+            ? { capabilities: { context_len: 128000, file_reference: false, stream: true } }
+            : {}),
           // 嵌入超时必须落库：本地模型一批 32 块 >60s，写死 60s 会让整本书卡在「解析完成但向量生成失败」
           ...(kind === 'embedding' && embedTimeoutMs !== null
             ? { capabilities: { timeout_ms: embedTimeoutMs } }

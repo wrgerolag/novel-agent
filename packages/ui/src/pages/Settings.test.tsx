@@ -312,6 +312,13 @@ describe('S1-UI-05 设置页', () => {
     expect(modelTests[0]?.kind).toBe('chat');
 
     await click(buttonByText('保存模型设置'));
+    await waitFor(() => modelPosts.some((post) => post.kind === 'chat'));
+    const chatPost = modelPosts.find((post) => post.kind === 'chat') as {
+      capabilities: { stream?: boolean; context_len?: number };
+    };
+    // 主笔按能力位取模型：保存对话模型若不带 stream，设置页就永远配不出可用主笔
+    expect(chatPost.capabilities).toMatchObject({ stream: true, context_len: 128000 });
+
     await waitFor(() => settingsPuts.some((put) => put.models !== undefined));
     const saved = settingsPuts.find((put) => put.models !== undefined) as { models: { chat: Record<string, unknown> } };
     expect(saved.models.chat.keyLast4).toBe('1234');
