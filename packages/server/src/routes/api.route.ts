@@ -756,14 +756,6 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     return send(reply, request, await runtime.savePrice(bodyOf(request)));
   });
 
-  app.post('/prompts/check', async (request, reply) => {
-    const body = bodyOf(request);
-    if (typeof body.layer !== 'string' || typeof body.content !== 'string') {
-      throw validationError('layer / content 必传');
-    }
-    return send(reply, request, await runtime.checkPrompt(body.layer, body.content));
-  });
-
   // ── 全局设置（#52） ────────────────────────────────────────────────────
   app.get('/settings', async (request, reply) => {
     return send(reply, request, await runtime.getAppSettings());

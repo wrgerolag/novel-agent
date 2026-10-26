@@ -4,7 +4,7 @@
  * - 模型：chat/embedding 分别配置与连通性测试；Key 只在内存中用于测试，落库仅 last4；
  * - 流水线（S2-AI-06）：记忆官/主笔/巡检官三角色绑定、记忆频率与巡检开关；
  * - 参数：参考书 11 本拦截、6–10 本质量提示；保存走工作设置 API；
- * - 提示词：保存前调用服务端 PromptPurityGuard，命中片段按 span 高亮；
+ * - 提示词：模板内容保存即生成新版本并生效；
  * - 数据：出域确认 + 会发送内容清单（与 shared-types 的 manifest 段白名单同源）。
  */
 'use strict';
@@ -155,28 +155,6 @@ function modelFromSettings(value: unknown, fallback: ModelDraft): ModelDraft {
   };
 }
 
-function HighlightedContent({
-  content,
-  violations,
-}: {
-  readonly content: string;
-  readonly violations: readonly { span: [number, number] }[];
-}): ReactElement {
-  const spans = [...violations].sort((a, b) => a.span[0] - b.span[0]);
-  const parts: ReactElement[] = [];
-  let cursor = 0;
-  for (const [index, violation] of spans.entries()) {
-    const [start, end] = violation.span;
-    if (start < cursor || end > content.length) continue;
-    if (start > cursor) parts.push(<span key={`text-${String(index)}`}>{content.slice(cursor, start)}</span>);
-    parts.push(<mark key={`mark-${String(index)}`}>{content.slice(start, end)}</mark>);
-    cursor = end;
-  }
-  if (cursor < content.length) parts.push(<span key="tail">{content.slice(cursor)}</span>);
-  return <pre className="mono" aria-label="提示词命中高亮" style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{parts}</pre>;
-}
-
-
 const EMPTY_PIPELINE_ROLE = {
   modelId: null,
   modelName: null,
@@ -236,7 +214,6 @@ export function SettingsPage(): ReactElement {
   const [promptLayer, setPromptLayer] = useState<'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'L6' | 'L7'>('L1');
   const [prompts, setPrompts] = useState<readonly PromptTemplateView[]>([]);
   const [promptContent, setPromptContent] = useState('');
-  const [violations, setViolations] = useState<readonly { ruleId: string; message: string; span: [number, number]; excerpt: string }[]>([]);
   const [promptError, setPromptError] = useState('');
   const [compareA, setCompareA] = useState('');
   const [compareB, setCompareB] = useState('');
@@ -576,7 +553,6 @@ export function SettingsPage(): ReactElement {
   useEffect(() => {
     const current = prompts.find((item) => item.layer === promptLayer);
     setPromptContent(current?.currentVersion?.content ?? '');
-    setViolations([]);
     setPromptError('');
     setCompareA('');
     setCompareB('');
@@ -619,7 +595,6 @@ export function SettingsPage(): ReactElement {
 
   const savePrompt = useCallback(async (): Promise<void> => {
     setPromptError('');
-    setViolations([]);
     if (selectedTemplate === null) {
       setPromptError('该层还没有模板，无法保存新版本');
       return;
@@ -629,21 +604,6 @@ export function SettingsPage(): ReactElement {
       await loadPrompts(work.id);
       notify('提示词已保存', `${promptLayer} 新版本已生效；后续章节使用新版本，历史章节仍关联旧版本`);
     } catch (catchError) {
-      if (catchError instanceof ApiError && catchError.code === 'E_PROMPT_PURITY') {
-        const detail = catchError.detail as
-          | { violations?: { ruleId: string; message: string; span: [number, number]; excerpt?: string }[] }
-          | undefined;
-        setViolations(
-          (detail?.violations ?? []).map((item) => ({
-            ruleId: item.ruleId,
-            message: item.message,
-            span: item.span,
-            excerpt: item.excerpt ?? '',
-          })),
-        );
-        setPromptError(catchError.message);
-        return;
-      }
       setPromptError(catchError instanceof ApiError ? catchError.message : '提示词保存失败');
     }
   }, [selectedTemplate, promptContent, loadPrompts, work.id, notify, promptLayer]);
@@ -789,7 +749,7 @@ export function SettingsPage(): ReactElement {
               : tab === 'params'
                 ? '创作参数'
                 : tab === 'prompt'
-                  ? '提示词纯净检查'
+                  ? '提示词版本库'
                   : '数据设置即时保存',
         run: () => {
           if (tab === 'models') void saveModels();
@@ -813,7 +773,7 @@ export function SettingsPage(): ReactElement {
         <div>
           <div className="kicker">SETTINGS</div>
           <h1>设置</h1>
-          <p>模型 / 创作参数 / 提示词 / 数据；Key 仅显示后 4 位，提示词保存前必须通过纯净检查。</p>
+          <p>模型 / 创作参数 / 提示词 / 数据；Key 仅显示后 4 位。</p>
         </div>
         <div className="row">
           {tab === 'models' ? <Button variant="primary" onClick={() => void saveModels()}>保存模型设置</Button> : null}
@@ -1207,26 +1167,9 @@ export function SettingsPage(): ReactElement {
                             onChange={(event) => setPromptContent(event.target.value)}
                           />
                         </div>
-                        {violations.length > 0 ? (
-                          <div className="stack" data-testid="purity-block">
-                            <p role="alert" style={{ color: 'var(--accent-ink)' }}>{promptError}</p>
-                            <HighlightedContent content={promptContent} violations={violations} />
-                            <ul className="list-plain">
-                              {violations.map((violation, index) => (
-                                <li key={`${violation.ruleId}-${String(index)}`}>
-                                  <span>{violation.ruleId}</span>
-                                  <span className="muted">
-                                    {violation.message}
-                                    {violation.excerpt === '' ? '' : ` · 「${violation.excerpt}」`}
-                                  </span>
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        ) : promptError === '' ? null : (
+                        {promptError === '' ? null : (
                           <p role="alert" style={{ color: 'var(--accent-ink)' }}>{promptError}</p>
                         )}
-                        <p className="muted">保存前服务端跑同一个纯净检查；审核/合规类指令会被拦截（EX-17）并高亮命中片段。</p>
                         <div className="row">
                           <Button variant="primary" onClick={() => void savePrompt()}>保存为新版本</Button>
                         </div>

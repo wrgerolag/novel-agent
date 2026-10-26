@@ -251,7 +251,6 @@ export interface PromptVersionView {
   readonly versionNo: number;
   readonly content: string;
   readonly contentHash: string;
-  readonly purityResult: Record<string, unknown> | null;
   readonly createdBy: 'user' | 'seed' | 'import';
   readonly createdAt: string;
 }
@@ -1454,12 +1453,6 @@ export const api = {
     key: string;
   }): Promise<{ ok: boolean; kind: string; model: string; provider: string; latencyMs: number }> {
     return request('POST', '/models/test', input);
-  },
-  checkPrompt(layer: string, content: string): Promise<{
-    ok: boolean;
-    violations: readonly { ruleId: string; message: string; span: [number, number]; excerpt: string }[];
-  }> {
-    return request('POST', '/prompts/check', { layer, content });
   },
   getWorkSettings(workId: string): Promise<WorkSettingsView> {
     return request('GET', `/works/${workId}/settings`);

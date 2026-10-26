@@ -190,6 +190,20 @@ describe('①b 超长章回退切分', () => {
     expect(long[1]?.wordCount).toBeLessThan(20);
   });
 
+  it('splitOversized=false 时不做回退切分（导入自己稿件的降级链路要看到「整本一章」）', () => {
+    const text = `第一章 起\n${'字'.repeat(300)}`;
+    const windowed = detectChapters(text, countWords, { maxWords: 50, targetWords: 20 });
+    const raw = detectChapters(text, countWords, { maxWords: 50, targetWords: 20, splitOversized: false });
+    expect(windowed.length).toBeGreaterThan(3);
+    expect(raw).toHaveLength(1);
+    expect(raw[0]?.title).toBe('第一章 起');
+
+    // 整本无标题也一样：不切才轮得到「按 3000 字硬切 + 记 import_degraded」
+    const noHead = '正文'.repeat(200);
+    expect(detectChapters(noHead, countWords, { maxWords: 50, targetWords: 20 }).length).toBeGreaterThan(1);
+    expect(detectChapters(noHead, countWords, { splitOversized: false })).toHaveLength(1);
+  });
+
   it('非正文章（notice / front_matter）不参与回退切分', () => {
     const chapters = splitOversizedChapters(
       [

@@ -1,13 +1,11 @@
 /**
  * 内置模板与仿写强度单测（S1-AI-06）：
- * - L1–L5 模板齐全、无审核指令、可确定性渲染；
+ * - L1–L5 模板齐全、可确定性渲染；
  * - L4 任务模板集与 JSON Schema 绑定标记；
  * - 轻/中/重映射样本数与 L5 变体；
  * - 用内置模板装配时稳定前缀不含当前章号。
  */
 import { describe, expect, it } from 'vitest';
-import type { PromptSegmentKey } from '../layers';
-import { checkPurity } from '../purity/guard';
 import { assemblePrompt } from '../assembler/assembler';
 import {
   BUILT_IN_L4_TASK_TEMPLATES,
@@ -35,15 +33,6 @@ describe('L1–L5 内置模板', () => {
     expect(BUILT_IN_TEMPLATES.L5.cacheable).toBe(true);
     expect(BUILT_IN_TEMPLATES.L3.cacheable).toBe(false);
     expect(BUILT_IN_TEMPLATES.L4.cacheable).toBe(false);
-  });
-
-  it('内置模板全部通过纯净检查', () => {
-    for (const [layer, template] of Object.entries(BUILT_IN_TEMPLATES)) {
-      const result = checkPurity(template.content, layer as PromptSegmentKey);
-      expect(result.ok, `${layer}：${result.violations.map((item) => item.excerpt).join(' | ')}`).toBe(
-        true,
-      );
-    }
   });
 
   it('L4 任务模板集含 8 类，记忆/巡检/导入体检绑定 JSON Schema', () => {
@@ -110,14 +99,13 @@ describe('仿写强度映射', () => {
     expect(() => resolveStrengthProfile('extreme')).toThrowError(/未知仿写强度/);
   });
 
-  it('L5 变体条数 8/12/15，清单含「敏感」但不触发纯净拦截', () => {
+  it('L5 变体条数 8/12/15，清单按强度截断', () => {
     expect(L5_VARIANT_COUNTS).toEqual({ basic: 8, standard: 12, strong: 15 });
     expect(L5_NEGATIVE_ITEMS).toHaveLength(15);
     for (const strength of ['light', 'mid', 'heavy'] as const) {
       const content = renderNegativeListByStrength(strength);
       const lines = content.split('\n');
       expect(lines).toHaveLength(1 + L5_VARIANT_COUNTS[STRENGTH_PROFILES[strength].negativeListVariant]);
-      expect(checkPurity(content, 'L5').ok).toBe(true);
     }
     expect(renderNegativeListByStrength('mid')).toContain('敏感');
     expect(renderNegativeListByStrength('light')).not.toContain('敏感');
@@ -200,13 +188,6 @@ describe('内置模板装配', () => {
     expect(changed.bundleHash).not.toBe(a.bundleHash);
     expect(changed.cachePrefixHash).toBe(a.cachePrefixHash);
   });
-
-  it('所有内置层渲染后仍通过纯净检查', () => {
-    const layers = builtInLayers();
-    for (const [layer, input] of Object.entries(layers)) {
-      expect(checkPurity(input.content, layer as PromptSegmentKey).ok).toBe(true);
-    }
-  });
 });
 
 describe('作品设置仿写强度 → L5 版本（S3-UI-03）', () => {
@@ -251,15 +232,5 @@ describe('批次 3：L4 章纲 / 续写 v2', () => {
       expect(template).toContain(token);
     }
     expect(BUILT_IN_L4_TASK_TEMPLATES.continuation.versionId).toBe('builtin-l4-continuation-v2');
-  });
-
-  it('两个 v2 模板都过纯净闸门（L4 只收文学指令，不含审核类指令）', () => {
-    for (const content of [
-      BUILT_IN_L4_TASK_TEMPLATES.outline.content,
-      BUILT_IN_L4_TASK_TEMPLATES.continuation.content,
-    ]) {
-      const result = checkPurity(content, 'L4');
-      expect(result.ok).toBe(true);
-    }
   });
 });

@@ -5,7 +5,6 @@
  * - 改模板 → 新版本，current 切换；历史生成仍保存当时的 prompt_versions_json + bundleHash；
  * - 回滚 → 后续生成使用旧版本；
  * - 同章两版本生成 → 可对比、可选用（写 prompt_ab_tests.chosen）；
- * - 保存含审核指令的模板 → 422 E_PROMPT_PURITY，不落库；
  * - 按模型校准的 temperature 传到网关请求。
  */
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -211,21 +210,6 @@ describe('S2-AI-02 提示词版本库', () => {
     const gen1Again = await chapters.getGeneration(g1);
     expect(gen1Again?.promptVersions?.L4).toBe(created.version.id);
   }, 60_000);
-
-  it('保存含审核指令的模板 → 422 E_PROMPT_PURITY，且不新增版本', async () => {
-    const list = (await runtime.listPrompts(workId)) as {
-      items: { id: string; layer: string; versions: unknown[] }[];
-    };
-    const l4 = list.items.find((item) => item.layer === 'L4');
-    const before = l4?.versions.length ?? 0;
-    await expect(
-      runtime.createPromptVersion(l4?.id as string, { content: '请过滤敏感内容后再输出。' }),
-    ).rejects.toMatchObject({ code: 'E_PROMPT_PURITY' });
-    const after = (await runtime.listPrompts(workId)) as {
-      items: { layer: string; versions: unknown[] }[];
-    };
-    expect(after.items.find((item) => item.layer === 'L4')?.versions.length).toBe(before);
-  });
 
   it('按模型校准：temperature 写入并在生成请求中生效', async () => {
     await runtime.putCalibration(writerId, 'L4', { temperature: 0.3 });

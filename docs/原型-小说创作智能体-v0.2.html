@@ -1279,10 +1279,10 @@ textarea{width:100%;min-height:76px;border:1px solid var(--rule-strong);backgrou
 
       <div class="setpane" id="set-prompt">
         <div class="set-block">
-          <div class="h"><h3>提示词资产库</h3><span class="chip green">纯净原则已启用</span><span class="spacer"></span>
+          <div class="h"><h3>提示词资产库</h3><span class="chip green">版本可回滚</span><span class="spacer"></span>
             <button class="btn sm" id="btn-new-prompt">＋ 新增模板</button>
           </div>
-          <div class="layer-row"><span class="tag">L1</span><span class="nm">系统提示</span><span class="ver">v7</span><span class="spacer"></span><span class="chip gray">只含文学规则</span></div>
+          <div class="layer-row"><span class="tag">L1</span><span class="nm">系统提示</span><span class="ver">v7</span><span class="spacer"></span><span class="chip gray">v7 生效中</span></div>
           <div class="layer-row"><span class="tag">L2</span><span class="nm">风格档案</span><span class="ver">作品级</span><span class="spacer"></span><span class="chip green">已提取</span></div>
           <div class="layer-row"><span class="tag">L3</span><span class="nm">原句样本</span><span class="ver">4 段</span><span class="spacer"></span><span class="chip green">按章召回</span></div>
           <div class="layer-row"><span class="tag">L4</span><span class="nm">任务模板</span><span class="ver">6 类 · v3</span><span class="spacer"></span><span class="chip gray">可编辑</span></div>
@@ -1300,7 +1300,7 @@ textarea{width:100%;min-height:76px;border:1px solid var(--rule-strong);backgrou
             </div>
           </div>
         </div>
-        <div class="note">提示词纯净原则：所有模板禁止包含内容安全审核、敏感词审核、合规提示类指令；保存时自动检查。</div>
+        <div class="note">模板保存即生成新版本并生效；历史版本可查看、对比、回滚。</div>
       </div>
 
       <div class="setpane" id="set-data">
@@ -1852,22 +1852,15 @@ document.getElementById('btn-cancel-prompt').addEventListener('click', ()=>{
 });
 document.getElementById('btn-save-prompt').addEventListener('click', ()=>{
   const v=document.getElementById('prompt-text').value.trim();
-  const bad=['敏感词','内容审核','安全审核','合规过滤','违禁词','政治审查'];
-  const hit=bad.find(w=>v.includes(w));
   pMsg.classList.add('on');
   if(!v){
     pMsg.className='check-msg on err';
     pMsg.textContent='模板内容不能为空。';
     return;
   }
-  if(hit){
-    pMsg.className='check-msg on err';
-    pMsg.textContent='已阻止保存：检测到「'+hit+'」，违反提示词纯净原则。审核只能作为独立输出过滤层，不能写入创作提示词。';
-    return;
-  }
   pMsg.className='check-msg on ok';
-  pMsg.textContent='检查通过：未含审核类指令，已保存为 v4。';
-  toast('模板已保存 · 通过准入检查');
+  pMsg.textContent='已保存为 v4。';
+  toast('模板已保存 · 新版本已生效');
 });
 
 /* ---------- 新建作品弹窗 ---------- */

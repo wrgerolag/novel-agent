@@ -186,8 +186,7 @@ function resolveCacheable(key: PromptSegmentKey, input: PromptLayerInput): boole
 }
 
 /**
- * 装配提示词。注意：这里**不执行纯净检查**；模板保存路径应调用
- * `assertPromptPure`（守卫在保存时同步执行，避免把审核指令带进生成）。
+ * 装配提示词：稳定层在前、动态层在后，产出 bundleHash / cachePrefixHash / budgetReport。
  */
 export function assemblePrompt(input: PromptAssembleInput): PromptBundle {
   if (input.taskKind.trim() === '') {

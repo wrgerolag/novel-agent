@@ -397,7 +397,7 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
       if (record.filePath === null) throw notFoundError(`导入 ${id} 缺少文件`);
       await store.markImportParsing(id);
       try {
-        const parsed = await parseBook({ filePath: record.filePath });
+        const parsed = await parseBook({ filePath: record.filePath, splitOversizedChapters: false });
         const { chapters, strategy } = importChaptersFromParsed(parsed);
         const report = {
           strategy,
@@ -461,7 +461,7 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
       if (record.committedAt !== null) throw new ApiError(409, 'E_STATE_CONFLICT', '导入已提交，不能预览');
       if (record.status !== 'ready') throw new ApiError(409, 'E_STATE_CONFLICT', '导入尚未解析完成');
       if (record.filePath === null) throw notFoundError(`导入 ${id} 缺少文件`);
-      const parsed = await parseBook({ filePath: record.filePath });
+      const parsed = await parseBook({ filePath: record.filePath, splitOversizedChapters: false });
       const sourceChapters = record.chapters;
       validateChapters(sourceChapters, parsed.text.length);
       const existing = await readExistingBodies(record.workId);
@@ -509,7 +509,7 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
       if (record.committedAt !== null) throw new ApiError(409, 'E_STATE_CONFLICT', '导入已提交');
       if (record.status !== 'ready') throw new ApiError(409, 'E_STATE_CONFLICT', '导入尚未解析完成');
       if (record.filePath === null) throw notFoundError(`导入 ${id} 缺少文件`);
-      const parsed = await parseBook({ filePath: record.filePath });
+      const parsed = await parseBook({ filePath: record.filePath, splitOversizedChapters: false });
       const sourceChapters = record.chapters;
       validateChapters(sourceChapters, parsed.text.length);
 

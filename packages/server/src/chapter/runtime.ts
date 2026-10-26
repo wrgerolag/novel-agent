@@ -53,7 +53,6 @@ import {
 import type { ModelTaskType } from '@novel/shared-types';
 
 import {
-  checkPurity,
   L4_CONTINUATION_TEMPLATE_V2,
   L4_SUGGEST_TEMPLATES,
   negativeListForWorkSetting,
@@ -63,7 +62,6 @@ import {
   sha256Hex,
   strengthFromWorkSetting,
   structureInstructionFor,
-  type PromptSegmentKey,
   type SuggestMode,
 } from '@novel/prompt-kit';
 import { ApiError, notFoundError, validationError } from '../api/errors';
@@ -2523,7 +2521,6 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         content: version.content,
         contentHash: version.contentHash,
         params: version.params,
-        purityResult: version.purityResult,
         createdBy: version.createdBy,
         createdAt: version.createdAt.toISOString(),
       });
@@ -2552,18 +2549,6 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       const prompts = requirePrompt();
       const template = await prompts.getTemplate(templateId);
       if (template === null) throw notFoundError(`模板 ${templateId} 不存在`);
-      // 保存闸门（EX-17）：审核/敏感词/合规类指令一律阻止入库。
-      const purity = checkPurity(content, template.layer as PromptSegmentKey);
-      if (!purity.ok) {
-        throw new ApiError(422, 'E_PROMPT_PURITY', '提示词包含审核/合规类指令，已阻止保存（EX-17）', {
-          violations: purity.violations.map((violation) => ({
-            ruleId: violation.ruleId,
-            message: violation.message,
-            span: violation.span,
-            excerpt: violation.excerpt,
-          })),
-        });
-      }
       const version = await prompts.createVersion({
         templateId,
         content,
@@ -2571,7 +2556,6 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           typeof input.params === 'object' && input.params !== null && !Array.isArray(input.params)
             ? (input.params as Record<string, unknown>)
             : null,
-        purityResult: { ok: true, violations: [] },
         createdBy: 'user',
         ...(input.activate === false ? { activate: false } : {}),
       });

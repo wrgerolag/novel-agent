@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * S2-UI-02 提示词管理：L1–L7 版本列表 / 对比 / 回滚 / 纯净拦截高亮 / A-B 并排选用。
+ * S2-UI-02 提示词管理：L1–L7 版本列表 / 对比 / 回滚 / 保存新版本 / A-B 并排选用。
  */
 'use strict';
 
@@ -20,13 +20,6 @@ function json(data: unknown, status = 200): Response {
   });
 }
 
-function errorJson(code: string, message: string, detail: unknown, status = 422): Response {
-  return new Response(JSON.stringify({ code, message, detail }), {
-    status,
-    headers: { 'content-type': 'application/json' },
-  });
-}
-
 function version(layer: string, no: number): Record<string, unknown> {
   return {
     id: `v-${layer}-${String(no)}`,
@@ -34,7 +27,6 @@ function version(layer: string, no: number): Record<string, unknown> {
     versionNo: no,
     content: `${layer} v${String(no)} 内容\n第二行`,
     contentHash: `hash-${layer}-${String(no)}`,
-    purityResult: null,
     createdBy: 'user',
     createdAt: now,
   };
@@ -99,11 +91,6 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
   }
   if (method === 'GET' && path === '/works/w1/prompts') return json({ items: prompts() });
   if (method === 'POST' && path === '/prompt-templates/t-L4/versions') {
-    if (typeof body?.content === 'string' && body.content.includes('过滤敏感内容')) {
-      return errorJson('E_PROMPT_PURITY', '提示词包含审核/合规类指令，已阻止保存（EX-17）', {
-        violations: [{ ruleId: 'PURITY_AUDIT', message: '出现内容审核指令', span: [0, 6], excerpt: '过滤敏感内容' }],
-      });
-    }
     return json({ templateId: 't-L4', version: { id: 'v-L4-3', versionNo: 3, contentHash: 'h3', createdAt: now } }, 201);
   }
   if (method === 'POST' && path === '/prompt-templates/t-L4/rollback') {
@@ -246,7 +233,7 @@ describe('S2-UI-02 提示词管理', () => {
     await waitFor(() => document.body.textContent?.includes('L4 · 当前 v1') === true);
   });
 
-  it('纯净拦截：内联错误 + 命中高亮，且不发出版本保存', async () => {
+  it('保存为新版本：调用版本接口并提示成功', async () => {
     const select = document.querySelector<HTMLSelectElement>('select#prompt-layer');
     await act(async () => {
       if (select !== null) {
@@ -257,15 +244,13 @@ describe('S2-UI-02 提示词管理', () => {
     });
     const editor = document.querySelector<HTMLTextAreaElement>('textarea#prompt-content');
     expect(editor).not.toBeNull();
-    if (editor !== null) await fill(editor, '过滤敏感内容后再写');
+    if (editor !== null) await fill(editor, '你是本章主笔，只写当前章内容。');
     await act(async () => {
       button('保存为新版本').click();
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    await waitFor(() => document.querySelector('[data-testid="purity-block"]') !== null);
-    expect(document.querySelector('[data-testid="purity-block"]')?.textContent).toContain('已阻止保存');
-    expect(document.querySelector('mark')?.textContent).toBe('过滤敏感内容');
-    expect(requested.filter((line) => line === 'POST /prompt-templates/t-L4/versions').length).toBe(1);
+    await waitFor(() => requested.some((line) => line === 'POST /prompt-templates/t-L4/versions'));
+    await waitFor(() => document.body.textContent?.includes('提示词已保存') === true);
   });
 
   it('A/B：生成并排结果并选用 A', async () => {

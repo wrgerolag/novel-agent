@@ -282,8 +282,9 @@ export function scanLines(text: string): LineOffset[] {
 export function detectChapters(
   text: string,
   countWordsFn: (s: string) => number,
-  options: { readonly maxWords?: number; readonly targetWords?: number } = {},
+  options: { readonly maxWords?: number; readonly targetWords?: number; readonly splitOversized?: boolean } = {},
 ): DetectedChapter[] {
+  const splitOversized = options.splitOversized !== false;
   if (text.length === 0) return [];
 
   type HeadKind = 'chapter' | 'notice' | 'prelude';
@@ -303,21 +304,17 @@ export function detectChapters(
 
   if (heads.length === 0) {
     // 整本无标题：不能判 front_matter（否则整本书都被排除在召回外）
-    return splitOversizedChapters(
-      [
-        {
-          idx: 0,
-          title: null,
-          charStart: 0,
-          charEnd: text.length,
-          wordCount: countWordsFn(text),
-          role: 'content',
-        },
-      ],
-      text,
-      countWordsFn,
-      options,
-    );
+    const whole: DetectedChapter[] = [
+      {
+        idx: 0,
+        title: null,
+        charStart: 0,
+        charEnd: text.length,
+        wordCount: countWordsFn(text),
+        role: 'content',
+      },
+    ];
+    return splitOversized ? splitOversizedChapters(whole, text, countWordsFn, options) : whole;
   }
 
   // 首标题之前的正文：留为「开篇」一章，而不是丢掉
@@ -325,28 +322,24 @@ export function detectChapters(
   const prelude = text.slice(0, firstStart).trim();
   if (prelude.length > 0) heads.unshift({ title: '开篇', start: 0, kind: 'prelude' });
 
-  return splitOversizedChapters(
-    heads.map((head, i) => {
-      const charEnd = i + 1 < heads.length ? (heads[i + 1]?.start ?? text.length) : text.length;
-      const body = text.slice(head.start, charEnd);
-      const wordCount = countWordsFn(body);
-      let role: ChapterRole = 'content';
-      if (head.kind === 'notice' && wordCount <= NOTICE_MAX_WORDS) {
-        role = 'notice';
-      } else if (head.kind === 'prelude' && looksLikeFrontMatter(body)) {
-        role = 'front_matter';
-      }
-      return {
-        idx: i,
-        title: head.title,
-        charStart: head.start,
-        charEnd,
-        wordCount,
-        role,
-      };
-    }),
-    text,
-    countWordsFn,
-    options,
-  );
+  const mapped = heads.map((head, i) => {
+    const charEnd = i + 1 < heads.length ? (heads[i + 1]?.start ?? text.length) : text.length;
+    const body = text.slice(head.start, charEnd);
+    const wordCount = countWordsFn(body);
+    let role: ChapterRole = 'content';
+    if (head.kind === 'notice' && wordCount <= NOTICE_MAX_WORDS) {
+      role = 'notice';
+    } else if (head.kind === 'prelude' && looksLikeFrontMatter(body)) {
+      role = 'front_matter';
+    }
+    return {
+      idx: i,
+      title: head.title,
+      charStart: head.start,
+      charEnd,
+      wordCount,
+      role,
+    };
+  });
+  return splitOversized ? splitOversizedChapters(mapped, text, countWordsFn, options) : mapped;
 }

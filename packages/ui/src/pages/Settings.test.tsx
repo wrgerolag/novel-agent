@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * S1-UI-05：双模型测试/Key 后 4 位；11 本拦截/6 本提示；提示词纯净拦截高亮；发送内容清单。
+ * S1-UI-05：双模型测试/Key 后 4 位；11 本拦截/6 本提示；提示词版本库保存；发送内容清单。
  */
 'use strict';
 
@@ -38,7 +38,6 @@ const promptTemplate: any = {
     versionNo: 1,
     content: '你是小说主笔，只写当前章节。',
     contentHash: 'h1',
-    purityResult: null,
     createdBy: 'seed',
     createdAt: new Date().toISOString(),
   },
@@ -49,7 +48,6 @@ const promptTemplate: any = {
       versionNo: 1,
       content: '你是小说主笔，只写当前章节。',
       contentHash: 'h1',
-      purityResult: null,
       createdBy: 'seed',
       createdAt: new Date().toISOString(),
     },
@@ -112,21 +110,6 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
   if (method === 'POST' && path === '/prompt-templates/t-L1/versions') {
     promptVersionPosts += 1;
     const content = String(body?.content ?? '');
-    if (content.includes('过滤敏感内容')) {
-      const index = content.indexOf('过滤敏感内容');
-      return new Response(
-        JSON.stringify({
-          code: 'E_PROMPT_PURITY',
-          message: '提示词包含审核/合规类指令，已阻止保存（EX-17）',
-          detail: {
-            violations: [
-              { ruleId: 'PURITY_FILTER_ACTION', message: '提示词含审核/过滤类指令', span: [index, index + 6], excerpt: '过滤敏感内容' },
-            ],
-          },
-        }),
-        { status: 422, headers: { 'content-type': 'application/json' } },
-      );
-    }
     const versionNo = promptTemplate.versions.length + 1;
     const next = {
       id: `pv-${String(versionNo)}`,
@@ -134,7 +117,6 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
       versionNo,
       content,
       contentHash: `h${String(versionNo)}`,
-      purityResult: null,
       createdBy: 'user',
       createdAt: new Date().toISOString(),
     };
@@ -183,22 +165,6 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
       provider: 'fake',
       latencyMs: 12,
     });
-  }
-  if (method === 'POST' && path === '/prompts/check') {
-    const content = String(body?.content ?? '');
-    const index = content.indexOf('过滤敏感内容');
-    if (index >= 0) {
-      return json({
-        ok: false,
-        violations: [{
-          ruleId: 'PURITY_FILTER_ACTION',
-          message: '提示词含审核/过滤类指令',
-          span: [index, index + 6],
-          excerpt: '过滤敏感内容',
-        }],
-      });
-    }
-    return json({ ok: true, violations: [] });
   }
   if (method === 'GET' && path === '/backups') {
     return json({ items: backupsStore });
@@ -386,21 +352,15 @@ describe('S1-UI-05 设置页', () => {
     expect(workPatches[0]?.ref_count).toBe(6);
   });
 
-  it('提示词含审核指令被拦并高亮；纯净模板可保存（版本库）', async () => {
+  it('提示词保存即出新版本并生效（版本库）', async () => {
     promptVersionPosts = 0;
     await renderSettings();
     await click(buttonByText('提示词'));
     await waitFor(() => document.querySelector('#prompt-content') !== null);
-    await fill(document.querySelector<HTMLTextAreaElement>('#prompt-content') as HTMLTextAreaElement, '请过滤敏感内容。');
-    await click(buttonByText('保存为新版本'));
-    await waitFor(() => document.body.textContent?.includes('已阻止保存') === true);
-    expect(document.querySelector('mark')?.textContent).toBe('过滤敏感内容');
-    expect(document.body.textContent).toContain('提示词含审核/过滤类指令');
-
     await fill(document.querySelector<HTMLTextAreaElement>('#prompt-content') as HTMLTextAreaElement, '你是小说主笔，只写当前章节。');
     await click(buttonByText('保存为新版本'));
     await waitFor(() => document.body.textContent?.includes('提示词已保存') === true);
-    expect(promptVersionPosts).toBe(2); // 第一次被 422 拦（无新版本），第二次成功
+    expect(promptVersionPosts).toBe(1);
     expect(document.body.textContent).toContain('当前 v2');
   });
 

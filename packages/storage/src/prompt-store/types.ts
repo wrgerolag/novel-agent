@@ -31,7 +31,6 @@ export interface PromptVersionRecord {
   readonly content: string;
   readonly contentHash: string;
   readonly params: Record<string, unknown> | null;
-  readonly purityResult: Record<string, unknown> | null;
   readonly createdBy: 'user' | 'seed' | 'import';
   readonly createdAt: Date;
 }
@@ -40,7 +39,6 @@ export interface CreatePromptVersionInput {
   readonly templateId: string;
   readonly content: string;
   readonly params?: Record<string, unknown> | null;
-  readonly purityResult?: Record<string, unknown> | null;
   readonly createdBy?: 'user' | 'seed' | 'import';
   /** false = 只落版本、不切换生效（默认切换，符合「保存即生效」）。 */
   readonly activate?: boolean;

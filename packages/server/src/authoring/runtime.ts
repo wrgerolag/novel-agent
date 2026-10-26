@@ -34,7 +34,7 @@ import {
   type EmbeddingProvider,
   type ExtractionStepReceipt,
 } from '@novel/ai-engine';
-import { checkPurity, L4_OUTLINE_TEMPLATE_V2, renderTemplate, type PromptSegmentKey } from '@novel/prompt-kit';
+import { L4_OUTLINE_TEMPLATE_V2, renderTemplate } from '@novel/prompt-kit';
 import { MODEL_TASK_LABELS, MODEL_TASK_TYPES, type ModelTaskType } from '@novel/shared-types';
 import {
   createAuthoringStore,
@@ -290,11 +290,6 @@ export interface AuthoringRuntime {
   saveModel(input: Record<string, unknown>): Promise<Record<string, unknown>>;
   testModelById(id: string): Promise<Record<string, unknown>>;
   deleteModel(id: string): Promise<{ deleted: true }>;
-  /** 设置页：提示词纯净检查（与 PromptAssembler 同一实现）。 */
-  checkPrompt(layer: string, content: string): Promise<{
-    ok: boolean;
-    violations: readonly { ruleId: string; message: string; span: readonly [number, number]; excerpt: string }[];
-  }>;
 
   /** 等待所有后台任务结束（测试/优雅退出用）。 */
   drain(): Promise<void>;
@@ -2390,20 +2385,6 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       await vault.delete(id);
       await reposStore.models.delete(id);
       return { deleted: true as const };
-    },
-
-    async checkPrompt(layer, content) {
-      if (!/^L[1-7]$/u.test(layer)) throw validationError('layer 必须是 L1–L7');
-      const result = checkPurity(content, layer as PromptSegmentKey);
-      return {
-        ok: result.ok,
-        violations: result.violations.map((violation) => ({
-          ruleId: violation.ruleId,
-          message: violation.message,
-          span: violation.span,
-          excerpt: violation.excerpt,
-        })),
-      };
     },
 
     async drain() {

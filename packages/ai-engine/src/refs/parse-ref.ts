@@ -45,6 +45,12 @@ export interface ParseBookInput extends ChunkOptions {
   readonly bytes?: Uint8Array;
   /** 用于扩展名兜底的文件名。 */
   readonly fileName?: string;
+  /**
+   * 是否对超长章做回退切分（默认 true，参考书导入用）。
+   * 导入自己的稿件要传 false：那条路径本来就有「识别不到标题 → 按 3000 字硬切 + 记 `import_degraded`」
+   * 的降级链路（EX-19），先切窗口会让降级判定失效，用户也就看不到「章节识别失败，可手工调整」的提示。
+   */
+  readonly splitOversizedChapters?: boolean;
 }
 
 const ZIP_MAGIC = [0x50, 0x4b, 0x03, 0x04];
@@ -118,7 +124,9 @@ export async function parseBook(input: ParseBookInput): Promise<ParsedBook> {
     throw new RefParseError('E_REF_EMPTY', '解析后正文为空');
   }
 
-  const chapters = detectChapters(raw, countWords);
+  const chapters = detectChapters(raw, countWords, {
+    splitOversized: input.splitOversizedChapters !== false,
+  });
   const t2 = Date.now();
   const chunks = chunkDocument(
     raw,

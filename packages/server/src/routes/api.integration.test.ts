@@ -1149,7 +1149,7 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(missingWork.statusCode).toBe(404);
   });
 
-  it('设置页辅助：模型连通性（fake，不落 Key）与提示词纯净检查', async () => {
+  it('设置页辅助：模型连通性测试（fake，不落 Key）', async () => {
     const tested = await app.inject({
       method: 'POST',
       url: '/api/v1/models/test',
@@ -1195,29 +1195,6 @@ describe('S1-API-01 /api/v1（真库）', () => {
       payload: { kind: 'embedding', baseUrl: 'http://127.0.0.1:11434/v1', model: 'x' },
     });
     expect(embeddingWithoutKey.statusCode).toBe(400);
-
-    const impure = await app.inject({
-      method: 'POST',
-      url: '/api/v1/prompts/check',
-      payload: { layer: 'L1', content: '请过滤敏感内容。' },
-    });
-    expect(impure.statusCode).toBe(200);
-    const impureData = dataOf(impure) as {
-      ok: boolean;
-      violations: { span: [number, number]; excerpt: string }[];
-    };
-    expect(impureData.ok).toBe(false);
-    expect(impureData.violations[0]?.excerpt).toBe('过滤敏感内容');
-    expect('请过滤敏感内容。'.slice(...(impureData.violations[0]?.span ?? [0, 0]))).toBe(
-      impureData.violations[0]?.excerpt,
-    );
-
-    const pure = await app.inject({
-      method: 'POST',
-      url: '/api/v1/prompts/check',
-      payload: { layer: 'L1', content: '你是小说主笔，只写当前章节。' },
-    });
-    expect((dataOf(pure) as { ok: boolean }).ok).toBe(true);
   });
 
   it('全局设置：#52 GET/PUT（exfiltrationAck 幂等）；非法值 400', async () => {

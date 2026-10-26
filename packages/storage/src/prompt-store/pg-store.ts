@@ -43,7 +43,6 @@ interface VersionRow extends Record<string, unknown> {
   content: string;
   content_hash: string;
   params_json: Record<string, unknown> | null;
-  purity_result_json: Record<string, unknown> | null;
   created_by: 'user' | 'seed' | 'import';
   created_at: Date;
 }
@@ -68,7 +67,6 @@ const toVersion = (row: VersionRow): PromptVersionRecord => ({
   content: row.content,
   contentHash: row.content_hash,
   params: row.params_json,
-  purityResult: row.purity_result_json,
   createdBy: row.created_by,
   createdAt: row.created_at,
 });
@@ -174,8 +172,8 @@ export function createPromptStore(pool: Pool): PromptStore {
         }
         const inserted = await client.query<VersionRow>(
           `INSERT INTO prompt_versions
-             (template_id, version_no, content, content_hash, params_json, purity_result_json, created_by)
-           SELECT $1, COALESCE(MAX(version_no), 0) + 1, $2, $3, $4::jsonb, $5::jsonb, $6
+             (template_id, version_no, content, content_hash, params_json, created_by)
+           SELECT $1, COALESCE(MAX(version_no), 0) + 1, $2, $3, $4::jsonb, $5
              FROM prompt_versions WHERE template_id = $1
            RETURNING *`,
           [
@@ -183,9 +181,6 @@ export function createPromptStore(pool: Pool): PromptStore {
             input.content,
             hash,
             input.params === undefined || input.params === null ? null : JSON.stringify(input.params),
-            input.purityResult === undefined || input.purityResult === null
-              ? null
-              : JSON.stringify(input.purityResult),
             input.createdBy ?? 'user',
           ],
         );
