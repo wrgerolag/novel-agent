@@ -89,7 +89,7 @@ describe('正文不入日志（50 字断言）', () => {
     expect(d).toEqual({ len: 50, sha256_16: expect.stringMatching(/^[0-9a-f]{16}$/) });
   });
 
-  it('敏感字段掩码', () => {
+  it('凭证字段掩码', () => {
     expect(redact({ apiKey: 'sk-xxx', nested: { token: 't', keep: 1 } })).toEqual({
       apiKey: '***',
       nested: { token: '***', keep: 1 },

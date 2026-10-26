@@ -5,7 +5,7 @@
  * - 每行一个 JSON 对象：{ts, level, scope, msg, ...fields}
  * - **正文（章节/参考书/模型输出）永不入日志**：调用方只允许传结构化字段；
  *   需要引用文本时用 digestText() 记长度与摘要。QA 断言：日志中无 50 字以上连续正文。
- * - 敏感字段（key/token/password/authorization）一律掩码（脱敏抽查 20 条无泄漏）。
+ * - 凭证字段（key/token/password/secret/authorization/cookie）一律掩码（抽查 20 条无泄漏）。
  * - warn/error 走 stderr，debug/info 走 stdout。
  */
 'use strict';
@@ -20,8 +20,8 @@ const LEVEL_ORDER: Record<LogLevel, number> = {
   error: 40,
 };
 
-/** 敏感键名（子串匹配，大小写不敏感）。 */
-const SENSITIVE_KEY_PATTERN = /key|token|password|secret|authorization|cookie/i;
+/** 凭证键名（字段名子串匹配，大小写均可）。 */
+const CREDENTIAL_KEY_PATTERN = /key|token|password|secret|authorization|cookie/i;
 
 /**
  * 文本摘要（长度 + sha256 前 16 位）——正文引用一律经此函数。
@@ -39,7 +39,7 @@ export function digestText(text: string): { len: number; sha256_16: string } {
  */
 export const MAX_FIELD_TEXT_LEN = 50;
 
-/** 递归脱敏（屏蔽敏感键值；超长字段值截断并记摘要）。 */
+/** 递归掩码（凭证键值替换为 ***；超长字段值截断并记摘要）。 */
 export function redact(value: unknown, depth = 0): unknown {
   if (depth > 6) return '[depth-exceeded]';
   if (typeof value === 'string') {
@@ -51,7 +51,7 @@ export function redact(value: unknown, depth = 0): unknown {
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = SENSITIVE_KEY_PATTERN.test(k) ? '***' : redact(v, depth + 1);
+      out[k] = CREDENTIAL_KEY_PATTERN.test(k) ? '***' : redact(v, depth + 1);
     }
     return out;
   }

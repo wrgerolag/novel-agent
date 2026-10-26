@@ -107,8 +107,9 @@ describe('仿写强度映射', () => {
       const lines = content.split('\n');
       expect(lines).toHaveLength(1 + L5_VARIANT_COUNTS[STRENGTH_PROFILES[strength].negativeListVariant]);
     }
-    expect(renderNegativeListByStrength('mid')).toContain('敏感');
-    expect(renderNegativeListByStrength('light')).not.toContain('敏感');
+    expect(renderNegativeListByStrength('mid')).toContain('避免用抽象情绪词代替具体感受');
+    // 清单是写作层面的规避建议，不留任何词表类措辞
+    expect(L5_NEGATIVE_ITEMS.some((item) => item.includes('敏感'))).toBe(false);
   });
 });
 
