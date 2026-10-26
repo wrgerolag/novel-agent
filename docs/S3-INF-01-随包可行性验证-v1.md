@@ -1,9 +1,9 @@
-# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.14
+# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.15
 
 | 项目 | 内容 |
 |---|---|
 | 文档名称 | S3-INF-01-随包可行性验证-v1.md（文件名固定，文内版本递增） |
-| 版本 | v1.14 |
+| 版本 | v1.15 |
 | 日期 | 2026-10-26 |
 | 上游 | 《任务分解与分工》**v1.12** 的 `S3-INF-01`（验收 ①~⑥）；《架构设计》**v1.12** 的 ADR-15（壳）、ADR-20（Redis 角色边界）、ADR-21 路径 A（随包捆绑）、§11 部署前提；《PRD》v1.4 FR-21 |
 | 复现 | 存储侧：`pnpm desktop:preflight`（全项）；壳与安装包：`apps/desktop` 的 `pnpm --filter @novel/desktop spike` / `pnpm bundle:runtime --out=…` / `pnpm --filter @novel/desktop pack:full` / `dist:full`；机器可读结果落 `bench/reports/` |
@@ -302,6 +302,8 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 **升级前自动备份（2026-10-26 补齐）**：`dataRoot/desktop-state.json` 记录上次运行的 `appVersion`；版本变化且存在既有库（且不是本次 initdb）时，服务启动前用随包 `pg_dump -Fc` 写 `backups/pre_upgrade-<时间戳>.dump`。备份失败则中止本次升级、不写新版本状态（下次启动重试）。实测把状态改成 `0.0.0` 后重启 0.1.0：生成 173 KB dump，状态写回 0.1.0。**自动回滚未做**：升级失败时数据目录保留，回滚 = 重装旧版或手动用 dump 恢复。
 
+**打包态自动冒烟（2026-10-26）**：`pnpm desktop:smoke --exe="apps/desktop/release-final/win-unpacked/NovelAgent.exe"`。实测 `ok: true`、首帧 199 ms、UI 8.559 s、常驻 354.9 MB、退出后 5434/6379 无监听、`failures: []`。该脚本用独立临时数据目录，不碰真实作品库；5 天试用日志见 `docs/S3-DLV-01-日常使用日志-v1.md`。
+
 **仍未做**：自动回滚、代码签名、自动更新、干净机器与 macOS。本机从 GitHub 拉 electron-builder 构建依赖会超时，验证时用缓存 Electron 的离线分发目录作为 `electronDist`；正常网络下 `dist:full` 不需要该绕行。
 
 ## 3. 随包启动必须处理的 cygwin Redis 路径口径
@@ -352,6 +354,7 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v1.15 | 2026-10-26 | **打包态自动冒烟**：新增 `pnpm desktop:smoke`（spawn `NovelAgent.exe --spike --with-runtime`、独立临时数据目录、校验报告与退出端口）；实测 199 ms / UI 8.559 s / 354.9 MB / 无残留。新增 `docs/S3-DLV-01-日常使用日志-v1.md` 供 5 天试用填写 |
 | v1.14 | 2026-10-26 | **数据目录 UI / 卸载显式删数据 / 升级前备份补齐**：首启可选目录并持久化（含 `data-root.txt` 给 NSIS）；修 preload 未构建导致启动页按钮无桥；卸载默认保留、交互确认或 `NOVEL_UNINSTALL_DELETE_DATA=1` 删除；版本变化时 `pre_upgrade-*.dump`（实测 173 KB）。仍缺自动回滚、签名、自动更新、干净机器/macOS |
 | v1.13 | 2026-10-26 | **NSIS 安装/卸载实测**：安装包 128.4 MiB、NotSigned；静默安装到 `%LOCALAPPDATA%\Programs\NovelAgent`，安装态首启 447 ms / UI 9.302 s / 353.7 MB；静默卸载清安装目录/快捷方式/卸载登记，数据目录与 marker 保留。记录 Git Bash 的 `/S` 路径转换坑 |
 | v1.12 | 2026-10-26 | **补齐仓库内一键打包**：`extraResources` 纳入 `runtime`/`ui`，新增 `bundle-runtime`/`pack:full`/`dist:full`；打包态 `--spike --with-runtime` 复测首帧 201 ms、initdb 6.439 s、UI 8.835 s、常驻 353.3 MB、退出无残留。安装/卸载、升级、签名与自动更新仍未做 |
