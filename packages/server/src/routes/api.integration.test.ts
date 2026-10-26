@@ -1166,6 +1166,36 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(testedData.ok).toBe(true);
     expect(tested.body).not.toContain('sk-secret-should-never-return');
 
+    // 重排探活：TEI / 自写 CrossEncoder 通常没有鉴权，Key 可缺省；
+    // 此前路由把 kind 卡成 chat/embedding，设置页点「测试重排」只会拿到 400
+    const rerankTested = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models/test',
+      payload: {
+        kind: 'rerank',
+        provider: 'tei',
+        baseUrl: 'http://127.0.0.1:8090',
+        model: 'BAAI/bge-reranker-v2-m3',
+      },
+    });
+    expect(rerankTested.statusCode).toBe(200);
+    expect((dataOf(rerankTested) as { ok: boolean }).ok).toBe(true);
+
+    const unknownKind = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models/test',
+      payload: { kind: 'image', baseUrl: 'http://127.0.0.1:8090', model: 'x', key: '' },
+    });
+    expect(unknownKind.statusCode).toBe(400);
+    expect(errorCode(unknownKind)).toBe('E_VALIDATION');
+
+    const embeddingWithoutKey = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models/test',
+      payload: { kind: 'embedding', baseUrl: 'http://127.0.0.1:11434/v1', model: 'x' },
+    });
+    expect(embeddingWithoutKey.statusCode).toBe(400);
+
     const impure = await app.inject({
       method: 'POST',
       url: '/api/v1/prompts/check',

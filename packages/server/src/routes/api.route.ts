@@ -691,10 +691,23 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
   // ── 设置页辅助（UI-05；Key 只在内存中测试，不落库） ──────────────────
   app.post('/models/test', async (request, reply) => {
     const body = bodyOf(request);
-    const kind = body.kind === 'embedding' ? 'embedding' : body.kind === 'chat' ? 'chat' : null;
-    if (kind === null) throw validationError('kind 必须是 chat/embedding');
-    if (typeof body.baseUrl !== 'string' || typeof body.model !== 'string' || typeof body.key !== 'string') {
-      throw validationError('baseUrl / model / key 必传');
+    // 重排也允许探活：`testModel` 早就支持 rerank（两条文档过 /rerank），
+    // 但这一层把 kind 卡成 chat/embedding，设置页点了「测试重排」只会拿到 400。
+    const kind =
+      body.kind === 'embedding'
+        ? 'embedding'
+        : body.kind === 'chat'
+          ? 'chat'
+          : body.kind === 'rerank'
+            ? 'rerank'
+            : null;
+    if (kind === null) throw validationError('kind 必须是 chat/embedding/rerank');
+    if (typeof body.baseUrl !== 'string' || typeof body.model !== 'string') {
+      throw validationError('baseUrl / model 必传');
+    }
+    // 重排服务（TEI / 自写 CrossEncoder）通常没有鉴权，Key 可缺省；chat 与嵌入仍必须有 Key
+    if (typeof body.key !== 'string' && kind !== 'rerank') {
+      throw validationError('chat/embedding 必须传 key');
     }
     return send(
       reply,
@@ -703,7 +716,7 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
         kind,
         baseUrl: body.baseUrl,
         model: body.model,
-        key: body.key,
+        key: typeof body.key === 'string' ? body.key : '',
         ...(typeof body.provider === 'string' ? { provider: body.provider } : {}),
       }),
     );
