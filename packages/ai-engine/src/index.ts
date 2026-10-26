@@ -38,7 +38,14 @@ export type {
 } from './gateway/types';
 
 // ── 参考书解析与切块（S1-AI-02；FR-01） ──
-export { detectChapters, matchHeading, MAX_TITLE_LEN } from './refs/chapter-split';
+export {
+  CHAPTER_WINDOW_WORDS,
+  detectChapters,
+  matchHeading,
+  MAX_CHAPTER_WORDS,
+  MAX_TITLE_LEN,
+  splitOversizedChapters,
+} from './refs/chapter-split';
 export type { DetectedChapter } from './refs/chapter-split';
 export { chunkDocument, DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE } from './refs/chunk';
 export type { ChunkDraft, ChunkOptions } from './refs/chunk';

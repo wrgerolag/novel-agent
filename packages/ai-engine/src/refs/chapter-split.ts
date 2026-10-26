@@ -42,6 +42,19 @@ export const MAX_TITLE_LEN = 40;
 const CN_NUM = '[0-9零〇一二三四五六七八九十百千两]';
 /** 主模式：`第一章` / `第 12 章` / `第一百零八回`，后面可接短标题。 */
 const CN_HEADING = new RegExp(`^第\\s*${CN_NUM}{1,10}\\s*[章节囘回卷篇部集幕]`);
+/**
+ * 带卷名前缀的章标题：`【坠落女王】（利维坦的魔女篇）第一章：西部地带`。
+ *
+ * 这类书把「书名 + 卷名 + 第X章」写在同一行，`^第` 的主模式不认，
+ * 结果 28 万字只有 4 章（章内没有任何正文边界可用）。
+ * 约束仍然偏保守：前缀只能是 `【】`/`[]`/`（）`/`()` 成对括起、每段 ≤24 字、最多两段，
+ * 且整行照旧要过 `MAX_TITLE_LEN` 与终止标点检查——挡掉「（他顿了顿）第三章的事他还记得。」这类正文。
+ */
+const HEADING_PREFIX = '(?:[【[(（][^】\\])）]{1,24}[】\\])）]\\s*){0,2}';
+const CN_HEADING_WITH_PREFIX = new RegExp(`^${HEADING_PREFIX}第\\s*${CN_NUM}{1,10}\\s*[章节囘回卷篇部集幕]`);
+const CN_HEADING_WITH_PREFIX_SEPARATED = new RegExp(
+  `^${HEADING_PREFIX}第\\s*${CN_NUM}{1,10}\\s*[章节囘回卷篇部集幕](\\s|$)`,
+);
 const SPECIAL_HEADING =
   /^(楔子|序章|序言|引子|前言|自序|尾声|终章|后记|結局|结局|幕间|番外|外传)/;
 const EN_HEADING = /^(chapter|part|prologue|epilogue)\s+([0-9ivxlc]+)\b/i;
@@ -129,15 +142,110 @@ export function matchHeading(rawLine: string): string | null {
     const stem = line.replace(TRAILING_PUNCT, '');
     if (TERMINATORS.test(stem)) return null;
     const looksLikeHeading =
-      CN_HEADING_SEPARATED.test(line) || SPECIAL_HEADING.test(line) || EN_HEADING.test(line);
+      CN_HEADING_SEPARATED.test(line) ||
+      CN_HEADING_WITH_PREFIX_SEPARATED.test(line) ||
+      SPECIAL_HEADING.test(line) ||
+      EN_HEADING.test(line);
     return looksLikeHeading ? line : null;
   }
 
   if (CN_HEADING.test(line)) return line;
+  if (CN_HEADING_WITH_PREFIX.test(line)) return line;
   if (SPECIAL_HEADING.test(line)) return line;
   if (EN_HEADING.test(line)) return line;
   if (NUM_HEADING.test(line)) return line;
   return null;
+}
+
+/**
+ * 「一章过长」的判定线（字数）。正常网文章节 2k–4k 字，超过这个值基本可以断定
+ * 标题没被认出来（论坛连载/贴吧长帖常整篇不写「第X章」，只用 `......`、`To Be Continued`
+ * 这类装饰性分隔线，那些不能当标题）。
+ */
+export const MAX_CHAPTER_WORDS = 12000;
+/** 超长章回退切分后的目标段长（字数）。 */
+export const CHAPTER_WINDOW_WORDS = 6000;
+
+/** 段标题后缀：`第3段`，让档案抽取与召回里能看出这是程序切出来的窗口，不是原书章节。 */
+function windowTitle(title: string | null, part: number): string {
+  return `${title ?? '无标题'} · 第${String(part)}段`;
+}
+
+/**
+ * 超长章的**回退切分**：在章内的行边界上按累计字数切成若干窗口。
+ *
+ * 为什么要有这一步：档案抽取与生成期召回都以章为单位，一本 28 万字只切 4 章时，
+ * 单次抽取要吞 7 万字（远超上下文预算，只能整章跳过或截断），等于这本书白导入。
+ * 判据保守：
+ * - 只切 `content` 章（`notice`/`front_matter` 本来就短，切了反而制造噪音）；
+ * - 优先落在行边界（段落起点），保证不切断一句话；整章只有一行时才按字符窗口硬切；
+ * - 切分只改「章的边界」，不动正文，重解析即可回退。
+ */
+export function splitOversizedChapters(
+  chapters: readonly DetectedChapter[],
+  text: string,
+  countWordsFn: (s: string) => number,
+  options: { readonly maxWords?: number; readonly targetWords?: number } = {},
+): DetectedChapter[] {
+  const maxWords = options.maxWords ?? MAX_CHAPTER_WORDS;
+  const targetWords = Math.max(
+    1,
+    Math.min(options.targetWords ?? CHAPTER_WINDOW_WORDS, maxWords),
+  );
+  const lineStarts = scanLines(text)
+    .map((line) => line.start)
+    .filter((start) => start > 0 && start < text.length);
+
+  const out: DetectedChapter[] = [];
+  for (const chapter of chapters) {
+    const role = chapter.role ?? 'content';
+    if (role !== 'content' || chapter.wordCount <= maxWords) {
+      out.push(chapter);
+      continue;
+    }
+    const cuts = [chapter.charStart];
+    let cursor = chapter.charStart;
+    // 累计字数到达标的那一刻切一刀；剩下的不足目标段长就不再切（避免尾段只剩两句）
+    while (cursor < chapter.charEnd) {
+      let next = chapter.charEnd;
+      for (const start of lineStarts) {
+        if (start <= cursor) continue;
+        if (countWordsFn(text.slice(cursor, start)) >= targetWords) {
+          next = start;
+          break;
+        }
+      }
+      if (next >= chapter.charEnd) break;
+      if (chapter.charEnd - next < targetWords / 4) break;
+      cuts.push(next);
+      cursor = next;
+    }
+    if (cuts.length === 1) {
+      // 整章没有可用行边界（罕见：单行长帖）→ 按字符窗口硬切
+      const windows = Math.ceil(chapter.wordCount / targetWords);
+      const step = Math.ceil((chapter.charEnd - chapter.charStart) / windows);
+      for (let k = 1; k < windows; k += 1) {
+        const at = chapter.charStart + k * step;
+        if (at > chapter.charEnd - 1) break;
+        cuts.push(at);
+      }
+    }
+    cuts.push(chapter.charEnd);
+    cuts.forEach((start, i) => {
+      if (i + 1 >= cuts.length) return;
+      const end = cuts[i + 1] ?? chapter.charEnd;
+      const body = text.slice(start, end);
+      out.push({
+        idx: 0,
+        title: windowTitle(chapter.title, i + 1),
+        charStart: start,
+        charEnd: end,
+        wordCount: countWordsFn(body),
+        role: 'content',
+      });
+    });
+  }
+  return out.map((chapter, i) => ({ ...chapter, idx: i }));
 }
 
 export interface LineOffset {
@@ -168,9 +276,14 @@ export function scanLines(text: string): LineOffset[] {
  * - 没有任何标题 → 整本一章（`idx=0`，`title=null`），不抛错；
  * - 相邻标题之间无内容 → 仍占一个 idx（保持与「章节序号」的直觉一致）；
  * - 所有 `charStart/charEnd` 保证不越界且严格递增；
- * - `role` 只做标记，不删内容（误判可逆：重解析即可，不用改数据）。
+ * - `role` 只做标记，不删内容（误判可逆：重解析即可，不用改数据）；
+ * - 末尾统一过一次 {@link splitOversizedChapters}：标题体例不规范导致的「一章装半本书」在这里兜住。
  */
-export function detectChapters(text: string, countWordsFn: (s: string) => number): DetectedChapter[] {
+export function detectChapters(
+  text: string,
+  countWordsFn: (s: string) => number,
+  options: { readonly maxWords?: number; readonly targetWords?: number } = {},
+): DetectedChapter[] {
   if (text.length === 0) return [];
 
   type HeadKind = 'chapter' | 'notice' | 'prelude';
@@ -190,16 +303,21 @@ export function detectChapters(text: string, countWordsFn: (s: string) => number
 
   if (heads.length === 0) {
     // 整本无标题：不能判 front_matter（否则整本书都被排除在召回外）
-    return [
-      {
-        idx: 0,
-        title: null,
-        charStart: 0,
-        charEnd: text.length,
-        wordCount: countWordsFn(text),
-        role: 'content',
-      },
-    ];
+    return splitOversizedChapters(
+      [
+        {
+          idx: 0,
+          title: null,
+          charStart: 0,
+          charEnd: text.length,
+          wordCount: countWordsFn(text),
+          role: 'content',
+        },
+      ],
+      text,
+      countWordsFn,
+      options,
+    );
   }
 
   // 首标题之前的正文：留为「开篇」一章，而不是丢掉
@@ -207,23 +325,28 @@ export function detectChapters(text: string, countWordsFn: (s: string) => number
   const prelude = text.slice(0, firstStart).trim();
   if (prelude.length > 0) heads.unshift({ title: '开篇', start: 0, kind: 'prelude' });
 
-  return heads.map((head, i) => {
-    const charEnd = i + 1 < heads.length ? (heads[i + 1]?.start ?? text.length) : text.length;
-    const body = text.slice(head.start, charEnd);
-    const wordCount = countWordsFn(body);
-    let role: ChapterRole = 'content';
-    if (head.kind === 'notice' && wordCount <= NOTICE_MAX_WORDS) {
-      role = 'notice';
-    } else if (head.kind === 'prelude' && looksLikeFrontMatter(body)) {
-      role = 'front_matter';
-    }
-    return {
-      idx: i,
-      title: head.title,
-      charStart: head.start,
-      charEnd,
-      wordCount,
-      role,
-    };
-  });
+  return splitOversizedChapters(
+    heads.map((head, i) => {
+      const charEnd = i + 1 < heads.length ? (heads[i + 1]?.start ?? text.length) : text.length;
+      const body = text.slice(head.start, charEnd);
+      const wordCount = countWordsFn(body);
+      let role: ChapterRole = 'content';
+      if (head.kind === 'notice' && wordCount <= NOTICE_MAX_WORDS) {
+        role = 'notice';
+      } else if (head.kind === 'prelude' && looksLikeFrontMatter(body)) {
+        role = 'front_matter';
+      }
+      return {
+        idx: i,
+        title: head.title,
+        charStart: head.start,
+        charEnd,
+        wordCount,
+        role,
+      };
+    }),
+    text,
+    countWordsFn,
+    options,
+  );
 }

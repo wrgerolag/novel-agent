@@ -5,7 +5,14 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { detectChapters, matchHeading, matchNoticeHeading, MAX_TITLE_LEN } from './chapter-split';
+import {
+  detectChapters,
+  matchHeading,
+  matchNoticeHeading,
+  splitOversizedChapters,
+  MAX_TITLE_LEN,
+  type DetectedChapter,
+} from './chapter-split';
 import { chunkDocument, DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE } from './chunk';
 import { countWords, normalizeText, xmlToText } from './text';
 import { writeZip } from './zip';
@@ -49,6 +56,19 @@ describe('① 章节标题判定', () => {
         `第一章的开头总是这样写${'啊'.repeat(MAX_TITLE_LEN)}`,
       ),
     ).toBeNull(); // 超长
+  });
+
+  it('卷名前缀 + 第X章 也算标题（论坛长篇常见体例，此前 28 万字只切出 4 章）', () => {
+    expect(matchHeading('【坠落女王】（利维坦的魔女篇）第一章：西部地带')).toBe(
+      '【坠落女王】（利维坦的魔女篇）第一章：西部地带',
+    );
+    expect(matchHeading('【第一卷】第二章 归途')).toBe('【第一卷】第二章 归途');
+    expect(matchHeading('[Vol.1] 第 3 章')).toBe('[Vol.1] 第 3 章');
+    // 负例：前缀过长 / 段数过多 / 正文句子带括号，都不切
+    expect(matchHeading(`【${'啊'.repeat(30)}】第一章 x`)).toBeNull();
+    expect(matchHeading('【a】【b】【c】第一章 x')).toBeNull();
+    expect(matchHeading('（他顿了顿）第三章的事他还记得。')).toBeNull();
+    expect(matchHeading('他说「【第一章】其实是假的」')).toBeNull();
   });
 
   it('无标题体例 → 整本 1 章；有前导 → idx=0 记为「开篇」', () => {
@@ -122,6 +142,73 @@ describe('① 章节标题判定', () => {
     expect(chapters.map((c) => c.idx)).toEqual(chapters.map((_, i) => i));
     expect(chapters[chapters.length - 1]?.charEnd).toBe(text.length);
   });
+});
+
+// ── 超长章回退切分（标题体例不规范时的兜底） ──────────────────────────────
+
+describe('①b 超长章回退切分', () => {
+  const para = (seed: number, n: number): string =>
+    Array.from({ length: n }, (_, i) => `第${seed}段第${i}句的内容在风中散开。`).join('\n');
+
+  it('没有行内标题的超长章按目标段长在行边界切开，偏移连续且拼回原文', () => {
+    // 一章 300 字，上限 50 / 目标 20 → 应切成多段
+    const text = `第一章 长帖\n${para(1, 30)}`;
+    const chapters = detectChapters(text, countWords, { maxWords: 50, targetWords: 20 });
+    expect(chapters.length).toBeGreaterThan(3);
+    expect(chapters[0]?.title).toBe('第一章 长帖 · 第1段');
+    expect(chapters[chapters.length - 1]?.title).toContain('· 第');
+    expect(chapters.map((c) => c.idx)).toEqual(chapters.map((_, i) => i));
+    expect(chapters[0]?.charStart).toBe(0);
+    expect(chapters[chapters.length - 1]?.charEnd).toBe(text.length);
+    for (let i = 1; i < chapters.length; i += 1) {
+      expect(chapters[i]?.charStart).toBe(chapters[i - 1]?.charEnd);
+    }
+    // 切口落在段落起点（不切断句子）
+    const starts = chapters.slice(1).map((c) => text[c.charStart - 1]);
+    expect(starts.every((before) => before === '\n')).toBe(true);
+  });
+
+  it('正常体例的书不受影响：每章都在上限内时一段都不加', () => {
+    const text = `第一章 起\n${para(1, 6)}\n\n第二章 承\n${para(2, 6)}`;
+    const plain = detectChapters(text, countWords);
+    const withFallback = detectChapters(text, countWords, { maxWords: 200, targetWords: 60 });
+    expect(plain).toHaveLength(2);
+    expect(withFallback.map((c) => c.title)).toEqual(['第一章 起', '第二章 承']);
+  });
+
+  it('整本只有一行（无行边界）→ 按字符窗口硬切，不留空段', () => {
+    const text = `第一章 一行长帖\n${'字'.repeat(300)}`;
+    const chapters = detectChapters(text, countWords, { maxWords: 50, targetWords: 20 });
+    expect(chapters.length).toBeGreaterThan(3);
+    expect(chapters.every((c) => c.charEnd > c.charStart)).toBe(true);
+    expect(chapters[chapters.length - 1]?.charEnd).toBe(text.length);
+  });
+
+  it('尾部不足目标段长 1/4 时不再切（避免最后一章只剩两句）', () => {
+    const long = splitAtTail();
+    expect(long).toHaveLength(2);
+    expect(long[1]?.wordCount).toBeLessThan(20);
+  });
+
+  it('非正文章（notice / front_matter）不参与回退切分', () => {
+    const chapters = splitOversizedChapters(
+      [
+        { idx: 0, title: '上架感言', charStart: 0, charEnd: 200, wordCount: 150, role: 'notice' },
+        { idx: 1, title: '书籍信息', charStart: 0, charEnd: 200, wordCount: 150, role: 'front_matter' },
+      ],
+      '字'.repeat(200),
+      countWords,
+      { maxWords: 50, targetWords: 20 },
+    );
+    expect(chapters.map((c) => c.role)).toEqual(['notice', 'front_matter']);
+    expect(chapters.map((c) => c.title)).toEqual(['上架感言', '书籍信息']);
+  });
+
+  function splitAtTail(): readonly DetectedChapter[] {
+    // 65 字正文：目标 20 → 切 2 段后尾部只剩 5 字（< 20/4），不该再切
+    const text = `第一章 尾\n${'字'.repeat(65)}\n${'尾'.repeat(5)}`;
+    return detectChapters(text, countWords, { maxWords: 20, targetWords: 20 });
+  }
 });
 
 // ── 切块 ────────────────────────────────────────────────────────────────────
