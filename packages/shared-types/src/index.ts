@@ -222,3 +222,60 @@ export const MODEL_TASK_ALIASES: Readonly<Record<ModelTaskType, readonly ModelTa
   writer: ['chapter_write'],
   fullbook_audit: ['consistency_check'],
 };
+
+/* ------------------------------------------------------------------ *
+ * 桌面壳契约（preload 注入的 `window.novelDesktop` 所见）
+ * ------------------------------------------------------------------ */
+
+/**
+ * 为什么放这一层：preload 与页面两端都要用到同一形状，而 §3.2 规则①只允许 UI
+ * import `shared-types`——类型不进这里，两端就只能各写一份形状并指望它们保持一致。
+ * 这里只有类型与常量，无运行时逻辑（与本文件开头的约定相同）。
+ */
+
+/** 页内「关闭」与窗口 X 的行为：收回托盘并停后端，或直接退出应用。 */
+export type DesktopCloseAction = 'tray' | 'quit';
+
+/** 库来源（ADR-21 改向：优先附着本机已有实例，随包集群为回落）。 */
+export type DesktopDatabaseSource = 'bundled' | 'external' | 'undecided';
+
+/** 首启表单与设置页共用的库来源提交体。 */
+export interface DesktopDatabaseDraft {
+  readonly source: 'bundled' | 'external';
+  readonly host?: string;
+  /** 表单交来的是字符串，主进程按形状归一后再判语义。 */
+  readonly port?: string | number;
+  readonly user?: string;
+  readonly database?: string;
+  /**
+   * 只在用户真填了密码时传。
+   * 不传 = 保持已存凭证不变（改主机名不该把密码清掉）；传空串 = 声明该实例不要密码。
+   */
+  readonly password?: string;
+}
+
+/** 桌面壳状态（设置页「桌面」分栏只读展示）。 */
+export interface DesktopInfo {
+  readonly appVersion: string;
+  readonly databaseSource: DesktopDatabaseSource;
+  readonly host: string | null;
+  readonly port: number | null;
+  readonly user: string | null;
+  readonly database: string | null;
+  /** 附着时由 `current_setting('server_version')` 自证回来的版本，不是本地二进制版本。 */
+  readonly serverVersion: string | null;
+  /** 附着时是远端 `data_directory`；随包时是本地 `pgdata` 路径。 */
+  readonly dataDirectory: string | null;
+  /** 数据根（备份/日志/Redis AOF 都在它下面），与库数据目录是两件事。 */
+  readonly dataRoot: string;
+  readonly backendRunning: boolean;
+  readonly closeAction: DesktopCloseAction;
+  readonly shortcut: string;
+  /** 只报「有没有存过」，绝不回传内容。 */
+  readonly passwordSaved: boolean;
+}
+
+/** 可改的桌面偏好项（设置页只暴露这两条，其余走首启）。 */
+export interface DesktopPreferencesPatch {
+  readonly closeAction?: DesktopCloseAction;
+}

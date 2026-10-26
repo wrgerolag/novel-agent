@@ -36,6 +36,8 @@ import {
 import { Button, Chip, Panel, Skeleton, Tabs } from '../components';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
+import { desktopShell } from '../lib/desktop-shell';
+import { DesktopSettingsPanel } from './DesktopSettingsPanel';
 import {
   CAPABILITY_BADGES,
   REQUIRED_CAPABILITIES,
@@ -189,6 +191,7 @@ export function SettingsPage(): ReactElement {
   const { notify } = useToast();
   const work = useResolvedWorkId();
   const [tab, setTab] = useState('models');
+  const desktop = useMemo(() => desktopShell(), []);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [chat, setChat] = useState<ModelDraft>(defaultModel);
@@ -1455,6 +1458,17 @@ export function SettingsPage(): ReactElement {
                   </div>
                 ),
               },
+              // 桌面壳状态只在 Electron 里可问（走 preload 桥，不是后端接口），
+              // 浏览器里连分栏标签都不出现——留一个空页比让人点了没反应好。
+              ...(desktop === null
+                ? []
+                : [
+                    {
+                      id: 'desktop',
+                      label: '桌面',
+                      content: <DesktopSettingsPanel />,
+                    },
+                  ]),
             ]}
           />
         </Panel>

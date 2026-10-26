@@ -121,6 +121,24 @@ describe('配置文件', () => {
     }
   });
 
+  it('closeAction 只认 tray/quit，其余值按未设置处理', () => {
+    const file = join(tempDir(), 'desktop-config.json');
+    writeDesktopConfig(file, { closeAction: 'quit' });
+    expect(readDesktopConfig(file)).toEqual({ closeAction: 'quit' });
+    writeFileSync(file, JSON.stringify({ closeAction: 'minimize' }), 'utf8');
+    expect(readDesktopConfig(file)).toEqual({});
+  });
+
+  it('写 closeAction 不影响已存的库配置（合并写覆盖所有键）', () => {
+    const file = join(tempDir(), 'desktop-config.json');
+    writeDesktopConfig(file, { database: { source: 'external', host: '127.0.0.1', port: 5432 } });
+    writeDesktopConfig(file, { closeAction: 'quit' });
+    expect(readDesktopConfig(file)).toEqual({
+      database: { source: 'external', host: '127.0.0.1', port: 5432 },
+      closeAction: 'quit',
+    });
+  });
+
   it('bundled 显式写回时不带残留字段', () => {
     const file = join(tempDir(), 'desktop-config.json');
     writeDesktopConfig(file, {

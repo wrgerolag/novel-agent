@@ -178,9 +178,9 @@ describe('S1-UI-01 无障碍与键盘流程', () => {
   });
 
   it('Electron 桥在时顶栏出现「关闭 / 退出」并转发给壳；浏览器里两者都不渲染', async () => {
-    const closeToTray = vi.fn();
+    const closeWindow = vi.fn();
     const quitApp = vi.fn();
-    (globalThis as { novelDesktop?: unknown }).novelDesktop = { closeToTray, quitApp };
+    (globalThis as { novelDesktop?: unknown }).novelDesktop = { closeWindow, quitApp };
     await renderApp();
 
     const topbarButton = (label: string): HTMLButtonElement | null => {
@@ -192,8 +192,8 @@ describe('S1-UI-01 无障碍与键盘流程', () => {
     await act(async () => {
       close?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
-    // 关闭只转发给壳，UI 自己不去调后端接口：停服务与收托盘的次序由主进程定。
-    expect(closeToTray).toHaveBeenCalledTimes(1);
+    // 关闭只转发给壳，UI 自己不去调后端接口：停服务、收回托盘还是直接退出，归主进程按偏好判。
+    expect(closeWindow).toHaveBeenCalledTimes(1);
     expect(quitApp).not.toHaveBeenCalled();
 
     await act(async () => {

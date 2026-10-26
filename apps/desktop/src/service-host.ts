@@ -32,11 +32,65 @@ export interface ServiceHandles {
   readonly port: number;
   readonly origin: string;
   readonly readyMs: number;
+  /**
+   * 就绪时的 /doctor 快照。
+   *
+   * 「服务起来了」和「服务连得上库」是两件事：PG 不可达时服务按 EX-22 进只读降级并且
+   * 照常监听（设计上不退出），只看 HTTP 就绪就把窗口翻成界面，用户看到的是
+   * 「书全没了」而不是「库没连上」。所以这里把 db 那一项单独带出去给主进程判。
+   */
+  readonly doctor: { readonly overall: string; readonly failingItems: readonly string[] };
   readonly stop: () => Promise<void>;
   readonly readLog: () => string;
 }
 
 const DEFAULT_PORTS = [7801, 7802, 7803, 7804, 7805];
+
+/**
+ * 解析 /doctor 响应体。
+ *
+ * 坏响应（非 JSON、没有 items）一律返回 `doctor:unparsable` 而不是空数组——
+ * 空数组会被主进程判成「一切正常」，一个读不懂的健康检查绝不能变成绿灯。
+ */
+export function parseDoctorSnapshot(body: string): { overall: string; failingItems: string[] } {
+  try {
+    const parsed = JSON.parse(body) as {
+      overall?: string;
+      items?: readonly { name?: string; status?: string }[];
+    };
+    if (!Array.isArray(parsed.items)) {
+      return { overall: 'unknown', failingItems: ['doctor:unparsable'] };
+    }
+    const failing = parsed.items
+      .filter((item) => item.status !== undefined && item.status !== 'ok')
+      .map((item) => `${String(item.name)}:${String(item.status)}`);
+    return { overall: parsed.overall ?? 'unknown', failingItems: failing };
+  } catch {
+    return { overall: 'unknown', failingItems: ['doctor:unparsable'] };
+  }
+}
+
+function fetchDoctor(port: number): Promise<{ overall: string; failingItems: string[] }> {
+  return new Promise((resolveDoctor) => {
+    const req = request(
+      { host: '127.0.0.1', port, path: '/doctor', method: 'GET', timeout: 3_000 },
+      (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => resolveDoctor(parseDoctorSnapshot(body)));
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolveDoctor({ overall: 'unknown', failingItems: ['doctor:timeout'] });
+    });
+    req.on('error', () => resolveDoctor({ overall: 'unknown', failingItems: ['doctor:error'] }));
+    req.end();
+  });
+}
 
 function probeHttp(port: number, timeoutMs = 1_500): Promise<boolean> {
   return new Promise<boolean>((resolveProbe) => {
@@ -120,6 +174,7 @@ export async function startService(options: ServiceHostOptions): Promise<Service
         port,
         origin: `http://127.0.0.1:${String(port)}`,
         readyMs: Date.now() - startedAt,
+        doctor: await fetchDoctor(port),
         stop: async () => {
           if (child.exitCode === null) child.kill();
           await new Promise<void>((done) => {

@@ -34,6 +34,7 @@ import {
 } from './desktop-config';
 import { DEFAULT_TARGET, planDatabaseSource, type DatabasePlan } from './database-plan';
 import { loadDatabasePassword, saveDatabasePassword, type StorageCipher } from './db-credential';
+import type { DesktopCloseAction, DesktopDatabaseSource, DesktopInfo } from '@shared';
 
 interface RuntimeStatus {
   readonly ok: boolean;
@@ -78,6 +79,14 @@ interface SpikeReport {
   readonly startupPhases: readonly { phase: string; atMs: number }[];
   readonly startupPageReady: boolean;
   readonly uiApiChecks: readonly { readonly path: string; readonly status: number; readonly body: string }[];
+  /**
+   * 服务子进程的日志尾部。
+   *
+   * 放在报告里是因为缺了它就只能对着 `E_INTERNAL` 干瞪眼：同源探针在窗口里跑，
+   * 真错误打在子进程 stdout 上，而 stdout 被 service-host 收在内存里从不打印。
+   * 桌面版与开发态的差异（cwd、环境变量、用 Electron 的 Node）全靠这一条才查得动。
+   */
+  readonly serviceLogTail: string | null;
   readonly spike: boolean;
 }
 
@@ -233,6 +242,23 @@ let externalPassword = '';
 /** 附着模式下配置里的身份：pg_dump 与建库判断都要用它，不能假设超级用户叫 postgres。 */
 let externalDatabaseUser = 'postgres';
 let externalDatabaseName = 'novel_agent';
+/**
+ * 启动后确定的库事实快照（设置页只读展示用）。
+ *
+ * 不现从 config 拼：config 是「意图」，`runtime.externalIdentity` 才是「连上的确实是它」，
+ * 两者不一致时设置页显示的应该是后者。
+ */
+let databaseSnapshot: {
+  source: 'bundled' | 'external';
+  host: string | null;
+  port: number;
+  user: string;
+  database: string | null;
+  serverVersion: string | null;
+  dataDirectory: string | null;
+} | null = null;
+/** 关闭行为偏好，设置页改完立刻生效（不用重启）。 */
+let closeAction: DesktopCloseAction = 'tray';
 
 /** DPAPI 密文与 config 同目录（`%APPDATA%\NovelAgent`）：数据目录是用户自己挑的，凭证不该落那儿。 */
 function dbCredentialPath(): string {
@@ -471,6 +497,16 @@ async function startBundledRuntime(): Promise<void> {
       ...(target === null ? {} : { postgres: { mode: 'external' as const, target } }),
     });
     runtime = handles;
+    databaseSnapshot = {
+      source: handles.pgSource,
+      host: target?.host ?? null,
+      port: handles.ports.pg,
+      user: handles.pgSource === 'external' ? externalDatabaseUser : 'postgres',
+      database:
+        handles.pgSource === 'external' ? (handles.externalIdentity?.database ?? null) : externalDatabaseName,
+      serverVersion: handles.externalIdentity?.version ?? null,
+      dataDirectory: handles.pgDataDir === '' ? null : handles.pgDataDir,
+    };
     tRuntimeReadyMs = Date.now() - startedAt;
     startup.degraded = [...handles.degraded];
     setStep('data', 'done', dataRoot());
@@ -509,12 +545,24 @@ async function startBundledRuntime(): Promise<void> {
     const started = await startService({
       dataRoot: dataRoot(),
       entry: join(__dirname, "service", "server.mjs"),
-      databaseUrl: `postgres://postgres@127.0.0.1:${String(handles.ports.pg)}/novel_agent`,
+      // 必须用运行时给的 URL：这里曾经硬编码 `postgres://postgres@127.0.0.1:端口/novel_agent`，
+      // 附着模式下会把库名和密码一起丢掉——服务连不上库却仍算「就绪」，整个界面进只读降级。
+      databaseUrl: handles.databaseUrl,
       redisUrl: handles.redisUrl,
       uiDir: uiDir(),
       migrationsDir: join(__dirname, 'service', 'migrations'),
       log: (line) => console.log(`[desktop] ${line}`),
     });
+    // 服务在 PG 不可达时按 EX-22 进只读降级并且照常监听（设计上不退出）。桌面版不能把
+    // 这当成启动成功：作者打开看到的是「一本书都没有」，而不是「库没连上」。
+    const dbFailure = started.doctor.failingItems.find((item) => item.startsWith('db:'));
+    if (dbFailure !== undefined) {
+      await started.stop();
+      throw Object.assign(
+        new Error(`本地服务连不上数据库（/doctor db=${dbFailure.slice(3)}），已进入只读降级`),
+        { code: 'E_PG_UNREACHABLE' },
+      );
+    }
     service = started;
     backendRunning = true;
     if (quitting) {
@@ -631,6 +679,7 @@ async function report(windowLoaded: boolean, memory: { residentMb: number; proce
     startupPhases: [...startupPhases],
     startupPageReady,
     uiApiChecks,
+    serviceLogTail: service === null ? null : service.readLog().slice(-4_000),
     spike,
   };
 }
@@ -666,6 +715,34 @@ async function finish(window: BrowserWindow | null, memory: { residentMb: number
   return finishPromise;
 }
 
+/**
+ * 设置页「桌面」分栏要看的状态。
+ *
+ * 只给事实，不给凭证：`passwordSaved` 只报有没有存过，密码本身永不跨这条边界。
+ */
+function desktopInfo(): DesktopInfo {
+  const saved = readDesktopConfig(desktopConfigPath()).database;
+  const snapshot = databaseSnapshot;
+  const source: DesktopDatabaseSource =
+    snapshot?.source ?? saved?.source ?? (startup.needsDatabaseChoice ? 'undecided' : 'bundled');
+  const external = source === 'external';
+  return {
+    appVersion: app.getVersion(),
+    databaseSource: source,
+    host: external ? (snapshot?.host ?? saved?.host ?? DEFAULT_TARGET.host) : null,
+    port: external ? (snapshot?.port ?? saved?.port ?? DEFAULT_TARGET.port) : (snapshot?.port ?? null),
+    user: external ? (snapshot?.user ?? saved?.user ?? DEFAULT_TARGET.user) : null,
+    database: external ? (snapshot?.database ?? saved?.database ?? null) : (snapshot?.database ?? null),
+    serverVersion: snapshot?.serverVersion ?? null,
+    dataDirectory: snapshot?.dataDirectory ?? null,
+    dataRoot: startup.dataRoot,
+    backendRunning,
+    closeAction,
+    shortcut: GLOBAL_SHORTCUT,
+    passwordSaved: existsSync(dbCredentialPath()),
+  };
+}
+
 void app.whenReady().then(() => {
   tAppReadyMs = Date.now() - startedAt;
   // 启动失败页的「重试」：整进程重启，避免在半初始化状态里重入 initdb/pg_ctl。
@@ -674,8 +751,9 @@ void app.whenReady().then(() => {
     app.exit(0);
   });
   app.on('window-all-closed', () => {
-    // 有托盘时窗口关闭在 'close' 里被拦成隐藏，这里只兜「没有托盘」（图标缺失或 spike）的情况。
-    if (tray === null) app.quit();
+    // 有托盘且偏好是「收回托盘」时窗口关闭在 'close' 里被拦成隐藏，走不到这里；
+    // 偏好是「直接退出」或没有托盘时必须退出，否则进程会带着零个窗口活着。
+    if (tray === null || closeAction === 'quit') app.quit();
   });
   // 退出前必须把运行时停干净：同步阻塞 stop 会让 quit 卡住，直接放行又会留下孤儿 postmaster，
   // 所以 preventDefault → stopBackend → app.exit（stop 幂等，spike 收尾已停过时这里立刻返回）。
@@ -693,16 +771,33 @@ void app.whenReady().then(() => {
     tray = null;
   });
 
-  // 页内关闭按钮与「完全退出」：前者拆后端留壳（下次秒开），后者走正常退出流程。
-  ipcMain.on('novel:close-to-tray', () => {
+  // 页内「关闭」：按偏好决定是拆后端留壳（下次秒开）还是直接退出——按钮语义只有一个，
+  // 差别归设置，页面不去猜。
+  ipcMain.on('novel:close-window', () => {
+    if (closeAction === 'quit') {
+      quitting = true;
+      app.quit();
+      return;
+    }
     void closeToTray();
   });
   ipcMain.on('novel:quit-app', () => {
     quitting = true;
     app.quit();
   });
+  ipcMain.handle('novel:get-desktop-info', () => desktopInfo());
+  ipcMain.handle('novel:set-preferences', (_event, payload: unknown): string | null => {
+    const raw = (payload ?? {}) as Record<string, unknown>;
+    if (raw.closeAction !== 'tray' && raw.closeAction !== 'quit') {
+      return '关闭行为只有「收进托盘」和「直接退出」两种，其余值不写入';
+    }
+    closeAction = raw.closeAction;
+    writeDesktopConfig(desktopConfigPath(), { closeAction });
+    return null;
+  });
 
   startup.dataRoot = dataRoot();
+  closeAction = readDesktopConfig(desktopConfigPath()).closeAction ?? 'tray';
   startup.needsDataRootChoice = shouldAskForDataRoot();
   // 卸载器需要知道数据目录；即使本次失败，也先写一份（纯文本，不带换行）。
   try {
@@ -802,9 +897,10 @@ void app.whenReady().then(() => {
   });
 
   mainWindow = window;
-  // 关闭 = 收回托盘 + 拆后端。没有托盘时（图标缺失或 spike）不拦，否则窗口会关不掉。
+  // 关闭 = 收回托盘 + 拆后端（偏好为 quit 时放行真关闭）。
+  // 没有托盘时一律不拦，否则窗口会关不掉。
   window.on('close', (event) => {
-    if (quitting || spike || tray === null) return;
+    if (quitting || spike || tray === null || closeAction === 'quit') return;
     event.preventDefault();
     void closeToTray();
   });

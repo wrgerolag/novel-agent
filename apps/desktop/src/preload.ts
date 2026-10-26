@@ -29,9 +29,14 @@ contextBridge.exposeInMainWorld('novelDesktop', {
    */
   saveDatabase: (payload: Record<string, unknown>): Promise<string | null> =>
     ipcRenderer.invoke('novel:save-database', payload),
-  /** 关闭按钮：窗口收回托盘，同时停掉服务子进程与本应用起的运行时（外部 PG 不动）。 */
-  closeToTray: (): void => {
-    ipcRenderer.send('novel:close-to-tray');
+  /** 当前库来源 / 数据目录 / 关闭行为等只读状态（设置页「桌面」分栏）。永不包含密码。 */
+  getInfo: (): Promise<unknown> => ipcRenderer.invoke('novel:get-desktop-info'),
+  /** 改偏好（关闭行为）；返回错误文字，null 表示已生效。 */
+  setPreferences: (patch: Record<string, unknown>): Promise<string | null> =>
+    ipcRenderer.invoke('novel:set-preferences', patch),
+  /** 「关闭」按钮：按设置里的偏好，收回托盘并停本地服务，或直接退出（外部 PostgreSQL 都不受影响）。 */
+  closeWindow: (): void => {
+    ipcRenderer.send('novel:close-window');
   },
   /** 完全退出：走正常 before-quit 收尾（停服务、停运行时、注销快捷键）。 */
   quitApp: (): void => {

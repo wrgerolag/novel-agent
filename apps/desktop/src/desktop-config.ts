@@ -12,6 +12,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import type { DesktopCloseAction } from '@shared';
 
 export type DatabaseSource = 'bundled' | 'external';
 
@@ -30,6 +31,8 @@ export interface DatabaseConfig {
 export interface DesktopConfig {
   readonly dataRoot?: string;
   readonly database?: DatabaseConfig;
+  /** 页内「关闭」与窗口 X 的行为；缺省收回托盘（ADR-21 改向后的默认）。 */
+  readonly closeAction?: DesktopCloseAction;
 }
 
 export function isUsableDataRoot(value: unknown): value is string {
@@ -95,9 +98,11 @@ export function readDesktopConfig(filePath: string): DesktopConfig {
     const raw = parsed as Record<string, unknown>;
     const dataRoot = raw.dataRoot;
     const database = normalizeDatabaseConfig(raw.database);
+    const closeAction = raw.closeAction === 'tray' || raw.closeAction === 'quit' ? raw.closeAction : undefined;
     return {
       ...(isUsableDataRoot(dataRoot) ? { dataRoot } : {}),
       ...(database === undefined ? {} : { database }),
+      ...(closeAction === undefined ? {} : { closeAction }),
     };
   } catch {
     return {};
@@ -115,6 +120,7 @@ export function writeDesktopConfig(filePath: string, patch: DesktopConfig): void
     ...existing,
     ...(patch.dataRoot === undefined ? {} : { dataRoot: patch.dataRoot }),
     ...(patch.database === undefined ? {} : { database: patch.database }),
+    ...(patch.closeAction === undefined ? {} : { closeAction: patch.closeAction }),
   };
   mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(filePath, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');

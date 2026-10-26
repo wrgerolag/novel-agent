@@ -1,0 +1,183 @@
+// @vitest-environment jsdom
+/**
+ * 设置页「桌面」分栏测试。
+ *
+ * 钉住三条容易在后续改动里丢掉的语义：
+ * ① 没有桥（浏览器/E2E）时整栏不渲染；② 密码留空 = 「不改已存凭证」而不是「清空密码」；
+ * ③ 读不到状态时给的是「读不到」而不是把 undefined 拼进界面。
+ */
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import axe from 'axe-core';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { DesktopInfo } from '@novel/shared-types';
+import { DesktopSettingsPanel } from './DesktopSettingsPanel';
+
+let root: Root | null = null;
+let container: HTMLElement;
+
+const INFO: DesktopInfo = {
+  appVersion: '0.1.0',
+  databaseSource: 'external',
+  host: '127.0.0.1',
+  port: 5432,
+  user: 'postgres',
+  database: 'novel_agent',
+  serverVersion: '16.10',
+  dataDirectory: 'C:/Program Files/PostgreSQL/16/data',
+  dataRoot: 'C:/Users/x/AppData/Local/novel-agent',
+  backendRunning: true,
+  closeAction: 'tray',
+  shortcut: 'CommandOrControl+Alt+N',
+  passwordSaved: true,
+};
+
+type Bridge = Record<string, unknown>;
+
+function stubBridge(bridge: Bridge | null): void {
+  if (bridge === null) delete (globalThis as { novelDesktop?: unknown }).novelDesktop;
+  else (globalThis as { novelDesktop?: unknown }).novelDesktop = bridge;
+}
+
+async function renderPanel(): Promise<void> {
+  container = document.getElementById('root') as HTMLElement;
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(<DesktopSettingsPanel />);
+    await Promise.resolve();
+  });
+}
+
+function fullBridge(overrides: Bridge = {}): Bridge {
+  return {
+    closeWindow: vi.fn(),
+    quitApp: vi.fn(),
+    getInfo: async () => INFO,
+    saveDatabase: async () => null,
+    setPreferences: async () => null,
+    ...overrides,
+  };
+}
+
+function field(id: string): HTMLInputElement | HTMLSelectElement | null {
+  return document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
+}
+
+async function setValue(el: HTMLInputElement | HTMLSelectElement, value: string): Promise<void> {
+  const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  setter?.call(el, value);
+  await act(async () => {
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+async function clickByText(text: string): Promise<void> {
+  const button = Array.from(document.querySelectorAll('button')).find((item) =>
+    item.textContent?.includes(text),
+  );
+  expect(button, `找不到按钮「${text}」`).toBeDefined();
+  await act(async () => {
+    button?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+}
+
+beforeEach(() => {
+  document.body.innerHTML = '<div id="root"></div>';
+});
+
+afterEach(() => {
+  act(() => {
+    root?.unmount();
+    root = null;
+  });
+  document.body.innerHTML = '';
+  stubBridge(null);
+});
+
+describe('DesktopSettingsPanel', () => {
+  it('浏览器里没有桥 → 整栏不渲染', async () => {
+    stubBridge(null);
+    await renderPanel();
+    expect(container.textContent ?? '').toBe('');
+  });
+
+  it('有桥时展示自证回来的库事实，而不是配置里的意图', async () => {
+    stubBridge(fullBridge());
+    await renderPanel();
+    const text = container.textContent ?? '';
+    expect(text).toContain('本机已有实例');
+    expect(text).toContain('127.0.0.1:5432');
+    expect(text).toContain('16.10');
+    expect(text).toContain('novel_agent');
+    expect(text).toContain('C:/Program Files/PostgreSQL/16/data');
+    expect(text).toContain('Ctrl');
+  });
+
+  it('读不到状态时明说读不到，不把 undefined 拼进界面', async () => {
+    stubBridge(fullBridge({ getInfo: async () => ({ nonsense: 1 }) }));
+    await renderPanel();
+    expect(container.textContent ?? '').toContain('读不到桌面壳状态');
+    expect(container.textContent ?? '').not.toContain('undefined');
+  });
+
+  it('密码留空提交时不带 password 字段（留空 = 不改已存凭证）', async () => {
+    const saveDatabase = vi.fn(async (_payload: Record<string, unknown>) => null);
+    stubBridge(fullBridge({ saveDatabase }));
+    await renderPanel();
+    await clickByText('保存库来源');
+    expect(saveDatabase).toHaveBeenCalledTimes(1);
+    const payload = saveDatabase.mock.calls[0]?.[0] ?? {};
+    expect('password' in payload).toBe(false);
+    expect(payload).toMatchObject({ source: 'external', host: '127.0.0.1', database: 'novel_agent' });
+  });
+
+  it('填了密码才提交，且提交后立刻清空输入框', async () => {
+    const saveDatabase = vi.fn(async (_payload: Record<string, unknown>) => null);
+    stubBridge(fullBridge({ saveDatabase }));
+    await renderPanel();
+    const password = field('desktop-db-password');
+    expect(password).not.toBeNull();
+    await setValue(password as HTMLInputElement, 'new-secret');
+    await clickByText('保存库来源');
+    expect((saveDatabase.mock.calls[0]?.[0] ?? {}).password).toBe('new-secret');
+    expect((field('desktop-db-password') as HTMLInputElement).value).toBe('');
+  });
+
+  it('主进程的错误文字原样显示，不吞掉', async () => {
+    stubBridge(fullBridge({ saveDatabase: async () => '目标实例缺扩展：vector' }));
+    await renderPanel();
+    await clickByText('保存库来源');
+    expect((container.textContent ?? '')).toContain('目标实例缺扩展：vector');
+  });
+
+  it('切到「直接退出」并保存时按偏好写入', async () => {
+    const setPreferences = vi.fn(async () => null);
+    stubBridge(fullBridge({ setPreferences }));
+    await renderPanel();
+    await setValue(field('desktop-close-action') as HTMLSelectElement, 'quit');
+    await clickByText('保存关闭行为');
+    expect(setPreferences).toHaveBeenCalledWith({ closeAction: 'quit' });
+  });
+
+  it('随包模式下不显示连接地址与密码行（那些字段对它没有意义）', async () => {
+    stubBridge(fullBridge({ getInfo: async () => ({ ...INFO, databaseSource: 'bundled' }) }));
+    await renderPanel();
+    const text = container.textContent ?? '';
+    expect(text).toContain('随包数据库');
+    expect(text).not.toContain('127.0.0.1:5432');
+    expect(text).not.toContain('用户名 / 库名');
+  });
+
+  it('axe 0 critical：这一栏有两个 select 与五个输入框，漏一个标签既有用巡检不会发现', async () => {
+    stubBridge(fullBridge());
+    await renderPanel();
+    const results = await axe.run(container, {
+      runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa'] },
+      rules: { 'color-contrast': { enabled: false } },
+    });
+    const critical = results.violations.filter((violation) => violation.impact === 'critical');
+    expect(critical.map((violation) => `${violation.id}: ${violation.help}`)).toEqual([]);
+  });
+});

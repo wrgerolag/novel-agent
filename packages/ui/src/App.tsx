@@ -211,7 +211,7 @@ export default function App(): ReactElement {
               </Button>
               {shell !== null && (
                 <>
-                  <Button size="sm" variant="ghost" onClick={shell.closeToTray} title="窗口收回托盘，同时停止本地服务（数据库不受影响）">
+                  <Button size="sm" variant="ghost" onClick={shell.closeWindow} title="按设置里的关闭偏好执行（默认收回托盘并停止本地服务，数据库不受影响）">
                     关闭
                   </Button>
                   <Button size="sm" variant="ghost" onClick={shell.quitApp} title="完全退出应用">
