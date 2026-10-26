@@ -1,9 +1,9 @@
-# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.12
+# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.13
 
 | 项目 | 内容 |
 |---|---|
 | 文档名称 | S3-INF-01-随包可行性验证-v1.md（文件名固定，文内版本递增） |
-| 版本 | v1.12 |
+| 版本 | v1.13 |
 | 日期 | 2026-10-26 |
 | 上游 | 《任务分解与分工》**v1.12** 的 `S3-INF-01`（验收 ①~⑥）；《架构设计》**v1.12** 的 ADR-15（壳）、ADR-20（Redis 角色边界）、ADR-21 路径 A（随包捆绑）、§11 部署前提；《PRD》v1.4 FR-21 |
 | 复现 | 存储侧：`pnpm desktop:preflight`（全项）；壳与安装包：`apps/desktop` 的 `pnpm --filter @novel/desktop spike` / `pnpm bundle:runtime --out=…` / `pnpm --filter @novel/desktop pack:full` / `dist:full`；机器可读结果落 `bench/reports/` |
@@ -280,7 +280,18 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 | 同源接口 | `/api/v1/works`、`/models`、`/settings` 均 200 |
 | 退出 | 进程退出码 0，5434/6379 无监听 |
 
-**仍未做**：NSIS 安装包与安装/卸载/数据保留（`dist:full` 可出包，但需真机安装向导验证）、升级前备份/降级、自动更新、干净机器与 macOS。本机从 GitHub 拉 electron-builder 构建依赖会超时，验证时用缓存 Electron 的离线分发目录作为 `electronDist`；正常网络下 `dist:full` 不需要该绕行。
+**NSIS 安装包与安装/卸载实测（`dist:full`）**：
+
+| 项 | 读数/结果 |
+|---|---|
+| 安装包 | `novel-agent-0.1.0-setup.exe` **134,663,369 B（约 128.4 MiB）**，Authenticode **NotSigned**（未配证书） |
+| 静默安装 | 默认目录 `%LOCALAPPDATA%\Programs\NovelAgent`；resources 含 `app.asar` / `default_app.asar` / `elevate.exe` / `runtime` / `ui`；开始菜单与桌面快捷方式各 1 |
+| 安装态首启 | 首帧 447 ms、initdb 6.554 s、运行时就绪 7.531 s、服务 9.234 s、UI 9.302 s、常驻 **353.7 MB**、端口 5434/6379、三接口 200、退出码 0、无监听残留 |
+| 静默卸载 | 安装目录、开始菜单/桌面快捷方式、HKCU 卸载登记均清除；数据目录（`pgdata/redis/backups/exports/refs/logs`）与预置 marker 完整保留 |
+
+> **Git Bash 坑**：`setup.exe /S` 里的 `/S` 会被 MSYS 当路径转换，安装器收不到静默参数、停在向导窗口。必须用 `MSYS_NO_PATHCONV=1 setup.exe /S` 或经 `cmd` 调用。
+
+**仍未做**：数据目录 UI（当前只能 `NOVEL_DATA_ROOT`）、卸载时「显式确认才删数据」、升级前备份/降级、代码签名、自动更新、干净机器与 macOS。本机从 GitHub 拉 electron-builder 构建依赖会超时，验证时用缓存 Electron 的离线分发目录作为 `electronDist`；正常网络下 `dist:full` 不需要该绕行。
 
 ## 3. 随包启动必须处理的 cygwin Redis 路径口径
 
@@ -330,6 +341,7 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v1.13 | 2026-10-26 | **NSIS 安装/卸载实测**：安装包 128.4 MiB、NotSigned；静默安装到 `%LOCALAPPDATA%\Programs\NovelAgent`，安装态首启 447 ms / UI 9.302 s / 353.7 MB；静默卸载清安装目录/快捷方式/卸载登记，数据目录与 marker 保留。记录 Git Bash 的 `/S` 路径转换坑 |
 | v1.12 | 2026-10-26 | **补齐仓库内一键打包**：`extraResources` 纳入 `runtime`/`ui`，新增 `bundle-runtime`/`pack:full`/`dist:full`；打包态 `--spike --with-runtime` 复测首帧 201 ms、initdb 6.439 s、UI 8.835 s、常驻 353.3 MB、退出无残留。安装/卸载、升级、签名与自动更新仍未做 |
 | v1.11 | 2026-10-23 | **新增 §2.13：打包态退出留孤儿 PostgreSQL，「退出无残留」被复现推翻并修复**：根因是 `did-finish-load` 触发两次导致 `finish()` 重复执行（第二次在前一次的 `pg_ctl stop` 飞行中就 `app.quit()`）叠加 `stop()` 串行无分步容错；修复为收尾单飞 + 分步容错 + **以端口释放为验收**。修复后连跑两轮：`spike report` 各 1 次、5434/6379 无残留、② 次轮 2.65 s。同轮负载观察：首轮 initdb 17.16 s（修复前 10.79 s），并据此把 `vitest` 的 `testTimeout` 从默认 5 s 放宽到 30 s（两条 `with-test-db` 集成用例单跑 1.3 s、满载时 >5 s 被判超时），放宽后全量 819 通过 / 0 失败 |
 | v1.10 | 2026-10-23 | **新增 §2.12：`S3-APP-01` 的 ②④⑧ 取证**：②打包态连跑同一全新数据目录——首轮 14.95 s（含 initdb 10.79 s）、**次轮 2.47 s 且不再 initdb**（≤15 s 达标），两轮端口一致 5434/6379，常驻 358.1/351.8 MB；④三类首启故障改为分类给「文案 + 可恢复路径」，磁盘不足在 initdb **之前**用 `fs.statfs` 拦截（下限 512 MB，为本报告拍板假设），端口类因需占用用户 5432 实服务而不做真失败演练；⑧打包产物扫描 `app.asar` 29 条目、`.node` 0 个、驱动模块路径 0 处。上游指针仍为《任务分解》v1.12 定义的验收 ①~⑥（该文档现已到 v1.23，`S3-INF-01` 条目未变） |
