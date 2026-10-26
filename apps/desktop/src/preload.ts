@@ -11,4 +11,14 @@ contextBridge.exposeInMainWorld('novelDesktop', {
   retryStartup: (): void => {
     ipcRenderer.send('novel:retry-startup');
   },
+  /** 首次启动选择数据目录；返回选中的绝对路径，取消返回 null。 */
+  chooseDataRoot: (): Promise<string | null> => ipcRenderer.invoke('novel:choose-data-root'),
+  /** 用默认目录（%LOCALAPPDATA%/novel-agent）开始初始化。 */
+  useDefaultDataRoot: (): void => {
+    ipcRenderer.send('novel:use-default-data-root');
+  },
+  /** 用户选完目录后开始初始化。 */
+  startRuntime: (): void => {
+    ipcRenderer.send('novel:start-runtime');
+  },
 });

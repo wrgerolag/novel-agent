@@ -12,7 +12,7 @@ node_modules/
 dist/
 
 # 桌面随包运行时与 electron-builder 产物（可重建，体积大）
-build/
+/build/
 apps/desktop/release*/
 
 # 运维进程文件（dev-up 等脚本的 pid）

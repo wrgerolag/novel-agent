@@ -1,9 +1,9 @@
-# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.13
+# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.14
 
 | 项目 | 内容 |
 |---|---|
 | 文档名称 | S3-INF-01-随包可行性验证-v1.md（文件名固定，文内版本递增） |
-| 版本 | v1.13 |
+| 版本 | v1.14 |
 | 日期 | 2026-10-26 |
 | 上游 | 《任务分解与分工》**v1.12** 的 `S3-INF-01`（验收 ①~⑥）；《架构设计》**v1.12** 的 ADR-15（壳）、ADR-20（Redis 角色边界）、ADR-21 路径 A（随包捆绑）、§11 部署前提；《PRD》v1.4 FR-21 |
 | 复现 | 存储侧：`pnpm desktop:preflight`（全项）；壳与安装包：`apps/desktop` 的 `pnpm --filter @novel/desktop spike` / `pnpm bundle:runtime --out=…` / `pnpm --filter @novel/desktop pack:full` / `dist:full`；机器可读结果落 `bench/reports/` |
@@ -291,7 +291,18 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 > **Git Bash 坑**：`setup.exe /S` 里的 `/S` 会被 MSYS 当路径转换，安装器收不到静默参数、停在向导窗口。必须用 `MSYS_NO_PATHCONV=1 setup.exe /S` 或经 `cmd` 调用。
 
-**仍未做**：数据目录 UI（当前只能 `NOVEL_DATA_ROOT`）、卸载时「显式确认才删数据」、升级前备份/降级、代码签名、自动更新、干净机器与 macOS。本机从 GitHub 拉 electron-builder 构建依赖会超时，验证时用缓存 Electron 的离线分发目录作为 `electronDist`；正常网络下 `dist:full` 不需要该绕行。
+**数据目录选择（2026-10-26 补齐）**：
+
+- 首次启动（无已保存配置、无既有 `pgdata`、非 `--spike`、无 `NOVEL_DATA_ROOT`）停在启动页「数据目录」步骤，**不先 initdb**；
+- 可选目录（`dialog`，只接受绝对路径、拒绝盘符根），保存到 `%APPDATA%\NovelAgent\desktop-config.json`；同时写 `%APPDATA%\NovelAgent\data-root.txt` 供卸载器读取；
+- 「使用默认目录并开始」= `%LOCALAPPDATA%\novel-agent`；已保存配置/已有库/环境变量直接启动；
+- **修了一个真缺陷**：`preload.ts` 从未进构建，`dist/preload.js` 不存在 → 启动页「重试 / 选择目录」按钮实际没有桥。`build.mjs` 已补 preload 构建；打包态用 CDP 实测 `window.novelDesktop` 存在、选择面板显示，点击默认目录后 initdb 完成、5434/6379 起来。
+
+**卸载显式删数据（2026-10-26 补齐）**：默认保留；交互式卸载弹窗询问「是否同时删除数据目录」，无人值守卸载设 `NOVEL_UNINSTALL_DELETE_DATA=1` 才删；删除前必须看到 `pgdata\PG_VERSION`（防止路径文件写坏后误删任意目录）。实测：无 flag 静默卸载保留；设 flag 后数据目录被删除。
+
+**升级前自动备份（2026-10-26 补齐）**：`dataRoot/desktop-state.json` 记录上次运行的 `appVersion`；版本变化且存在既有库（且不是本次 initdb）时，服务启动前用随包 `pg_dump -Fc` 写 `backups/pre_upgrade-<时间戳>.dump`。备份失败则中止本次升级、不写新版本状态（下次启动重试）。实测把状态改成 `0.0.0` 后重启 0.1.0：生成 173 KB dump，状态写回 0.1.0。**自动回滚未做**：升级失败时数据目录保留，回滚 = 重装旧版或手动用 dump 恢复。
+
+**仍未做**：自动回滚、代码签名、自动更新、干净机器与 macOS。本机从 GitHub 拉 electron-builder 构建依赖会超时，验证时用缓存 Electron 的离线分发目录作为 `electronDist`；正常网络下 `dist:full` 不需要该绕行。
 
 ## 3. 随包启动必须处理的 cygwin Redis 路径口径
 
@@ -341,6 +352,7 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v1.14 | 2026-10-26 | **数据目录 UI / 卸载显式删数据 / 升级前备份补齐**：首启可选目录并持久化（含 `data-root.txt` 给 NSIS）；修 preload 未构建导致启动页按钮无桥；卸载默认保留、交互确认或 `NOVEL_UNINSTALL_DELETE_DATA=1` 删除；版本变化时 `pre_upgrade-*.dump`（实测 173 KB）。仍缺自动回滚、签名、自动更新、干净机器/macOS |
 | v1.13 | 2026-10-26 | **NSIS 安装/卸载实测**：安装包 128.4 MiB、NotSigned；静默安装到 `%LOCALAPPDATA%\Programs\NovelAgent`，安装态首启 447 ms / UI 9.302 s / 353.7 MB；静默卸载清安装目录/快捷方式/卸载登记，数据目录与 marker 保留。记录 Git Bash 的 `/S` 路径转换坑 |
 | v1.12 | 2026-10-26 | **补齐仓库内一键打包**：`extraResources` 纳入 `runtime`/`ui`，新增 `bundle-runtime`/`pack:full`/`dist:full`；打包态 `--spike --with-runtime` 复测首帧 201 ms、initdb 6.439 s、UI 8.835 s、常驻 353.3 MB、退出无残留。安装/卸载、升级、签名与自动更新仍未做 |
 | v1.11 | 2026-10-23 | **新增 §2.13：打包态退出留孤儿 PostgreSQL，「退出无残留」被复现推翻并修复**：根因是 `did-finish-load` 触发两次导致 `finish()` 重复执行（第二次在前一次的 `pg_ctl stop` 飞行中就 `app.quit()`）叠加 `stop()` 串行无分步容错；修复为收尾单飞 + 分步容错 + **以端口释放为验收**。修复后连跑两轮：`spike report` 各 1 次、5434/6379 无残留、② 次轮 2.65 s。同轮负载观察：首轮 initdb 17.16 s（修复前 10.79 s），并据此把 `vitest` 的 `testTimeout` 从默认 5 s 放宽到 30 s（两条 `with-test-db` 集成用例单跑 1.3 s、满载时 >5 s 被判超时），放宽后全量 819 通过 / 0 失败 |

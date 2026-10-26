@@ -21,6 +21,8 @@
       .error { margin: 16px 0 0; padding: 12px; border-radius: 6px; background: rgba(180,35,24,.10); color: var(--bad); white-space: pre-wrap; }
       button { margin-top: 16px; padding: 8px 16px; border-radius: 6px; border: 1px solid rgba(127,127,127,.4); background: transparent; font: inherit; cursor: pointer; }
       button:hover { background: rgba(127,127,127,.12); }
+      .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+      .path { margin: 6px 0 12px; padding: 8px 10px; border-radius: 6px; background: rgba(127,127,127,.10); word-break: break-all; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
       [hidden] { display: none !important; }
     </style>
   </head>
@@ -29,6 +31,15 @@
       <h1>正在启动 Novel Agent</h1>
       <p class="hint">首次启动需要初始化本地数据库，耗时约 10–30 秒（机械盘会更久）。此窗口请勿关闭。</p>
       <ol id="steps"></ol>
+      <section id="data-choice" hidden>
+        <p class="hint" style="margin-top:16px">首次启动：作品、数据库、备份都会写入数据目录；卸载默认保留。</p>
+        <p class="path" id="data-path"></p>
+        <div class="row">
+          <button id="choose-data" type="button">选择目录…</button>
+          <button id="use-default-data" type="button">使用默认目录并开始</button>
+          <button id="start-runtime" type="button" hidden>开始启动</button>
+        </div>
+      </section>
       <p class="notice" id="notice" hidden></p>
       <p class="error" id="error" hidden></p>
       <button id="retry" type="button" hidden>重试启动</button>
@@ -43,6 +54,14 @@
       };
 
       window.renderStartup = (state) => {
+        const dataChoice = document.getElementById('data-choice');
+        const dataPath = document.getElementById('data-path');
+        if (state.needsDataRootChoice) {
+          dataChoice.hidden = false;
+          dataPath.textContent = state.dataRoot || '';
+        } else {
+          dataChoice.hidden = true;
+        }
         const list = document.getElementById('steps');
         const steps = state.steps || [];
         list.innerHTML = '';
@@ -97,6 +116,35 @@
         if (window.novelDesktop && typeof window.novelDesktop.retryStartup === 'function') {
           window.novelDesktop.retryStartup();
         }
+      });
+
+      const chooseData = document.getElementById('choose-data');
+      const useDefaultData = document.getElementById('use-default-data');
+      const startRuntime = document.getElementById('start-runtime');
+      const dataPath = document.getElementById('data-path');
+      const lockDataButtons = () => {
+        for (const button of [chooseData, useDefaultData, startRuntime]) button.disabled = true;
+      };
+
+      chooseData.addEventListener('click', async () => {
+        try {
+          const selected = await window.novelDesktop.chooseDataRoot();
+          if (!selected) return;
+          dataPath.textContent = selected;
+          startRuntime.hidden = false;
+        } catch (error) {
+          const notice = document.getElementById('notice');
+          notice.hidden = false;
+          notice.textContent = `选择目录失败：${String(error)}`;
+        }
+      });
+      useDefaultData.addEventListener('click', () => {
+        lockDataButtons();
+        window.novelDesktop.useDefaultDataRoot();
+      });
+      startRuntime.addEventListener('click', () => {
+        lockDataButtons();
+        window.novelDesktop.startRuntime();
       });
 
       window.renderStartup({ phase: 'boot', steps: [], degraded: [], error: null, fault: null });

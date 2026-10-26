@@ -8,9 +8,11 @@
  * `--spike` 模式：开窗、采样、写 JSON、自动退出（含停止运行时），便于无人值守测量；
  * 手动运行则常驻，窗口里显示服务子进程与运行时状态。
  */
-import { writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { promisify } from 'node:util';
 
 import {
   classifyStartupError,
@@ -19,7 +21,15 @@ import {
   type RuntimeHandles,
 } from '@novel/desktop-runtime';
 import { startService, type ServiceHandles } from './service-host';
-import { BrowserWindow, app, ipcMain, safeStorage } from 'electron';
+import { BrowserWindow, app, dialog, ipcMain, safeStorage } from 'electron';
+import { readDesktopState, shouldBackupBeforeUpgrade, writeDesktopState } from './desktop-state';
+import {
+  isUsableDataRoot,
+  readDesktopConfig,
+  resolveDataRoot,
+  writeDataRootMarker,
+  writeDesktopConfig,
+} from './desktop-config';
 
 interface RuntimeStatus {
   readonly ok: boolean;
@@ -63,6 +73,7 @@ interface SpikeReport {
   readonly spike: boolean;
 }
 
+const execFileAsync = promisify(execFile);
 const spike = process.argv.includes('--spike');
 const withRuntime = process.argv.includes('--with-runtime');
 const startedAt = Date.now();
@@ -95,6 +106,10 @@ interface StartupState {
   error: string | null;
   /** ④：三类首启故障各有文案与可恢复路径；未归类时为 null（只显示原始报错）。 */
   fault: { kind: string; title: string; recovery: string } | null;
+  /** 首启选择数据目录时给启动页展示的路径。 */
+  dataRoot: string;
+  /** 首次启动（无配置、无已有库）时先让用户选择数据目录，不立即 initdb。 */
+  needsDataRootChoice: boolean;
 }
 
 /** 首启向导的状态（渲染进程只读；每 300ms 推一次，终止于 UI 载入）。 */
@@ -109,6 +124,8 @@ const startup: StartupState = {
   degraded: [],
   error: null,
   fault: null,
+  dataRoot: '',
+  needsDataRootChoice: false,
 };
 /** 相位迁移时间线（spike 报告与排障用）。 */
 const startupPhases: { phase: string; atMs: number }[] = [{ phase: 'boot', atMs: 0 }];
@@ -149,14 +166,97 @@ function uiDir(): string {
   return join(__dirname, '..', '..', '..', 'packages', 'ui', 'dist');
 }
 
-/** 数据根：ADR-21 定的是 %LOCALAPPDATA%，Electron 默认的 userData 在 %APPDATA%，故显式取前者。 */
-function dataRoot(): string {
-  const fromEnv = process.env.NOVEL_DATA_ROOT;
-  if (fromEnv !== undefined && fromEnv !== '') return fromEnv;
+function desktopConfigPath(): string {
+  return join(app.getPath('userData'), 'desktop-config.json');
+}
+
+/** 卸载器读取的纯文本路径（`%APPDATA%/NovelAgent/data-root.txt`）。 */
+function dataRootMarkerPath(): string {
+  return join(app.getPath('appData'), 'NovelAgent', 'data-root.txt');
+}
+
+/** ADR-21 的默认数据根：`%LOCALAPPDATA%/novel-agent`。 */
+function defaultDataRoot(): string {
   const localAppData = process.env.LOCALAPPDATA;
   return localAppData === undefined || localAppData === ''
     ? app.getPath('userData')
     : join(localAppData, 'novel-agent');
+}
+
+/** 数据根优先级：NOVEL_DATA_ROOT（测试/开发）> 用户在向导里保存的目录 > %LOCALAPPDATA%。 */
+function dataRoot(): string {
+  return resolveDataRoot({
+    envRoot: process.env.NOVEL_DATA_ROOT ?? null,
+    savedRoot: readDesktopConfig(desktopConfigPath()).dataRoot ?? null,
+    localAppData: process.env.LOCALAPPDATA ?? null,
+    fallback: app.getPath('userData'),
+  });
+}
+
+function persistDataRoot(path: string): void {
+  if (!isUsableDataRoot(path)) throw new Error('数据目录必须是绝对路径，且不能是盘符根目录');
+  writeDesktopConfig(desktopConfigPath(), { dataRoot: path });
+  writeDataRootMarker(dataRootMarkerPath(), path);
+  startup.dataRoot = path;
+}
+
+/** 首次启动且没有已有库时才停下来让用户选目录；spike / 环境变量 / 已保存配置均直接启动。 */
+function shouldAskForDataRoot(): boolean {
+  if (spike || !withRuntime) return false;
+  if ((process.env.NOVEL_DATA_ROOT ?? '') !== '') return false;
+  if (readDesktopConfig(desktopConfigPath()).dataRoot !== undefined) return false;
+  return !existsSync(join(defaultDataRoot(), 'pgdata'));
+}
+
+let runtimeStartRequested = false;
+
+function beginRuntime(): void {
+  if (runtimeStartRequested) return;
+  runtimeStartRequested = true;
+  startup.needsDataRootChoice = false;
+  setStep('data', 'active', dataRoot());
+  pushStartup();
+  void startBundledRuntime();
+}
+
+/** 升级前备份：版本变化且已有库时先 pg_dump，失败则中止本次升级（不写新版本状态）。 */
+async function backupBeforeUpgrade(handles: RuntimeHandles): Promise<string | null> {
+  const statePath = join(dataRoot(), 'desktop-state.json');
+  const previousVersion = readDesktopState(statePath).appVersion ?? null;
+  const pgdataExists = existsSync(join(dataRoot(), 'pgdata', 'PG_VERSION'));
+  if (
+    !shouldBackupBeforeUpgrade({
+      previousVersion,
+      currentVersion: app.getVersion(),
+      pgdataExists,
+      freshlyInitialized: handles.initdbRan,
+    })
+  ) {
+    return null;
+  }
+  const backupDir = join(dataRoot(), 'backups');
+  mkdirSync(backupDir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const file = join(backupDir, `pre_upgrade-${stamp}.dump`);
+  const pgDump = join(handles.pgRoot, 'bin', process.platform === 'win32' ? 'pg_dump.exe' : 'pg_dump');
+  await execFileAsync(
+    pgDump,
+    [
+      '-h',
+      '127.0.0.1',
+      '-p',
+      String(handles.ports.pg),
+      '-U',
+      'postgres',
+      '-Fc',
+      '-f',
+      file,
+      'novel_agent',
+    ],
+    { env: { ...process.env, PGPASSWORD: process.env.PGPASSWORD ?? '' } },
+  );
+  console.log(`[desktop] 升级前备份 → ${file}`);
+  return file;
 }
 
 async function startBundledRuntime(): Promise<void> {
@@ -185,6 +285,10 @@ async function startBundledRuntime(): Promise<void> {
 
     // 运行时就绪后才有业务库：首次启动建库，再拉真实服务（服务自己跑迁移与对账）。
     dbCreated = await ensureDatabase({ pgRoot: handles.pgRoot, port: handles.ports.pg, name: "novel_agent" });
+    const upgradeBackup = await backupBeforeUpgrade(handles);
+    if (upgradeBackup !== null) {
+      setStep('database', 'done', `升级前备份：${basename(upgradeBackup)}`);
+    }
     const started = await startService({
       dataRoot: dataRoot(),
       entry: join(__dirname, "service", "server.mjs"),
@@ -197,6 +301,12 @@ async function startBundledRuntime(): Promise<void> {
     service = started;
     tServiceReadyMs = Date.now() - startedAt;
     setStep('service', 'done', `${String(started.readyMs)} ms`);
+    // 服务已就绪（迁移成功）才记版本；迁移失败不写，下次启动会重新备份再试。
+    try {
+      writeDesktopState(join(dataRoot(), 'desktop-state.json'), { appVersion: app.getVersion() });
+    } catch (error) {
+      console.warn(`[desktop] 写 desktop-state.json 失败（不影响启动）：${(error as Error).message}`);
+    }
     setStep('ui', 'active');
     serviceStatus = {
       ok: true,
@@ -358,10 +468,48 @@ void app.whenReady().then(() => {
     });
   });
 
+  startup.dataRoot = dataRoot();
+  startup.needsDataRootChoice = shouldAskForDataRoot();
+  // 卸载器需要知道数据目录；即使本次失败，也先写一份（纯文本，不带换行）。
+  try {
+    writeDataRootMarker(dataRootMarkerPath(), startup.dataRoot);
+  } catch {
+    // 写 marker 失败不影响启动；卸载时无法定位数据目录，默认按 %LOCALAPPDATA% 处理。
+  }
+
+  ipcMain.handle('novel:choose-data-root', async () => {
+    const options = {
+      title: '选择数据目录',
+      defaultPath: dataRoot(),
+      properties: ['openDirectory', 'createDirectory'] as Array<'openDirectory' | 'createDirectory'>,
+    };
+    const result =
+      mainWindow === null
+        ? await dialog.showOpenDialog(options)
+        : await dialog.showOpenDialog(mainWindow, options);
+    const selected = result.filePaths[0];
+    if (result.canceled || selected === undefined) return null;
+    persistDataRoot(selected);
+    pushStartup();
+    return selected;
+  });
+  ipcMain.on('novel:use-default-data-root', () => {
+    startup.dataRoot = defaultDataRoot();
+    try {
+      writeDataRootMarker(dataRootMarkerPath(), startup.dataRoot);
+    } catch {
+      // 同上
+    }
+    beginRuntime();
+  });
+  ipcMain.on('novel:start-runtime', () => {
+    beginRuntime();
+  });
+
   // 运行时与窗口并行起：窗口先显示进度，PG/Redis 就绪后状态页再翻成 ok。
-  // 手动模式下退出前也要停，避免留下孤儿 postmaster。
-  if (withRuntime) {
-    void startBundledRuntime();
+  // 首次启动先让用户确认数据目录；spike/已有库/环境变量直接启动。
+  if (withRuntime && !startup.needsDataRootChoice) {
+    beginRuntime();
   }
 
 

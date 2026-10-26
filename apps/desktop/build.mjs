@@ -16,6 +16,14 @@ const shared = {
 
 await build({
   ...shared,
+  entryPoints: ['src/preload.ts'],
+  format: 'cjs',
+  external: ['electron'],
+  outfile: 'dist/preload.js',
+});
+
+await build({
+  ...shared,
   entryPoints: ['src/main.ts'],
   format: 'cjs',
   external: ['electron'],
