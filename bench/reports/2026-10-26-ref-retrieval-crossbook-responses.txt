@@ -1,0 +1,42 @@
+# 跨书冒烟 5 条 /search 原始响应（work_id=1115b8d8-5682-4d58-88c5-36785ea3478d, kinds=ref, k=5）
+
+## [1] expect_refId=820526be-411a-490d-9bbc-0da7ed874fc4 title=惹上女魔头，这下完了！ - 丝线傀儡 q=[和了啊。少年声线婉转]
+degraded=false
+  #1 refId=46ceaab2-4da6-4f39-9b33-0136437212e2 chapterIdx=36 chunkIdx=189 score=0.01639344262295082 routes=["vector"] snip=嘴唇碰着嘴唇，软的，暖的，轻轻碰了一下，碰完她没急着
+  #2 refId=202460a9-ab0e-4d2a-a62c-1162613a8271 chapterIdx=7 chunkIdx=36 score=0.016129032258064516 routes=["vector"] snip=风顺着领口往里钻，冷得人直缩脖子。……楼下的沙县小吃
+  #3 refId=202460a9-ab0e-4d2a-a62c-1162613a8271 chapterIdx=7 chunkIdx=37 score=0.015873015873015872 routes=["vector"] snip=再转回来的时候，声音压得低低的。“我现在相信了。”“
+  #4 refId=202460a9-ab0e-4d2a-a62c-1162613a8271 chapterIdx=13 chunkIdx=66 score=0.015625 routes=["vector"] snip=除了游戏，她能接触到女主播的地方一般也就只有星秀分区
+  #5 refId=202460a9-ab0e-4d2a-a62c-1162613a8271 chapterIdx=39 chunkIdx=194 score=0.015384615384615385 routes=["vector"] snip=虽然他看起来年纪不小。不过被叫成爹他这还是头一遭。随
+
+## [2] expect_refId=14536105-717c-467c-a846-f14c8ff89d3e title=我可不是什么魔教妖女 - 月宫首席 q=[但他明白，就自己这身姿色]
+degraded=false
+  #1 refId=820526be-411a-490d-9bbc-0da7ed874fc4 chapterIdx=7 chunkIdx=34 score=0.01639344262295082 routes=["vector"] snip=一切都得按怎么花里胡哨怎么来。半盏茶的功夫过去，原本
+  #2 refId=14536105-717c-467c-a846-f14c8ff89d3e chapterIdx=22 chunkIdx=126 score=0.01639344262295082 routes=["trigram"] snip=小厮张相挠了挠头，只觉得自家少爷忽地成熟了许多。也不
+  #3 refId=14536105-717c-467c-a846-f14c8ff89d3e chapterIdx=52 chunkIdx=257 score=0.016129032258064516 routes=["vector"] snip=听着身旁香汗淋漓的三女惊叹地夸赞自己，他也不好再发牢
+  #4 refId=6670d67b-656c-43ae-b5e0-7207ad65bc58 chapterIdx=2 chunkIdx=11 score=0.015873015873015872 routes=["vector"] snip=他狼狈地弓起身子，眼前阵阵发黑，仿佛下一秒就要彻底坠
+  #5 refId=46ceaab2-4da6-4f39-9b33-0136437212e2 chapterIdx=17 chunkIdx=91 score=0.015625 routes=["vector"] snip=”"他知道自己在指什么"他迷迷糊糊的，应该不知道。"
+
+## [3] expect_refId=6670d67b-656c-43ae-b5e0-7207ad65bc58 title=女尊：冷漠杀手穿越竟成病秧子？ - 山提复 q=[大家羡慕嫉妒恨的榜首。]
+degraded=false
+  #1 refId=202460a9-ab0e-4d2a-a62c-1162613a8271 chapterIdx=77 chunkIdx=409 score=0.01639344262295082 routes=["vector"] snip=第84章嫉妒之罪听到这个系统提示音之后，苏晚一时间有
+  #2 refId=6670d67b-656c-43ae-b5e0-7207ad65bc58 chapterIdx=19 chunkIdx=115 score=0.01639344262295082 routes=["trigram"] snip=谁都没想到那男子竟是一个多月以前出嫁闹得皇都沸沸扬扬
+  #3 refId=202460a9-ab0e-4d2a-a62c-1162613a8271 chapterIdx=78 chunkIdx=414 score=0.016129032258064516 routes=["vector"] snip=第85章剑姬对锐雯正如观众们所预料的一样，这一局双方
+  #4 refId=202460a9-ab0e-4d2a-a62c-1162613a8271 chapterIdx=80 chunkIdx=436 score=0.015873015873015872 routes=["vector"] snip=这一刻，苏晚才刚刚意识到。在不知不觉之间，她已经受到
+  #5 refId=202460a9-ab0e-4d2a-a62c-1162613a8271 chapterIdx=83 chunkIdx=458 score=0.015625 routes=["vector"] snip=况且她本身也没有什么好嫉妒别人的点。咳咳，下面聊一点
+
+## [4] expect_refId=202460a9-ab0e-4d2a-a62c-1162613a8271 title=变妹后，我成了联盟最恶女选手 - 联盟大王 q=[反而出现了一个问题。]
+degraded=false
+  #1 refId=202460a9-ab0e-4d2a-a62c-1162613a8271 chapterIdx=13 chunkIdx=68 score=0.01639344262295082 routes=["vector"] snip=反应过来自己刚才干了什么之后，她也有点害羞了。平时溜
+  #2 refId=202460a9-ab0e-4d2a-a62c-1162613a8271 chapterIdx=116 chunkIdx=671 score=0.01639344262295082 routes=["trigram"] snip=现在滔搏这边在人头上有着优势，而FPX则是手握两条小
+  #3 refId=202460a9-ab0e-4d2a-a62c-1162613a8271 chapterIdx=15 chunkIdx=76 score=0.016129032258064516 routes=["vector"] snip=点开了自己的视频录播。把唱鬼畜视频的那几段全切了出来
+  #4 refId=202460a9-ab0e-4d2a-a62c-1162613a8271 chapterIdx=63 chunkIdx=320 score=0.015873015873015872 routes=["vector"] snip=不会吧？想到这个可能性之后，她整个人顿时有些不好了。
+  #5 refId=202460a9-ab0e-4d2a-a62c-1162613a8271 chapterIdx=87 chunkIdx=493 score=0.015625 routes=["vector"] snip=她便主动走过去，开口说道：“皓哥，咱们这图书室补货速
+
+## [5] expect_refId=6670d67b-656c-43ae-b5e0-7207ad65bc58 title=女尊：冷漠杀手穿越竟成病秧子？ - 山提复 q=[，程青怀被塞进一顶仅容一]
+degraded=false
+  #1 refId=6670d67b-656c-43ae-b5e0-7207ad65bc58 chapterIdx=9 chunkIdx=62 score=0.01639344262295082 routes=["trigram"] snip=眼前骤然陷入一片压抑的、令人窒息的猩红。所有精心雕琢
+  #2 refId=6670d67b-656c-43ae-b5e0-7207ad65bc58 chapterIdx=64 chunkIdx=343 score=0.01639344262295082 routes=["vector"] snip=掀起的帘外秋日田野带着灿灿金黄，程青怀倚在窗边，白纱
+  #3 refId=6670d67b-656c-43ae-b5e0-7207ad65bc58 chapterIdx=14 chunkIdx=92 score=0.016129032258064516 routes=["vector"] snip=程旻霜是程青怀的姐姐，她也相当疼爱程青怀。触怒女皇有
+  #4 refId=6670d67b-656c-43ae-b5e0-7207ad65bc58 chapterIdx=4 chunkIdx=28 score=0.015873015873015872 routes=["vector"] snip=我不为自己寻一个安身立命的依靠，不去求那未来妻主看在
+  #5 refId=6670d67b-656c-43ae-b5e0-7207ad65bc58 chapterIdx=94 chunkIdx=489 score=0.015625 routes=["vector"] snip=老实说程青怀宁愿脏，也不愿意臭。太臭了不仅他自己受不
+

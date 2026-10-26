@@ -1,0 +1,64 @@
+# 7801 服务日志（本次验收自起的 pnpm dev；含首次因外部 PID 276 占用端口而 listen 失败的记录）
+
+## 第一次 pnpm dev（端口被占，非我复用）
+$ pnpm --filter @novel/server dev
+$ tsx src/main.ts
+{"ts":"2026-10-26T08:32:00.092Z","level":"info","scope":"startup","msg":"配置就绪","version":"0.1.0","envFile":"D:\\code\\book\\.env","port":7801,"dataDir":"D:\\code\\book\\data","syncMode":"auto","testProbe":false,"fakeModel":false}
+{"ts":"2026-10-26T08:32:00.147Z","level":"info","scope":"startup","msg":"PostgreSQL 可达（第 1 次探测，往返 53ms）"}
+{"ts":"2026-10-26T08:32:00.164Z","level":"info","scope":"startup","msg":"迁移完成","applied":[],"alreadyApplied":30,"expected":30}
+{"ts":"2026-10-26T08:32:00.167Z","level":"warn","scope":"startup","msg":"Redis 不可用（EX-23：不影响写作，仅队列/扇出降级）","cause":"connect_failed"}
+{"ts":"2026-10-26T08:32:00.199Z","level":"info","scope":"startup","msg":"reconcile 完成","mode":"boot","repaired":0,"drifted":0,"queueBackend":"memory","invariantsPass":true}
+{"ts":"2026-10-26T08:32:00.199Z","level":"info","scope":"startup","msg":"启动期对账完成","repaired":0,"drifted":0,"queueBackend":"memory","invariantsPass":true}
+{"ts":"2026-10-26T08:32:00.346Z","level":"error","scope":"startup","msg":"listen 失败","err":{"truncated":{"len":56,"sha256_16":"bd912ba522a708f3"}},"port":7801}
+[ELIFECYCLE] Command failed with exit code 1.
+Error: ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL
+
+  × "pnpm recursive run" failed in D:\code\book\packages\server
+
+[ELIFECYCLE] Command failed with exit code 1.
+
+## 第二次 pnpm dev（我启动并用于冒烟）
+$ pnpm --filter @novel/server dev
+$ tsx src/main.ts
+{"ts":"2026-10-26T08:33:13.722Z","level":"info","scope":"startup","msg":"配置就绪","version":"0.1.0","envFile":"D:\\code\\book\\.env","port":7801,"dataDir":"D:\\code\\book\\data","syncMode":"auto","testProbe":false,"fakeModel":false}
+{"ts":"2026-10-26T08:33:13.778Z","level":"info","scope":"startup","msg":"PostgreSQL 可达（第 1 次探测，往返 54ms）"}
+{"ts":"2026-10-26T08:33:13.791Z","level":"info","scope":"startup","msg":"迁移完成","applied":[],"alreadyApplied":30,"expected":30}
+{"ts":"2026-10-26T08:33:13.795Z","level":"warn","scope":"startup","msg":"Redis 不可用（EX-23：不影响写作，仅队列/扇出降级）","cause":"connect_failed"}
+{"ts":"2026-10-26T08:33:13.816Z","level":"info","scope":"startup","msg":"reconcile 完成","mode":"boot","repaired":0,"drifted":0,"queueBackend":"memory","invariantsPass":true}
+{"ts":"2026-10-26T08:33:13.816Z","level":"info","scope":"startup","msg":"启动期对账完成","repaired":0,"drifted":0,"queueBackend":"memory","invariantsPass":true}
+{"ts":"2026-10-26T08:33:13.946Z","level":"info","scope":"startup","msg":"服务已监听 http://127.0.0.1:7801","doctor":"/doctor"}
+{"ts":"2026-10-26T08:33:14.073Z","level":"warn","scope":"startup","msg":"Redis 不可用（EX-23：不影响写作）","cause":"connect_failed"}
+{"ts":"2026-10-26T08:33:14.086Z","level":"info","scope":"startup","msg":"/doctor 摘要","overall":"degraded","items":["db:ok","vector:ok","redis:degraded","disk:ok","key:missing","migrations_checksum:ok"]}
+{"ts":"2026-10-26T08:33:14.086Z","level":"warn","scope":"startup","msg":"db_listen_scope 告警：PG 监听非回环地址（§6.1，不阻塞启动）"}
+{"ts":"2026-10-26T08:33:19.717Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp01rvf-ew4gj6","method":"GET","url":"/api/v1/works?work_id=x","statusCode":200,"ms":10}
+{"ts":"2026-10-26T08:33:36.509Z","level":"error","scope":"startup","msg":"API 请求失败","reqId":"req-mvp024j9-ebuo1z","method":"GET","url":{"truncated":{"len":139,"sha256_16":"49ac298e194a0a59"}},"code":"E_MODEL_5XX","err":"模型服务不可达：fetch failed"}
+{"ts":"2026-10-26T08:33:36.510Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp024j9-ebuo1z","method":"GET","url":{"truncated":{"len":139,"sha256_16":"49ac298e194a0a59"}},"statusCode":502,"ms":393}
+{"ts":"2026-10-26T08:33:36.638Z","level":"error","scope":"startup","msg":"API 请求失败","reqId":"req-mvp024xl-uwx85q","method":"GET","url":{"truncated":{"len":151,"sha256_16":"6d0871485039d9a7"}},"code":"E_MODEL_5XX","err":"模型服务不可达：fetch failed"}
+{"ts":"2026-10-26T08:33:36.639Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp024xl-uwx85q","method":"GET","url":{"truncated":{"len":151,"sha256_16":"6d0871485039d9a7"}},"statusCode":502,"ms":6}
+{"ts":"2026-10-26T08:33:36.760Z","level":"error","scope":"startup","msg":"API 请求失败","reqId":"req-mvp0250y-p3aze9","method":"GET","url":{"truncated":{"len":145,"sha256_16":"abdd6de763abf3a5"}},"code":"E_MODEL_5XX","err":"模型服务不可达：fetch failed"}
+{"ts":"2026-10-26T08:33:36.760Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp0250y-p3aze9","method":"GET","url":{"truncated":{"len":145,"sha256_16":"abdd6de763abf3a5"}},"statusCode":502,"ms":6}
+{"ts":"2026-10-26T08:33:36.876Z","level":"error","scope":"startup","msg":"API 请求失败","reqId":"req-mvp02547-3ytm9c","method":"GET","url":{"truncated":{"len":139,"sha256_16":"aa485d2302e32f26"}},"code":"E_MODEL_5XX","err":"模型服务不可达：fetch failed"}
+{"ts":"2026-10-26T08:33:36.877Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp02547-3ytm9c","method":"GET","url":{"truncated":{"len":139,"sha256_16":"aa485d2302e32f26"}},"statusCode":502,"ms":5}
+{"ts":"2026-10-26T08:33:37.003Z","level":"error","scope":"startup","msg":"API 请求失败","reqId":"req-mvp0257q-8ypwfx","method":"GET","url":{"truncated":{"len":151,"sha256_16":"a13e8206f8d143ab"}},"code":"E_MODEL_5XX","err":"模型服务不可达：fetch failed"}
+{"ts":"2026-10-26T08:33:37.004Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp0257q-8ypwfx","method":"GET","url":{"truncated":{"len":151,"sha256_16":"a13e8206f8d143ab"}},"statusCode":502,"ms":6}
+{"ts":"2026-10-26T08:33:55.326Z","level":"warn","scope":"startup","msg":"Redis 不可用（EX-23：不影响写作）","cause":"connect_failed"}
+{"ts":"2026-10-26T08:33:55.344Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp02jas-1ur30d","method":"GET","url":"/doctor","statusCode":200,"ms":92}
+{"ts":"2026-10-26T08:34:59.672Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp03w89-o8e6q6","method":"GET","url":{"truncated":{"len":139,"sha256_16":"49ac298e194a0a59"}},"statusCode":200,"ms":1007}
+{"ts":"2026-10-26T08:35:00.428Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp03x3r-gt3b1q","method":"GET","url":{"truncated":{"len":151,"sha256_16":"6d0871485039d9a7"}},"statusCode":200,"ms":628}
+{"ts":"2026-10-26T08:35:01.103Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp03xoy-qyd739","method":"GET","url":{"truncated":{"len":145,"sha256_16":"abdd6de763abf3a5"}},"statusCode":200,"ms":541}
+{"ts":"2026-10-26T08:35:01.775Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp03y7e-4bd8h0","method":"GET","url":{"truncated":{"len":139,"sha256_16":"aa485d2302e32f26"}},"statusCode":200,"ms":549}
+{"ts":"2026-10-26T08:35:02.529Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp03yqc-pdxyr5","method":"GET","url":{"truncated":{"len":151,"sha256_16":"a13e8206f8d143ab"}},"statusCode":200,"ms":620}
+{"ts":"2026-10-26T08:35:29.957Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp04ju3-r8zc7o","method":"GET","url":{"truncated":{"len":166,"sha256_16":"330af513ee97c96f"}},"statusCode":200,"ms":698}
+{"ts":"2026-10-26T08:35:30.494Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp04kdq-17kb6d","method":"GET","url":{"truncated":{"len":184,"sha256_16":"0aaf083a9aec5040"}},"statusCode":200,"ms":528}
+{"ts":"2026-10-26T08:35:30.924Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp04ksh-uv7cw5","method":"GET","url":{"truncated":{"len":175,"sha256_16":"7136f7c549958fc3"}},"statusCode":200,"ms":428}
+{"ts":"2026-10-26T08:35:31.364Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp04l4e-d5rl88","method":"GET","url":{"truncated":{"len":166,"sha256_16":"ca4663fe04a709bb"}},"statusCode":200,"ms":438}
+{"ts":"2026-10-26T08:35:31.842Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp04lgl-c46l56","method":"GET","url":{"truncated":{"len":184,"sha256_16":"8c6ae8b7d2faa1b2"}},"statusCode":200,"ms":476}
+{"ts":"2026-10-26T08:35:32.844Z","level":"info","scope":"startup","msg":"备份完成","kind":"daily","sizeBytes":593540106,"encrypted":false}
+{"ts":"2026-10-26T08:35:52.716Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp051ce-6xi8cu","method":"GET","url":{"truncated":{"len":136,"sha256_16":"89fe8fbe69c27d5f"}},"statusCode":200,"ms":766}
+{"ts":"2026-10-26T08:35:53.265Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp05219-fw49ar","method":"GET","url":{"truncated":{"len":166,"sha256_16":"5a0b9453a23d3d1e"}},"statusCode":200,"ms":419}
+{"ts":"2026-10-26T08:36:04.902Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp05ate-w0t90y","method":"GET","url":{"truncated":{"len":169,"sha256_16":"5eea5342becec1c4"}},"statusCode":200,"ms":675}
+{"ts":"2026-10-26T08:36:05.469Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp05bfh-yg93e4","method":"GET","url":{"truncated":{"len":187,"sha256_16":"c681ca2d19051caa"}},"statusCode":200,"ms":448}
+{"ts":"2026-10-26T08:36:06.008Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp05bv7-2l6bln","method":"GET","url":{"truncated":{"len":178,"sha256_16":"4796f3b4ecc3b0d9"}},"statusCode":200,"ms":421}
+{"ts":"2026-10-26T08:36:06.564Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp05caj-l3jlc2","method":"GET","url":{"truncated":{"len":169,"sha256_16":"88fccc3ce3b63b53"}},"statusCode":200,"ms":426}
+{"ts":"2026-10-26T08:36:07.097Z","level":"info","scope":"startup","msg":"request","reqId":"req-mvp05cpl-ipekc3","method":"GET","url":{"truncated":{"len":187,"sha256_16":"737fdffdcdbe8647"}},"statusCode":200,"ms":416}
+

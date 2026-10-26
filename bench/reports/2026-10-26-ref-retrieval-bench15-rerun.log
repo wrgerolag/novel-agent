@@ -1,0 +1,15 @@
+$ tsx ops/bench-rerank.ts --queries=bench/queries/nibingjiao-15.json --ref=a1436f1a-f6fd-4e50-82bd-d3cc0c1dac0b
+
+参考书：《偶遇女病娇，变成宠物猫 - 岳林一墨》 78 正文章 / 362 块
+查询 15 条：人工查询集 bench/queries/nibingjiao-15.json｜候选 50 → top 12
+
+
+真实链路（无重排，候选 12）耗时 6.6s
+基线   hit@12 = 66.7%   MRR = 0.446
+
+未提供 --rerank-url，只跑了基线
+起一个重排服务后可对比：
+  pip install fastapi uvicorn sentence-transformers
+  python ops/rerank-server.py --model BAAI/bge-reranker-v2-m3 --port 8090
+  pnpm bench:rerank --rerank-url=http://127.0.0.1:8090
+
