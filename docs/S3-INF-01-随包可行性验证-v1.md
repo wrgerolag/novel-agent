@@ -343,6 +343,7 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 | ④ 干净机器 Redis | 需要一台无 PG/Redis/VS 运行库的 Windows 机器 | 在干净机跑 `pnpm desktop:preflight`，比对 §2.2/§2.4 数值；`redis.conf` AOF 冒烟用 `pnpm ops:aof-smoke` |
 | 卸载残留与数据目录保留 | 需要真实安装包 | 按 `planRetention()` 判定：卸载保留 `pgdata/redis/backups`，只删 `logs/runtime.json`（`desktop-bundle.test.ts` 的目录布局 1 条 + 两分支保留策略 1 条已锁） |
 | 自动更新 | 需要接 `electron-updater` 与更新源 | 本轮只给出候选（`electron-updater` + 静态更新源），未接线、未测；`safeStorage` 已测可用（§2.5） |
+| 应用图标 | 需要 `signAndEditExecutable` 允许改 exe 资源 | **v1.29 实测**：`signAndEditExecutable: false` 会把「改图标/元数据」和「签名」**一起**关掉（electron-builder 26.15.3 的提示语直接给了答案）。只跳签名要用 `signExecutable: false`；换过来之后 `build/icon.ico`（256px PNG 内嵌 ICO）成功写进 `NovelAgent.exe`，`ExtractAssociatedIcon` 取回的就是应用图标，历史担心的 rcedit EPERM 未复现。托盘与开发态窗口图标用 `src/renderer/tray.png`（`build/` 不在 `files` 里，打包态取不到） |
 
 ## 6. 与既有文档的口径差（只登记，不擅改）
 

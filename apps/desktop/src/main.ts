@@ -888,6 +888,9 @@ void app.whenReady().then(() => {
     height: 720,
     show: !spike,
     title: 'Novel Agent',
+    // 打包态任务栏图标取自 exe；这一份是给开发态与 alt-tab 用的，
+    // 用 renderer 下那张是因为它必然进 asar（build/ 目录不在 files 里）。
+    icon: nativeImage.createFromPath(rendererFile('tray.png')),
     webPreferences: {
       contextIsolation: true,
       sandbox: true,
