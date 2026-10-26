@@ -108,8 +108,13 @@ describe('仿写强度映射', () => {
       expect(lines).toHaveLength(1 + L5_VARIANT_COUNTS[STRENGTH_PROFILES[strength].negativeListVariant]);
     }
     expect(renderNegativeListByStrength('mid')).toContain('避免用抽象情绪词代替具体感受');
-    // 清单是写作层面的规避建议，不留任何词表类措辞
-    expect(L5_NEGATIVE_ITEMS.some((item) => item.includes('敏感'))).toBe(false);
+    // 清单只收文学表达项：不出现任何拦截词表类措辞（本项目不做内容审核与词表拦截）
+    const BLOCKLIST_WORDS = ['敏感', '审核', '合规', '违禁', '政治', '过滤'];
+    for (const item of L5_NEGATIVE_ITEMS) {
+      for (const word of BLOCKLIST_WORDS) {
+        expect(item, `L5 清单不应出现「${word}」`).not.toContain(word);
+      }
+    }
   });
 });
 
