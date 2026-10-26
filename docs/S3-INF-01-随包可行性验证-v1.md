@@ -1,12 +1,12 @@
-# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.11
+# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.12
 
 | 项目 | 内容 |
 |---|---|
 | 文档名称 | S3-INF-01-随包可行性验证-v1.md（文件名固定，文内版本递增） |
-| 版本 | v1.11 |
-| 日期 | 2026-10-23 |
+| 版本 | v1.12 |
+| 日期 | 2026-10-26 |
 | 上游 | 《任务分解与分工》**v1.12** 的 `S3-INF-01`（验收 ①~⑥）；《架构设计》**v1.12** 的 ADR-15（壳）、ADR-20（Redis 角色边界）、ADR-21 路径 A（随包捆绑）、§11 部署前提；《PRD》v1.4 FR-21 |
-| 复现 | 存储侧：`pnpm desktop:preflight`（全项）；壳与安装包：`apps/desktop` 的 `pnpm --filter @novel/desktop spike` / `pnpm bundle:runtime --out=…` / `npx electron-builder --win nsis --config <临时配置>`；机器可读结果落 `bench/reports/` |
+| 复现 | 存储侧：`pnpm desktop:preflight`（全项）；壳与安装包：`apps/desktop` 的 `pnpm --filter @novel/desktop spike` / `pnpm bundle:runtime --out=…` / `pnpm --filter @novel/desktop pack:full` / `dist:full`；机器可读结果落 `bench/reports/` |
 | 测量环境 | **开发机**（Windows 10+ x64、SSD、PG 16.10 官方安装版、Redis 8.6.3 cygwin 构建、Node 22、pnpm workspace）。**不是干净机器**，因此凡「首次安装/无运行库/杀软」相关结论一律标 `observe` |
 
 > 口径纪律（架构 §附录 H.1 与任务分解 §9）：**实测** = 本报告给出的可复现数值；**推算** = 由实测值乘已知系数，写明假设；**未测** = 需要安装包或干净机器，不得写成已通过。
@@ -257,6 +257,31 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 **顺带的负载观察（不作结论）**：本轮机器负载高，首轮 initdb 实测 **17.16 s**（修复前同路径 10.79 s），首轮总就绪 22.24 s；ADR-21 认下的 30–60 s 上界仍成立，但**冷启动数字必须在报告里带负载条件**。同一负载下全量套件出现两条集成用例以 `Test timed out in 5000ms` 失败（`with-test-db` 的 `reset` 两条，单跑仅 1.29 s / 1.36 s）——`hookTimeout` 早已放宽到 30 s 而 `testTimeout` 仍是默认 5 s，这解释了此前无法复现的「恢复类用例偶发整文件失败」；已在 `vitest.workspace.ts` 把 `testTimeout` 设为 30 s 并留证据注释，放宽后全量 **819 通过 / 0 失败**。
 
+### 2.14 仓库内一键打包补齐（2026-10-26）
+
+**发现的缺口**：此前文档里的打包验证用的是临时 electron-builder 配置；仓库 `apps/desktop/package.json` 没有 `extraResources`，也没有生成 `build/runtime` 的脚本。`apps/desktop/release/` 里只有一个 116 KB 的 `win-unpacked.tmp`，`pnpm --filter @novel/desktop dist` 即使跑通也只会得到不含 `resources/runtime` 与 `resources/ui` 的包，主进程起不来运行时/界面。
+
+**修复**：
+- `extraResources` 增加 `runtime`（`build/runtime`）与 `ui`（`packages/ui/dist`）；
+- 新增 `bundle-runtime` / `pack:full` / `dist:full` 三个脚本，`pack:full` 一条命令完成「随包运行时 → UI → 桌面壳 → `electron-builder --dir`」；
+- 本机未签名构建设 `win.signAndEditExecutable=false`（与既有「暂不签名」口径一致；代价是不写图标/版本元数据）。
+
+**打包态复测**（`NovelAgent.exe --spike --with-runtime`，独立 `NOVEL_DATA_ROOT`）：
+
+| 项 | 读数 |
+|---|---|
+| 首帧 / 冷启动 | 201 ms |
+| initdb | 6.439 s（首次） |
+| 运行时就绪 | 7.376 s |
+| 服务就绪 | 8.762 s（迁移 954 ms） |
+| UI 载入 | 8.835 s |
+| 常驻内存 | **353.3 MB**（4 进程；ADR-15 阈值 400 MB） |
+| 端口 | PG 5434（5432 被占降级）/ Redis 6379 |
+| 同源接口 | `/api/v1/works`、`/models`、`/settings` 均 200 |
+| 退出 | 进程退出码 0，5434/6379 无监听 |
+
+**仍未做**：NSIS 安装包与安装/卸载/数据保留（`dist:full` 可出包，但需真机安装向导验证）、升级前备份/降级、自动更新、干净机器与 macOS。本机从 GitHub 拉 electron-builder 构建依赖会超时，验证时用缓存 Electron 的离线分发目录作为 `electronDist`；正常网络下 `dist:full` 不需要该绕行。
+
 ## 3. 随包启动必须处理的 cygwin Redis 路径口径
 
 
@@ -305,6 +330,7 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v1.12 | 2026-10-26 | **补齐仓库内一键打包**：`extraResources` 纳入 `runtime`/`ui`，新增 `bundle-runtime`/`pack:full`/`dist:full`；打包态 `--spike --with-runtime` 复测首帧 201 ms、initdb 6.439 s、UI 8.835 s、常驻 353.3 MB、退出无残留。安装/卸载、升级、签名与自动更新仍未做 |
 | v1.11 | 2026-10-23 | **新增 §2.13：打包态退出留孤儿 PostgreSQL，「退出无残留」被复现推翻并修复**：根因是 `did-finish-load` 触发两次导致 `finish()` 重复执行（第二次在前一次的 `pg_ctl stop` 飞行中就 `app.quit()`）叠加 `stop()` 串行无分步容错；修复为收尾单飞 + 分步容错 + **以端口释放为验收**。修复后连跑两轮：`spike report` 各 1 次、5434/6379 无残留、② 次轮 2.65 s。同轮负载观察：首轮 initdb 17.16 s（修复前 10.79 s），并据此把 `vitest` 的 `testTimeout` 从默认 5 s 放宽到 30 s（两条 `with-test-db` 集成用例单跑 1.3 s、满载时 >5 s 被判超时），放宽后全量 819 通过 / 0 失败 |
 | v1.10 | 2026-10-23 | **新增 §2.12：`S3-APP-01` 的 ②④⑧ 取证**：②打包态连跑同一全新数据目录——首轮 14.95 s（含 initdb 10.79 s）、**次轮 2.47 s 且不再 initdb**（≤15 s 达标），两轮端口一致 5434/6379，常驻 358.1/351.8 MB；④三类首启故障改为分类给「文案 + 可恢复路径」，磁盘不足在 initdb **之前**用 `fs.statfs` 拦截（下限 512 MB，为本报告拍板假设），端口类因需占用用户 5432 实服务而不做真失败演练；⑧打包产物扫描 `app.asar` 29 条目、`.node` 0 个、驱动模块路径 0 处。上游指针仍为《任务分解》v1.12 定义的验收 ①~⑥（该文档现已到 v1.23，`S3-INF-01` 条目未变） |
 | v1.9 | 2026-10-23 | **首屏多接口同源探针**：真实窗口内 `/api/v1/works`、`/api/v1/models`、`/api/v1/settings` 均 200，空库默认值合理；常驻 371.0 MB。说明单接口探针不足，首屏读取链路已按多接口覆盖 |

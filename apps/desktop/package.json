@@ -10,7 +10,10 @@
     "start": "pnpm build && electron .",
     "spike": "pnpm build && electron . --spike",
     "pack": "pnpm build && electron-builder --dir",
-    "dist": "pnpm build && electron-builder --win nsis"
+    "dist": "pnpm build && electron-builder --win nsis",
+    "pack:full": "pnpm run bundle-runtime && pnpm --filter @novel/ui build && pnpm build && electron-builder --dir",
+    "dist:full": "pnpm run bundle-runtime && pnpm --filter @novel/ui build && pnpm build && electron-builder --win nsis",
+    "bundle-runtime": "pnpm -C ../.. run bundle:runtime"
   },
   "build": {
     "appId": "com.novel.agent",
@@ -27,12 +30,23 @@
       "target": [
         "nsis"
       ],
-      "artifactName": "novel-agent-${version}-setup.${ext}"
+      "artifactName": "novel-agent-${version}-setup.${ext}",
+      "signAndEditExecutable": false
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "perMachine": false
-    }
+    },
+    "extraResources": [
+      {
+        "from": "../../build/runtime",
+        "to": "runtime"
+      },
+      {
+        "from": "../../packages/ui/dist",
+        "to": "ui"
+      }
+    ]
   }
 }
