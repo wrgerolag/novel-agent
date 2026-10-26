@@ -23,6 +23,9 @@
       button:hover { background: rgba(127,127,127,.12); }
       .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
       .path { margin: 6px 0 12px; padding: 8px 10px; border-radius: 6px; background: rgba(127,127,127,.10); word-break: break-all; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+      label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; opacity: .85; flex: 1 1 46%; }
+      label:has(input[type="radio"]) { flex: 0 0 auto; flex-direction: row; align-items: center; gap: 6px; font-size: 14px; opacity: 1; }
+      input[type="text"], input[type="password"] { padding: 6px 8px; border-radius: 6px; border: 1px solid rgba(127,127,127,.4); background: transparent; color: inherit; font: 13px ui-monospace, Consolas, monospace; }
       [hidden] { display: none !important; }
     </style>
   </head>
@@ -40,6 +43,30 @@
           <button id="start-runtime" type="button" hidden>开始启动</button>
         </div>
       </section>
+      <section id="db-choice" hidden>
+        <p class="hint" style="margin-top:16px" id="db-note"></p>
+        <div class="row" style="margin-bottom:10px">
+          <label><input type="radio" name="db-source" value="external" checked /> 用本机已有的 PostgreSQL</label>
+          <label><input type="radio" name="db-source" value="bundled" /> 用随包数据库</label>
+        </div>
+        <div id="db-fields">
+          <div class="row" style="margin-bottom:8px">
+            <label>主机<input id="db-host" type="text" value="127.0.0.1" autocomplete="off" /></label>
+            <label>端口<input id="db-port" type="text" value="5432" autocomplete="off" /></label>
+          </div>
+          <div class="row" style="margin-bottom:8px">
+            <label>用户名<input id="db-user" type="text" value="postgres" autocomplete="off" /></label>
+            <label>库名<input id="db-database" type="text" value="novel_agent" autocomplete="off" /></label>
+          </div>
+          <div class="row">
+            <label style="flex:1 1 100%">密码<input id="db-password" type="password" placeholder="留空表示该实例不需要密码" /></label>
+          </div>
+        </div>
+        <div class="row">
+          <button id="db-save" type="button">保存并开始</button>
+        </div>
+        <p class="error" id="db-error" hidden></p>
+      </section>
       <p class="notice" id="notice" hidden></p>
       <p class="error" id="error" hidden></p>
       <button id="retry" type="button" hidden>重试启动</button>
@@ -48,7 +75,7 @@
       const MARKS = { pending: '·', active: '›', done: '✓', failed: '×' };
       const STEP_LABELS = {
         data: '准备数据目录',
-        database: '初始化数据库（首次）',
+        database: '准备数据库',
         service: '启动本地服务',
         ui: '载入界面',
       };
@@ -61,6 +88,13 @@
           dataPath.textContent = state.dataRoot || '';
         } else {
           dataChoice.hidden = true;
+        }
+        const dbChoice = document.getElementById('db-choice');
+        if (state.needsDatabaseChoice) {
+          dbChoice.hidden = false;
+          document.getElementById('db-note').textContent = state.databaseNote || '';
+        } else {
+          dbChoice.hidden = true;
         }
         const list = document.getElementById('steps');
         const steps = state.steps || [];
@@ -145,6 +179,40 @@
       startRuntime.addEventListener('click', () => {
         lockDataButtons();
         window.novelDesktop.startRuntime();
+      });
+
+      const dbFields = document.getElementById('db-fields');
+      const dbSave = document.getElementById('db-save');
+      const dbError = document.getElementById('db-error');
+      const dbPassword = document.getElementById('db-password');
+      const checkedSource = () => {
+        const checked = document.querySelector('input[name="db-source"]:checked');
+        return checked ? checked.value : 'bundled';
+      };
+      for (const radio of document.querySelectorAll('input[name="db-source"]')) {
+        radio.addEventListener('change', () => {
+          dbFields.hidden = checkedSource() !== 'external';
+          dbError.hidden = true;
+        });
+      }
+      dbSave.addEventListener('click', async () => {
+        const source = checkedSource();
+        dbSave.disabled = true;
+        dbError.hidden = true;
+        const message = await window.novelDesktop.saveDatabase({
+          source,
+          host: document.getElementById('db-host').value,
+          port: document.getElementById('db-port').value,
+          user: document.getElementById('db-user').value,
+          database: document.getElementById('db-database').value,
+          password: dbPassword.value,
+        });
+        dbPassword.value = '';
+        dbSave.disabled = false;
+        if (message) {
+          dbError.hidden = false;
+          dbError.textContent = message;
+        }
       });
 
       window.renderStartup({ phase: 'boot', steps: [], degraded: [], error: null, fault: null });

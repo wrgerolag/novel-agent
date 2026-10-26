@@ -17,19 +17,23 @@ import { promisify } from 'node:util';
 import {
   classifyStartupError,
   ensureDatabase,
+  probeTcpOpen,
   startRuntime,
   type RuntimeHandles,
 } from '@novel/desktop-runtime';
 import { startService, type ServiceHandles } from './service-host';
-import { BrowserWindow, app, dialog, ipcMain, safeStorage } from 'electron';
+import { BrowserWindow, Menu, Tray, app, dialog, globalShortcut, ipcMain, nativeImage, safeStorage } from 'electron';
 import { readDesktopState, shouldBackupBeforeUpgrade, writeDesktopState } from './desktop-state';
 import {
   isUsableDataRoot,
+  normalizeDatabaseConfig,
   readDesktopConfig,
   resolveDataRoot,
   writeDataRootMarker,
   writeDesktopConfig,
 } from './desktop-config';
+import { DEFAULT_TARGET, planDatabaseSource, type DatabasePlan } from './database-plan';
+import { loadDatabasePassword, saveDatabasePassword, type StorageCipher } from './db-credential';
 
 interface RuntimeStatus {
   readonly ok: boolean;
@@ -37,6 +41,10 @@ interface RuntimeStatus {
   readonly initdbRan: boolean;
   readonly initdbMs: number | null;
   readonly degraded: readonly { readonly service: 'pg' | 'redis'; readonly from: number; readonly to: number }[];
+  /** 库来源要进 spike 报告：随包集群与附着实例的冷启动、体积、退出语义都不同。 */
+  readonly pgSource: 'bundled' | 'external';
+  /** 附着时是自证回来的库名；随包时是本地集群路径。 */
+  readonly database: string | null;
   readonly error: string | null;
 }
 
@@ -76,6 +84,8 @@ interface SpikeReport {
 const execFileAsync = promisify(execFile);
 const spike = process.argv.includes('--spike');
 const withRuntime = process.argv.includes('--with-runtime');
+/** 快捷启动的全局热键（Win/Linux 为 Ctrl+Alt+N，macOS 为 Cmd+Alt+N）。 */
+const GLOBAL_SHORTCUT = 'CommandOrControl+Alt+N';
 const startedAt = Date.now();
 
 let tAppReadyMs = -1;
@@ -85,6 +95,7 @@ let runtime: RuntimeHandles | null = null;
 let runtimeStatus: RuntimeStatus | null = null;
 let service: ServiceHandles | null = null;
 let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
 let serviceStatus: ServiceStatus | null = null;
 let tServiceReadyMs: number | null = null;
 let tUiLoadedMs: number | null = null;
@@ -110,6 +121,12 @@ interface StartupState {
   dataRoot: string;
   /** 首次启动（无配置、无已有库）时先让用户选择数据目录，不立即 initdb。 */
   needsDataRootChoice: boolean;
+  /** 库来源还没定：启动页据此显示「随包 / 本机已有」的选择表单。 */
+  needsDatabaseChoice: boolean;
+  /** 库来源：随包集群还是附着本机已有实例（ADR-21 改向）。 */
+  databaseSource: 'undecided' | 'bundled' | 'external';
+  /** 给启动页的一行说明：附着到了哪个实例，或为什么只能走随包。 */
+  databaseNote: string;
 }
 
 /** 首启向导的状态（渲染进程只读；每 300ms 推一次，终止于 UI 载入）。 */
@@ -126,6 +143,9 @@ const startup: StartupState = {
   fault: null,
   dataRoot: '',
   needsDataRootChoice: false,
+  needsDatabaseChoice: false,
+  databaseSource: 'undecided',
+  databaseNote: '',
 };
 /** 相位迁移时间线（spike 报告与排障用）。 */
 const startupPhases: { phase: string; atMs: number }[] = [{ phase: 'boot', atMs: 0 }];
@@ -208,22 +228,179 @@ function shouldAskForDataRoot(): boolean {
   return !existsSync(join(defaultDataRoot(), 'pgdata'));
 }
 
-let runtimeStartRequested = false;
+/** 附着模式下的库密码；只在本进程内存活，交给服务子进程与 pg_dump，不落任何明文文件。 */
+let externalPassword = '';
+/** 附着模式下配置里的身份：pg_dump 与建库判断都要用它，不能假设超级用户叫 postgres。 */
+let externalDatabaseUser = 'postgres';
+let externalDatabaseName = 'novel_agent';
+
+/** DPAPI 密文与 config 同目录（`%APPDATA%\NovelAgent`）：数据目录是用户自己挑的，凭证不该落那儿。 */
+function dbCredentialPath(): string {
+  return join(app.getPath('userData'), 'db-credential.bin');
+}
+
+/** Electron 45 的异步 safeStorage 正好是凭证存储需要的形状。 */
+const cipher: StorageCipher = safeStorage;
+
+/**
+ * 托盘与窗口唤起（快捷启动）。
+ *
+ * 为什么进程要留着：冷启一次 Electron 壳是 447 ms、UI 9.3 s（安装态实测），
+ * 而拆掉后端后常驻只剩壳。快捷键负责「立刻有窗口」，后端在背后补起来。
+ */
+function rendererFile(name: string): string {
+  return join(__dirname, '..', 'src', 'renderer', name);
+}
+
+function showWindow(): void {
+  if (mainWindow !== null && !mainWindow.isDestroyed()) {
+    if (!mainWindow.isVisible()) mainWindow.show();
+    mainWindow.focus();
+  }
+  beginRuntime();
+}
+
+function hideWindow(): void {
+  if (mainWindow !== null && !mainWindow.isDestroyed()) mainWindow.hide();
+}
+
+/** 关闭按钮与窗口 X 都走这里：先藏窗口，再拆后端；外部 PG 全程不动。 */
+async function closeToTray(): Promise<void> {
+  hideWindow();
+  await stopBackend();
+}
+
+function buildTrayMenu(): Electron.Menu {
+  return Menu.buildFromTemplate([
+    { label: '打开主窗口', click: () => showWindow() },
+    {
+      label: backendRunning ? '停止后台服务（释放内存）' : '启动后台服务',
+      click: () => {
+        if (backendRunning) void stopBackend();
+        else beginRuntime();
+      },
+    },
+    { type: 'separator' },
+    {
+      label: '完全退出',
+      click: () => {
+        quitting = true;
+        app.quit();
+      },
+    },
+  ]);
+}
+
+function setupTray(): void {
+  const icon = nativeImage.createFromPath(rendererFile('tray.png'));
+  if (icon.isEmpty()) {
+    console.warn('[desktop] 托盘图标缺失或解不出来，跳过托盘（窗口与快捷键不受影响）');
+    return;
+  }
+  tray = new Tray(icon);
+  tray.setToolTip('Novel Agent');
+  tray.setContextMenu(buildTrayMenu());
+  tray.on('click', () => showWindow());
+  // 菜单项的可用态取决于后端在不在跑，所以右键时现建一份而不是复用启动时那份。
+  tray.on('right-click', () => tray?.popUpContextMenu(buildTrayMenu()));
+}
+
+/** 快捷键注册失败不算故障（多半是被别的程序占了），但要说出来——静默失效最难查。 */
+function setupGlobalShortcut(): void {
+  const registered = globalShortcut.register(GLOBAL_SHORTCUT, () => {
+    if (mainWindow !== null && !mainWindow.isDestroyed() && mainWindow.isVisible()) hideWindow();
+    else showWindow();
+  });
+  if (!registered) console.warn(`[desktop] 全局快捷键 ${GLOBAL_SHORTCUT} 注册失败（可能已被其他程序占用）`);
+}
+
+/**
+ * 决定这次启动用哪个库，附着模式下把保存的密码取出来。
+ *
+ * 拿不到密文按「无密码」试连而不是拦下来：trust 实例本来就没有密码，真需要时 PG 会报
+ * `password authentication failed`，那条已分类成 `db_connect` 并写着「重填密码」——
+ * 比在这里多拦一道更准。
+ */
+async function resolveDatabasePlan(): Promise<{ plan: DatabasePlan; password?: string }> {
+  const plan = planDatabaseSource({
+    saved: readDesktopConfig(desktopConfigPath()).database,
+    envUrl: process.env.NOVEL_DATABASE_URL ?? null,
+    bundledClusterExists: existsSync(join(dataRoot(), 'pgdata', 'PG_VERSION')),
+    defaultPortReachable: await probeTcpOpen(DEFAULT_TARGET.host, DEFAULT_TARGET.port, 1_200),
+  });
+  if (plan.kind !== 'external') {
+    // spike/冒烟是无人值守的：停在表单等于把 180s 超时变成一次红灯。此时按「随包」走。
+    if (plan.kind === 'ask' && spike) return { plan: { kind: 'bundled' } };
+    return { plan };
+  }
+  const loaded = await loadDatabasePassword(dbCredentialPath(), cipher);
+  if ('kind' in loaded) return { plan };
+  if (!loaded.ok) {
+    throw Object.assign(new Error(`保存的数据库密码解不开：${loaded.reason}`), { code: 'E_PG_AUTH' });
+  }
+  return { plan, password: loaded.password };
+}
+
+/**
+ * 后端（服务子进程 + 本应用起的运行时）是否在跑。
+ *
+ * 「关闭」不再等于「退进程」：窗口收回托盘、后端拆掉，下次唤起再拉起来。
+ * 这样常驻的只有 Electron 壳，而不是实测 353.7 MB 的全套（服务 + Redis + 壳）。
+ */
+let backendRunning = false;
+/** 用户从托盘/菜单选的「完全退出」——只有它为真时窗口关闭才真的让进程结束。 */
+let quitting = false;
+/** 同一次唤起里只允许排一次启动（托盘连点、快捷键与菜单可能同时喊起）。 */
+let backendPromise: Promise<void> | null = null;
 
 function beginRuntime(): void {
-  if (runtimeStartRequested) return;
-  runtimeStartRequested = true;
+  if (backendRunning || backendPromise !== null) return;
   startup.needsDataRootChoice = false;
+  startup.needsDatabaseChoice = false;
   setStep('data', 'active', dataRoot());
   pushStartup();
-  void startBundledRuntime();
+  void startBackend();
+}
+
+/** 幂等的后端启动入口：`startBundledRuntime` 会走到 ready 或 failed，两条都要释放闸门。 */
+function startBackend(): Promise<void> {
+  backendPromise ??= (async () => {
+    try {
+      await startBundledRuntime();
+    } finally {
+      backendPromise = null;
+    }
+  })();
+  return backendPromise;
+}
+
+/**
+ * 拆掉后端。附着模式下 `runtime.stop()` 只停本应用起的 Redis，**不会**停用户自己的 postmaster
+ * （那条保证在 `supervisor` 的收尾断言里，有集成测试兜）。
+ *
+ * 与 `before-quit` 共用同一个函数：两处各写一遍停止顺序，历史上就出过
+ * 「一处停了 PG、另一处没等它退出就 app.exit」留下孤儿 postmaster 的事故。
+ */
+async function stopBackend(): Promise<void> {
+  const stoppingService = service;
+  const stoppingRuntime = runtime;
+  service = null;
+  runtime = null;
+  backendRunning = false;
+  await Promise.allSettled([
+    stoppingService?.stop() ?? Promise.resolve(),
+    stoppingRuntime?.stop() ?? Promise.resolve(),
+  ]);
 }
 
 /** 升级前备份：版本变化且已有库时先 pg_dump，失败则中止本次升级（不写新版本状态）。 */
 async function backupBeforeUpgrade(handles: RuntimeHandles): Promise<string | null> {
   const statePath = join(dataRoot(), 'desktop-state.json');
   const previousVersion = readDesktopState(statePath).appVersion ?? null;
-  const pgdataExists = existsSync(join(dataRoot(), 'pgdata', 'PG_VERSION'));
+  // 附着模式下库在远端，本地 `pgdata` 永远不会出现；照原文判会让升级一次备份都不做，
+  // 而「升级前先 dump」这条恰恰是冲着用户自己的库才更要紧。
+  const pgdataExists =
+    handles.pgSource === 'external' ? true : existsSync(join(dataRoot(), 'pgdata', 'PG_VERSION'));
   if (
     !shouldBackupBeforeUpgrade({
       previousVersion,
@@ -247,13 +424,14 @@ async function backupBeforeUpgrade(handles: RuntimeHandles): Promise<string | nu
       '-p',
       String(handles.ports.pg),
       '-U',
-      'postgres',
+      // 附着模式下超级用户未必叫 postgres：照配置里的身份备份，否则 dump 直接认证失败。
+      handles.pgSource === 'external' ? externalDatabaseUser : 'postgres',
       '-Fc',
       '-f',
       file,
-      'novel_agent',
+      handles.pgSource === 'external' ? externalDatabaseName : 'novel_agent',
     ],
-    { env: { ...process.env, PGPASSWORD: process.env.PGPASSWORD ?? '' } },
+    { env: { ...process.env, PGPASSWORD: handles.pgSource === 'external' ? externalPassword : (process.env.PGPASSWORD ?? '') } },
   );
   console.log(`[desktop] 升级前备份 → ${file}`);
   return file;
@@ -262,7 +440,36 @@ async function backupBeforeUpgrade(handles: RuntimeHandles): Promise<string | nu
 async function startBundledRuntime(): Promise<void> {
   setPhase('runtime');
   try {
-    const handles = await startRuntime({ runtimeRoot: runtimeRoot(), dataRoot: dataRoot() });
+    const resolved = await resolveDatabasePlan();
+    if (resolved.plan.kind === 'ask') {
+      // 库在哪还没定就 initdb，等于在错的地方建一个空集群：停在表单，先让作者答这一题。
+      startup.needsDatabaseChoice = true;
+      startup.databaseNote =
+        resolved.plan.suggested === 'external'
+          ? `检测到 ${DEFAULT_TARGET.host}:${String(DEFAULT_TARGET.port)} 上有 PostgreSQL 在听，很可能就是你一直在用的那个库。`
+          : '没有检测到可连接的 PostgreSQL 实例，建议用随包数据库。';
+      pushStartup();
+      return;
+    }
+    if (resolved.plan.kind === 'error') {
+      throw Object.assign(new Error(resolved.plan.reason), { code: 'E_PG_TARGET' });
+    }
+
+    const target = resolved.plan.kind === 'external' ? resolved.plan.target : null;
+    externalPassword = resolved.password ?? '';
+    externalDatabaseUser = target?.user ?? 'postgres';
+    externalDatabaseName = target?.database ?? 'novel_agent';
+    startup.databaseSource = resolved.plan.kind;
+    startup.databaseNote =
+      target === null
+        ? '使用随包数据库（本应用自己 initdb 的独立集群）'
+        : `附着本机已有实例：${target.host}:${String(target.port)}/${target.database}`;
+
+    const handles = await startRuntime({
+      runtimeRoot: runtimeRoot(),
+      dataRoot: dataRoot(),
+      ...(target === null ? {} : { postgres: { mode: 'external' as const, target } }),
+    });
     runtime = handles;
     tRuntimeReadyMs = Date.now() - startedAt;
     startup.degraded = [...handles.degraded];
@@ -270,7 +477,11 @@ async function startBundledRuntime(): Promise<void> {
     setStep(
       'database',
       'done',
-      handles.initdbRan ? `${String(handles.initdbMs ?? 0)} ms（首次初始化）` : '复用已有数据目录',
+      handles.pgSource === 'external'
+        ? `PostgreSQL ${handles.externalIdentity?.version ?? '?'}（附着，本应用不停它）`
+        : handles.initdbRan
+          ? `${String(handles.initdbMs ?? 0)} ms（首次初始化）`
+          : '复用已有数据目录',
     );
     setStep('service', 'active');
     setPhase('service');
@@ -280,11 +491,17 @@ async function startBundledRuntime(): Promise<void> {
       initdbRan: handles.initdbRan,
       initdbMs: handles.initdbMs,
       degraded: handles.degraded,
+      pgSource: handles.pgSource,
+      database: handles.pgSource === 'external' ? (handles.externalIdentity?.database ?? null) : handles.pgDataDir,
       error: null,
     };
 
-    // 运行时就绪后才有业务库：首次启动建库，再拉真实服务（服务自己跑迁移与对账）。
-    dbCreated = await ensureDatabase({ pgRoot: handles.pgRoot, port: handles.ports.pg, name: "novel_agent" });
+    // 运行时就绪后才有业务库：随包模式首次启动建库；附着模式库必须已存在（附着时已自证），
+    // 再建一次会用错身份连 postgres 库、还可能把人家的库名规则带偏。
+    dbCreated =
+      target === null
+        ? await ensureDatabase({ pgRoot: handles.pgRoot, port: handles.ports.pg, name: externalDatabaseName })
+        : false;
     const upgradeBackup = await backupBeforeUpgrade(handles);
     if (upgradeBackup !== null) {
       setStep('database', 'done', `升级前备份：${basename(upgradeBackup)}`);
@@ -299,6 +516,12 @@ async function startBundledRuntime(): Promise<void> {
       log: (line) => console.log(`[desktop] ${line}`),
     });
     service = started;
+    backendRunning = true;
+    if (quitting) {
+      // 退出和启动撞车：刚拉起来的服务与运行时立刻就地拆掉，别留一个没人管的子进程。
+      await stopBackend();
+      return;
+    }
     tServiceReadyMs = Date.now() - startedAt;
     setStep('service', 'done', `${String(started.readyMs)} ms`);
     // 服务已就绪（迁移成功）才记版本；迁移失败不写，下次启动会重新备份再试。
@@ -334,6 +557,8 @@ async function startBundledRuntime(): Promise<void> {
         initdbRan: false,
         initdbMs: null,
         degraded: [],
+        pgSource: startup.databaseSource === 'external' ? 'external' : 'bundled',
+        database: null,
         error: message,
       };
     }
@@ -449,23 +674,32 @@ void app.whenReady().then(() => {
     app.exit(0);
   });
   app.on('window-all-closed', () => {
-    app.quit();
+    // 有托盘时窗口关闭在 'close' 里被拦成隐藏，这里只兜「没有托盘」（图标缺失或 spike）的情况。
+    if (tray === null) app.quit();
   });
   // 退出前必须把运行时停干净：同步阻塞 stop 会让 quit 卡住，直接放行又会留下孤儿 postmaster，
-  // 所以 preventDefault → stop → app.exit（stop 幂等，spike 收尾已停过时这里立刻返回）。
+  // 所以 preventDefault → stopBackend → app.exit（stop 幂等，spike 收尾已停过时这里立刻返回）。
   app.on('before-quit', (event) => {
-    const stoppingService = service;
-    const stoppingRuntime = runtime;
-    if (stoppingService === null && stoppingRuntime === null) return;
+    quitting = true;
+    if (!backendRunning && service === null && runtime === null) return;
     event.preventDefault();
-    service = null;
-    runtime = null;
-    void Promise.allSettled([
-      stoppingService?.stop() ?? Promise.resolve(),
-      stoppingRuntime?.stop() ?? Promise.resolve(),
-    ]).then(() => {
+    void stopBackend().then(() => {
       app.exit(0);
     });
+  });
+  app.on('will-quit', () => {
+    globalShortcut.unregisterAll();
+    tray?.destroy();
+    tray = null;
+  });
+
+  // 页内关闭按钮与「完全退出」：前者拆后端留壳（下次秒开），后者走正常退出流程。
+  ipcMain.on('novel:close-to-tray', () => {
+    void closeToTray();
+  });
+  ipcMain.on('novel:quit-app', () => {
+    quitting = true;
+    app.quit();
   });
 
   startup.dataRoot = dataRoot();
@@ -506,6 +740,46 @@ void app.whenReady().then(() => {
     beginRuntime();
   });
 
+  /**
+   * 首启表单保存库来源；返回给用户看的错误文字，成功返回 null。
+   *
+   * 密码只在表单真填了的时候写 DPAPI 密文——改主机名不该把已存的密码清掉；
+   * 表单填了空串则视为「这个实例不要密码」并删除密文。
+   */
+  ipcMain.handle('novel:save-database', async (_event, payload: unknown): Promise<string | null> => {
+    const raw = (payload ?? {}) as Record<string, unknown>;
+    const database = normalizeDatabaseConfig({
+      source: raw.source === 'bundled' ? 'bundled' : 'external',
+      host: raw.host,
+      port: raw.port,
+      user: raw.user,
+      database: raw.database,
+    });
+    if (database === undefined) return '库来源没能识别，请检查填写';
+
+    const check = planDatabaseSource({
+      saved: database,
+      // 借这条判定校验字段完整性；此处不让它去猜「该不该问」，所以把「已有集群」当真。
+      bundledClusterExists: true,
+      defaultPortReachable: false,
+    });
+    if (check.kind === 'error') return check.reason;
+    if (check.kind === 'ask') return '库来源填写不完整';
+
+    writeDesktopConfig(desktopConfigPath(), { database });
+    if (database.source === 'external' && typeof raw.password === 'string') {
+      try {
+        await saveDatabasePassword(dbCredentialPath(), cipher, raw.password);
+      } catch (error) {
+        // 存不下不阻断启动：连接参数已落盘，真需要密码时 PG 会报认证失败，那条有明确恢复路径。
+        console.warn(`[desktop] 数据库密码未保存：${(error as Error).message}`);
+      }
+    }
+    startup.needsDatabaseChoice = false;
+    beginRuntime();
+    return null;
+  });
+
   // 运行时与窗口并行起：窗口先显示进度，PG/Redis 就绪后状态页再翻成 ok。
   // 首次启动先让用户确认数据目录；spike/已有库/环境变量直接启动。
   if (withRuntime && !startup.needsDataRootChoice) {
@@ -528,6 +802,16 @@ void app.whenReady().then(() => {
   });
 
   mainWindow = window;
+  // 关闭 = 收回托盘 + 拆后端。没有托盘时（图标缺失或 spike）不拦，否则窗口会关不掉。
+  window.on('close', (event) => {
+    if (quitting || spike || tray === null) return;
+    event.preventDefault();
+    void closeToTray();
+  });
+  if (!spike) {
+    setupTray();
+    setupGlobalShortcut();
+  }
   window.webContents.on('did-finish-load', () => {
     if (tWindowLoadedMs === null) {
       // 第一次载入 = 启动页：先画步骤，再按 300ms 节拍推进；UI 载入后停止推送。

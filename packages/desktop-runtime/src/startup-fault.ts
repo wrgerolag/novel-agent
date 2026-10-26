@@ -7,7 +7,17 @@
  * 新增抛错点时必须同步这里的用例，否则该故障会落到 `unknown` 而丢掉恢复路径。
  */
 
-export type FaultKind = 'port_exhausted' | 'disk_full' | 'init_timeout' | 'unknown';
+export type FaultKind =
+  | 'port_exhausted'
+  | 'disk_full'
+  | 'init_timeout'
+  // 附着外部实例（ADR-21 改向）独有的五类：可恢复路径互不相同，合成一条等于让作者自己猜。
+  | 'db_target'
+  | 'db_connect'
+  | 'db_no_db'
+  | 'db_mismatch'
+  | 'db_extension'
+  | 'unknown';
 
 export interface StartupFault {
   /** 面向作者的文案（一句）。 */
@@ -53,6 +63,63 @@ export function classifyStartupError(error: unknown): StartupFault {
       title: `数据目录所在磁盘空间不足（首次初始化至少需要 ${String(Math.round(FIRST_LAUNCH_MIN_FREE_BYTES / 1048576))} MB）`,
       detail,
       recovery: '清理该盘空间，或在设置里把数据目录换到剩余空间充足的盘，然后点「重试启动」。',
+      retryable: true,
+    };
+  }
+
+  // 附着外部实例的故障按 `external-pg` 抛出的 code 分流（错误码是抛错点显式带的，
+  // 不是从文案里猜的）；「连不上」的报错里常带 timeout 字样，必须排在下面的超时分类之前。
+  // 参数本身就没填对：还没发起连接，谈不上「服务挂了」。
+  if (code === 'E_PG_TARGET') {
+    return {
+      kind: 'db_target',
+      title: '数据库连接参数填得不对',
+      detail,
+      recovery:
+        '检查设置里的主机、端口、用户名与库名：端口要在 1–65535 之间，各项都不能留空或以 - 开头。' +
+        '改好后点「重试启动」。',
+      retryable: true,
+    };
+  }
+  if (code === 'E_PG_UNREACHABLE' || code === 'E_PG_AUTH' || code === 'E_PG_CONNECT') {
+    return {
+      kind: 'db_connect',
+      title: '连不上你指定的 PostgreSQL',
+      detail,
+      recovery:
+        '确认该实例正在运行且端口正确（默认 5432），并在设置里重填用户名与密码；' +
+        '不想维护两套库时也可以改回「随包数据库」，由本应用自己起一个实例。',
+      retryable: true,
+    };
+  }
+  if (code === 'E_PG_NO_DB') {
+    return {
+      kind: 'db_no_db',
+      title: '那个实例上没有这本书库',
+      detail,
+      recovery:
+        '在设置里改成正确的库名，或先建库（仓库内 `pnpm db:init`）；' +
+        '想让本应用自己建一套库就改回「随包数据库」。',
+      retryable: true,
+    };
+  }
+  if (code === 'E_PG_MISMATCH') {
+    return {
+      kind: 'db_mismatch',
+      title: '连到的库和设置里写的不是同一个',
+      detail,
+      recovery: '检查设置里的库名与连接地址——很可能连到了另一份同名库。确认后再点「重试启动」。',
+      retryable: true,
+    };
+  }
+  if (code === 'E_PG_EXTENSION') {
+    return {
+      kind: 'db_extension',
+      title: '那个实例缺向量检索需要的扩展',
+      detail,
+      recovery:
+        '在该实例上安装 pgvector（以及 pg_trgm、pgcrypto）后重试；' +
+        '或者改回「随包数据库」——随包那份已经带了这三个扩展。',
       retryable: true,
     };
   }

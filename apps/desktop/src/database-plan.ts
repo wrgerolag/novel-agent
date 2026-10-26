@@ -1,0 +1,111 @@
+/**
+ * 桌面版库来源的判定（纯函数，main.ts 只负责执行它的结论）。
+ *
+ * 规则按「先不骗人」排序：
+ * 1. 显式配置（或 `NOVEL_DATABASE_URL`）说用哪个就用哪个；
+ * 2. 已有随包集群（`pgdata/PG_VERSION`）时装到没打过照面的外部实例上是危险的，
+ *    继续用随包，不再打扰；
+ * 3. 两者都没有 → **问一次**，默认项由「默认端口上有没有东西在听」决定。
+ *
+ * 绝不「探测到外部实例就自动切过去」：连接串猜错一次的后果是用户以为书丢了。
+ */
+import type { DatabaseConfig } from './desktop-config';
+import type { ExternalPgTarget } from '@novel/desktop-runtime';
+
+export type DatabasePlan =
+  | { readonly kind: 'external'; readonly target: ExternalPgTarget }
+  | { readonly kind: 'bundled' }
+  | { readonly kind: 'ask'; readonly suggested: 'external' | 'bundled'; readonly prefill: ExternalPgTarget }
+  /** 显式指令本身写错了：必须停下来报原因，不能回落到随包（那会 initdb 出一个没人要的集群）。 */
+  | { readonly kind: 'error'; readonly reason: string };
+
+/** 首启表单的默认值：与 `.env` 的开发实例同源（回环 + 5432 + postgres + novel_agent）。 */
+export const DEFAULT_TARGET: ExternalPgTarget = {
+  host: '127.0.0.1',
+  port: 5432,
+  user: 'postgres',
+  database: 'novel_agent',
+};
+
+/**
+ * 解析 `postgres://user:pass@host:port/db`。
+ *
+ * 只接受这个形状；`postgresql://`、Unix socket、`?sslmode=` 之类一律判为不可用并说明原因，
+ * 免得主进程拿着半截参数去连一个并不是用户想要的实例。
+ */
+export function parseDatabaseUrl(url: string): { readonly target: ExternalPgTarget } | { readonly error: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return { error: '连接串不是合法 URL' };
+  }
+  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+    return { error: `连接串协议应为 postgres://（当前 ${parsed.protocol}）` };
+  }
+  const database = decodeURIComponent(parsed.pathname.replace(/^\//u, ''));
+  const host = parsed.hostname;
+  const user = decodeURIComponent(parsed.username);
+  if (host === '' || user === '' || database === '') {
+    return { error: '连接串缺少主机、用户名或库名' };
+  }
+  const port = parsed.port === '' ? 5432 : Number(parsed.port);
+  const target: ExternalPgTarget = {
+    host,
+    port,
+    user,
+    database,
+    ...(parsed.password === '' ? {} : { password: decodeURIComponent(parsed.password) }),
+  };
+  return { target };
+}
+
+export interface DatabasePlanInput {
+  /** `desktop-config.json` 里的 database 块；没写过就显式传 undefined。 */
+  readonly saved: DatabaseConfig | undefined;
+  /** `NOVEL_DATABASE_URL`：开发与冒烟脚本用它绕开向导。 */
+  readonly envUrl?: string | null;
+  /** 数据目录下已有随包集群。 */
+  readonly bundledClusterExists: boolean;
+  /** 默认端口（5432）上有东西在听。 */
+  readonly defaultPortReachable: boolean;
+}
+
+/** 补齐表单缺省：只填了 host 也能启动（port/user/database 走默认值）。 */
+function withDefaults(
+  saved: NonNullable<DatabasePlanInput['saved']>,
+): ExternalPgTarget | null {
+  const host = saved.host ?? DEFAULT_TARGET.host;
+  const port = saved.port ?? DEFAULT_TARGET.port;
+  const user = saved.user ?? DEFAULT_TARGET.user;
+  const database = saved.database ?? DEFAULT_TARGET.database;
+  if (host === '' || user === '' || database === '') return null;
+  return { host, port, user, database };
+}
+
+export function planDatabaseSource(input: DatabasePlanInput): DatabasePlan {
+  const envUrl = input.envUrl ?? '';
+  if (envUrl !== '') {
+    const parsed = parseDatabaseUrl(envUrl);
+    return 'error' in parsed ? { kind: 'error', reason: `NOVEL_DATABASE_URL：${parsed.error}` } : { kind: 'external', target: parsed.target };
+  }
+
+  if (input.saved?.source === 'bundled') return { kind: 'bundled' };
+  if (input.saved?.source === 'external') {
+    const target = withDefaults(input.saved);
+    // 选了外部却填不全：停下来问，绝不悄悄改用随包集群——那会新建一个空库，
+    // 用户的书还在原处，界面却像丢了档。
+    if (target === null) {
+      return { kind: 'error', reason: '配置里选择了「本机已有的 PostgreSQL」，但主机/用户名/库名不完整' };
+    }
+    return { kind: 'external', target };
+  }
+
+  // 没写过配置：已有的随包集群优先沿用，否则才问。
+  if (input.bundledClusterExists) return { kind: 'bundled' };
+  return {
+    kind: 'ask',
+    suggested: input.defaultPortReachable ? 'external' : 'bundled',
+    prefill: DEFAULT_TARGET,
+  };
+}

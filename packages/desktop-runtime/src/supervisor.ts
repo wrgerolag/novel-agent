@@ -1,10 +1,13 @@
 /**
- * 随包运行时生命周期（S3-APP-01 的地基）：首启 initdb → 起 PG → 起 Redis → 探活 → 反序停止。
+ * 运行时生命周期（S3-APP-01 的地基）：PG（随包 initdb 起停 **或** 附着已有实例）→ 起 Redis → 探活 → 反序停止。
  *
  * 三条硬约束（来自 ADR-21 / QA 纪律）：
- * 1. 只操作**调用方给的数据目录**（%LOCALAPPDATA%/novel-agent 或其临时替身），
+ * 1. 随包模式只操作**调用方给的数据目录**（%LOCALAPPDATA%/novel-agent 或其临时替身），
  *    绝不引用系统 PG 的数据目录，也不注册 Windows 服务；
- * 2. 端口一律经 `planPorts()` 决定（默认 5432/6379，被占按阶梯降级，永不选 QA 预留的 5433/6380）；
+ *    附着模式（ADR-21 改向）只经 TCP 连用户的实例，**永不 `pg_ctl stop` 别人的 postmaster**
+ *    ——数据目录归人家，本应用只有读写的份。
+ * 2. 随包端口一律经 `planPorts()` 决定（默认 5432/6379，被占按阶梯降级，永不选 QA 预留的 5433/6380）；
+ *    附着模式不占 PG 端口（用户实例已经在上面），Redis 仍走阶梯；
  * 3. 停止顺序与启动相反，且在 finally 里做，避免「起了一半」把端口和 AOF 目录留在现场。
  *
  * 依赖只有 Node 内置模块 + 随包二进制，故 Electron 主进程可直接引用（见 apps/desktop）。
@@ -28,6 +31,12 @@ import {
   toCygdrivePath,
 } from './plan';
 import { assertFreeSpaceForInit, freeBytesFromStatfs } from './startup-fault';
+import {
+  attachExternalPostgres,
+  probeTcpOpen,
+  type ExternalPgIdentity,
+  type ExternalPgTarget,
+} from './external-pg';
 
 const execFileAsync = promisify(execFile);
 
@@ -38,10 +47,23 @@ export interface RuntimeLayout {
   readonly dataRoot: string;
 }
 
+/** PG 从哪来：随包集群（initdb + pg_ctl）或本机已有实例（只连不停）。 */
+export type PgSource = 'bundled' | 'external';
+
+/** `startRuntime` 的 PG 来源选择；缺省是随包，保证既有调用方与测试语义不变。 */
+export type PostgresSourceOption =
+  | { readonly mode: 'bundled' }
+  | { readonly mode: 'external'; readonly target: ExternalPgTarget };
+
 export interface StartRuntimeOptions extends RuntimeLayout {
   /** 开发/测试替身：用已安装的 PG/Redis 取代随包目录（不改变数据目录纪律）。 */
   readonly pgRootOverride?: string;
   readonly redisRootOverride?: string;
+  /**
+   * PG 来源（ADR-21 改向）。附着模式下 `runtimeRoot` 里的 PG 只用来出 `psql.exe`
+   * 跑自证与备份，不 initdb、不起停。
+   */
+  readonly postgres?: PostgresSourceOption;
   /** 端口探测注入点（默认真 bind 探测）。 */
   readonly probePort?: (port: number) => Promise<boolean>;
   readonly log?: (line: string) => void;
@@ -52,6 +74,7 @@ export interface StartRuntimeOptions extends RuntimeLayout {
 }
 
 export interface RuntimeHandles {
+  readonly pgSource: PgSource;
   readonly ports: Readonly<{ pg: number; redis: number }>;
   readonly degraded: readonly { readonly service: 'pg' | 'redis'; readonly from: number; readonly to: number }[];
   readonly initdbRan: boolean;
@@ -63,6 +86,12 @@ export interface RuntimeHandles {
   /** 实际使用的 PG 根目录（随包或 override），供建库/迁移调用同源 psql。 */
   readonly pgRoot: string;
   readonly pgLogFile: string;
+  /** 附着模式下目标实例的自证结果（库名/端口/数据目录/版本/扩展）；随包模式为 null。 */
+  readonly externalIdentity: ExternalPgIdentity | null;
+  /**
+   * 反序停止。附着模式只停本应用起的 Redis，并**断言外部实例仍然可连**——
+   * 「没把用户的库带走」要的是证据，不是「我们没调用 stop」这个声明。
+   */
   stop(): Promise<void>;
 }
 
@@ -194,23 +223,30 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
     options.freeBytesAt ?? (async (dir: string) => freeBytesFromStatfs(await statfs(dir)));
   const { pgRoot, redisRoot } = resolveBin(options);
   const dirs = dataDirs(options.dataRoot);
+  const pgSource: PgSource = options.postgres?.mode === 'external' ? 'external' : 'bundled';
+  const externalTarget = options.postgres?.mode === 'external' ? options.postgres.target : null;
 
   /**
    * ①「任一步失败不留半成品数据目录」的前提是**分得清是谁建的**：
    * 只回收本次运行新出现的目录，作者已有的目录与其中内容一律不碰（他可能把数据目录指到别处）。
+   * 附着模式不建 `pgdata`——那个目录属于随包实例，留着会让下次切回随包时误判「已有库」。
    */
+  const wantedDirs =
+    pgSource === 'external'
+      ? [dirs.redisData, dirs.backups, dirs.logs]
+      : [dirs.pgData, dirs.redisData, dirs.backups, dirs.logs];
   const dataRootPreexisted = existsSync(options.dataRoot);
-  const createdDirs = [dirs.pgData, dirs.redisData, dirs.backups, dirs.logs].filter(
-    (dir) => !existsSync(dir),
-  );
-  for (const dir of [dirs.pgData, dirs.redisData, dirs.backups, dirs.logs]) {
+  const createdDirs = wantedDirs.filter((dir) => !existsSync(dir));
+  for (const dir of wantedDirs) {
     mkdirSync(dir, { recursive: true });
   }
 
   const busy = new Set<number>();
   // 候选集合同样来自 PORT_LADDER（含 QA 预留口的占用探测），不另写一份端口清单。
+  // 附着模式**不探 PG 阶梯**：本应用不会 bind 任何 PG 端口，探了反而把用户实例占用的端口
+  // 记成「需要降级」，往首启向导里塞一条不存在的端口调整通知。
   const candidates = new Set<number>([
-    ...PORT_LADDER.pg,
+    ...(pgSource === 'external' ? [] : PORT_LADDER.pg),
     ...PORT_LADDER.redis,
     QA_RESERVED_PORTS.pg,
     QA_RESERVED_PORTS.redis,
@@ -219,41 +255,64 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
     if (!(await probe(port))) busy.add(port);
   }
   const portPlan = planPorts(busy);
-  if (portPlan.blocked.length > 0) {
-    throw new Error(`端口阶梯耗尽：${portPlan.blocked.join('、')}（请释放端口后重试）`);
+  // 附着模式下 PG 端口归用户的实例，阶梯耗尽与它无关；只有 Redis 耗尽才该停在提示页。
+  const blocked =
+    pgSource === 'external' ? portPlan.blocked.filter((kind) => kind !== 'pg') : portPlan.blocked;
+  if (blocked.length > 0) {
+    throw new Error(`端口阶梯耗尽：${blocked.join('、')}（请释放端口后重试）`);
   }
+  const pgPort = externalTarget === null ? portPlan.pg : externalTarget.port;
 
   const pgLogFile = join(dirs.logs, 'postgres.log');
   let initdbRan = false;
   let initdbMs: number | null = null;
   let redisChild: ChildProcess | null = null;
+  let externalIdentity: ExternalPgIdentity | null = null;
+  let externalDatabaseUrl = '';
 
   try {
-    // 1) 首次 initdb（已有 PG_VERSION 即复用数据目录；升级不清库）
-    if (!existsSync(join(dirs.pgData, 'PG_VERSION'))) {
-      // S3-APP-01 ④：磁盘不足要在 initdb 之前拦住——写满时 initdb 会留下半套目录，
-      // 下一轮因 PG_VERSION 已存在而跳过初始化，变成「库里缺系统表」的更难解释的故障。
-      assertFreeSpaceForInit({ dir: dirs.pgData, freeBytes: await freeBytesAt(dirs.pgData) });
-      const startedAt = Date.now();
-      await run(join(pgRoot, 'bin', 'initdb.exe'), [
-        '-D',
-        dirs.pgData,
-        '-U',
-        'postgres',
-        '--auth=trust',
-        '--encoding=UTF8',
-        '--locale=C',
-      ]);
-      appendFileSync(join(dirs.pgData, 'postgresql.conf'), `\n${firstLaunchPostgresConf(portPlan.pg)}\n`, 'utf8');
-      initdbRan = true;
-      initdbMs = Date.now() - startedAt;
-      log(`initdb 完成：${String(initdbMs)}ms`);
-    }
+    if (externalTarget === null) {
+      // 1) 首次 initdb（已有 PG_VERSION 即复用数据目录；升级不清库）
+      if (!existsSync(join(dirs.pgData, 'PG_VERSION'))) {
+        // S3-APP-01 ④：磁盘不足要在 initdb 之前拦住——写满时 initdb 会留下半套目录，
+        // 下一轮因 PG_VERSION 已存在而跳过初始化，变成「库里缺系统表」的更难解释的故障。
+        assertFreeSpaceForInit({ dir: dirs.pgData, freeBytes: await freeBytesAt(dirs.pgData) });
+        const startedAt = Date.now();
+        await run(join(pgRoot, 'bin', 'initdb.exe'), [
+          '-D',
+          dirs.pgData,
+          '-U',
+          'postgres',
+          '--auth=trust',
+          '--encoding=UTF8',
+          '--locale=C',
+        ]);
+        appendFileSync(join(dirs.pgData, 'postgresql.conf'), `\n${firstLaunchPostgresConf(pgPort)}\n`, 'utf8');
+        initdbRan = true;
+        initdbMs = Date.now() - startedAt;
+        log(`initdb 完成：${String(initdbMs)}ms`);
+      }
 
-    // 2) PG：pg_ctl 子进程起停（不注册服务）
-    await runPgCtl(join(pgRoot, 'bin', 'pg_ctl.exe'), ['-D', dirs.pgData, '-l', pgLogFile, '-w', 'start']);
-    const ready = await run(join(pgRoot, 'bin', 'pg_isready.exe'), ['-h', '127.0.0.1', '-p', String(portPlan.pg)]);
-    if (!/accepting connections/u.test(ready)) throw new Error(`pg_isready 未接受连接：${ready.trim()}`);
+      // 2) PG：pg_ctl 子进程起停（不注册服务）
+      await runPgCtl(join(pgRoot, 'bin', 'pg_ctl.exe'), ['-D', dirs.pgData, '-l', pgLogFile, '-w', 'start']);
+      const ready = await run(join(pgRoot, 'bin', 'pg_isready.exe'), [
+        '-h',
+        '127.0.0.1',
+        '-p',
+        String(pgPort),
+      ]);
+      if (!/accepting connections/u.test(ready)) throw new Error(`pg_isready 未接受连接：${ready.trim()}`);
+    } else {
+      // 2') 附着：不 initdb、不起停，连上去并把「连到的确实是这个库」读回来。
+      const attached = await attachExternalPostgres(externalTarget, {
+        psqlPath: join(pgRoot, 'bin', 'psql.exe'),
+      });
+      externalIdentity = attached.identity;
+      externalDatabaseUrl = attached.databaseUrl;
+      log(
+        `附着外部 PG：${externalTarget.host}:${String(pgPort)} / ${attached.identity.database}（PostgreSQL ${attached.identity.version}）`,
+      );
+    }
 
     // 3) Redis：conf 里的 dir 必须是 cygwin 可识别的 /cygdrive 形态
     const redisConf = join(dirs.redisData, 'redis.conf');
@@ -276,6 +335,18 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
           failures.push(`redis: ${(error as Error).message}`);
         });
         if (redisChild !== null && redisChild.exitCode === null) redisChild.kill();
+        if (externalTarget !== null) {
+          // 附着模式的收尾：**不发** pg_ctl。这里只把「外部实例还在不在」记成诊断信息——
+          // 它不归本应用管，停了它也不是本应用的错，抛出来只会把退出流程变成一次误报。
+          const stillUp = await probeTcpOpen(externalTarget.host, pgPort, 2_000);
+          log(
+            stillUp
+              ? `收尾：跳过 pg_ctl stop，附着实例 ${externalTarget.host}:${String(pgPort)} 仍在运行`
+              : `收尾：跳过 pg_ctl stop，但附着实例 ${externalTarget.host}:${String(pgPort)} 已不可达（非本应用所停）`,
+          );
+          if (failures.length > 0) log(`停止过程走了降级路径：${failures.join(' ｜ ')}`);
+          return;
+        }
         const stopArgs = (mode: string): string[] => ['-D', dirs.pgData, '-m', mode, '-w', 'stop'];
         try {
           await runPgCtl(join(pgRoot, 'bin', 'pg_ctl.exe'), stopArgs('fast'));
@@ -286,9 +357,9 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
           });
         }
         // 最终校验而不是「调用了就算停过」：ADR-15 的「退出无残留」要的是端口真的释放。
-        if (!(await probe(portPlan.pg))) {
+        if (!(await probe(pgPort))) {
           throw new Error(
-            `pg_ctl stop 之后端口 ${String(portPlan.pg)} 仍被占用，postmaster 未退出${failures.length === 0 ? '' : `（${failures.join(' ｜ ')}）`}`,
+            `pg_ctl stop 之后端口 ${String(pgPort)} 仍被占用，postmaster 未退出${failures.length === 0 ? '' : `（${failures.join(' ｜ ')}）`}`,
           );
         }
         if (failures.length > 0) log(`停止过程走了降级路径：${failures.join(' ｜ ')}`);
@@ -297,26 +368,34 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
     };
 
     return {
-      ports: { pg: portPlan.pg, redis: portPlan.redis },
-      degraded: portPlan.degraded,
+      pgSource,
+      ports: { pg: pgPort, redis: portPlan.redis },
+      degraded: pgSource === 'external' ? portPlan.degraded.filter((item) => item.service === 'redis') : portPlan.degraded,
       initdbRan,
       initdbMs,
-      databaseUrl: `postgres://postgres@127.0.0.1:${String(portPlan.pg)}/novel_agent`,
+      databaseUrl:
+        externalTarget === null
+          ? `postgres://postgres@127.0.0.1:${String(pgPort)}/novel_agent`
+          : externalDatabaseUrl,
       redisUrl: `redis://127.0.0.1:${String(portPlan.redis)}/0`,
-      pgDataDir: dirs.pgData,
+      // 附着模式下这里放**远端**的数据目录（只供展示与备份定位）；本应用不往里写，也不据它判回收。
+      pgDataDir: pgSource === 'external' ? (externalIdentity?.dataDirectory ?? '') : dirs.pgData,
       redisDataDir: dirs.redisData,
       pgRoot,
       pgLogFile,
+      externalIdentity,
       stop,
     };
   } catch (error) {
     // 起了一半必须反序回滚：Redis → PG；PG 停不下来也要把原因带出去。
     await shutdownRedis(portPlan.redis).catch(() => undefined);
     if (redisChild !== null && redisChild.exitCode === null) redisChild.kill();
-    try {
-      await runPgCtl(join(pgRoot, 'bin', 'pg_ctl.exe'), ['-D', dirs.pgData, '-m', 'immediate', '-w', 'stop']);
-    } catch {
-      /* 首次 initdb 失败等场景 PG 本就没起，忽略停止错误 */
+    if (externalTarget === null) {
+      try {
+        await runPgCtl(join(pgRoot, 'bin', 'pg_ctl.exe'), ['-D', dirs.pgData, '-m', 'immediate', '-w', 'stop']);
+      } catch {
+        /* 首次 initdb 失败等场景 PG 本就没起，忽略停止错误 */
+      }
     }
     const logTail = existsSync(pgLogFile) ? readFileSync(pgLogFile, 'utf8').split('\n').slice(-5).join(' / ') : '';
     // ①：本轮没跑成 initdb 就失败 → 回收本次新建的目录，不留半成品。

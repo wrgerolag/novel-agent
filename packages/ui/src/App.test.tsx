@@ -176,4 +176,33 @@ describe('S1-UI-01 无障碍与键盘流程', () => {
     });
     expect(container.textContent).toContain('模型设置已保存');
   });
+
+  it('Electron 桥在时顶栏出现「关闭 / 退出」并转发给壳；浏览器里两者都不渲染', async () => {
+    const closeToTray = vi.fn();
+    const quitApp = vi.fn();
+    (globalThis as { novelDesktop?: unknown }).novelDesktop = { closeToTray, quitApp };
+    await renderApp();
+
+    const topbarButton = (label: string): HTMLButtonElement | null => {
+      const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('.topbar button'));
+      return buttons.find((button) => button.textContent?.trim() === label) ?? null;
+    };
+    const close = topbarButton('关闭');
+    expect(close).not.toBeNull();
+    await act(async () => {
+      close?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    // 关闭只转发给壳，UI 自己不去调后端接口：停服务与收托盘的次序由主进程定。
+    expect(closeToTray).toHaveBeenCalledTimes(1);
+    expect(quitApp).not.toHaveBeenCalled();
+
+    await act(async () => {
+      root?.unmount();
+      root = null;
+    });
+    delete (globalThis as { novelDesktop?: unknown }).novelDesktop;
+    await renderApp();
+    expect(topbarButton('关闭')).toBeNull();
+    expect(topbarButton('退出')).toBeNull();
+  });
 });

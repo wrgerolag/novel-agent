@@ -12,6 +12,7 @@ import { Button, type ToastMessage } from './components';
 import { AppProviders, type PageCommand } from './context';
 import { CommandPalette, type PaletteCommand } from './features/CommandPalette';
 import { TaskCenterDrawer } from './features/TaskCenterDrawer';
+import { desktopShell } from './lib/desktop-shell';
 import { NAV_PAGES, parseRoute, routeFor, titleFor } from './navigation';
 import { ArchivePage, OutlinePage } from './pages/ArchiveOutlinePages';
 import { BiblePage } from './pages/BiblePage';
@@ -168,6 +169,9 @@ export default function App(): ReactElement {
     }
   };
 
+  // Electron 里才有；浏览器（含 Playwright E2E）打开同一份 UI 时为 null，按钮随之不渲染。
+  const shell = useMemo(() => desktopShell(), []);
+
   return (
     <AppProviders
       setPageCommandProvider={setPageCommandProvider}
@@ -205,6 +209,16 @@ export default function App(): ReactElement {
               <Button size="sm" variant="ghost" onClick={openPalette} aria-label="打开命令面板（Ctrl+K）">
                 命令面板 <span className="kbd" aria-hidden="true">Ctrl K</span>
               </Button>
+              {shell !== null && (
+                <>
+                  <Button size="sm" variant="ghost" onClick={shell.closeToTray} title="窗口收回托盘，同时停止本地服务（数据库不受影响）">
+                    关闭
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={shell.quitApp} title="完全退出应用">
+                    退出
+                  </Button>
+                </>
+              )}
             </div>
           </header>
           <main className="content" id="main-content" tabIndex={-1}>
