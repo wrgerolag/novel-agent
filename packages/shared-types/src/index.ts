@@ -38,6 +38,36 @@ export const RERANK_TIMEOUT_PER_CANDIDATE_MS = 1_500;
 export const RERANK_TIMEOUT_MAX_MS = 120_000;
 
 /**
+ * 单次嵌入请求的超时（`model_configs.capabilities_json.timeout_ms`）。
+ *
+ * 本地 CPU 模型（Ollama qwen3-embedding:4b）一批 32 块、每块 500 字实测要 60–120s，
+ * 沿用 60s 会让整本书卡在「解析完成但向量生成失败」；远端厂商通常 <5s。
+ * 所以缺省按地址判本地/远端，装配侧与设置页共用这一份口径。
+ */
+export const EMBEDDING_TIMEOUT_REMOTE_MS = 60_000;
+export const EMBEDDING_TIMEOUT_LOCAL_MS = 300_000;
+/** 允许设置的范围（秒换算）：下限防手滑填 1s 把嵌入打成必然超时。 */
+export const EMBEDDING_TIMEOUT_MIN_MS = 5_000;
+export const EMBEDDING_TIMEOUT_MAX_MS = 1_800_000;
+
+/** baseUrl 是否指向本机（本地 Ollama / 本地 TEI 都算）。 */
+export function isLocalBaseUrl(baseUrl: string): boolean {
+  const value = baseUrl.trim().toLowerCase();
+  if (value === '') return false;
+  try {
+    const host = new URL(value).hostname;
+    return host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '[::1]' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
+/** 嵌入超时缺省值：本地地址 5 分钟，远端 1 分钟。 */
+export function defaultEmbeddingTimeoutMs(baseUrl: string): number {
+  return isLocalBaseUrl(baseUrl) ? EMBEDDING_TIMEOUT_LOCAL_MS : EMBEDDING_TIMEOUT_REMOTE_MS;
+}
+
+/**
  * 上下文 manifest 的段类型白名单（架构 §9.6 / UI-05「会发送哪些内容」同源）。
  * AI-05 组装器与设置页都从这里取，禁止各写一份。
  */

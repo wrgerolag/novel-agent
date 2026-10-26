@@ -13,6 +13,11 @@ import {
   type EmbeddingProvider,
 } from '@novel/ai-engine';
 import type { KeyVault, RepositorySet } from '@novel/storage';
+import {
+  EMBEDDING_TIMEOUT_MAX_MS,
+  EMBEDDING_TIMEOUT_MIN_MS,
+  defaultEmbeddingTimeoutMs,
+} from '@novel/shared-types';
 
 import { resolveEmbeddingModel } from './resolver';
 
@@ -36,6 +41,24 @@ function declaredDim(config: { capabilities?: Record<string, unknown> | null }):
   return raw;
 }
 
+/**
+ * 单次嵌入请求的超时：`model_configs.capabilities_json.timeout_ms`，与 rerank/chat 同约定。
+ *
+ * 为什么不能写死 60s：本机跑本地嵌入时一批 32 条（每块 500 字）实测就要 60–120s，
+ * 60s 到点就 abort，整本书卡在「解析完成但向量生成失败」。填非法值一律回落到
+ * 「本地 5 分钟 / 远端 1 分钟」，不让一条脏配置把超时变成 0（= 立即失败）。
+ */
+export function embeddingTimeoutMs(
+  capabilities?: Record<string, unknown> | null,
+  baseUrl = '',
+): number {
+  const raw = capabilities?.timeout_ms;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < EMBEDDING_TIMEOUT_MIN_MS) {
+    return defaultEmbeddingTimeoutMs(baseUrl);
+  }
+  return Math.min(raw, EMBEDDING_TIMEOUT_MAX_MS);
+}
+
 export async function resolveEmbeddingProvider(
   repos: RepositorySet | null,
   vault: KeyVault | null,
@@ -57,7 +80,9 @@ export async function resolveEmbeddingProvider(
   }
 
   try {
-    return createEmbeddingProviderFromConfig(resolved.config, resolved.apiKey);
+    return createEmbeddingProviderFromConfig(resolved.config, resolved.apiKey, {
+      timeoutMs: embeddingTimeoutMs(resolved.config.capabilities, resolved.config.baseUrl ?? ''),
+    });
   } catch (error) {
     options.onWarn?.(`嵌入装配失败：${(error as Error).message}`);
     return null;

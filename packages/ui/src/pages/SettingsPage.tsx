@@ -12,12 +12,15 @@
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
 import {
   CONTEXT_SEGMENT_KINDS,
+  EMBEDDING_TIMEOUT_MAX_MS,
+  EMBEDDING_TIMEOUT_MIN_MS,
   RERANK_CANDIDATE_LIMIT_DEFAULT,
   RERANK_CANDIDATE_LIMIT_MAX,
   RERANK_CANDIDATE_LIMIT_MIN,
   RERANK_TIMEOUT_MAX_MS,
   RERANK_TIMEOUT_MIN_MS,
   RERANK_TIMEOUT_PER_CANDIDATE_MS,
+  defaultEmbeddingTimeoutMs,
 } from '@novel/shared-types';
 import {
   api,
@@ -102,6 +105,8 @@ interface ModelDraft {
   latencyMs: number | null;
   /** 仅重排模型使用：送给 cross-encoder 的候选块数（12–100）。 */
   candidateLimit: string;
+  /** 仅嵌入模型使用：单次嵌入请求超时（秒）。本地 CPU 一批 32 块实测 >60s。 */
+  embedTimeoutSec: string;
 }
 
 function defaultModel(): ModelDraft {
@@ -115,6 +120,7 @@ function defaultModel(): ModelDraft {
     status: '',
     latencyMs: null,
     candidateLimit: String(RERANK_CANDIDATE_LIMIT_DEFAULT),
+    embedTimeoutSec: '',
   };
 }
 
@@ -126,6 +132,7 @@ function modelFromSettings(value: unknown, fallback: ModelDraft): ModelDraft {
       ? (row.capabilities as Record<string, unknown>)
       : {};
   const candidateLimit = capabilities.candidateLimit;
+  const timeoutMs = capabilities.timeout_ms;
   return {
     id: '',
     provider: typeof row.provider === 'string' ? row.provider : fallback.provider,
@@ -141,6 +148,10 @@ function modelFromSettings(value: unknown, fallback: ModelDraft): ModelDraft {
         : typeof candidateLimit === 'string' && candidateLimit.trim() !== ''
           ? candidateLimit
           : fallback.candidateLimit,
+    embedTimeoutSec:
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 1000
+        ? String(Math.round(timeoutMs / 1000))
+        : fallback.embedTimeoutSec,
   };
 }
 
@@ -445,6 +456,22 @@ export function SettingsPage(): ReactElement {
             );
           }
         }
+        let embedTimeoutMs: number | null = null;
+        if (kind === 'embedding') {
+          const raw = draft.embedTimeoutSec.trim();
+          if (raw === '') {
+            // 留空 = 按地址自动：本地 300s、远端 60s
+            embedTimeoutMs = defaultEmbeddingTimeoutMs(draft.baseUrl);
+          } else {
+            const seconds = Number(raw);
+            if (!Number.isInteger(seconds) || seconds * 1000 < EMBEDDING_TIMEOUT_MIN_MS) {
+              throw new Error(
+                `嵌入超时至少 ${String(EMBEDDING_TIMEOUT_MIN_MS / 1000)} 秒（本地 CPU 一批 32 块实测 60–120s）`,
+              );
+            }
+            embedTimeoutMs = Math.min(seconds * 1000, EMBEDDING_TIMEOUT_MAX_MS);
+          }
+        }
         saved[kind] = await api.saveModel({
           mode: 'byok',
           provider: draft.provider.trim() === '' ? 'openai-compatible' : draft.provider.trim(),
@@ -455,6 +482,10 @@ export function SettingsPage(): ReactElement {
           // 嵌入维度不在前端写死：装配侧以 chunk_vec 列类型（2560）为准，
           // 前端一旦写错（如 1024）会让提供者在装配阶段被静默降级。
           ...(kind === 'chat' ? { capabilities: { context_len: 128000, file_reference: false } } : {}),
+          // 嵌入超时必须落库：本地模型一批 32 块 >60s，写死 60s 会让整本书卡在「解析完成但向量生成失败」
+          ...(kind === 'embedding' && embedTimeoutMs !== null
+            ? { capabilities: { timeout_ms: embedTimeoutMs } }
+            : {}),
           // 重排超时随候选数给（0.6s/条，至少 15s）：CPU 实测 0.38s/条，
           // 固定 15s 会让默认 50 条（约 20s）必然超时并静默回退 RRF。
           ...(kind === 'rerank'
@@ -853,6 +884,27 @@ export function SettingsPage(): ReactElement {
                               <span className="muted">
                                 送进重排的块数（{RERANK_CANDIDATE_LIMIT_MIN}–{RERANK_CANDIDATE_LIMIT_MAX}）。CPU
                                 实测 50≈49s/查询、30≈30s、20≈20s；越大越准也越慢。
+                              </span>
+                            </div>
+                          ) : null}
+                          {kind === 'embedding' ? (
+                            <div className="field">
+                              <label htmlFor="embedding-timeout">嵌入超时（秒）</label>
+                              <input
+                                id="embedding-timeout"
+                                type="number"
+                                min={EMBEDDING_TIMEOUT_MIN_MS / 1000}
+                                max={EMBEDDING_TIMEOUT_MAX_MS / 1000}
+                                step={1}
+                                value={draft.embedTimeoutSec}
+                                placeholder={String(
+                                  Math.round(defaultEmbeddingTimeoutMs(draft.baseUrl) / 1000),
+                                )}
+                                onChange={(event) => setDraft({ ...draft, embedTimeoutSec: event.target.value })}
+                              />
+                              <span className="muted">
+                                留空按地址自动：本机 300 秒、远端 60 秒。本地 CPU 模型一批 32 块实测
+                                60–120 秒，写死 60 秒会让整本书停在「解析完成但向量生成失败」。
                               </span>
                             </div>
                           ) : null}
