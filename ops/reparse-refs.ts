@@ -56,6 +56,7 @@ interface RefRow extends Record<string, unknown> {
   word_count: number;
   chapter_count: number;
   chunks: number;
+  max_ch_words: number | null;
 }
 
 async function main(): Promise<void> {
@@ -73,29 +74,37 @@ async function main(): Promise<void> {
   const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : Number.MAX_SAFE_INTEGER;
   const onlyRefs = argsOf(argv, 'ref');
 
+  // 口径必须与切章规则同一条：`splitOversizedChapters` 判的是**单章**字数，不是平均每章。
+  // 用平均值会漏掉「整体章数不少、但夹着几章 10 万字」的书（实测漏了 14 本 / 8683 块）。
   const where =
     onlyRefs.length > 0
       ? `r.id = ANY($1::uuid[])`
-      : `r.status = 'ready' AND r.word_count > $1 AND r.word_count / greatest(r.chapter_count, 1) > $1`;
+      : `r.status = 'ready' AND EXISTS (
+           SELECT 1 FROM ref_chapters rc
+            WHERE rc.ref_id = r.id AND rc.role = 'content' AND rc.word_count > $1
+         )`;
   const params = onlyRefs.length > 0 ? [onlyRefs] : [over];
   const picked = await pool.query<RefRow>(
     `SELECT r.id, r.title, r.file_path, r.word_count, r.chapter_count,
-            (SELECT count(*)::int FROM ref_chunks c WHERE c.ref_id = r.id) AS chunks
+            (SELECT count(*)::int FROM ref_chunks c WHERE c.ref_id = r.id) AS chunks,
+            (SELECT max(rc.word_count) FROM ref_chapters rc
+              WHERE rc.ref_id = r.id AND rc.role = 'content') AS max_ch_words
        FROM refs r
       WHERE ${where}
-      ORDER BY r.word_count / greatest(r.chapter_count, 1) DESC`,
+      ORDER BY (SELECT max(rc.word_count) FROM ref_chapters rc
+                 WHERE rc.ref_id = r.id AND rc.role = 'content') DESC NULLS LAST`,
     params,
   );
   const rows = picked.rows.slice(0, limit);
   process.stderr.write(
-    `命中 ${String(rows.length)} 本（口径：每章 >${String(over)} 字${
+    `命中 ${String(rows.length)} 本（口径：有单章 >${String(over)} 字${
       onlyRefs.length > 0 ? ' / --ref 指定' : ''
     }）${dryRun ? '（dry-run，不写库）' : ''}\n`,
   );
   for (const row of rows) {
     process.stderr.write(
-      `  · ${row.title}：${String(row.word_count)} 字 / ${String(row.chapter_count)} 章 = ` +
-        `${String(Math.round(row.word_count / Math.max(1, row.chapter_count)))} 字每章，分块 ${String(row.chunks)}\n`,
+      `  · ${row.title}：${String(row.word_count)} 字 / ${String(row.chapter_count)} 章，` +
+        `最长章 ${String(row.max_ch_words)} 字，分块 ${String(row.chunks)}\n`,
     );
   }
   if (dryRun) {
@@ -207,12 +216,42 @@ async function main(): Promise<void> {
     }
   }
 
+  const leftover = await assertNoOversizedChapters(
+    pool as unknown as { query: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }> },
+    over,
+  );
   await pool.end();
   process.stderr.write(
     `合计：重解析 ${String(reparsed)} 本，重嵌 ${String(reembedded)} 本，失败 ${String(failed)} 本，` +
       `耗时 ${((Date.now() - startedAt) / 1000).toFixed(1)}s\n`,
   );
+  if (leftover.books > 0) {
+    process.stderr.write(
+      `⚠️ 仍有 ${String(leftover.books)} 本存在单章 >${String(over)} 字（最坏 ${String(leftover.worst)} 字）：` +
+        '回退切分未对全部书生效，别当成已完成\n',
+    );
+    process.exitCode = 1;
+  } else if (failed === 0) {
+    process.stderr.write(`✅ 收尾断言通过：库里已无单章 >${String(over)} 字的正文章\n`);
+  }
   if (failed > 0) process.exitCode = 1;
+}
+
+/**
+ * 收尾断言：库里不应再有「单章 > over 字」的正文章。
+ * 返回残留数与最坏值；非 0 说明回退切分没生效（规则或 anchor 出问题），必须查而不是当成完成。
+ */
+async function assertNoOversizedChapters(
+  pool: { query: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }> },
+  over: number,
+): Promise<{ books: number; worst: number }> {
+  const rows = await pool.query<{ books: number; worst: number }>(
+    `SELECT count(DISTINCT rc.ref_id)::int AS books, COALESCE(max(rc.word_count), 0)::int AS worst
+       FROM ref_chapters rc JOIN refs r ON r.id = rc.ref_id
+      WHERE rc.role = 'content' AND rc.word_count > $1 AND r.status = 'ready'`,
+    [over],
+  );
+  return rows.rows[0] ?? { books: 0, worst: 0 };
 }
 
 main().catch((error: unknown) => {
