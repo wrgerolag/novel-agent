@@ -35,6 +35,7 @@ import {
 import { DEFAULT_TARGET, planDatabaseSource, type DatabasePlan } from './database-plan';
 import { loadDatabasePassword, saveDatabasePassword, type StorageCipher } from './db-credential';
 import { prunePreUpgradeBackups } from './desktop-backups';
+import { shouldAskForDataRoot as shouldAskForDataRootMode, shouldStartBackend } from './startup-mode';
 import type { DesktopCloseAction, DesktopDatabaseSource, DesktopInfo } from '@shared';
 
 interface RuntimeStatus {
@@ -93,7 +94,11 @@ interface SpikeReport {
 
 const execFileAsync = promisify(execFile);
 const spike = process.argv.includes('--spike');
-const withRuntime = process.argv.includes('--with-runtime');
+/**
+ * 本次启动是否起后端。判定与理由抽到 `startup-mode.ts` 并有测试钉住——
+ * 这里曾经只认 `--with-runtime`，导致双击启动的安装版根本不跑后端。
+ */
+const withRuntime = shouldStartBackend(process.argv, app.isPackaged);
 /** 快捷启动的全局热键（Win/Linux 为 Ctrl+Alt+N，macOS 为 Cmd+Alt+N）。 */
 const GLOBAL_SHORTCUT = 'CommandOrControl+Alt+N';
 const startedAt = Date.now();
@@ -232,10 +237,13 @@ function persistDataRoot(path: string): void {
 
 /** 首次启动且没有已有库时才停下来让用户选目录；spike / 环境变量 / 已保存配置均直接启动。 */
 function shouldAskForDataRoot(): boolean {
-  if (spike || !withRuntime) return false;
-  if ((process.env.NOVEL_DATA_ROOT ?? '') !== '') return false;
-  if (readDesktopConfig(desktopConfigPath()).dataRoot !== undefined) return false;
-  return !existsSync(join(defaultDataRoot(), 'pgdata'));
+  return shouldAskForDataRootMode({
+    argv: process.argv,
+    isPackaged: app.isPackaged,
+    envRoot: process.env.NOVEL_DATA_ROOT ?? null,
+    savedRoot: readDesktopConfig(desktopConfigPath()).dataRoot ?? null,
+    defaultClusterExists: existsSync(join(defaultDataRoot(), 'pgdata')),
+  });
 }
 
 /** 附着模式下的库密码；只在本进程内存活，交给服务子进程与 pg_dump，不落任何明文文件。 */
@@ -384,7 +392,11 @@ function beginRuntime(): void {
   if (backendRunning || backendPromise !== null) return;
   startup.needsDataRootChoice = false;
   startup.needsDatabaseChoice = false;
-  setStep('data', 'active', dataRoot());
+  // 走到这里数据目录已经定了（配置里、环境变量里、或刚在向导里选的），所以直接标 done。
+  // 早先是在 startRuntime 返回后才标，于是 initdb 那 8 秒全程挂在「准备数据目录」这一行上，
+  // 看起来就是卡在第 1 步。
+  setStep('data', 'done', dataRoot());
+  setStep('database', 'active', '正在确定数据库来源…');
   pushStartup();
   void startBackend();
 }
@@ -486,6 +498,9 @@ async function startBundledRuntime(): Promise<void> {
         resolved.plan.suggested === 'external'
           ? `检测到 ${DEFAULT_TARGET.host}:${String(DEFAULT_TARGET.port)} 上有 PostgreSQL 在听，很可能就是你一直在用的那个库。`
           : '没有检测到可连接的 PostgreSQL 实例，建议用随包数据库。';
+      // 卡点在表单上，就得让进度条上那一行自己说出来——否则界面显示「正在确定数据库来源」
+      // 而实际在等人，读者只会以为程序卡住了。
+      setStep('database', 'active', '等你在下方选择数据库来源');
       pushStartup();
       return;
     }
@@ -521,7 +536,6 @@ async function startBundledRuntime(): Promise<void> {
     };
     tRuntimeReadyMs = Date.now() - startedAt;
     startup.degraded = [...handles.degraded];
-    setStep('data', 'done', dataRoot());
     setStep(
       'database',
       'done',
