@@ -47,6 +47,10 @@
       {
         "from": "../../packages/ui/dist",
         "to": "ui"
+      },
+      {
+        "from": "../../ops/rerank-server.py",
+        "to": "models/rerank-server.py"
       }
     ]
   }

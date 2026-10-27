@@ -217,6 +217,56 @@ describe('DesktopSettingsPanel', () => {
     expect(container.textContent ?? '').not.toContain('本机向量服务');
   });
 
+  it('重排与嵌入分两条显示，并说清是不是本应用起的（只有自己起的才允许停）', async () => {
+    stubBridge(
+      fullBridge({
+        getInfo: async () => ({
+          ...INFO,
+          vector: {
+            state: 'ready',
+            model: 'qwen3-embedding:4b',
+            baseUrl: 'http://127.0.0.1:11434/v1',
+            note: '就绪',
+            seeded: false,
+          },
+          rerank: {
+            state: 'ready',
+            model: 'BAAI/bge-reranker-v2-m3',
+            baseUrl: 'http://127.0.0.1:8090',
+            note: '重排服务已在运行（http://127.0.0.1:8090），不是本应用起的，本应用不会停它。',
+            startedByUs: false,
+          },
+        }),
+      }),
+    );
+    await renderPanel();
+    const text = container.textContent ?? '';
+    expect(text).toContain('本机重排服务');
+    expect(text).toContain('BAAI/bge-reranker-v2-m3 @ http://127.0.0.1:8090');
+    expect(text).toContain('不是本应用起的');
+  });
+
+  it('缺依赖/缺权重时把安装动作显示出来，不停在「失败」两个字上', async () => {
+    stubBridge(
+      fullBridge({
+        getInfo: async () => ({
+          ...INFO,
+          rerank: {
+            state: 'deps_missing',
+            model: 'BAAI/bge-reranker-v2-m3',
+            baseUrl: 'http://127.0.0.1:8090',
+            note: 'pip install fastapi uvicorn sentence-transformers',
+            startedByUs: false,
+          },
+        }),
+      }),
+    );
+    await renderPanel();
+    const text = container.textContent ?? '';
+    expect(text).toContain('Python 缺依赖包');
+    expect(text).toContain('pip install fastapi uvicorn sentence-transformers');
+  });
+
   it('axe 0 critical：这一栏有两个 select 与五个输入框，漏一个标签既有用巡检不会发现', async () => {
     stubBridge(fullBridge());
     await renderPanel();

@@ -8,18 +8,21 @@
  * `--spike` 模式：开窗、采样、写 JSON、自动退出（含停止运行时），便于无人值守测量；
  * 手动运行则常驻，窗口里显示服务子进程与运行时状态。
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
 import {
   LOCAL_EMBEDDING_DEFAULTS,
+  LOCAL_RERANK_DEFAULTS,
   classifyStartupError,
   ensureDatabase,
+  ensureLocalRerankService,
   ensureLocalVectorService,
   localEmbeddingBaseUrl,
+  localRerankBaseUrl,
   probeTcpOpen,
   startRuntime,
   type LocalVectorStatus,
@@ -42,7 +45,13 @@ import { loadDatabasePassword, saveDatabasePassword, type StorageCipher } from '
 import { prunePreUpgradeBackups } from './desktop-backups';
 import { attachDesktopConsole, desktopLogPath } from './desktop-log';
 import { shouldAskForDataRoot as shouldAskForDataRootMode, shouldStartBackend } from './startup-mode';
-import type { DesktopCloseAction, DesktopDatabaseSource, DesktopInfo, DesktopVectorStatus } from '@shared';
+import type {
+  DesktopCloseAction,
+  DesktopDatabaseSource,
+  DesktopInfo,
+  DesktopRerankStatus,
+  DesktopVectorStatus,
+} from '@shared';
 
 interface RuntimeStatus {
   readonly ok: boolean;
@@ -290,16 +299,37 @@ let databaseSnapshot: {
 let closeAction: DesktopCloseAction = 'tray';
 /** 本机向量服务这一步的最新结论（设置页「桌面」分栏读它；未跑过时为 null）。 */
 let vectorSnapshot: DesktopVectorStatus | null = null;
+/** 本机重排服务的结论；与嵌入分两条，因为缺席的后果不同（重排只降精排，嵌入是没语义召回）。 */
+let rerankSnapshot: DesktopRerankStatus | null = null;
+/** 本应用亲手起的重排子进程——只有自己起的才允许自己停（别人的照旧不动）。 */
+let rerankChild: ChildProcess | null = null;
+
+/** 随包重排脚本：打包态在 `resources/models/`，开发态直接用仓库里的 `ops/`。 */
+function rerankScriptPath(): string {
+  if (app.isPackaged) return join(process.resourcesPath, 'models', 'rerank-server.py');
+  return join(__dirname, '..', '..', '..', 'ops', 'rerank-server.py');
+}
+
+async function probeHealth(url: string): Promise<{ ok: boolean; body?: string }> {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(3_000) });
+    const body = await response.text();
+    return { ok: response.ok, body };
+  } catch (error) {
+    return { ok: false, body: (error as Error).message };
+  }
+}
 
 /**
  * 启动即接上本机向量模型：确认 Ollama 在跑且模型已装，就绪且库里一条嵌入配置都没有时
- * 经服务自己的接口补一条**无 Key** 的配置。
+ * 经服务自己的接口补一条**无 Key** 的配置；再看本机重排服务（`rerank-server.py`）——
+ * 不在跑就用自己的 python 起一个。
  *
  * 放在服务就绪之后、且**不排在启动链上等它**：`ollama list` 在 server 没跑时会顺手把
  * server 带起来（本机实测约 4s，冷机器更久），拦在启动链上等于让用户多盯几秒进度条。
  * 失败只记状态——向量缺席时检索按既有口径降级到词法，写作不受影响。
  */
-async function attachLocalVectorServices(apiBase: string): Promise<void> {
+async function attachLocalModelServices(apiBase: string): Promise<void> {
   vectorSnapshot = {
     state: 'probing',
     model: LOCAL_EMBEDDING_DEFAULTS.model,
@@ -307,20 +337,61 @@ async function attachLocalVectorServices(apiBase: string): Promise<void> {
     note: '正在确认本机向量服务…',
     seeded: false,
   };
+  rerankSnapshot = {
+    state: 'failed',
+    model: LOCAL_RERANK_DEFAULTS.model,
+    baseUrl: localRerankBaseUrl(),
+    note: '正在确认本机重排服务…',
+    startedByUs: false,
+  };
   const status: LocalVectorStatus = await ensureLocalVectorService();
-  if (status.state !== 'ready') {
-    vectorSnapshot = { state: status.state, model: status.model, baseUrl: status.baseUrl, note: status.note, seeded: false };
-    console.log(`[desktop] 本机向量服务：${status.note}`);
-    return;
-  }
-  const report = await ensureLocalVectorConfigs({ apiBase, status });
   vectorSnapshot = {
-    state: report.state,
+    state: status.state,
     model: status.model,
     baseUrl: status.baseUrl,
-    note: report.note,
-    seeded: report.action === 'seed' && report.modelId !== null,
+    note: status.note,
+    seeded: false,
   };
+  console.log(`[desktop] 本机向量服务：${status.note}`);
+  // 两条状态都拿到之后才对齐库：重排要先知道服务在不在，才能决定「补写 rerank 行」还是什么都不写。
+  // 8090 上已经有东西就复用（可能是用户自己起的，绝不接管、更不停它）；没有就用自己的 python
+  // 把随包的 `rerank-server.py` 起起来——只有本应用起的那个才记在 rerankChild 里，退出时才允许停。
+  const rerank = await ensureLocalRerankService({
+    scriptPath: rerankScriptPath(),
+    tcpOpen: probeTcpOpen,
+    health: probeHealth,
+    // 先探依赖再起服务：少了包的话服务永远起不来，与其等 180 秒不如当场说清装什么。
+    runChecked: (exe, args) =>
+      execFileAsync(exe, [...args], { encoding: 'utf8', timeout: 60_000, windowsHide: true }).then(
+        () => undefined,
+      ),
+    spawnService: (pythonExe, scriptPath, port) => {
+      const child = spawn(pythonExe, [scriptPath, '--port', String(port)], {
+        cwd: dirname(scriptPath),
+        detached: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      rerankChild = child;
+      child.stdout?.on('data', (chunk: Buffer) => console.log(`[rerank] ${chunk.toString('utf8').trimEnd()}`));
+      child.stderr?.on('data', (chunk: Buffer) => console.log(`[rerank] ${chunk.toString('utf8').trimEnd()}`));
+      return child.pid ?? null;
+    },
+  });
+  rerankSnapshot = {
+    state: rerank.state,
+    model: rerank.model,
+    baseUrl: rerank.baseUrl,
+    note: rerank.note,
+    startedByUs: rerank.startedByUs,
+  };
+  console.log(`[desktop] 本机重排服务：${rerank.note}`);
+
+  const report = await ensureLocalVectorConfigs({ apiBase, status, rerank });
+  vectorSnapshot = { ...vectorSnapshot, seeded: report.action === 'seed' && report.modelId !== null };
+  if (report.rerankNote !== undefined && report.rerankModelId != null) {
+    rerankSnapshot = { ...rerankSnapshot, note: report.rerankNote };
+  }
 }
 
 /** DPAPI 密文与 config 同目录（`%APPDATA%\NovelAgent`）：数据目录是用户自己挑的，凭证不该落那儿。 */
@@ -477,13 +548,32 @@ function startBackend(): Promise<void> {
 async function stopBackend(): Promise<void> {
   const stoppingService = service;
   const stoppingRuntime = runtime;
+  const stoppingRerank = rerankChild;
   service = null;
   runtime = null;
+  rerankChild = null;
   backendRunning = false;
   await Promise.allSettled([
     stoppingService?.stop() ?? Promise.resolve(),
     stoppingRuntime?.stop() ?? Promise.resolve(),
+    // 只停自己起的那一个：8090 上若是用户自己起的重排服务，收进托盘时不能替他把服务关了。
+    stoppingRerank !== null ? stopOwnedRerank(stoppingRerank) : Promise.resolve(),
   ]);
+}
+
+/** python 子进程收尾：先好声好气 kill，5 秒没走再强杀（与 PG 的分步容错同一思路）。 */
+async function stopOwnedRerank(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise<void>((resolve) => {
+    child.once('exit', () => resolve());
+    setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      resolve();
+    }, 5_000);
+  });
+  child.kill();
+  await exited;
+  console.log('[desktop] 已停掉本应用起的重排服务');
 }
 
 /** 升级前备份：版本变化且已有库时先 pg_dump，失败则中止本次升级（不写新版本状态）。 */
@@ -685,7 +775,7 @@ async function startBundledRuntime(): Promise<void> {
     if (mainWindow !== null && !mainWindow.isDestroyed()) void mainWindow.loadURL(started.origin);
     // spike/冒烟是无人值守的测量：不碰模型配置，更不往被测量的库里写行（写进去会污染下一次基线）。
     if (!spike) {
-      void attachLocalVectorServices(started.origin).catch((error: unknown) => {
+      void attachLocalModelServices(started.origin).catch((error: unknown) => {
         // ensure* 内部已把失败压成状态，这里只兜「取不到服务/网络异常」这一层，绝不让它冒到启动链
         const note = `本机向量服务检查异常（不影响写作）：${(error as Error).message}`;
         console.warn(`[desktop] ${note}`);
@@ -853,6 +943,7 @@ function desktopInfo(): DesktopInfo {
     shortcut: GLOBAL_SHORTCUT,
     passwordSaved: existsSync(dbCredentialPath()),
     vector: vectorSnapshot,
+    rerank: rerankSnapshot,
   };
 }
 

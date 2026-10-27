@@ -31,6 +31,15 @@ const VECTOR_LABEL: Record<NonNullable<DesktopInfo['vector']>['state'], string> 
   failed: '检查失败',
 };
 
+/** 重排这条单独一套说法：它缺席只是精排不生效，嵌入缺席才是没有语义召回。 */
+const RERANK_LABEL: Record<NonNullable<DesktopInfo['rerank']>['state'], string> = {
+  ready: '已就绪（不收钱）',
+  not_installed: '未找到 Python',
+  deps_missing: 'Python 缺依赖包',
+  weights_missing: '缺模型权重',
+  failed: '未能就绪',
+};
+
 interface DatabaseDraft {
   source: 'bundled' | 'external';
   host: string;
@@ -162,6 +171,15 @@ export function DesktopSettingsPanel(): ReactElement | null {
               <Row label="嵌入模型" value={`${info.vector.model} @ ${info.vector.baseUrl}`} />
               <li>
                 <span className="muted">{info.vector.note}</span>
+              </li>
+            </>
+          )}
+          {info.rerank === null || info.rerank === undefined ? null : (
+            <>
+              <Row label="本机重排服务" value={RERANK_LABEL[info.rerank.state]} />
+              <Row label="重排模型" value={`${info.rerank.model} @ ${info.rerank.baseUrl}`} />
+              <li>
+                <span className="muted">{info.rerank.note}</span>
               </li>
             </>
           )}

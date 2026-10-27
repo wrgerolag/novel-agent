@@ -229,3 +229,259 @@ export async function ensureLocalVectorService(deps: EnsureLocalVectorDeps = {})
     note: `本机嵌入服务就绪：${model} @ ${baseUrl}（不收钱、无需 Key）。`,
   };
 }
+
+/**
+ * 本机重排服务（TEI 兼容 `POST /rerank`）。
+ *
+ * 为什么单独起一个 python 服务而不是复用 Ollama：Ollama 没有 cross-encoder 端点，
+ * 用 chat 模型冒充既慢又不准（`ops/rerank-server.py` 的模块注释记着这条选型）。
+ * 权重约 2.2 GB（fp32），CPU 即可，本机实测载入 7.7s、50 块候选约 49s/查询。
+ */
+export const LOCAL_RERANK_DEFAULTS = Object.freeze({
+  provider: 'tei',
+  model: 'BAAI/bge-reranker-v2-m3',
+  host: '127.0.0.1',
+  port: 8090,
+  /** 送进 cross-encoder 的候选块数 */
+  candidateLimit: 50,
+  /** 单次重排超时：CPU 实测 50 块 ≈49s，留 120s（与 server 侧上限同口径） */
+  timeoutMs: 120_000,
+  /** 权重载入实测 7.7s，冷机器/机械盘按 180s 等 */
+  readyTimeoutMs: 180_000,
+} as const);
+
+export function localRerankBaseUrl(port: number = LOCAL_RERANK_DEFAULTS.port): string {
+  return `http://${LOCAL_RERANK_DEFAULTS.host}:${String(port)}`;
+}
+
+/** HF 权重缓存目录名（`BAAI/x` → `models--BAAI--x`）。 */
+export function huggingFaceWeightsPath(userProfile: string, model: string): string {
+  return join(userProfile, '.cache', 'huggingface', 'hub', `models--${model.split('/').join('--')}`);
+}
+
+/** 依赖存在性检查用的最小 import 语句（一次跑完，避免起服务后才发现少装包）。 */
+export const RERANK_DEPENDENCY_CHECK =
+  'import fastapi, uvicorn, sentence_transformers; print("ok")';
+
+export type RerankServiceState =
+  | 'ready'
+  /** 找不到能用的 python */
+  | 'not_installed'
+  /** python 找到了，但 fastapi/uvicorn/sentence-transformers 没装 */
+  | 'deps_missing'
+  /** 依赖齐了，但 2.2 GB 权重不在缓存里（不静默下载） */
+  | 'weights_missing'
+  | 'failed';
+
+export interface LocalRerankStatus {
+  readonly state: RerankServiceState;
+  readonly provider: 'tei';
+  readonly model: string;
+  readonly baseUrl: string;
+  readonly pythonExe: string | null;
+  /** 本次是不是本应用起来的——只有自己起的才允许自己停。 */
+  readonly startedByUs: boolean;
+  readonly pid: number | null;
+  readonly note: string;
+}
+
+export interface PythonPathInput {
+  readonly explicitExe: string | null;
+  readonly localAppData: string | null;
+  readonly windowsRoot: string | null;
+  readonly pathEntries: readonly string[];
+}
+
+/**
+ * python 候选位置（顺序即优先级）。
+ *
+ * 不把「PATH 里恰好有」当第一依据——随包 psql 那条教训就是开发机 PATH 与双击时的 PATH 不一样。
+ * `py.exe` 启动器排在 PATH 之前：它会查注册表里已安装的发行版，比 PATH 上可能撞见的
+ * `%LOCALAPPDATA%\Microsoft\WindowsApps\python.exe`（那是打开应用商店的桩）可靠。
+ */
+export function pythonCandidatePaths(input: PythonPathInput): string[] {
+  const out: string[] = [];
+  const push = (value: string | null | undefined): void => {
+    if (typeof value === 'string' && value.trim() !== '') out.push(value.trim());
+  };
+  push(input.explicitExe);
+  if (input.localAppData !== null && input.localAppData !== undefined && input.localAppData !== '') {
+    for (const version of ['Python313', 'Python312', 'Python311', 'Python310']) {
+      push(join(input.localAppData, 'Programs', 'Python', version, 'python.exe'));
+    }
+  }
+  if (input.windowsRoot !== null && input.windowsRoot !== undefined && input.windowsRoot !== '') {
+    push(join(input.windowsRoot, 'py.exe'));
+  }
+  for (const dir of input.pathEntries) {
+    if (dir.trim() === '') continue;
+    push(join(dir, 'python.exe'));
+  }
+  return [...new Set(out)];
+}
+
+export function findPythonExecutable(
+  input: PythonPathInput,
+  exists: (path: string) => boolean = existsSync,
+): string | null {
+  for (const candidate of pythonCandidatePaths(input)) {
+    if (exists(candidate)) return candidate;
+  }
+  return null;
+}
+
+export interface EnsureRerankDeps {
+  /** 随包的重排脚本（打包态 `resources/models/rerank-server.py`）。 */
+  readonly scriptPath: string;
+  readonly port?: number;
+  readonly model?: string;
+  readonly tcpOpen: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
+  readonly health: (url: string) => Promise<{ ok: boolean; body?: string }>;
+  /** 起服务子进程，返回 pid（拿不到就返回 null，状态按 failed 报）。 */
+  readonly spawnService: (pythonExe: string, scriptPath: string, port: number) => number | null;
+  /** 依赖检查（真机跑 `python -c "import …"`；测试里给假实现）。 */
+  readonly runChecked?: (exe: string, args: readonly string[]) => Promise<void>;
+  readonly findPython?: (input: PythonPathInput) => string | null;
+  readonly scriptExists?: (path: string) => boolean;
+  readonly weightsExist?: (path: string) => boolean;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly readyTimeoutMs?: number;
+  readonly sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * 确保本机重排服务可用。
+ *
+ * 与嵌入同一套纪律：**已在运行就复用，绝不接管、更不停别人起的进程**；
+ * 只有本应用亲手起的（`startedByUs`）才允许在退出时停掉。
+ * 永不抛错——重排缺席时检索回落 RRF，写作照常，所以这里给的是状态与恢复动作，不是异常。
+ */
+export async function ensureLocalRerankService(deps: EnsureRerankDeps): Promise<LocalRerankStatus> {
+  const port = deps.port ?? LOCAL_RERANK_DEFAULTS.port;
+  const model = deps.model ?? LOCAL_RERANK_DEFAULTS.model;
+  const baseUrl = localRerankBaseUrl(port);
+  const env = deps.env ?? process.env;
+  const base = { provider: 'tei' as const, model, baseUrl };
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const readyTimeoutMs = deps.readyTimeoutMs ?? LOCAL_RERANK_DEFAULTS.readyTimeoutMs;
+
+  if (await deps.tcpOpen('127.0.0.1', port, 1_000)) {
+    const probe = await deps.health(`${baseUrl}/health`);
+    if (probe.ok) {
+      return {
+        ...base,
+        state: 'ready',
+        pythonExe: null,
+        startedByUs: false,
+        pid: null,
+        note: `重排服务已在运行（${baseUrl}），不是本应用起的，本应用不会停它。`,
+      };
+    }
+    return {
+      ...base,
+      state: 'failed',
+      pythonExe: null,
+      startedByUs: false,
+      pid: null,
+      note: `端口 ${String(port)} 上有程序但 ${baseUrl}/health 不应答${
+        probe.body === undefined || probe.body === '' ? '' : `：${probe.body.slice(0, 120)}`
+      }。`,
+    };
+  }
+
+  const findPython = deps.findPython ?? findPythonExecutable;
+  const pythonExe = findPython({
+    explicitExe: env.NOVEL_PYTHON_EXE ?? null,
+    localAppData: env.LOCALAPPDATA ?? null,
+    windowsRoot: env.SystemRoot ?? env.WINDIR ?? null,
+    pathEntries: (env.PATH ?? '').split(';'),
+  });
+  if (pythonExe === null) {
+    return {
+      ...base,
+      state: 'not_installed',
+      pythonExe: null,
+      startedByUs: false,
+      pid: null,
+      note: '没找到可用的 Python，重排层暂时不起（检索按 RRF 顺序回落，不影响写作）。装了 Python 3.10+ 后可设 NOVEL_PYTHON_EXE 指路。',
+    };
+  }
+
+  const scriptExists = deps.scriptExists ?? existsSync;
+  if (!scriptExists(deps.scriptPath)) {
+    return {
+      ...base,
+      state: 'failed',
+      pythonExe,
+      startedByUs: false,
+      pid: null,
+      note: `包里缺重排脚本：${deps.scriptPath}`,
+    };
+  }
+
+  if (deps.runChecked !== undefined) {
+    try {
+      await deps.runChecked(pythonExe, ['-c', RERANK_DEPENDENCY_CHECK]);
+    } catch (error) {
+      return {
+        ...base,
+        state: 'deps_missing',
+        pythonExe,
+        startedByUs: false,
+        pid: null,
+        note: `${pythonExe} 缺重排依赖，装一次即可：pip install fastapi uvicorn sentence-transformers（原始报错：${
+          (error as Error).message.slice(0, 120)
+        }）`,
+      };
+    }
+  }
+
+  const userProfile = env.USERPROFILE ?? env.HomeProfile ?? '';
+  const weightsExist = deps.weightsExist ?? existsSync;
+  if (userProfile !== '') {
+    const weights = huggingFaceWeightsPath(userProfile, model);
+    if (!weightsExist(weights)) {
+      return {
+        ...base,
+        state: 'weights_missing',
+        pythonExe,
+        startedByUs: false,
+        pid: null,
+        note: `${model} 的权重不在 HF 缓存里（约 2.2 GB，不替你静默下载）。国内先设镜像再拉：` +
+          `set HF_ENDPOINT=https://hf-mirror.com && huggingface-cli download ${model}`,
+      };
+    }
+  }
+
+  const pid = deps.spawnService(pythonExe, deps.scriptPath, port);
+  const deadline = Date.now() + readyTimeoutMs;
+  for (;;) {
+    if (await deps.tcpOpen('127.0.0.1', port, 1_000)) {
+      const probe = await deps.health(`${baseUrl}/health`);
+      if (probe.ok) {
+        return {
+          ...base,
+          state: 'ready',
+          pythonExe,
+          startedByUs: true,
+          pid,
+          note: `重排服务已由本应用起好（${baseUrl}，模型 ${model}${pid === null ? '' : `，PID ${String(pid)}`}）。`,
+        };
+      }
+    }
+    if (pid === null) break;
+    if (Date.now() > deadline) break;
+    await sleep(1_000);
+  }
+  return {
+    ...base,
+    state: 'failed',
+    pythonExe,
+    startedByUs: pid !== null,
+    pid,
+    note: `重排服务在 ${String(Math.round(readyTimeoutMs / 1000))} 秒内没就绪（首次载入约 ${String(
+      Math.round(LOCAL_RERANK_DEFAULTS.readyTimeoutMs / 1000,
+      ) / 1,
+    )} 秒上限）；检索本轮按 RRF 顺序回落。`,
+  };
+}

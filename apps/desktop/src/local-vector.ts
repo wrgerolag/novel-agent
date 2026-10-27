@@ -14,9 +14,14 @@
  */
 'use strict';
 
-import { LOCAL_EMBEDDING_DEFAULTS, localEmbeddingBaseUrl, type LocalVectorStatus } from '@novel/desktop-runtime';
+import {
+  LOCAL_EMBEDDING_DEFAULTS,
+  LOCAL_RERANK_DEFAULTS,
+  type LocalRerankStatus,
+  type LocalVectorStatus,
+} from '@novel/desktop-runtime';
 
-/** 服务 `/models` 返回里我们关心的字段（不复制整张表，只够做「有没有嵌入配置」的判断）。 */
+/** 服务 `/models` 返回里我们关心的字段（不复制整张表，只够做「有没有这条配置」的判断）。 */
 export interface ExistingModelRow {
   readonly id: string;
   readonly kind: string;
@@ -24,20 +29,29 @@ export interface ExistingModelRow {
   readonly baseUrl: string | null;
 }
 
+/** 自动补配的载荷：嵌入与重排只差 `capabilities`，其余同一条 `POST /models` 契约。 */
+export type ModelSeedPayload =
+  | {
+      readonly mode: 'byok';
+      readonly provider: string;
+      readonly kind: 'embedding';
+      readonly modelName: string;
+      readonly baseUrl: string;
+      readonly capabilities: { readonly embedding_dim: number; readonly timeout_ms: number };
+    }
+  | {
+      readonly mode: 'byok';
+      readonly provider: string;
+      readonly kind: 'rerank';
+      readonly modelName: string;
+      readonly baseUrl: string;
+      readonly capabilities: { readonly candidateLimit: number; readonly timeout_ms: number };
+    };
+
 export type VectorSeedAction =
   | { readonly kind: 'skip'; readonly reason: string }
   | { readonly kind: 'reuse'; readonly reason: string }
-  | {
-      readonly kind: 'seed';
-      readonly payload: {
-        readonly mode: 'byok';
-        readonly provider: string;
-        readonly kind: 'embedding';
-        readonly modelName: string;
-        readonly baseUrl: string;
-        readonly capabilities: { readonly embedding_dim: number; readonly timeout_ms: number };
-      };
-    };
+  | { readonly kind: 'seed'; readonly payload: ModelSeedPayload };
 
 /**
  * 纯决策：给出「本机服务状态 + 库里已有的模型行」，返回要不要补配。
@@ -78,12 +92,53 @@ export function planVectorSeed(
   };
 }
 
+/**
+ * 重排这条的同一套规矩（与嵌入并列，不复用同一个判断是因为缺席后果不同）：
+ * 已有 `kind='rerank'` 行一律不动；服务没起来什么都不写。
+ *
+ * 为什么要写这一行：生成期的召回只有在 `model_configs` 里存在可用的 rerank 配置时才会去调
+ * 重排（见文档 §七.4），服务起了但库里没行，表现就是「重排在跑但召回没用它」。
+ */
+export function planRerankSeed(
+  rerank: LocalRerankStatus,
+  existing: readonly ExistingModelRow[],
+): VectorSeedAction {
+  const row = existing.find((item) => item.kind === 'rerank');
+  if (row !== undefined) {
+    return {
+      kind: 'reuse',
+      reason: `库里已有重排配置（${row.modelName}${row.baseUrl === null ? '' : ` @ ${row.baseUrl}`}），自动补配不覆盖它。`,
+    };
+  }
+  if (rerank.state !== 'ready') {
+    return { kind: 'skip', reason: rerank.note };
+  }
+  return {
+    kind: 'seed',
+    payload: {
+      mode: 'byok',
+      provider: LOCAL_RERANK_DEFAULTS.provider,
+      kind: 'rerank',
+      modelName: rerank.model,
+      baseUrl: rerank.baseUrl,
+      capabilities: {
+        candidateLimit: LOCAL_RERANK_DEFAULTS.candidateLimit,
+        // CPU 实测 50 块 ≈49s：超时按候选数留足，写死 15s 会把每次都判成超时并静默回落 RRF
+        timeout_ms: LOCAL_RERANK_DEFAULTS.timeoutMs,
+      },
+    },
+  };
+}
 export interface VectorSeedReport {
   readonly action: VectorSeedAction['kind'];
   readonly state: LocalVectorStatus['state'];
   readonly modelId: string | null;
   readonly latencyMs: number | null;
   readonly note: string;
+  /** 传了 `rerank` 才有这三项：重排这条与嵌入分开报，缺席后果不同。 */
+  readonly rerankAction?: VectorSeedAction['kind'];
+  readonly rerankModelId?: string | null;
+  readonly rerankNote?: string;
 }
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
@@ -92,6 +147,8 @@ interface SeedDeps {
   /** 服务的本地基址（桌面版端口由 service-host 分配）。 */
   readonly apiBase: string;
   readonly status: LocalVectorStatus;
+  /** 本机重排服务的结论；不给就不碰 rerank 这条（浏览器/测试形态）。 */
+  readonly rerank?: LocalRerankStatus;
   readonly fetchImpl?: FetchLike;
   readonly log?: (line: string) => void;
 }
@@ -116,36 +173,32 @@ function itemsOf(payload: Record<string, unknown>): ExistingModelRow[] {
   }));
 }
 
+interface SeedOutcome {
+  readonly action: VectorSeedAction['kind'];
+  readonly modelId: string | null;
+  readonly latencyMs: number | null;
+  readonly note: string;
+  /** `ready` 探活通过；`failed` 写过但探活不过；`skipped` 压根没写。 */
+  readonly state: 'ready' | 'failed' | 'skipped';
+}
+
 /**
- * 确保本机嵌入服务可用，并在「一条嵌入配置都没有」时补上无 Key 的那条。
+ * 把一条计划落到库里并探活（嵌入与重排共用同一条 `POST /models` → `POST /models/:id/test` 契约）。
  *
- * 返回报告而不抛错：调用方是启动流程，向量没接上不该让应用打不开。
+ * 写失败与探活失败分两报：配置已经落库时留着比删掉有用（服务稍后起来就能直接用），
+ * 但结论必须如实标 `failed`，不能让它读起来像「已经配好可用」。
  */
-export async function ensureLocalVectorConfigs(deps: SeedDeps): Promise<VectorSeedReport> {
-  const fetchImpl = deps.fetchImpl ?? ((url, init) => fetch(url, init));
-  const log = deps.log ?? ((line) => console.log(`[desktop] ${line}`));
-  const base = `${deps.apiBase.replace(/\/+$/u, '')}/api/v1`;
-  const fail = (note: string): VectorSeedReport => ({
-    action: 'skip',
-    state: deps.status.state,
-    modelId: null,
-    latencyMs: null,
-    note,
-  });
-
-  let existing: ExistingModelRow[];
-  try {
-    existing = itemsOf(await jsonAt(fetchImpl, `${base}/models`));
-  } catch (error) {
-    return fail(`读取模型列表失败，本次不自动配向量：${(error as Error).message}`);
-  }
-
-  const plan = planVectorSeed(deps.status, existing);
+async function seedOne(
+  plan: VectorSeedAction,
+  label: string,
+  fetchImpl: FetchLike,
+  base: string,
+  log: (line: string) => void,
+): Promise<SeedOutcome> {
   if (plan.kind !== 'seed') {
     log(plan.reason);
-    return { action: plan.kind, state: deps.status.state, modelId: null, latencyMs: null, note: plan.reason };
+    return { action: plan.kind, modelId: null, latencyMs: null, note: plan.reason, state: 'skipped' };
   }
-
   let modelId = '';
   try {
     // 不带 key 字段：`saveModel` 只在 key 非空时写 KeyVault，本机服务本来就没有鉴权
@@ -157,23 +210,69 @@ export async function ensureLocalVectorConfigs(deps: SeedDeps): Promise<VectorSe
     modelId = String((created['data'] as { id?: string } | undefined)?.id ?? '');
     if (modelId === '') throw new Error('建了配置却没返回 id');
   } catch (error) {
-    return fail(`自动写入本机嵌入配置失败（检索暂按词法降级）：${(error as Error).message}`);
+    const note = `自动写入本机${label}配置失败：${(error as Error).message}`;
+    log(note);
+    return { action: 'seed', modelId: null, latencyMs: null, note, state: 'failed' };
   }
-
   try {
     const tested = await jsonAt(fetchImpl, `${base}/models/${modelId}/test`, { method: 'POST' });
     // 接口封套是 `{code, data}`：`latencyMs` 在 `data` 里，读顶层会永远拿到 null
     const data = (tested['data'] as Record<string, unknown> | undefined) ?? tested;
     const latencyMs = typeof data['latencyMs'] === 'number' ? data['latencyMs'] : null;
-    const note = `已自动配好本机嵌入模型 ${plan.payload.modelName}（无 Key，${localEmbeddingBaseUrl()}），探活 ${
+    const note = `已自动配好本机${label}模型 ${plan.payload.modelName}（无 Key，${plan.payload.baseUrl}），探活 ${
       latencyMs === null ? 'ok' : `${String(latencyMs)}ms`
     }。`;
     log(note);
-    return { action: 'seed', state: 'ready', modelId, latencyMs, note };
+    return { action: 'seed', modelId, latencyMs, note, state: 'ready' };
   } catch (error) {
-    // 配置已落库、探活失败：留着比删掉更有用（Ollama 稍后起来就能直接用），但要如实说
-    const note = `已写入本机嵌入配置，但探活失败：${(error as Error).message}`;
+    const note = `已写入本机${label}配置，但探活失败：${(error as Error).message}`;
     log(note);
-    return { action: 'seed', state: 'failed', modelId, latencyMs: null, note };
+    return { action: 'seed', modelId, latencyMs: null, note, state: 'failed' };
   }
+}
+
+/**
+ * 启动后把两条本机模型服务对齐到库里：嵌入与重排各自「已有配置就不动、服务就绪才补配」。
+ *
+ * 返回报告而不抛错：调用方是启动流程，模型没接上不该让应用打不开。
+ */
+export async function ensureLocalVectorConfigs(deps: SeedDeps): Promise<VectorSeedReport> {
+  const fetchImpl = deps.fetchImpl ?? ((url, init) => fetch(url, init));
+  const log = deps.log ?? ((line) => console.log(`[desktop] ${line}`));
+  const base = `${deps.apiBase.replace(/\/+$/u, '')}/api/v1`;
+
+  let existing: ExistingModelRow[];
+  try {
+    existing = itemsOf(await jsonAt(fetchImpl, `${base}/models`));
+  } catch (error) {
+    const note = `读取模型列表失败，本次不自动配本机模型：${(error as Error).message}`;
+    log(note);
+    return {
+      action: 'skip',
+      state: deps.status.state,
+      modelId: null,
+      latencyMs: null,
+      note,
+      ...(deps.rerank === undefined ? {} : { rerankAction: 'skip' as const, rerankModelId: null, rerankNote: note }),
+    };
+  }
+
+  const embedding = await seedOne(planVectorSeed(deps.status, existing), '嵌入', fetchImpl, base, log);
+  const rerank =
+    deps.rerank === undefined
+      ? null
+      : await seedOne(planRerankSeed(deps.rerank, existing), '重排', fetchImpl, base, log);
+
+  return {
+    action: embedding.action,
+    // 没写成功时 `state` 回落到服务本身的结论（ready/not_installed/…），
+    // 「skipped」只是我们没动手，不是服务状态，别把它冒充成服务出问题。
+    state: embedding.state === 'skipped' ? deps.status.state : embedding.state,
+    modelId: embedding.modelId,
+    latencyMs: embedding.latencyMs,
+    note: embedding.note,
+    ...(rerank === null
+      ? {}
+      : { rerankAction: rerank.action, rerankModelId: rerank.modelId, rerankNote: rerank.note }),
+  };
 }

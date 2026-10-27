@@ -278,6 +278,11 @@ export interface DesktopInfo {
    * 界面要显示的是「跑完的结论 + 可恢复路径」，不是配置里的意图。
    */
   readonly vector?: DesktopVectorStatus | null;
+  /**
+   * 本机重排服务状态；缺省或 `null` = 没跑过这一步。
+   * 与嵌入分两条报：重排缺席只是精排不生效（回落 RRF），嵌入缺席是整条语义检索没有。
+   */
+  readonly rerank?: DesktopRerankStatus | null;
 }
 
 /** 与 `desktop-runtime` 的 `LocalVectorStatus.state` 同集合；`probing` 是「正在确认」的中间态。 */
@@ -291,6 +296,16 @@ export interface DesktopVectorStatus {
   readonly note: string;
   /** 本次启动是否自动补写了嵌入配置（已有配置时为 false，绝不覆盖作者手配的模型）。 */
   readonly seeded: boolean;
+}
+
+/** 本机重排服务（`ops/rerank-server.py`）的状态；缺席时检索回落 RRF，不报错。 */
+export interface DesktopRerankStatus {
+  readonly state: 'ready' | 'not_installed' | 'deps_missing' | 'weights_missing' | 'failed';
+  readonly model: string;
+  readonly baseUrl: string;
+  readonly note: string;
+  /** 本次由本应用拉起——只有自己起的才允许本应用停。 */
+  readonly startedByUs: boolean;
 }
 
 /** 可改的桌面偏好项（设置页只暴露这两条，其余走首启）。 */

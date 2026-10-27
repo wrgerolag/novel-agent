@@ -5,8 +5,8 @@
  * 写出去的那条不带 key 字段；真连线的事实在 desktop-runtime 与集成测试那边验。
  */
 import { describe, expect, it } from 'vitest';
-import type { LocalVectorStatus } from '@novel/desktop-runtime';
-import { ensureLocalVectorConfigs, planVectorSeed, type ExistingModelRow } from './local-vector';
+import type { LocalRerankStatus, LocalVectorStatus } from '@novel/desktop-runtime';
+import { ensureLocalVectorConfigs, planRerankSeed, planVectorSeed, type ExistingModelRow } from './local-vector';
 
 function status(overrides: Partial<LocalVectorStatus> = {}): LocalVectorStatus {
   return {
@@ -17,6 +17,20 @@ function status(overrides: Partial<LocalVectorStatus> = {}): LocalVectorStatus {
     exe: 'C:/ollama.exe',
     models: ['qwen3-embedding:4b'],
     note: '就绪',
+    ...overrides,
+  };
+}
+
+function rerank(overrides: Partial<LocalRerankStatus> = {}): LocalRerankStatus {
+  return {
+    state: 'ready',
+    provider: 'tei',
+    model: 'BAAI/bge-reranker-v2-m3',
+    baseUrl: 'http://127.0.0.1:8090',
+    pythonExe: 'C:/py/python.exe',
+    startedByUs: true,
+    pid: 4242,
+    note: '重排服务已就绪',
     ...overrides,
   };
 }
@@ -168,5 +182,113 @@ describe('ensureLocalVectorConfigs 的落库与失败面', () => {
     });
     expect(report.action).toBe('skip');
     expect(report.note).toContain('读取模型列表失败');
+  });
+});
+
+describe('重排这条（服务起了但库里没行，生成期照样不会用它）', () => {
+  it('纯决策：已有 rerank 行 → reuse；服务没就绪 → skip；都没有 → seed 带候选数与超时', () => {
+    expect(
+      planRerankSeed(rerank(), [{ id: 'r1', kind: 'rerank', modelName: 'x', baseUrl: 'http://127.0.0.1:8090' }]).kind,
+    ).toBe('reuse');
+    expect(planRerankSeed(rerank({ state: 'deps_missing', note: '缺依赖' }), NONE)).toEqual({
+      kind: 'skip',
+      reason: '缺依赖',
+    });
+    const plan = planRerankSeed(rerank(), NONE);
+    expect(plan.kind).toBe('seed');
+    if (plan.kind !== 'seed') return;
+    expect(plan.payload).toMatchObject({
+      kind: 'rerank',
+      provider: 'tei',
+      modelName: 'BAAI/bge-reranker-v2-m3',
+      baseUrl: 'http://127.0.0.1:8090',
+      capabilities: { candidateLimit: 50, timeout_ms: 120_000 },
+    });
+    expect('key' in plan.payload).toBe(false);
+  });
+
+  it('两条一起落库：只读一次列表，嵌入与重排各写一行并各自探活', async () => {
+    const calls: Call[] = [];
+    const report = await ensureLocalVectorConfigs({
+      apiBase: 'http://127.0.0.1:7801',
+      status: status(),
+      rerank: rerank(),
+      log: () => undefined,
+      fetchImpl: fakeFetch(
+        {
+          'GET /api/v1/models': { code: 0, data: { items: [] } },
+          'POST /api/v1/models': { code: 0, data: { id: 'gen-1' } },
+          'POST /api/v1/models/gen-1/test': { code: 0, data: { ok: true, latencyMs: 193 } },
+        },
+        calls,
+      ),
+    });
+    expect(report.action).toBe('seed');
+    expect(report.rerankAction).toBe('seed');
+    expect(report.rerankNote).toContain('重排');
+    expect(calls.filter((call) => call.method === 'POST' && call.url.endsWith('/models'))).toHaveLength(2);
+    // 列表只读一次：两条补配共用同一份「库里已有什么」快照，各判各的、互不依赖
+    expect(calls.filter((call) => call.method === 'GET')).toHaveLength(1);
+  });
+
+  it('库里已有嵌入但缺重排：只补重排那一条，嵌入一个字都不碰', async () => {
+    const calls: Call[] = [];
+    const report = await ensureLocalVectorConfigs({
+      apiBase: 'http://127.0.0.1:7801',
+      status: status(),
+      rerank: rerank(),
+      log: () => undefined,
+      fetchImpl: fakeFetch(
+        {
+          'GET /api/v1/models': {
+            code: 0,
+            data: { items: [{ id: 'e1', kind: 'embedding', modelName: 'qwen3-embedding:4b', baseUrl: 'http://127.0.0.1:11434/v1' }] },
+          },
+          'POST /api/v1/models': { code: 0, data: { id: 'r-1' } },
+          'POST /api/v1/models/r-1/test': { code: 0, data: { ok: true, latencyMs: 88 } },
+        },
+        calls,
+      ),
+    });
+    expect(report.action).toBe('reuse');
+    expect(report.note).toContain('不覆盖');
+    expect(report.rerankAction).toBe('seed');
+    expect(report.rerankModelId).toBe('r-1');
+    const posted = calls.find((call) => call.method === 'POST' && call.url.endsWith('/models'));
+    expect(JSON.parse(posted?.body ?? '{}').kind).toBe('rerank');
+  });
+
+  it('重排服务没起来：一条都不写（写了就是配出一条永远测不通的行）', async () => {
+    const calls: Call[] = [];
+    const report = await ensureLocalVectorConfigs({
+      apiBase: 'http://127.0.0.1:7801',
+      status: status(),
+      rerank: rerank({ state: 'weights_missing', note: '缺权重' }),
+      log: () => undefined,
+      fetchImpl: fakeFetch({ 'GET /api/v1/models': { code: 0, data: { items: [] } } }, calls),
+    });
+    expect(report.action).toBe('seed');
+    expect(report.rerankAction).toBe('skip');
+    expect(report.rerankNote).toBe('缺权重');
+    expect(calls.filter((call) => call.method === 'POST' && call.url.endsWith('/models'))).toHaveLength(1);
+  });
+
+  it('没传 rerank 时报告里不带那三个字段（浏览器/老调用方的形状不变）', async () => {
+    const calls: Call[] = [];
+    const report = await ensureLocalVectorConfigs({
+      apiBase: 'http://127.0.0.1:7801',
+      status: status(),
+      log: () => undefined,
+      fetchImpl: fakeFetch(
+        {
+          'GET /api/v1/models': { code: 0, data: { items: [] } },
+          'POST /api/v1/models': { code: 0, data: { id: 'only-1' } },
+          'POST /api/v1/models/only-1/test': { code: 0, data: { ok: true, latencyMs: 10 } },
+        },
+        calls,
+      ),
+    });
+    expect('rerankAction' in report).toBe(false);
+    expect('rerankNote' in report).toBe(false);
   });
 });

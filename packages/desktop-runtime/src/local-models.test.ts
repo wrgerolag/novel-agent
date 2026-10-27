@@ -8,19 +8,34 @@
 import { describe, expect, it } from 'vitest';
 import {
   LOCAL_EMBEDDING_DEFAULTS,
+  LOCAL_RERANK_DEFAULTS,
   classifyOllamaFailure,
+  ensureLocalRerankService,
   ensureLocalVectorService,
   findOllamaExecutable,
+  findPythonExecutable,
+  huggingFaceWeightsPath,
   localEmbeddingBaseUrl,
+  localRerankBaseUrl,
   ollamaCandidatePaths,
   ollamaHasModel,
   parseOllamaModelNames,
+  pythonCandidatePaths,
 } from './local-models';
 
 const LIST_OUTPUT = `NAME  ID  SIZE  MODIFIED
 qwen3-embedding:4b  df5bd2e3c74c  2.5 GB  46 hours ago
 nomic-embed-text  0a708fca6bf1  554 MB  3 weeks ago
 `;
+
+/** 两个服务共用的一份「干净机器环境变量」：不含真实 PATH，避免测出依赖开发机的结果。 */
+const envBase: NodeJS.ProcessEnv = {
+  LOCALAPPDATA: 'C:/Users/x/AppData/Local',
+  ProgramFiles: 'C:/Program Files',
+  SystemRoot: 'C:\\Windows',
+  USERPROFILE: 'C:\\Users\\x',
+  PATH: '',
+};
 
 describe('ollama.exe 的位置', () => {
   it('顺序：显式指定 → 用户级安装 → 系统级安装 → PATH，且不重复', () => {
@@ -69,8 +84,6 @@ describe('`ollama list` 输出解析', () => {
 });
 
 describe('ensureLocalVectorService 的四种结论', () => {
-  const envBase = { LOCALAPPDATA: 'C:/Users/x/AppData/Local', ProgramFiles: 'C:/Program Files', PATH: '' };
-
   it('没装 → not_installed，且文案指路 NOVEL_OLLAMA_EXE', async () => {
     const status = await ensureLocalVectorService({
       env: envBase,
@@ -132,5 +145,157 @@ describe('ensureLocalVectorService 的四种结论', () => {
     });
     expect(status.state).toBe('failed');
     expect(status.note).toContain('起不来');
+  });
+});
+
+describe('本机重排服务（python + 随包 rerank-server.py）', () => {
+  const script = 'D:/app/resources/models/rerank-server.py';
+
+  it('python 候选顺序：显式 → 用户级版本目录 → py.exe 启动器 → PATH', () => {
+    const paths = pythonCandidatePaths({
+      explicitExe: 'D:/tools/python.exe',
+      localAppData: 'C:/Users/x/AppData/Local',
+      windowsRoot: 'C:\\Windows',
+      pathEntries: ['C:\\Users\\x\\AppData\\Local\\Microsoft\\WindowsApps'],
+    });
+    expect(paths[0]).toBe('D:/tools/python.exe');
+    expect(paths.some((p) => p.includes('Programs\\Python\\Python312\\python.exe'))).toBe(true);
+    // py.exe 必须排在 WindowsApps 那个「打开商店」的桩前面
+    const pyIndex = paths.findIndex((p) => p.includes('py.exe'));
+    const appsIndex = paths.findIndex((p) => p.includes('WindowsApps'));
+    expect(pyIndex).toBeGreaterThanOrEqual(0);
+    expect(appsIndex).toBeGreaterThan(pyIndex);
+    expect(findPythonExecutable({ explicitExe: null, localAppData: null, windowsRoot: null, pathEntries: [] }, () => false)).toBeNull();
+  });
+
+  it('权重路径按 HF 缓存命名（models--org--name），2.2 GB 不替用户静默下载', () => {
+    expect(huggingFaceWeightsPath('C:\\Users\\x', 'BAAI/bge-reranker-v2-m3')).toBe(
+      'C:\\Users\\x\\.cache\\huggingface\\hub\\models--BAAI--bge-reranker-v2-m3',
+    );
+    expect(localRerankBaseUrl()).toBe('http://127.0.0.1:8090');
+    expect(LOCAL_RERANK_DEFAULTS.timeoutMs).toBeGreaterThanOrEqual(120_000);
+    // CPU 实测 50 块 ≈49s：超时留不足就会每次判超时并静默回落 RRF
+    expect(LOCAL_RERANK_DEFAULTS.candidateLimit).toBe(50);
+  });
+
+  const noSleep = async (): Promise<void> => undefined;
+
+  it('端口上已有人在跑且 /health 应答 → 复用，startedByUs=false（本应用不许停别人起的）', async () => {
+    const status = await ensureLocalRerankService({
+      scriptPath: script,
+      env: envBase,
+      tcpOpen: async () => true,
+      health: async () => ({ ok: true, body: '{"ok":true}' }),
+      spawnService: () => {
+        throw new Error('不该起服务');
+      },
+    });
+    expect(status.state).toBe('ready');
+    expect(status.startedByUs).toBe(false);
+    expect(status.note).toContain('不会停它');
+  });
+
+  it('端口有人但 /health 不应答 → failed，并贴出对方说了什么', async () => {
+    const status = await ensureLocalRerankService({
+      scriptPath: script,
+      env: envBase,
+      tcpOpen: async () => true,
+      health: async () => ({ ok: false, body: '404 not found' }),
+      spawnService: () => 1,
+    });
+    expect(status.state).toBe('failed');
+    expect(status.note).toContain('404 not found');
+  });
+
+  it('缺依赖时起服务前先探一次，直接说清要装什么（不让人白等 180 秒）', async () => {
+    const status = await ensureLocalRerankService({
+      scriptPath: script,
+      env: { ...envBase, USERPROFILE: 'C:\\Users\\x' },
+      findPython: () => 'C:\\py\\python.exe',
+      scriptExists: () => true,
+      weightsExist: () => true,
+      runChecked: async () => {
+        throw new Error('ModuleNotFoundError: No module named sentence_transformers');
+      },
+      tcpOpen: async () => false,
+      health: async () => ({ ok: false }),
+      spawnService: () => 1,
+    });
+    expect(status.state).toBe('deps_missing');
+    expect(status.note).toContain('pip install fastapi uvicorn sentence-transformers');
+  });
+
+  it('权重不在缓存 → weights_missing，给镜像下载命令', async () => {
+    const status = await ensureLocalRerankService({
+      scriptPath: script,
+      env: { ...envBase, USERPROFILE: 'C:\\Users\\x', LOCALAPPDATA: 'C:\\Users\\x\\AppData\\Local' },
+      findPython: () => 'C:\\py\\python.exe',
+      scriptExists: () => true,
+      weightsExist: () => false,
+      runChecked: async () => undefined,
+      tcpOpen: async () => false,
+      health: async () => ({ ok: false }),
+      spawnService: () => 1,
+      sleep: noSleep,
+    });
+    expect(status.state).toBe('weights_missing');
+    expect(status.note).toContain('hf-mirror.com');
+  });
+
+  it('自己起的服务 → ready 且 startedByUs=true，并带上 pid（退出时只停这一个）', async () => {
+    let listens = false;
+    const status = await ensureLocalRerankService({
+      scriptPath: script,
+      env: { ...envBase, USERPROFILE: 'C:\\Users\\x' },
+      findPython: () => 'C:\\py\\python.exe',
+      scriptExists: () => true,
+      weightsExist: () => true,
+      runChecked: async () => undefined,
+      tcpOpen: async () => listens,
+      health: async () => (listens ? { ok: true, body: '{"ok":true,"model":"BAAI/bge-reranker-v2-m3"}' } : { ok: false }),
+      spawnService: () => {
+        listens = true;
+        return 4242;
+      },
+      sleep: noSleep,
+    });
+    expect(status.state).toBe('ready');
+    expect(status.startedByUs).toBe(true);
+    expect(status.pid).toBe(4242);
+    expect(status.note).toContain('4242');
+  });
+
+  it('起了但迟迟不健康 → failed，不谎报就绪', async () => {
+    const status = await ensureLocalRerankService({
+      scriptPath: script,
+      env: { ...envBase, USERPROFILE: 'C:\\Users\\x' },
+      findPython: () => 'C:\\py\\python.exe',
+      scriptExists: () => true,
+      weightsExist: () => true,
+      runChecked: async () => undefined,
+      tcpOpen: async () => false,
+      health: async () => ({ ok: false }),
+      spawnService: () => 7,
+      // 0 秒预算：第一轮探活不过就判失败，不必让测试真等
+      readyTimeoutMs: 0,
+      sleep: noSleep,
+    });
+    expect(status.state).toBe('failed');
+    expect(status.startedByUs).toBe(true);
+    expect(status.note).toContain('RRF');
+  });
+
+  it('随包脚本缺失要单独说（那是打包问题，不是用户机器的问题）', async () => {
+    const status = await ensureLocalRerankService({
+      scriptPath: 'D:/missing/rerank-server.py',
+      env: envBase,
+      findPython: () => 'C:\\py\\python.exe',
+      scriptExists: () => false,
+      tcpOpen: async () => false,
+      health: async () => ({ ok: false }),
+      spawnService: () => 1,
+    });
+    expect(status.state).toBe('failed');
+    expect(status.note).toContain('包里缺重排脚本');
   });
 });
