@@ -162,7 +162,7 @@ export function classifyStartupError(error: unknown): StartupFault {
     kind: 'unknown',
     title: '本地服务启动失败',
     detail,
-    recovery: '点「重试启动」；若仍然失败，请查看数据目录下的日志文件。',
+    recovery: '点「重试启动」；仍失败就看失败页最下面给出的 desktop.log 路径（壳自己的日志，含本次分类与原始报错）。',
     retryable: true,
   };
 }

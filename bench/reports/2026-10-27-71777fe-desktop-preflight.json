@@ -1,0 +1,278 @@
+{
+  "generatedAt": "2026-10-27T07:51:04.213Z",
+  "gitSha": "71777fe",
+  "pgRoot": "C:/Program Files/PostgreSQL/16",
+  "redisRoot": "D:/RedisGo/Redis-8.6.3-Windows-x64-cygwin/Redis-8.6.3-Windows-x64-cygwin",
+  "dataDirLayout": {
+    "pgData": "%LOCALAPPDATA%/novel-agent/pgdata",
+    "redisData": "%LOCALAPPDATA%/novel-agent/redis",
+    "backups": "%LOCALAPPDATA%/novel-agent/backups",
+    "logs": "%LOCALAPPDATA%/novel-agent/logs",
+    "runtime": "%LOCALAPPDATA%/novel-agent/runtime.json"
+  },
+  "bundle": {
+    "totalMB": 129.9,
+    "pgMB": 110.2,
+    "redisMB": 19.8,
+    "missing": [],
+    "entries": [
+      {
+        "label": "pg/bin/initdb.exe",
+        "mb": 0.2
+      },
+      {
+        "label": "pg/bin/postgres.exe",
+        "mb": 8.7
+      },
+      {
+        "label": "pg/bin/pg_ctl.exe",
+        "mb": 0.1
+      },
+      {
+        "label": "pg/bin/pg_isready.exe",
+        "mb": 0.1
+      },
+      {
+        "label": "pg/bin/psql.exe",
+        "mb": 0.6
+      },
+      {
+        "label": "pg/bin/pg_dump.exe",
+        "mb": 0.5
+      },
+      {
+        "label": "pg/bin/pg_dumpall.exe",
+        "mb": 0.2
+      },
+      {
+        "label": "pg/bin/pg_restore.exe",
+        "mb": 0.3
+      },
+      {
+        "label": "pg/bin/icudt67.dll",
+        "mb": 28.4
+      },
+      {
+        "label": "pg/bin/icuin67.dll",
+        "mb": 2.7
+      },
+      {
+        "label": "pg/bin/icuuc67.dll",
+        "mb": 1.9
+      },
+      {
+        "label": "pg/bin/libcrypto-3-x64.dll",
+        "mb": 4.7
+      },
+      {
+        "label": "pg/bin/libiconv-2.dll",
+        "mb": 1.9
+      },
+      {
+        "label": "pg/bin/libintl-9.dll",
+        "mb": 0.5
+      },
+      {
+        "label": "pg/bin/liblz4.dll",
+        "mb": 0.1
+      },
+      {
+        "label": "pg/bin/libpq.dll",
+        "mb": 0.3
+      },
+      {
+        "label": "pg/bin/libssl-3-x64.dll",
+        "mb": 0.8
+      },
+      {
+        "label": "pg/bin/libwinpthread-1.dll",
+        "mb": 0.1
+      },
+      {
+        "label": "pg/bin/libxml2.dll",
+        "mb": 1.3
+      },
+      {
+        "label": "pg/bin/libzstd.dll",
+        "mb": 0.7
+      },
+      {
+        "label": "pg/bin/zlib1.dll",
+        "mb": 0.1
+      },
+      {
+        "label": "pg/lib/**",
+        "mb": 26.9
+      },
+      {
+        "label": "pg/share/**",
+        "mb": 29.2
+      },
+      {
+        "label": "redis/redis-server.exe",
+        "mb": 5.5
+      },
+      {
+        "label": "redis/redis-cli.exe",
+        "mb": 1.1
+      },
+      {
+        "label": "redis/cygwin1.dll",
+        "mb": 3.2
+      },
+      {
+        "label": "redis/cygcrypto-3.dll",
+        "mb": 5.3
+      },
+      {
+        "label": "redis/cygssl-3.dll",
+        "mb": 1
+      },
+      {
+        "label": "redis/cygstdc++-6.dll",
+        "mb": 2.2
+      },
+      {
+        "label": "redis/cygiconv-2.dll",
+        "mb": 1.1
+      },
+      {
+        "label": "redis/cygintl-8.dll",
+        "mb": 0.1
+      },
+      {
+        "label": "redis/cygz.dll",
+        "mb": 0.1
+      },
+      {
+        "label": "redis/cyggcc_s-seh-1.dll",
+        "mb": 0.1
+      }
+    ]
+  },
+  "native": {
+    "packages": 99,
+    "withNodeFiles": [],
+    "withInstallScript": [],
+    "unresolved": [],
+    "focus": [
+      "pg",
+      "pg-pool",
+      "pg-protocol",
+      "ioredis",
+      "fastify"
+    ],
+    "conclusion": "生产依赖闭包内未发现 .node 原生产物"
+  },
+  "ports": {
+    "probed": [
+      5432,
+      5433,
+      6379,
+      6380
+    ],
+    "busy": [
+      5432,
+      5433,
+      6380
+    ],
+    "plan": {
+      "pg": 5434,
+      "redis": 6379,
+      "degraded": [
+        {
+          "service": "pg",
+          "from": 5432,
+          "to": 5434
+        }
+      ],
+      "blocked": []
+    },
+    "notice": "本地服务端口已自动调整：PostgreSQL 5432 已被占用，改用 5434。端口会写入运行时配置，下次启动沿用。"
+  },
+  "portable": {
+    "copiedBytes": 110190327,
+    "port": 5434,
+    "started": true,
+    "version": "PostgreSQL 16.10, compiled by Visual C++ build 1944, 64-bit",
+    "extensions": [
+      {
+        "name": "pg_trgm",
+        "ok": true
+      },
+      {
+        "name": "pgcrypto",
+        "ok": true
+      },
+      {
+        "name": "vector",
+        "ok": true
+      }
+    ],
+    "selfCheck": [
+      {
+        "exe": "initdb.exe",
+        "ok": true,
+        "note": "initdb (PostgreSQL) 16.10"
+      },
+      {
+        "exe": "postgres.exe",
+        "ok": true,
+        "note": "postgres (PostgreSQL) 16.10"
+      },
+      {
+        "exe": "pg_ctl.exe",
+        "ok": true,
+        "note": "pg_ctl (PostgreSQL) 16.10"
+      },
+      {
+        "exe": "pg_isready.exe",
+        "ok": true,
+        "note": "pg_isready (PostgreSQL) 16.10"
+      },
+      {
+        "exe": "psql.exe",
+        "ok": true,
+        "note": "psql (PostgreSQL) 16.10"
+      },
+      {
+        "exe": "pg_dump.exe",
+        "ok": true,
+        "note": "pg_dump (PostgreSQL) 16.10"
+      },
+      {
+        "exe": "pg_dumpall.exe",
+        "ok": true,
+        "note": "pg_dumpall (PostgreSQL) 16.10"
+      },
+      {
+        "exe": "pg_restore.exe",
+        "ok": true,
+        "note": "pg_restore (PostgreSQL) 16.10"
+      }
+    ],
+    "stoppedAndCleaned": true,
+    "copiedMB": 110.2,
+    "allExtensions": true,
+    "note": "一次性目录在 %TEMP%，起停都走 pg_ctl 子进程；未注册 Windows 服务，未触碰 5432/5433"
+  },
+  "portableRedis": {
+    "copiedBytes": 19752744,
+    "port": 6381,
+    "booted": true,
+    "ping": "PONG",
+    "appendonly": "appendonly yes",
+    "aofEnabled": "aof_enabled:1",
+    "stoppedAndCleaned": true,
+    "copiedMB": 19.8,
+    "aofOn": true,
+    "note": "随包 Redis 子集独立目录启动；干净机器上的 cygwin 行为仍需另测（见报告未测项）"
+  },
+  "initdb": {
+    "seconds": 5.3,
+    "pgVersion": "16",
+    "cleaned": true,
+    "withinTarget": true,
+    "verdict": "达标（≤60s，与 ADR-21 的 30–60s 预期同区间）"
+  }
+}

@@ -83,6 +83,24 @@ function withDefaults(
   return { host, port, user, database };
 }
 
+/**
+ * 把 DPAPI 解出来的库密码并进附着目标。
+ *
+ * 这一步以前**根本不存在**：`planDatabaseSource` 给的 target 只有主机/端口/用户/库名，
+ * 密码单独走 `resolveDatabasePlan()` 的返回值，谁也没把它合进去——于是自证用的 psql
+ * 一直是没有密码状态。它不会报「密码错」，而是卡在取密码的交互提示上直到超时
+ * （libpq 从控制台取密码，GUI 进程没有控制台），现场只剩一句 `Command failed: …psql.exe…`。
+ * 独立测试与集成用例连的都是 `--auth=trust` 的实例，不需要密码，所以从没暴露过。
+ *
+ * 空密码不写这个字段：trust 实例本来就不需要，硬塞空串只会让连接串多一个空段。
+ */
+export function withAttachedPassword(
+  target: ExternalPgTarget,
+  password: string | undefined,
+): ExternalPgTarget {
+  return password === undefined || password === '' ? target : { ...target, password };
+}
+
 export function planDatabaseSource(input: DatabasePlanInput): DatabasePlan {
   const envUrl = input.envUrl ?? '';
   if (envUrl !== '') {

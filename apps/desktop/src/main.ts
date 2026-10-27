@@ -37,9 +37,10 @@ import {
   writeDataRootMarker,
   writeDesktopConfig,
 } from './desktop-config';
-import { DEFAULT_TARGET, planDatabaseSource, type DatabasePlan } from './database-plan';
+import { DEFAULT_TARGET, planDatabaseSource, withAttachedPassword, type DatabasePlan } from './database-plan';
 import { loadDatabasePassword, saveDatabasePassword, type StorageCipher } from './db-credential';
 import { prunePreUpgradeBackups } from './desktop-backups';
+import { attachDesktopConsole, desktopLogPath } from './desktop-log';
 import { shouldAskForDataRoot as shouldAskForDataRootMode, shouldStartBackend } from './startup-mode';
 import type { DesktopCloseAction, DesktopDatabaseSource, DesktopInfo, DesktopVectorStatus } from '@shared';
 
@@ -147,6 +148,9 @@ interface StartupState {
   databaseSource: 'undecided' | 'bundled' | 'external';
   /** 给启动页的一行说明：附着到了哪个实例，或为什么只能走随包。 */
   databaseNote: string;
+  /** 壳日志的绝对路径；失败页要把它印出来——原本文案只写「查看数据目录下的日志文件」，
+   * 而那目录是服务端的，启动失败时经常是空的。 */
+  logPath: string;
 }
 
 /** 首启向导的状态（渲染进程只读；每 300ms 推一次，终止于 UI 载入）。 */
@@ -166,9 +170,20 @@ const startup: StartupState = {
   needsDatabaseChoice: false,
   databaseSource: 'undecided',
   databaseNote: '',
+  logPath: '',
 };
 /** 相位迁移时间线（spike 报告与排障用）。 */
 const startupPhases: { phase: string; atMs: number }[] = [{ phase: 'boot', atMs: 0 }];
+
+/**
+ * 壳自己的日志（`userData/desktop.log`）。
+ *
+ * 打包后的 Electron 是 GUI 子系统进程，**双击启动时它的 stdout 没人接**：现场故障只出现在
+ * 界面上、关掉就没了。落点用 userData 而不是数据目录——数据目录本身可能正是失败原因，
+ * 而且它要等首启表单答完才定，早期故障就没地方写。
+ */
+const shellLog = attachDesktopConsole(desktopLogPath(app.getPath('userData')));
+startup.logPath = shellLog.path;
 
 function setPhase(phase: StartupState['phase']): void {
   if (startup.phase === phase) return;
@@ -547,7 +562,13 @@ async function startBundledRuntime(): Promise<void> {
       throw Object.assign(new Error(resolved.plan.reason), { code: 'E_PG_TARGET' });
     }
 
-    const target = resolved.plan.kind === 'external' ? resolved.plan.target : null;
+    // 密码必须并进 target：attach 的自证与建 URL 都只认 target 上的字段。
+    // 以前这里只取 plan.target，DPAPI 里那份密码从没送到 psql 手上，
+    // 于是附着永远卡在「等密码」直到超时，报错还不说原因。
+    const target =
+      resolved.plan.kind === 'external'
+        ? withAttachedPassword(resolved.plan.target, resolved.password)
+        : null;
     externalPassword = resolved.password ?? '';
     externalDatabaseUser = target?.user ?? 'postgres';
     externalDatabaseName = target?.database ?? 'novel_agent';
@@ -684,6 +705,8 @@ async function startBundledRuntime(): Promise<void> {
     if (active !== undefined) active.status = 'failed';
     startup.error = message;
     startup.fault = { kind: fault.kind, title: fault.title, recovery: fault.recovery };
+    // 界面关掉就没了，故障必须有一条落在 desktop.log 里（含分类与原始报错）
+    console.error(`启动失败[${fault.kind}] ${fault.title}｜可恢复路径：${fault.recovery}｜原始报错：${message}`);
     setPhase('failed');
     if (runtimeStatus?.ok === true) {
       serviceStatus = { ok: false, origin: null, readyMs: null, dbCreated, error: message };

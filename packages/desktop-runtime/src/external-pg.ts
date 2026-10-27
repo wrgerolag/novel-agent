@@ -178,14 +178,30 @@ export function parseIdentityRow(line: string): {
  * 若按普通连接失败上报，用户会去查密码与防火墙，而真正要修的是包里的二进制。
  */
 export function classifyPsqlFailure(error: unknown): Error & { code: string } {
-  const err = error as { stderr?: string; message?: string; code?: string | number };
+  const err = error as { stderr?: string; message?: string; code?: string | number; killed?: boolean };
   const stderr = typeof err.stderr === 'string' ? err.stderr : '';
   const tail = stderr === '' ? '' : `｜${stderr.slice(-300)}`;
   if (/does not exist/iu.test(stderr) && /database/iu.test(stderr)) {
     return Object.assign(new Error(`目标实例上不存在该库${tail}`), { code: 'E_PG_NO_DB' });
   }
-  if (/password authentication failed|no password supplied/iu.test(stderr)) {
-    return Object.assign(new Error('数据库认证失败，用户名或密码不对'), { code: 'E_PG_AUTH' });
+  // 认 ASCII 关键字而不是整句英文：中文系统的 psql 会把消息本地化成
+  // 「用户 "postgres" Password 验证失败」，再经 GBK→UTF8 解码只剩乱码，只有 `Password` 是稳的。
+  if (/password authentication failed|no password supplied|fe_sendauth|\bPassword\b/iu.test(stderr)) {
+    return Object.assign(new Error('数据库认证失败：用户名或密码不对（附着模式需要在设置里填一次库密码）'), {
+      code: 'E_PG_AUTH',
+    });
+  }
+  // 到点被强制结束且一个字都没吐：这是「psql 在等一个没人给的密码」的典型形态
+  // （libpq 从控制台取密码，没有控制台就一直挂着；实测喂 stdin 也不解），其次才是实例卡住。
+  if (err.killed === true) {
+    return Object.assign(
+      new Error(
+        `psql 在 ${String(Math.round(ATTACH_PROBE_TIMEOUT_MS / 1000))} 秒内没有任何输出就被结束：` +
+          '最常见的是它在等你没填的库密码（本机 PostgreSQL 一般要求密码），其次是实例卡住。' +
+          '请在设置「桌面」分栏里填一次库密码再重试。',
+      ),
+      { code: 'E_PG_AUTH' },
+    );
   }
   const exitCode = typeof err.code === 'number' ? err.code : undefined;
   if (
@@ -210,17 +226,28 @@ export function classifyPsqlFailure(error: unknown): Error & { code: string } {
   );
 }
 
+/**
+ * 自证查询的超时。
+ *
+ * 实测本机一次成功自证是 **102 ms**，30s 只是把「psql 卡在密码提示上」变成半分钟的白等：
+ * 缺密码时 libpq 读的是控制台而不是 stdin（实测 `input: ''` 与不管 stdin 都会挂到超时），
+ * 所以这里用短超时把这种形态快速暴露出来，由 `classifyPsqlFailure` 说清最可能的原因。
+ */
+const ATTACH_PROBE_TIMEOUT_MS = 8_000;
+
 function defaultRun(
   exe: string,
   args: readonly string[],
   env: NodeJS.ProcessEnv,
 ): Promise<string> {
-  return execFileAsync(exe, [...args], { encoding: 'utf8', timeout: 30_000, env }).then(
-    ({ stdout }) => stdout,
-    (error: unknown) => {
-      throw classifyPsqlFailure(error);
-    },
-  );
+  return execFileAsync(exe, [...args], {
+    encoding: 'utf8',
+    timeout: ATTACH_PROBE_TIMEOUT_MS,
+    env,
+    windowsHide: true,
+  }).then(({ stdout }) => stdout, (error: unknown) => {
+    throw classifyPsqlFailure(error);
+  });
 }
 
 /** 端口上确实有东西在监听（区别于 `probePortFree()` 的「能独占 bind」）。 */

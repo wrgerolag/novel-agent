@@ -134,9 +134,12 @@
           const fault = state.fault;
           error.hidden = false;
           // ④：三类故障各给「文案 + 可恢复路径」，原始报错留在末行供排障。
+          // 日志路径要说的是壳自己的 desktop.log（原先写「数据目录下的日志文件」，
+          // 而那是服务端的目录，启动失败时常常是空的——等于把读者指向空文件夹）。
           error.textContent = fault
-            ? `${fault.title}\n可恢复路径：${fault.recovery}\n原始报错：${state.error}`
-            : `启动失败：${state.error}`;
+            ? `${fault.title}\n可恢复路径：${fault.recovery}\n原始报错：${state.error}` +
+              (state.logPath ? `\n日志：${state.logPath}` : '')
+            : `启动失败：${state.error}${state.logPath ? `\n日志：${state.logPath}` : ''}`;
           retry.hidden = false;
           retry.textContent = '重试启动';
         } else {

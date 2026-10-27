@@ -247,6 +247,24 @@ describe('attachExternalPostgres', () => {
     expect(auth.message).toMatch(/认证失败/u);
   });
 
+  it('认证失败要认本地化文案里的 ASCII 关键字：中文 psql 的整句会被 GBK 解码成乱码', () => {
+    // 本机实测 stderr：`psql: 错误: 连接到"127.0.0.1"上的服务器，端口5432失败：致命错误:  用户 "postgres" Password 认证失败`
+    const localized = classifyPsqlFailure({
+      stderr: 'psql: 错误: 连接到"127.0.0.1"上的服务器 · 致命错误: 用户 "postgres" Password 认证失败',
+      code: 2,
+    });
+    expect(localized.code).toBe('E_PG_AUTH');
+    expect(classifyPsqlFailure({ stderr: 'fe_sendauth: no password supplied', code: 2 }).code).toBe('E_PG_AUTH');
+  });
+
+  it('到点被杀且无输出：按「没填密码」上报，并给出填密码的动作（现场实测就是这个形态）', () => {
+    const stalled = classifyPsqlFailure({ message: 'Command failed: psql …', killed: true, stderr: '' });
+    expect(stalled.code).toBe('E_PG_AUTH');
+    expect(stalled.message).toContain('没有任何输出');
+    expect(stalled.message).toContain('库密码');
+    expect(classifyStartupError(stalled).kind).toBe('db_connect');
+  });
+
   it('psql 的 stderr 尾部要留在报错里，否则现场无从定位', () => {
     const error = classifyPsqlFailure({ stderr: 'FATAL: database system is starting up' });
     expect(error.message).toContain('database system is starting up');

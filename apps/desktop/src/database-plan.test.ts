@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { parseDatabaseUrl, planDatabaseSource, DEFAULT_TARGET } from './database-plan';
+import { parseDatabaseUrl, planDatabaseSource, withAttachedPassword, DEFAULT_TARGET } from './database-plan';
 
 const NO_CONFIG = { saved: undefined, bundledClusterExists: false, defaultPortReachable: false };
 
@@ -100,5 +100,27 @@ describe('parseDatabaseUrl', () => {
     const result = parseDatabaseUrl(url);
     expect('error' in result).toBe(true);
     if ('error' in result) expect(result.error).toContain(reason);
+  });
+});
+
+describe('withAttachedPassword', () => {
+  const base = { host: '127.0.0.1', port: 5432, user: 'postgres', database: 'novel_agent' };
+
+  it('DPAPI 里的密码必须并进 target——attach 的 psql 只认 target 上的字段', () => {
+    // 回归本事的现场：这里没合进去时，附着永远卡在「等密码」直到超时，
+    // 而报错只有一句 `Command failed: …psql.exe…`，看不出是密码没送到。
+    expect(withAttachedPassword(base, 'pw-from-dpapi')).toEqual({ ...base, password: 'pw-from-dpapi' });
+  });
+
+  it('没有密码时不写这个字段（trust 实例本来就不需要，塞空串会让连接串多一个空段）', () => {
+    expect(withAttachedPassword(base, undefined)).toEqual(base);
+    expect(withAttachedPassword(base, '')).toEqual(base);
+    expect('password' in withAttachedPassword(base, '')).toBe(false);
+  });
+
+  it('不改原对象：密码只在内存里这一次启动活着的纪律', () => {
+    const frozen = Object.freeze(base);
+    expect(withAttachedPassword(frozen, 'x').password).toBe('x');
+    expect('password' in frozen).toBe(false);
   });
 });

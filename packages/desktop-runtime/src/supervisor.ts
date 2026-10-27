@@ -411,8 +411,13 @@ export async function startRuntime(options: StartRuntimeOptions): Promise<Runtim
         log(`清理半成品数据目录失败：${(cleanupError as Error).message}`);
       }
     }
-    throw new Error(
-      `运行时启动失败：${(error as Error).message}${logTail === '' ? '' : `｜postgres.log: ${logTail}`}`,
+    throw Object.assign(
+      // 错误码必须透传：故障页按 code 分「连不上/没库/密码错/二进制坏了」，
+      // 重新 new Error 会把码丢掉，界面就只剩「未知故障 + 通用文案」（实测踩过）。
+      new Error(
+        `运行时启动失败：${(error as Error).message}${logTail === '' ? '' : `｜postgres.log: ${logTail}`}`,
+      ),
+      { code: (error as { code?: string }).code ?? 'E_RUNTIME_START_FAILED' },
     );
   }
 }
