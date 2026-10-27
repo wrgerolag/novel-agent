@@ -373,8 +373,22 @@ async function attachLocalModelServices(apiBase: string): Promise<void> {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       rerankChild = child;
-      child.stdout?.on('data', (chunk: Buffer) => console.log(`[rerank] ${chunk.toString('utf8').trimEnd()}`));
-      child.stderr?.on('data', (chunk: Buffer) => console.log(`[rerank] ${chunk.toString('utf8').trimEnd()}`));
+      // 子进程输出按行落日志：uvicorn/tqdm 会连发空行与进度刷新，整块原样写会把 desktop.log
+      // 冲成一屏空行；python 在中文 Windows 上写的是 GBK，解码后是乱码，也只能保留原文不做猜测。
+      const pipeRerank = (level: 'log' | 'warn'): (chunk: Buffer) => void => {
+        let pending = '';
+        return (chunk: Buffer): void => {
+          pending += chunk.toString('utf8');
+          const lines = pending.split(/\r?\n/u);
+          pending = lines.pop() ?? '';
+          for (const line of lines) {
+            const text = line.trim();
+            if (text !== '') console[level](`[rerank] ${text}`);
+          }
+        };
+      };
+      child.stdout?.on('data', pipeRerank('log'));
+      child.stderr?.on('data', pipeRerank('warn'));
       return child.pid ?? null;
     },
   });
