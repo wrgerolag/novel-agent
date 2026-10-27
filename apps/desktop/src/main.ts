@@ -15,12 +15,17 @@ import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
 
 import {
+  LOCAL_EMBEDDING_DEFAULTS,
   classifyStartupError,
   ensureDatabase,
+  ensureLocalVectorService,
+  localEmbeddingBaseUrl,
   probeTcpOpen,
   startRuntime,
+  type LocalVectorStatus,
   type RuntimeHandles,
 } from '@novel/desktop-runtime';
+import { ensureLocalVectorConfigs } from './local-vector';
 import { startService, type ServiceHandles } from './service-host';
 import { BrowserWindow, Menu, Tray, app, dialog, globalShortcut, ipcMain, nativeImage, safeStorage } from 'electron';
 import { readDesktopState, shouldBackupBeforeUpgrade, writeDesktopState } from './desktop-state';
@@ -36,7 +41,7 @@ import { DEFAULT_TARGET, planDatabaseSource, type DatabasePlan } from './databas
 import { loadDatabasePassword, saveDatabasePassword, type StorageCipher } from './db-credential';
 import { prunePreUpgradeBackups } from './desktop-backups';
 import { shouldAskForDataRoot as shouldAskForDataRootMode, shouldStartBackend } from './startup-mode';
-import type { DesktopCloseAction, DesktopDatabaseSource, DesktopInfo } from '@shared';
+import type { DesktopCloseAction, DesktopDatabaseSource, DesktopInfo, DesktopVectorStatus } from '@shared';
 
 interface RuntimeStatus {
   readonly ok: boolean;
@@ -268,6 +273,40 @@ let databaseSnapshot: {
 } | null = null;
 /** 关闭行为偏好，设置页改完立刻生效（不用重启）。 */
 let closeAction: DesktopCloseAction = 'tray';
+/** 本机向量服务这一步的最新结论（设置页「桌面」分栏读它；未跑过时为 null）。 */
+let vectorSnapshot: DesktopVectorStatus | null = null;
+
+/**
+ * 启动即接上本机向量模型：确认 Ollama 在跑且模型已装，就绪且库里一条嵌入配置都没有时
+ * 经服务自己的接口补一条**无 Key** 的配置。
+ *
+ * 放在服务就绪之后、且**不排在启动链上等它**：`ollama list` 在 server 没跑时会顺手把
+ * server 带起来（本机实测约 4s，冷机器更久），拦在启动链上等于让用户多盯几秒进度条。
+ * 失败只记状态——向量缺席时检索按既有口径降级到词法，写作不受影响。
+ */
+async function attachLocalVectorServices(apiBase: string): Promise<void> {
+  vectorSnapshot = {
+    state: 'probing',
+    model: LOCAL_EMBEDDING_DEFAULTS.model,
+    baseUrl: localEmbeddingBaseUrl(),
+    note: '正在确认本机向量服务…',
+    seeded: false,
+  };
+  const status: LocalVectorStatus = await ensureLocalVectorService();
+  if (status.state !== 'ready') {
+    vectorSnapshot = { state: status.state, model: status.model, baseUrl: status.baseUrl, note: status.note, seeded: false };
+    console.log(`[desktop] 本机向量服务：${status.note}`);
+    return;
+  }
+  const report = await ensureLocalVectorConfigs({ apiBase, status });
+  vectorSnapshot = {
+    state: report.state,
+    model: status.model,
+    baseUrl: status.baseUrl,
+    note: report.note,
+    seeded: report.action === 'seed' && report.modelId !== null,
+  };
+}
 
 /** DPAPI 密文与 config 同目录（`%APPDATA%\NovelAgent`）：数据目录是用户自己挑的，凭证不该落那儿。 */
 function dbCredentialPath(): string {
@@ -623,6 +662,21 @@ async function startBundledRuntime(): Promise<void> {
     };
     // 服务就绪后把窗口切到真实 UI（状态页只用于启动期与失败兜底）。
     if (mainWindow !== null && !mainWindow.isDestroyed()) void mainWindow.loadURL(started.origin);
+    // spike/冒烟是无人值守的测量：不碰模型配置，更不往被测量的库里写行（写进去会污染下一次基线）。
+    if (!spike) {
+      void attachLocalVectorServices(started.origin).catch((error: unknown) => {
+        // ensure* 内部已把失败压成状态，这里只兜「取不到服务/网络异常」这一层，绝不让它冒到启动链
+        const note = `本机向量服务检查异常（不影响写作）：${(error as Error).message}`;
+        console.warn(`[desktop] ${note}`);
+        vectorSnapshot = {
+          state: 'failed',
+          model: LOCAL_EMBEDDING_DEFAULTS.model,
+          baseUrl: localEmbeddingBaseUrl(),
+          note,
+          seeded: false,
+        };
+      });
+    }
   } catch (error) {
     const message = (error as Error).message;
     const fault = classifyStartupError(error);
@@ -775,6 +829,7 @@ function desktopInfo(): DesktopInfo {
     closeAction,
     shortcut: GLOBAL_SHORTCUT,
     passwordSaved: existsSync(dbCredentialPath()),
+    vector: vectorSnapshot,
   };
 }
 

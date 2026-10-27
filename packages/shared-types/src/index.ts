@@ -273,6 +273,24 @@ export interface DesktopInfo {
   readonly shortcut: string;
   /** 只报「有没有存过」，绝不回传内容。 */
   readonly passwordSaved: boolean;
+  /**
+   * 本机向量服务（嵌入）的状态；缺省或 `null` = 这一步还没跑、或桥版本还不带它。
+   * 界面要显示的是「跑完的结论 + 可恢复路径」，不是配置里的意图。
+   */
+  readonly vector?: DesktopVectorStatus | null;
+}
+
+/** 与 `desktop-runtime` 的 `LocalVectorStatus.state` 同集合；`probing` 是「正在确认」的中间态。 */
+export type DesktopVectorState = 'probing' | 'ready' | 'model_missing' | 'not_installed' | 'failed';
+
+export interface DesktopVectorStatus {
+  readonly state: DesktopVectorState;
+  readonly model: string;
+  readonly baseUrl: string;
+  /** 一句人话（含 `ollama pull` 这类可恢复动作），直接进设置页。 */
+  readonly note: string;
+  /** 本次启动是否自动补写了嵌入配置（已有配置时为 false，绝不覆盖作者手配的模型）。 */
+  readonly seeded: boolean;
 }
 
 /** 可改的桌面偏好项（设置页只暴露这两条，其余走首启）。 */

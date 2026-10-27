@@ -22,6 +22,15 @@ const CLOSE_LABEL: Record<DesktopCloseAction, string> = {
   quit: '直接退出应用',
 };
 
+/** 本机向量服务的五种结论，逐条给「接下来怎么办」，不停在「失败」两个字上。 */
+const VECTOR_LABEL: Record<NonNullable<DesktopInfo['vector']>['state'], string> = {
+  probing: '正在确认…',
+  ready: '已就绪（不收钱）',
+  model_missing: '服务在跑，缺模型',
+  not_installed: '未安装 Ollama',
+  failed: '检查失败',
+};
+
 interface DatabaseDraft {
   source: 'bundled' | 'external';
   host: string;
@@ -82,6 +91,18 @@ export function DesktopSettingsPanel(): ReactElement | null {
     void refresh();
   }, [refresh]);
 
+  // 向量那一步是在窗口加载之后才跑完的（`ollama list` 冷的时候要几秒），
+  // 停在「正在确认…」不动会让读者以为没这回事；只在中间态轮询，出结论就停。
+  useEffect(() => {
+    if (info?.vector?.state !== 'probing') return;
+    const timer = setInterval(() => void refresh(), 2_000);
+    const stop = setTimeout(() => clearInterval(timer), 60_000);
+    return () => {
+      clearInterval(timer);
+      clearTimeout(stop);
+    };
+  }, [info?.vector?.state, refresh]);
+
   if (shell === null) return null;
 
   const savePreferences = async (): Promise<void> => {
@@ -135,6 +156,15 @@ export function DesktopSettingsPanel(): ReactElement | null {
           )}
           <Row label="数据根（备份/日志/AOF）" value={info.dataRoot} />
           <Row label="唤起快捷键" value={shortcutLabel(info.shortcut)} />
+          {info.vector === null || info.vector === undefined ? null : (
+            <>
+              <Row label="本机向量服务" value={VECTOR_LABEL[info.vector.state]} />
+              <Row label="嵌入模型" value={`${info.vector.model} @ ${info.vector.baseUrl}`} />
+              <li>
+                <span className="muted">{info.vector.note}</span>
+              </li>
+            </>
+          )}
         </ul>
       )}
 

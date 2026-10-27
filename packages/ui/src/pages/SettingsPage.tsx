@@ -87,7 +87,7 @@ const MODEL_META: Record<ModelKindUi, { title: string; short: string; keyRequire
     title: '嵌入模型（检索）',
     short: '嵌入',
     keyRequired: false,
-    hint: '本机跑（Ollama / TEI）不收钱，Key 留空即按无鉴权访问；维度由库内列类型决定（2560），这里不用填。',
+    hint: '本机跑（Ollama / TEI）不收钱，Key 留空即按无鉴权访问；桌面版启动时会自动接上本机 Ollama，库里没有嵌入配置就替你写好这一条。维度由库内列类型决定（2560），这里不用填。',
   },
   rerank: {
     title: '重排模型（召回精排，可选）',

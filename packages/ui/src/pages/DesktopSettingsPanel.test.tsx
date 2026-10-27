@@ -170,6 +170,53 @@ describe('DesktopSettingsPanel', () => {
     expect(text).not.toContain('用户名 / 库名');
   });
 
+  it('本机向量服务就绪时显示模型与地址，并带上「不收钱」的原话', async () => {
+    stubBridge(
+      fullBridge({
+        getInfo: async () => ({
+          ...INFO,
+          vector: {
+            state: 'ready',
+            model: 'qwen3-embedding:4b',
+            baseUrl: 'http://127.0.0.1:11434/v1',
+            note: '已自动配好本机嵌入模型 qwen3-embedding:4b（无 Key）。',
+            seeded: true,
+          },
+        }),
+      }),
+    );
+    await renderPanel();
+    const text = container.textContent ?? '';
+    expect(text).toContain('已就绪（不收钱）');
+    expect(text).toContain('qwen3-embedding:4b @ http://127.0.0.1:11434/v1');
+    expect(text).toContain('无 Key');
+  });
+
+  it('缺模型时把 `ollama pull` 那句话原样摆出来（可恢复路径不能只写「失败」）', async () => {
+    stubBridge(
+      fullBridge({
+        getInfo: async () => ({
+          ...INFO,
+          vector: {
+            state: 'model_missing',
+            model: 'qwen3-embedding:4b',
+            baseUrl: 'http://127.0.0.1:11434/v1',
+            note: 'Ollama 在跑，但没有 qwen3-embedding:4b（本机命令：ollama pull qwen3-embedding:4b）。',
+            seeded: false,
+          },
+        }),
+      }),
+    );
+    await renderPanel();
+    expect(container.textContent ?? '').toContain('ollama pull qwen3-embedding:4b');
+  });
+
+  it('旧桥不带 vector 字段时这一栏照常渲染（不加空行、不拼 undefined）', async () => {
+    stubBridge(fullBridge());
+    await renderPanel();
+    expect(container.textContent ?? '').not.toContain('本机向量服务');
+  });
+
   it('axe 0 critical：这一栏有两个 select 与五个输入框，漏一个标签既有用巡检不会发现', async () => {
     stubBridge(fullBridge());
     await renderPanel();
