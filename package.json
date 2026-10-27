@@ -80,6 +80,7 @@
     "fixtures:demo": "tsx ops/fixtures-demo.ts",
     "desktop:smoke": "tsx ops/desktop-packaged-smoke.ts",
     "desktop:attach-check": "tsx ops/desktop-attach-check.ts",
+    "desktop:portable": "tsx ops/desktop-portable.ts",
     "refs:import": "tsx ops/import-ref-library.ts"
   },
   "devDependencies": {

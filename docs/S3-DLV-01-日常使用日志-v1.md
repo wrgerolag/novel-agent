@@ -1,8 +1,14 @@
 # S3-DLV-01 · 桌面日常使用日志 v1
 
 > 目的：完成 S3-DLV-01「连续 5 天日常使用，无阻断缺陷（P0）」的验收记录。
-> 适用版本：**NovelAgent 0.1.0**（`apps/desktop/release/novel-agent-0.1.0-setup.exe`，架构 v1.30 口径）。
+> 使用形态：**便携版**（免安装）`D:\write\NovelAgent-app\win-unpacked\NovelAgent.exe`，
+> 桌面快捷方式 `Novel Agent.lnk`。安装版 `apps/desktop/release/novel-agent-0.1.0-setup.exe`
+> 仍在，但**日常试用不需要它**——前期改动频繁，便携版把「更新」变成覆盖文件，不写注册表、不装卸载。
 > 开始日期：______　结束日期：______　填写人：______
+>
+> 更新方法：先退出实例（**包括托盘里的图标**），再跑 `pnpm desktop:portable`。
+> 首启已存的配置（数据目录、库来源、DPAPI 加密的库密码）在 `%APPDATA%\NovelAgent`，
+> 重新出包不影响，所以不会每次都被问一遍。
 
 ## 1. 判定口径
 
@@ -28,17 +34,26 @@
 安装后每次启动前跑一次，确认运行时/服务/UI/退出无残留：
 
 ```bash
-pnpm desktop:smoke --exe="apps/desktop/release/win-unpacked/NovelAgent.exe"
+pnpm desktop:smoke --exe="D:/write/NovelAgent-app/win-unpacked/NovelAgent.exe"
 ```
 
 期望：`ok: true`、`coldStartMs` 约 0.2s、`tUiLoadedMs` 约 8–10s、`residentMb` < 400、`failures: []`。
-（该命令用独立临时数据目录，不会碰你的真实作品库。2026-10-26 实测新包：206 ms / 8.134 s / 353.6 MB / 无残留。）
+（该命令用独立临时数据目录，不会碰你的真实作品库。2026-10-27 实测：216 ms / 8.784 s / 359.4 MB / 无残留。）
+
+> **冒烟脚本不能当作双击的证明**：它自己传 `--spike --with-runtime`，而快捷方式是**零参数**启动。
+> 这个差别曾漏掉一个严重缺陷——后端只在带 `--with-runtime` 时才起，安装版双击后四步全灰、
+> 连首启向导都不出现（修复与测试见 `apps/desktop/src/startup-mode.ts`，架构 v1.32）。
+> 零参数路径的验证方法：直接跑便携 exe，等 `http://127.0.0.1:7801/doctor` 返 200，
+> 再核对 `/api/v1/works` 返回的是你指定那个库里的作品（当时用 5433 测试库比对，
+> 拿到的是测试库的「验收样本作品」而不是正式库的「灯塔守夜人」，才算证明附着指向正确）。
 
 ## 4. 已知边界（记录，不计 P0）
 
-- 安装包未签名，Windows SmartScreen 首次可能拦截（选择「仍要运行」）。
+- 便携版是本地构建、本地运行，**不触发 SmartScreen**（Mark-of-the-Web 只加在下载来的文件上）；
+  安装版仍未签名，首次运行会被拦一次（选择「仍要运行」）。
 - macOS 未验证（PRD L-04 遗留）。
-- **自动更新本期不做**（2026-10-27 用户拍板，见架构 v1.30 ADR-21 第 11 条）：升级 = 重新出包并手动运行新安装包。
+- **自动更新本期不做**（2026-10-27 用户拍板，见架构 v1.30 ADR-21 第 11 条）：升级 = 退出实例
+  （含托盘）后重跑 `pnpm desktop:portable`，便携版覆盖文件即可，不需要重装。
 - 自动回滚未做：升级失败时数据目录保留，可用 `backups/pre_upgrade-*.dump` 手动恢复。**这类 dump 由壳自己打、不进设置页的备份列表**（只保留最近 2 份，超出自动清），要恢复得自己去 `backups/` 拿文件。
 - 干净机器（无 PG、无 VC++ 运行库）上的「附着已有实例」与「回落到随包」两条路径都未实测。
 
