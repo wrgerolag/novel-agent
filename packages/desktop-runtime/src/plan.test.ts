@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_PORTS,
   PG_BUNDLE_BINS,
+  PG_BUNDLE_DLLS,
   QA_RESERVED_PORTS,
   REDIS_BUNDLE_BINS,
   REDIS_BUNDLE_DLLS,
@@ -33,7 +34,7 @@ function fakeFs(files: Record<string, number>, dirs: Record<string, number>) {
 describe('planBundle 清单与体积', () => {
   it('齐件时按分组合计，缺件必须点名（不许按 0 字节混过去）', () => {
     const files: Record<string, number> = {};
-    for (const bin of PG_BUNDLE_BINS) files[`${PG_ROOT}/bin/${bin}`] = 1_000;
+    for (const bin of [...PG_BUNDLE_BINS, ...PG_BUNDLE_DLLS]) files[`${PG_ROOT}/bin/${bin}`] = 1_000;
     for (const dll of REDIS_BUNDLE_DLLS) files[`${REDIS_ROOT}/${dll}`] = 2_000;
     const dirs: Record<string, number> = {
       [`${PG_ROOT}/lib`]: 10_000,
@@ -46,10 +47,27 @@ describe('planBundle 清单与体积', () => {
     });
     // Redis 可执行文件未提供 → 逐项进 missing；check-aof/rdb/sentinel 刻意不进包（见模块注释）
     expect(plan.missing).toEqual(REDIS_BUNDLE_BINS.map((bin) => `redis/${bin}`));
-    expect(plan.pgBytes).toBe(PG_BUNDLE_BINS.length * 1_000 + 30_000);
+    expect(plan.pgBytes).toBe((PG_BUNDLE_BINS.length + PG_BUNDLE_DLLS.length) * 1_000 + 30_000);
     expect(plan.redisBytes).toBe(REDIS_BUNDLE_DLLS.length * 2_000);
     expect(plan.totalBytes).toBe(plan.pgBytes + plan.redisBytes);
     expect(plan.entries.some((entry) => entry.label === 'pg/share/**')).toBe(true);
+  });
+
+  it('exe 齐但依赖 DLL 没进包 → 必须点名（现场只给一句「连接数据库失败」，看不出是包散架）', () => {
+    const files: Record<string, number> = {};
+    for (const bin of PG_BUNDLE_BINS) files[`${PG_ROOT}/bin/${bin}`] = 1_000;
+    for (const dll of REDIS_BUNDLE_DLLS) files[`${REDIS_ROOT}/${dll}`] = 2_000;
+    const plan = planBundle({
+      pgRoot: PG_ROOT,
+      redisRoot: REDIS_ROOT,
+      ...fakeFs(files, { [`${PG_ROOT}/lib`]: 10_000, [`${PG_ROOT}/share`]: 20_000 }),
+    });
+    // 缺件里必须逐条列出 pg/bin/*.dll，尤其 libpq.dll——psql.exe 没有它连进程都起不来
+    expect(plan.missing).toEqual([
+      ...PG_BUNDLE_DLLS.map((dll) => `pg/bin/${dll}`),
+      ...REDIS_BUNDLE_BINS.map((bin) => `redis/${bin}`),
+    ]);
+    expect(plan.missing).toContain('pg/bin/libpq.dll');
   });
 
   it('PG 整目录缺一个就判不可打包（扩展/时区/bki 不可省）', () => {

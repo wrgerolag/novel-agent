@@ -16,6 +16,7 @@ import {
   REQUIRED_EXTENSIONS,
   type ExternalPgTarget,
 } from './external-pg';
+import { WINDOWS_MISSING_DLL_EXIT_CODE } from './plan';
 import { classifyStartupError } from './startup-fault';
 
 const TARGET: ExternalPgTarget = {
@@ -250,6 +251,32 @@ describe('attachExternalPostgres', () => {
     const error = classifyPsqlFailure({ stderr: 'FATAL: database system is starting up' });
     expect(error.message).toContain('database system is starting up');
   });
+
+  it('依赖 DLL 缺失：Windows 只给 0xC0000135、stderr 全空 → 单独判 E_PG_NO_BINARY，不许混进「连不上」', () => {
+    // 现场复现：随包 psql.exe 没带 libpq.dll，用户双击快捷方式（PATH 里没有系统 PG 的 bin）时的原始错误
+    const dllMissing = classifyPsqlFailure({
+      message: 'Command failed: …\\psql.exe -h 127.0.0.1 -p 5432 …',
+      code: WINDOWS_MISSING_DLL_EXIT_CODE,
+      stderr: '',
+    });
+    expect(dllMissing.code).toBe('E_PG_NO_BINARY');
+    expect(dllMissing.message).toContain('0xC0000135');
+
+    const notFound = classifyPsqlFailure(Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }));
+    expect(notFound.code).toBe('E_PG_NO_BINARY');
+
+    const cygwinStyle = classifyPsqlFailure({
+      stderr: 'error while loading shared libraries: libpq.dll: cannot open shared object file',
+    });
+    expect(cygwinStyle.code).toBe('E_PG_NO_BINARY');
+
+    // 分类不能反向误伤：普通非零退出（stderr 空）仍是连接失败，且要带退出码而不是只留一句 Command failed
+    const plain = classifyPsqlFailure({ message: 'Command failed: psql …', code: 2, stderr: '' });
+    expect(plain.code).toBe('E_PG_CONNECT');
+    expect(plain.message).toContain('退出码 0x2');
+    expect(classifyStartupError(plain).kind).toBe('db_connect');
+    expect(classifyStartupError(dllMissing).kind).toBe('db_binary');
+  });
 });
 
 describe('classifyStartupError 的附着故障', () => {
@@ -259,6 +286,7 @@ describe('classifyStartupError 的附着故障', () => {
     ['E_PG_AUTH', 'db_connect'],
     ['E_PG_CONNECT', 'db_connect'],
     ['E_PG_TARGET', 'db_target'],
+    ['E_PG_NO_BINARY', 'db_binary'],
     ['E_PG_NO_DB', 'db_no_db'],
     ['E_PG_MISMATCH', 'db_mismatch'],
     ['E_PG_EXTENSION', 'db_extension'],

@@ -38,10 +38,41 @@ export const PG_BUNDLE_BINS = Object.freeze([
 ]);
 
 /**
+ * `bin/*.exe` 自身加载的运行库（Windows 的 DLL 搜索顺序是「exe 同目录 → 系统目录 → PATH」，
+ * 所以这些文件必须与 exe 同级放，放进 `lib/` 不起作用）。
+ *
+ * **实测得来，不是抄清单**：把每个 exe 单独放进空目录、PATH 只留 `System32`，
+ * 缺件时 Windows 返回 `0xC0000135`（STATUS_DLL_NOT_FOUND）且 **stderr 为空**；
+ * 逐个补上再跑 `--version`，跑通后反向裁剪掉用不上的。此前包里没有这些 DLL，
+ * 本机之所以能跑是因为系统装过 PostgreSQL、PATH 里有它的 `bin`——
+ * 用户双击快捷方式时 PATH 不带它，于是附着外部 PG 直接失败（现场报错只有一句 `Command failed: …psql.exe …`）。
+ * `psql` 是附着自证用的，`pg_dump`/`pg_restore` 是升级前备份用的，`postgres`/`initdb`/`pg_ctl` 是随包模式用的。
+ */
+export const PG_BUNDLE_DLLS = Object.freeze([
+  'icudt67.dll',
+  'icuin67.dll',
+  'icuuc67.dll',
+  'libcrypto-3-x64.dll',
+  'libiconv-2.dll',
+  'libintl-9.dll',
+  'liblz4.dll',
+  'libpq.dll',
+  'libssl-3-x64.dll',
+  'libwinpthread-1.dll',
+  'libxml2.dll',
+  'libzstd.dll',
+  'zlib1.dll',
+]);
+
+/** `0xC0000135`：exe 加载不到依赖 DLL 时的 Windows 退出码（psql/pg_ctl 等一律以此形态失败）。 */
+export const WINDOWS_MISSING_DLL_EXIT_CODE = 3221225781;
+
+/**
  * 必须整目录收进来的 PG 目录：
- * - `lib`：libpq/icu/pgcrypto/pg_trgm/vector 等 DLL（postgres.exe 启动即加载，扩展 .dll 在 CREATE EXTENSION 时加载）；
+ * - `lib`：服务端与扩展 DLL（pgcrypto/pg_trgm/vector 等，`CREATE EXTENSION` 时按名字加载）；
  * - `share`：postgres.bki + system_*.sql（initdb 建库必需）、extension/*.control+*.sql、时区与错误信息。
  * 只挑单文件会踩「扩展装了但 CREATE EXTENSION 找不到 .so」这类只在现场才暴露的坑。
+ * 注意 `libpq.dll` 与 ICU **不在这里**，它们在 `bin/`，见 `PG_BUNDLE_DLLS`。
  */
 export const PG_BUNDLE_DIRS = Object.freeze(['lib', 'share']);
 
@@ -117,6 +148,7 @@ export function planBundle(input: {
   };
 
   for (const bin of PG_BUNDLE_BINS) addFile(`pg/bin/${bin}`, `${input.pgRoot}/bin/${bin}`, 'pg');
+  for (const dll of PG_BUNDLE_DLLS) addFile(`pg/bin/${dll}`, `${input.pgRoot}/bin/${dll}`, 'pg');
   for (const dir of PG_BUNDLE_DIRS) addDir(`pg/${dir}/**`, `${input.pgRoot}/${dir}`, 'pg');
   for (const bin of REDIS_BUNDLE_BINS) addFile(`redis/${bin}`, `${input.redisRoot}/${bin}`, 'redis');
   for (const dll of REDIS_BUNDLE_DLLS) addFile(`redis/${dll}`, `${input.redisRoot}/${dll}`, 'redis');

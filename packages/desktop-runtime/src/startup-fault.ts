@@ -13,6 +13,7 @@ export type FaultKind =
   | 'init_timeout'
   // 附着外部实例（ADR-21 改向）独有的五类：可恢复路径互不相同，合成一条等于让作者自己猜。
   | 'db_target'
+  | 'db_binary'
   | 'db_connect'
   | 'db_no_db'
   | 'db_mismatch'
@@ -78,6 +79,19 @@ export function classifyStartupError(error: unknown): StartupFault {
       recovery:
         '检查设置里的主机、端口、用户名与库名：端口要在 1–65535 之间，各项都不能留空或以 - 开头。' +
         '改好后点「重试启动」。',
+      retryable: true,
+    };
+  }
+  // 随包二进制本身跑不起来（缺依赖 DLL）：这既不是网络也不是凭证，
+  // 混进「连不上」会把人引去查密码和防火墙，而实际要修的是包。
+  if (code === 'E_PG_NO_BINARY') {
+    return {
+      kind: 'db_binary',
+      title: '本应用自带的数据库命令行工具跑不起来',
+      detail,
+      recovery:
+        '这是安装包缺运行库，不是你的数据库或密码问题：重新出一次便携版（`pnpm desktop:portable`）即可补齐；' +
+        '或在设置里改回「随包数据库」再试。改完点「重试启动」。',
       retryable: true,
     };
   }

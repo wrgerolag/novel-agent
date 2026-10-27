@@ -15,7 +15,10 @@
 
 import { execFile } from 'node:child_process';
 import { connect } from 'node:net';
+import { dirname } from 'node:path';
 import { promisify } from 'node:util';
+
+import { WINDOWS_MISSING_DLL_EXIT_CODE } from './plan';
 
 const execFileAsync = promisify(execFile);
 
@@ -169,9 +172,13 @@ export function parseIdentityRow(line: string): {
  *
  * 「库不存在」和「密码错」单独成类：它们是「换个库名 / 重填密码」的问题，
  * 不是「数据库挂了」的问题，混进裸报错会让作者去重启服务。
+ *
+ * `E_PG_NO_BINARY` 也是单独一类，因为它既不是网络也不是凭证：
+ * exe 根本没跑起来。Windows 上依赖 DLL 缺失只给退出码 `0xC0000135`、**stderr 全空**，
+ * 若按普通连接失败上报，用户会去查密码与防火墙，而真正要修的是包里的二进制。
  */
 export function classifyPsqlFailure(error: unknown): Error & { code: string } {
-  const err = error as { stderr?: string; message?: string };
+  const err = error as { stderr?: string; message?: string; code?: string | number };
   const stderr = typeof err.stderr === 'string' ? err.stderr : '';
   const tail = stderr === '' ? '' : `｜${stderr.slice(-300)}`;
   if (/does not exist/iu.test(stderr) && /database/iu.test(stderr)) {
@@ -180,9 +187,27 @@ export function classifyPsqlFailure(error: unknown): Error & { code: string } {
   if (/password authentication failed|no password supplied/iu.test(stderr)) {
     return Object.assign(new Error('数据库认证失败，用户名或密码不对'), { code: 'E_PG_AUTH' });
   }
-  return Object.assign(new Error(`连接外部 PostgreSQL 失败：${err.message ?? 'psql 退出码非 0'}${tail}`), {
-    code: 'E_PG_CONNECT',
-  });
+  const exitCode = typeof err.code === 'number' ? err.code : undefined;
+  if (
+    err.code === 'ENOENT' ||
+    exitCode === WINDOWS_MISSING_DLL_EXIT_CODE ||
+    /error while loading shared libraries|couldn't be found|找不到指定的模块/iu.test(stderr)
+  ) {
+    return Object.assign(
+      new Error(
+        `自带命令行工具跑不起来（缺依赖运行库，退出码 ${
+          exitCode === undefined ? String(err.code ?? '未知') : `0x${exitCode.toString(16).toUpperCase()}`
+        }）${tail}`,
+      ),
+      { code: 'E_PG_NO_BINARY' },
+    );
+  }
+  // stderr 为空时把退出码带进文案：`Command failed: …` 单独一句等于没信息量
+  const codeSuffix = exitCode === undefined || stderr !== '' ? '' : `（退出码 0x${exitCode.toString(16).toUpperCase()}）`;
+  return Object.assign(
+    new Error(`连接外部 PostgreSQL 失败：${err.message ?? 'psql 退出码非 0'}${codeSuffix}${tail}`),
+    { code: 'E_PG_CONNECT' },
+  );
 }
 
 function defaultRun(
@@ -255,6 +280,10 @@ export async function attachExternalPostgres(
   const queryArgs = ['-tA', '-P', `fieldsep=${FIELD_SEP}`, '-v', 'ON_ERROR_STOP=1', '-c'];
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    // 显式把 psql 自己所在目录顶到 PATH 最前：不依赖调用方的 PATH。
+    // 这条链路的旧形态是「本机装过 PG、PATH 里恰好有它的 bin，于是随包 psql 借到 DLL」——
+    // 用户双击时 PATH 不带它，包就当场散架（见 `PG_BUNDLE_DLLS`）。
+    PATH: `${dirname(deps.psqlPath)};${process.env.PATH ?? ''}`,
     ...(target.password === undefined ? {} : { PGPASSWORD: target.password }),
   };
 

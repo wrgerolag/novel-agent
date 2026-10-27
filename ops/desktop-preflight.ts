@@ -40,6 +40,7 @@ import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_PORTS,
   PG_BUNDLE_BINS,
+  PG_BUNDLE_DLLS,
   PORT_LADDER,
   QA_RESERVED_PORTS,
   REDIS_BUNDLE_BINS,
@@ -55,6 +56,7 @@ import {
   type BundlePlan,
 } from '@novel/desktop-runtime';
 import { REDIS_863_DIR } from './lib/redis-dev';
+import { isBinaryUnusable, withSterilePath } from './lib/sterile-env';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PG_ROOT = process.env.NOVEL_PG_ROOT ?? 'C:/Program Files/PostgreSQL/16';
@@ -253,6 +255,8 @@ export interface PortableResult {
   readonly version: string;
   readonly extensions: readonly { readonly name: string; readonly ok: boolean; readonly error?: string }[];
   readonly stoppedAndCleaned: boolean;
+  /** 每个随包 exe 在「PATH 只剩系统目录」下的自转结果；空数组表示没走到这一步就失败了。 */
+  readonly selfCheck?: readonly { readonly exe: string; readonly ok: boolean; readonly note: string }[];
   readonly failure?: string;
 }
 
@@ -271,12 +275,14 @@ export async function verifyPortableBundle(): Promise<PortableResult> {
   let started = false;
   let port = 0;
 
+  // 全程用「干净 PATH」跑：本机装了 PostgreSQL 时，PATH 里有它的 bin，随包 exe 会借到
+  // libpq/ICU 等 DLL 而假装自足——用户双击快捷方式时没有那条 PATH，包就当场散架。
   const pgCtl = (args: readonly string[], stdio: 'ignore' | 'pipe' = 'pipe'): void => {
     execFileSync(dst('bin/pg_ctl.exe'), args, {
       encoding: 'utf8',
       stdio: stdio === 'ignore' ? 'ignore' : ['ignore', 'pipe', 'pipe'],
       timeout: 90_000,
-      env: { ...process.env, PGUSER: 'postgres' },
+      env: withSterilePath({ ...process.env, PGUSER: 'postgres' }),
     });
   };
 
@@ -284,12 +290,14 @@ export async function verifyPortableBundle(): Promise<PortableResult> {
     execFileSync(dst('bin/psql.exe'), ['-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', '-d', 'postgres', '-tAc', sql], {
       encoding: 'utf8',
       timeout: 60_000,
-      env: { ...process.env, PGUSER: 'postgres', PGPASSWORD: '' },
+      env: withSterilePath({ ...process.env, PGUSER: 'postgres', PGPASSWORD: '' }),
     }).trim();
 
   try {
     mkdirSync(dst('bin'), { recursive: true });
     for (const bin of PG_BUNDLE_BINS) cpSync(`${PG_ROOT}/bin/${bin}`, dst(`bin/${bin}`));
+    // exe 与它依赖的 DLL 同级放置（Windows 的搜索顺序是 exe 目录优先），只拷 exe 等于装了跑不起来
+    for (const dll of PG_BUNDLE_DLLS) cpSync(`${PG_ROOT}/bin/${dll}`, dst(`bin/${dll}`));
     for (const dir of ['lib', 'share']) cpSync(`${PG_ROOT}/${dir}`, dst(dir), { recursive: true });
     let copiedBytes = 0;
     const sizeOf = (p: string): void => {
@@ -300,6 +308,30 @@ export async function verifyPortableBundle(): Promise<PortableResult> {
       }
     };
     sizeOf(root);
+
+    // 逐个二进制在干净 PATH 下自转一次。缺依赖 DLL 时 Windows **不写 stderr**，
+    // 只有退出码 0xC0000135，所以必须主动探——等真去起库或附着外部实例时才失败，
+    // 现场看到的就是一句误导性的「连接数据库失败」。
+    const selfCheck: readonly { exe: string; ok: boolean; note: string }[] = PG_BUNDLE_BINS.map((bin) => {
+      try {
+        const out = execFileSync(dst(`bin/${bin}`), ['--version'], {
+          encoding: 'utf8',
+          timeout: 20_000,
+          env: withSterilePath(),
+        }).trim();
+        return { exe: bin, ok: true, note: out.slice(0, 40) };
+      } catch (error) {
+        const err = error as { code?: string | number; stderr?: string };
+        const codeText = typeof err.code === 'number' ? `0x${err.code.toString(16).toUpperCase()}` : String(err.code);
+        return {
+          exe: bin,
+          ok: false,
+          note: isBinaryUnusable(error) ? `缺依赖 DLL（退出码 ${codeText}）` : `退出码 ${codeText}｜${(err.stderr ?? '').slice(0, 80)}`,
+        };
+      }
+    });
+    const unusable = selfCheck.filter((item) => !item.ok).map((item) => `${item.exe}（${item.note}）`);
+    if (unusable.length > 0) throw new Error(`随包二进制在干净 PATH 下跑不起来：${unusable.join('、')}`);
 
     // 一次性实例永远不占默认端口（5432/6379），也不占 QA 预留（5433/6380）：见 sparePort 的注释。
     const busy = new Set<number>();
@@ -313,6 +345,7 @@ export async function verifyPortableBundle(): Promise<PortableResult> {
     execFileSync(dst('bin/initdb.exe'), ['-D', dataDir, '-U', 'postgres', '--auth=trust', '--encoding=UTF8', '--locale=C'], {
       stdio: 'ignore',
       timeout: 300_000,
+      env: withSterilePath(),
     });
     appendFileSync(join(dataDir, 'postgresql.conf'), `\n${firstLaunchPostgresConf(port)}\n`, 'utf8');
     pgCtl(['-D', dataDir, '-l', logFile, '-w', 'start'], 'ignore');
@@ -320,6 +353,7 @@ export async function verifyPortableBundle(): Promise<PortableResult> {
     const ready = execFileSync(dst('bin/pg_isready.exe'), ['-h', '127.0.0.1', '-p', String(port)], {
       encoding: 'utf8',
       timeout: 30_000,
+      env: withSterilePath(),
     }).trim();
     if (!/accepting connections/u.test(ready)) throw new Error(`pg_isready 未接受连接：${ready}`);
 
@@ -343,6 +377,7 @@ export async function verifyPortableBundle(): Promise<PortableResult> {
       started: true,
       version: version.slice(0, 60),
       extensions,
+      selfCheck,
       stoppedAndCleaned: !existsSync(root),
     };
   } catch (error) {
@@ -416,6 +451,7 @@ export async function verifyPortableRedis(): Promise<PortableRedisResult> {
     execFileSync(join(bin, 'redis-cli.exe'), ['-h', '127.0.0.1', '-p', String(port), ...args], {
       encoding: 'utf8',
       timeout: 20_000,
+      env: withSterilePath(),
     }).trim();
 
   let redisPort = 0;
@@ -451,6 +487,8 @@ export async function verifyPortableRedis(): Promise<PortableRedisResult> {
     child = spawn(join(bin, 'redis-server.exe'), [confArg], {
       stdio: ['ignore', logFd, logFd],
       detached: false,
+      // 与 PG 同一口径：只靠同目录的 cygwin 运行库起来，不借开发机 PATH
+      env: withSterilePath(),
     });
     child.once('error', (error) => {
       spawnError = error.message;

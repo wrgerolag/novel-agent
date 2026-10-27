@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import {
   PG_BUNDLE_BINS,
   PG_BUNDLE_DIRS,
+  PG_BUNDLE_DLLS,
   REDIS_BUNDLE_BINS,
   REDIS_BUNDLE_DLLS,
   firstLaunchPostgresConf,
@@ -46,6 +47,11 @@ function main(): void {
   for (const bin of PG_BUNDLE_BINS) {
     if (!existsSync(join(pgRoot, 'bin', bin))) missing.push(`pg/bin/${bin}`);
   }
+  // exe 齐了不等于能跑：缺 DLL 时 Windows 只给一个 0xC0000135、stderr 全空，
+  // 现场看到的是「连接数据库失败」而不是「随包二进制跑不起来」，所以清单缺件必须在出包时就拦下。
+  for (const dll of PG_BUNDLE_DLLS) {
+    if (!existsSync(join(pgRoot, 'bin', dll))) missing.push(`pg/bin/${dll}`);
+  }
   for (const dir of PG_BUNDLE_DIRS) {
     if (!existsSync(join(pgRoot, dir))) missing.push(`pg/${dir}`);
   }
@@ -57,6 +63,7 @@ function main(): void {
   mkdirSync(join(out, 'pg', 'bin'), { recursive: true });
   mkdirSync(join(out, 'redis'), { recursive: true });
   for (const bin of PG_BUNDLE_BINS) cpSync(join(pgRoot, 'bin', bin), join(out, 'pg', 'bin', bin));
+  for (const dll of PG_BUNDLE_DLLS) cpSync(join(pgRoot, 'bin', dll), join(out, 'pg', 'bin', dll));
   for (const dir of PG_BUNDLE_DIRS) cpSync(join(pgRoot, dir), join(out, 'pg', dir), { recursive: true });
   for (const file of [...REDIS_BUNDLE_BINS, ...REDIS_BUNDLE_DLLS]) {
     cpSync(join(redisRoot, file), join(out, 'redis', file));
@@ -102,7 +109,12 @@ function main(): void {
       {
         ok: true,
         out,
-        files: PG_BUNDLE_BINS.length + PG_BUNDLE_DIRS.length + REDIS_BUNDLE_BINS.length + REDIS_BUNDLE_DLLS.length,
+        files:
+          PG_BUNDLE_BINS.length +
+          PG_BUNDLE_DLLS.length +
+          PG_BUNDLE_DIRS.length +
+          REDIS_BUNDLE_BINS.length +
+          REDIS_BUNDLE_DLLS.length,
         missing,
         note: '体积合计以 pnpm desktop:preflight 的 bundle 段为准（本脚本不重复测量）',
       },
