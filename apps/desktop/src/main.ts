@@ -34,6 +34,7 @@ import {
 } from './desktop-config';
 import { DEFAULT_TARGET, planDatabaseSource, type DatabasePlan } from './database-plan';
 import { loadDatabasePassword, saveDatabasePassword, type StorageCipher } from './db-credential';
+import { prunePreUpgradeBackups } from './desktop-backups';
 import type { DesktopCloseAction, DesktopDatabaseSource, DesktopInfo } from '@shared';
 
 interface RuntimeStatus {
@@ -420,7 +421,11 @@ async function stopBackend(): Promise<void> {
 }
 
 /** 升级前备份：版本变化且已有库时先 pg_dump，失败则中止本次升级（不写新版本状态）。 */
-async function backupBeforeUpgrade(handles: RuntimeHandles): Promise<string | null> {
+async function backupBeforeUpgrade(handles: RuntimeHandles): Promise<{
+  readonly path: string;
+  readonly removed: readonly string[];
+  readonly freedBytes: number;
+} | null> {
   const statePath = join(dataRoot(), 'desktop-state.json');
   const previousVersion = readDesktopState(statePath).appVersion ?? null;
   // 附着模式下库在远端，本地 `pgdata` 永远不会出现；照原文判会让升级一次备份都不做，
@@ -460,7 +465,14 @@ async function backupBeforeUpgrade(handles: RuntimeHandles): Promise<string | nu
     { env: { ...process.env, PGPASSWORD: handles.pgSource === 'external' ? externalPassword : (process.env.PGPASSWORD ?? '') } },
   );
   console.log(`[desktop] 升级前备份 → ${file}`);
-  return file;
+  // 新 dump 成功之后才轮转旧的：反过来会在备份失败时把唯一的退路一起删掉。
+  const pruned = prunePreUpgradeBackups(backupDir);
+  if (pruned.removed.length > 0) {
+    console.log(
+      `[desktop] 清理旧升级前备份 ${String(pruned.removed.length)} 份，释放 ${(pruned.freedBytes / 1048576).toFixed(1)} MB`,
+    );
+  }
+  return { path: file, removed: pruned.removed, freedBytes: pruned.freedBytes };
 }
 
 async function startBundledRuntime(): Promise<void> {
@@ -540,7 +552,16 @@ async function startBundledRuntime(): Promise<void> {
         : false;
     const upgradeBackup = await backupBeforeUpgrade(handles);
     if (upgradeBackup !== null) {
-      setStep('database', 'done', `升级前备份：${basename(upgradeBackup)}`);
+      const freedMb = (upgradeBackup.freedBytes / 1048576).toFixed(1);
+      setStep(
+        'database',
+        'done',
+        `升级前备份：${basename(upgradeBackup.path)}${
+          upgradeBackup.removed.length === 0
+            ? ''
+            : `（清理 ${String(upgradeBackup.removed.length)} 份旧备份，释放 ${freedMb} MB）`
+        }`,
+      );
     }
     const started = await startService({
       dataRoot: dataRoot(),

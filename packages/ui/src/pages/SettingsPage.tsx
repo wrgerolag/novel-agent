@@ -1379,7 +1379,9 @@ export function SettingsPage(): ReactElement {
 
                     <h3>备份与恢复</h3>
                     <p className="muted">
-                      每日自动备份只保留最近 7 份；升级前与删除前的备份不参与这个保留数，不会被自动清掉。
+                      每日自动备份只保留最近 7 份；手动与「删除前」的备份不参与这个保留数，不会被自动清掉。
+                      桌面版另有一类「升级前」备份由应用自己打在数据目录的 backups/ 下、只保留最近 2 份——
+                      它发生在迁移之前，因此不走这里的账本，也不出现在下面的列表里。
                     </p>
                     <div className="row">
                       <Button variant="ghost" disabled={backupBusy} onClick={() => void loadBackups()}>
