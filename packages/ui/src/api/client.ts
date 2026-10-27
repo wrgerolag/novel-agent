@@ -882,6 +882,34 @@ export interface EntityProposalView {
   readonly status: 'pending' | 'approved' | 'rejected';
 }
 
+/** 改纲提案里的一条章纲（只声明界面要显示的字段）。 */
+export interface OutlineChangeChapterView {
+  readonly chapterNo: number;
+  readonly title: string | null;
+  readonly hook: string | null;
+  readonly infoGain: string | null;
+  readonly function: string | null;
+  readonly wordTarget: number | null;
+}
+
+/**
+ * 改纲提案（契约 #44 / FR-06.4）。
+ *
+ * `original` 是**采纳基线**：服务端会拿它跟当前章纲比对，不一致就拒绝采纳，
+ * 所以界面把它显示出来——作者看得见「提案是针对哪一版纲提的」才谈得上确认。
+ */
+export interface OutlineChangeView {
+  readonly id: string;
+  readonly proposedAtChapter: number | null;
+  readonly original: readonly OutlineChangeChapterView[];
+  readonly proposed: readonly OutlineChangeChapterView[];
+  readonly affectedFromChapter: number;
+  readonly affectedToChapter: number;
+  readonly status: 'pending' | 'accepted' | 'rejected' | 'partial';
+  readonly applied: readonly OutlineChangeChapterView[] | null;
+  readonly outlineId: string | null;
+}
+
 export interface ImportView {
   readonly id: string;
   readonly workId: string;
@@ -1328,6 +1356,30 @@ export const api = {
     patch?: Record<string, unknown>,
   ): Promise<{ proposal: EntityProposalView; bible: Record<string, unknown> | null }> {
     return request('POST', `/entity-proposals/${id}/${decision}`, patch === undefined ? {} : { patch });
+  },
+  /**
+   * 改纲提案列表（#44）。提案由智能体在创作过程中提出，界面只读不创建，
+   * 所以这里没有 createOutlineChange——作者不该自己提一份纲来「确认」自己的提案。
+   */
+  listOutlineChanges(
+    workId: string,
+    status?: OutlineChangeView['status'],
+  ): Promise<{ items: readonly OutlineChangeView[] }> {
+    return request('GET', `/works/${workId}/outline-changes${status === undefined ? '' : `?status=${status}`}`);
+  },
+  /**
+   * 裁决改纲提案。`partial` 必须带 `applied`（作者点名的章纲子集），
+   * 服务端会拒绝空 applied 的 partial——那与 accept 无异，是个含糊的确认。
+   */
+  decideOutlineChange(
+    id: string,
+    decision: 'accept' | 'partial' | 'reject',
+    applied?: readonly OutlineChangeChapterView[],
+  ): Promise<OutlineChangeView> {
+    return request('POST', `/outline-changes/${id}/decide`, {
+      decision,
+      ...(applied === undefined ? {} : { applied }),
+    });
   },
   async getLatestArchive(workId: string, refId?: string): Promise<ArchiveView | null> {
     try {

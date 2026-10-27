@@ -1280,6 +1280,137 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect((dataOf(after) as { items: unknown[] }).items.length).toBeGreaterThan(beforeCount);
   });
 
+  it('改纲提案（#44）：HTTP 面的创建 / 列表 / 裁决与各自的错误码', async () => {
+    const work = await app.inject({
+      method: 'POST',
+      url: '/api/v1/works',
+      payload: { title: '改纲契约作品' },
+    });
+    const workId = (dataOf(work) as { work: { id: string } }).work.id;
+
+    const l2 = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/outlines`,
+      payload: {
+        level: 'L2',
+        chapters: [1, 2, 3].map((chapterNo) => ({ chapterNo, hook: `原钩子${String(chapterNo)}` })),
+      },
+    });
+    expect(l2.statusCode).toBe(201);
+
+    const proposalPayload = {
+      proposedAtChapter: 1,
+      affectedFromChapter: 2,
+      affectedToChapter: 3,
+      original: [
+        { chapterNo: 2, hook: '原钩子2' },
+        { chapterNo: 3, hook: '原钩子3' },
+      ],
+      proposed: [
+        { chapterNo: 2, hook: '新钩子2' },
+        { chapterNo: 3, hook: '新钩子3' },
+      ],
+    };
+    const created = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/outline-changes`,
+      payload: proposalPayload,
+    });
+    expect(created.statusCode).toBe(201);
+    const createdData = dataOf(created) as { id: string; status: string; outlineId: string | null };
+    expect(createdData.status).toBe('pending');
+    expect(createdData.outlineId).toBeNull();
+
+    const list = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/outline-changes` });
+    expect(list.statusCode).toBe(200);
+    expect((dataOf(list) as { items: { id: string }[] }).items.map((item) => item.id)).toEqual([
+      createdData.id,
+    ]);
+
+    // 作品不存在要 404，不能让 FK 违约冒成 500（errors.ts 不映射 23503）。
+    const missingWork = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${randomUUID()}/outline-changes`,
+      payload: proposalPayload,
+    });
+    expect(missingWork.statusCode).toBe(404);
+    expect(errorCode(missingWork)).toBe('E_NOT_FOUND');
+
+    // 区间外的章纲不许出现在提案里：否则「采纳」会改写作者没确认过的章节。
+    const outOfRange = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/outline-changes`,
+      payload: { ...proposalPayload, proposed: [{ chapterNo: 9, hook: '越界' }] },
+    });
+    expect(outOfRange.statusCode).toBe(400);
+    expect(errorCode(outOfRange)).toBe('E_VALIDATION');
+
+    const second = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/outline-changes`,
+      payload: proposalPayload,
+    });
+    expect(second.statusCode).toBe(409);
+    expect(errorCode(second)).toBe('E_STATE_CONFLICT');
+
+    const badDecision = await app.inject({
+      method: 'POST',
+      url: `/api/v1/outline-changes/${createdData.id}/decide`,
+      payload: { decision: 'yes' },
+    });
+    expect(badDecision.statusCode).toBe(400);
+    expect(errorCode(badDecision)).toBe('E_VALIDATION');
+
+    const partialWithoutContent = await app.inject({
+      method: 'POST',
+      url: `/api/v1/outline-changes/${createdData.id}/decide`,
+      payload: { decision: 'partial' },
+    });
+    expect(partialWithoutContent.statusCode).toBe(400);
+
+    const badStatus = await app.inject({
+      method: 'GET',
+      url: `/api/v1/works/${workId}/outline-changes?status=whatever`,
+    });
+    expect(badStatus.statusCode).toBe(400);
+
+    const decided = await app.inject({
+      method: 'POST',
+      url: `/api/v1/outline-changes/${createdData.id}/decide`,
+      payload: { decision: 'accept' },
+    });
+    expect(decided.statusCode).toBe(200);
+    const decidedData = dataOf(decided) as { status: string; outlineId: string | null };
+    expect(decidedData.status).toBe('accepted');
+    expect(decidedData.outlineId).not.toBeNull();
+
+    // 采纳产出新版本，旧版不就地改：区间外的第 1 章必须还是原钩子。
+    const nextOutline = await app.inject({
+      method: 'GET',
+      url: `/api/v1/outlines/${decidedData.outlineId ?? ''}?chapterLimit=10`,
+    });
+    const nextChapters = (dataOf(nextOutline) as { chapters: { chapterNo: number; hook: string }[] }).chapters;
+    expect(nextChapters.map((row) => row.hook)).toEqual(['原钩子1', '新钩子2', '新钩子3']);
+
+    const again = await app.inject({
+      method: 'POST',
+      url: `/api/v1/outline-changes/${createdData.id}/decide`,
+      payload: { decision: 'reject' },
+    });
+    expect(again.statusCode).toBe(409);
+
+    const acceptedList = await app.inject({
+      method: 'GET',
+      url: `/api/v1/works/${workId}/outline-changes?status=accepted`,
+    });
+    expect((dataOf(acceptedList) as { items: unknown[] }).items).toHaveLength(1);
+    const pendingList = await app.inject({
+      method: 'GET',
+      url: `/api/v1/works/${workId}/outline-changes?status=pending`,
+    });
+    expect((dataOf(pendingList) as { items: unknown[] }).items).toHaveLength(0);
+  });
+
   it('作品隔离：另一作品的参考书列表为空', async () => {
     const created = await app.inject({
       method: 'POST',

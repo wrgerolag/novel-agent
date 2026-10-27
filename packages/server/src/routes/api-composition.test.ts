@@ -66,4 +66,14 @@ describe('API 插件组合', () => {
       expect(app.hasRoute({ method: method as 'GET', url })).toBe(true);
     }
   });
+
+  it('#44 改纲提案路由已注册（L-20 裁决为接线，别再让它悬空回文档里）', () => {
+    for (const [method, url] of [
+      ['GET', '/api/v1/works/:id/outline-changes'],
+      ['POST', '/api/v1/works/:id/outline-changes'],
+      ['POST', '/api/v1/outline-changes/:id/decide'],
+    ] as const) {
+      expect(app.hasRoute({ method: method as 'GET', url })).toBe(true);
+    }
+  });
 });

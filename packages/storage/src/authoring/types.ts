@@ -368,6 +368,49 @@ export interface UpdateOutlineInput {
   readonly chapters?: readonly OutlineChapterInput[];
 }
 
+/** 提案里的一份章纲快照；字段与 `outline_chapters` 对齐，不另造一套形状。 */
+export type OutlineChangeChapter = OutlineChapterInput;
+
+/**
+ * 改纲提案（契约 §6.3 #44 / FR-06.4）。
+ *
+ * `original` 不只是给 UI 看 diff：它同时是**采纳基线**——`accept` 时当前章纲的受影响区间
+ * 必须仍等于它，否则说明有人先改过纲，此时拒绝采纳而不是覆盖别人的编辑。
+ */
+export interface OutlineChangeRecord {
+  readonly id: string;
+  readonly workId: string;
+  /** 提议发生时写到第几章（`proposed_at_chapter`）。 */
+  readonly proposedAtChapter: number | null;
+  readonly original: readonly OutlineChangeChapter[];
+  /** 智能体建议的章纲。 */
+  readonly proposed: readonly OutlineChangeChapter[];
+  readonly affectedFromChapter: number;
+  readonly affectedToChapter: number;
+  readonly status: 'pending' | 'accepted' | 'rejected' | 'partial';
+  /** 实际生效内容：`accept` 时等于 `proposed`，`partial` 时是作者改过的子集，`reject`/未裁决为 null。 */
+  readonly applied: readonly OutlineChangeChapter[] | null;
+  /** 采纳产出的新大纲版本；未采纳为 null。 */
+  readonly outlineId: string | null;
+  readonly createdAt: Date;
+  readonly decidedAt: Date | null;
+}
+
+export interface CreateOutlineChangeInput {
+  readonly workId: string;
+  readonly proposedAtChapter?: number | null;
+  readonly original: readonly OutlineChangeChapter[];
+  readonly proposed: readonly OutlineChangeChapter[];
+  readonly affectedFromChapter: number;
+  readonly affectedToChapter: number;
+}
+
+export interface DecideOutlineChangeInput {
+  readonly decision: 'accept' | 'partial' | 'reject';
+  /** `partial` 必填：作者实际采纳的章纲子集；`accept` 省略即用 `proposed`。 */
+  readonly applied?: readonly OutlineChangeChapter[];
+}
+
 export interface MaterialRecord {
   readonly id: string;
   readonly workId: string;
@@ -520,6 +563,23 @@ export interface AuthoringStore {
   confirmOutline(id: string): Promise<OutlineRecord>;
   regenerateOutline(id: string): Promise<OutlineRecord>;
   getLatestConfirmedOutline(workId: string, level: 'L0' | 'L1' | 'L2'): Promise<OutlineRecord | null>;
+
+  /**
+   * 改纲提案（契约 #44 / FR-06.4）：智能体提议 → 用户确认 → 更新后续章纲 → 继续。
+   * 同一作品同时只允许一条 `pending`——两条待裁决的区间可能重叠，采纳哪条都不对。
+   */
+  createOutlineChange(input: CreateOutlineChangeInput): Promise<OutlineChangeRecord>;
+  listOutlineChanges(
+    workId: string,
+    status?: OutlineChangeRecord['status'],
+  ): Promise<readonly OutlineChangeRecord[]>;
+  getOutlineChange(id: string): Promise<OutlineChangeRecord | null>;
+  /**
+   * 裁决。`accept`/`partial` 在**同一个事务里**产出新的 L2 章纲版本并回写提案状态，
+   * 基线不符（有人先改过纲）时抛 `StateConflictError` 而不是覆盖别人的编辑；
+   * 提案已被裁决过同样抛 `StateConflictError`（重复点按钮不该产出两个版本）。
+   */
+  decideOutlineChange(id: string, input: DecideOutlineChangeInput): Promise<OutlineChangeRecord>;
 
   listMaterials(input: ListMaterialsInput): Promise<Page<MaterialRecord>>;
   getMaterial(id: string): Promise<MaterialRecord | null>;

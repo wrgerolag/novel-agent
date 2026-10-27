@@ -22,6 +22,7 @@ import {
   type RefItem,
 } from '../api/client';
 import { Button, Chip, Panel, Skeleton, StatStrip, Tabs } from '../components';
+import { OutlineChangePanel } from '../features/OutlineChangePanel';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
 
@@ -912,6 +913,8 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
                 </table>
               )}
             </Panel>
+            {/* 采纳改纲会产出一版新的 L2（草稿态），所以裁决完要重拉一次大纲视图。 */}
+            <OutlineChangePanel workId={resolved.id} onDecided={() => void load()} />
           </div>
 
           <Panel title="创作门禁">

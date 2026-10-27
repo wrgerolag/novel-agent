@@ -237,6 +237,27 @@ export interface AuthoringRuntime {
   confirmOutline(id: string): Promise<OutlineRecord>;
   regenerateOutline(id: string): Promise<{ outlineId: string; version: number }>;
 
+  /**
+   * 改纲提案（契约 §6.3 #44 / FR-06.4）：智能体提议 → 用户确认 → 更新后续章纲 → 继续。
+   * `decideOutlineChange` 的 decision 是 accept/partial/reject；partial 必须带作者改过的章纲。
+   */
+  createOutlineChange(
+    workId: string,
+    input: {
+      proposedAtChapter?: number | null;
+      original: readonly OutlineChapterInput[];
+      proposed: readonly OutlineChapterInput[];
+      affectedFromChapter: number;
+      affectedToChapter: number;
+    },
+  ): Promise<Record<string, unknown>>;
+  listOutlineChanges(workId: string, status?: string): Promise<Record<string, unknown>>;
+  decideOutlineChange(
+    id: string,
+    decision: string,
+    applied?: readonly OutlineChapterInput[],
+  ): Promise<Record<string, unknown>>;
+
   clarify(workId: string, messages: readonly ClarifyMessage[]): Promise<Record<string, unknown>>;
 
   listMaterials(input: {
@@ -1837,6 +1858,69 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       if (outline === null) throw notFoundError(`大纲 ${id} 不存在`);
       const regenerated = await store.regenerateOutline(id);
       return { outlineId: regenerated.id, version: regenerated.version };
+    },
+
+    async createOutlineChange(workId, input) {
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const from = input.affectedFromChapter;
+      const to = input.affectedToChapter;
+      if (!Number.isInteger(from) || !Number.isInteger(to) || from <= 0 || to < from) {
+        throw validationError(`受影响区间不合法（${String(from)} → ${String(to)}），需为正整数且末章号不小于首章号`);
+      }
+      if (input.proposed.length === 0) throw validationError('proposed 不能为空：没有内容的提案无法采纳');
+      // 提案只能动它声明的那段区间。放行越界章号会让「采纳」悄悄改写区间外的章纲，
+      // 而那正是 FR-06.4 要防的事（未确认前不修改后续章纲）。
+      const outside = input.proposed.filter(
+        (chapter) => !Number.isInteger(chapter.chapterNo) || chapter.chapterNo < from || chapter.chapterNo > to,
+      );
+      if (outside.length > 0) {
+        throw validationError(
+          `proposed 含区间外章号：${outside.map((chapter) => String(chapter.chapterNo)).join('、')}（允许 ${String(from)}–${String(to)}）`,
+        );
+      }
+      if (input.proposedAtChapter !== undefined && input.proposedAtChapter !== null
+        && (!Number.isInteger(input.proposedAtChapter) || input.proposedAtChapter <= 0)) {
+        throw validationError('proposedAtChapter 需为正整数');
+      }
+      const created = await store.createOutlineChange({
+        workId,
+        proposedAtChapter: input.proposedAtChapter ?? null,
+        original: input.original,
+        proposed: input.proposed,
+        affectedFromChapter: from,
+        affectedToChapter: to,
+      });
+      return created as unknown as Record<string, unknown>;
+    },
+
+    async listOutlineChanges(workId, status) {
+      const store = requireStore();
+      const known = ['pending', 'accepted', 'rejected', 'partial'] as const;
+      if (status !== undefined && !(known as readonly string[]).includes(status)) {
+        throw validationError(`status 只能是 ${known.join('/')}（当前 ${status}）`);
+      }
+      const items = await store.listOutlineChanges(
+        workId,
+        status as (typeof known)[number] | undefined,
+      );
+      return { items: items as unknown as readonly Record<string, unknown>[] };
+    },
+
+    async decideOutlineChange(id, decision, applied) {
+      const store = requireStore();
+      if (decision !== 'accept' && decision !== 'partial' && decision !== 'reject') {
+        throw validationError(`decision 只能是 accept/partial/reject（当前 ${decision}）`);
+      }
+      if (decision === 'partial' && (applied === undefined || applied.length === 0)) {
+        throw validationError('partial 必须带 applied：要采纳哪些章纲得说清楚，否则与 accept 无异');
+      }
+      const result = await store.decideOutlineChange(id, {
+        decision,
+        ...(applied === undefined ? {} : { applied }),
+      });
+      return result as unknown as Record<string, unknown>;
     },
 
     async clarify(workId, messages) {

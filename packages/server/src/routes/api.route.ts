@@ -626,6 +626,49 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     return send(reply, request, await runtime.regenerateOutline(params(request).id ?? ''), 202);
   });
 
+  // ── 改纲提案（#44 / FR-06.4：提议 → 确认 → 更新后续章纲 → 继续） ────────
+  app.get('/works/:id/outline-changes', async (request, reply) => {
+    const status = queryOf(request).status;
+    return send(
+      reply,
+      request,
+      await runtime.listOutlineChanges(
+        params(request).id ?? '',
+        typeof status === 'string' ? status : undefined,
+      ),
+    );
+  });
+
+  app.post('/works/:id/outline-changes', async (request, reply) => {
+    const body = bodyOf(request);
+    const proposedAt = body.proposedAtChapter;
+    return send(
+      reply,
+      request,
+      await runtime.createOutlineChange(params(request).id ?? '', {
+        ...(proposedAt === undefined || proposedAt === null ? {} : { proposedAtChapter: Number(proposedAt) }),
+        original: chapterInputs(body.original) ?? [],
+        proposed: chapterInputs(body.proposed) ?? [],
+        affectedFromChapter: Number(body.affectedFromChapter),
+        affectedToChapter: Number(body.affectedToChapter),
+      }),
+      201,
+    );
+  });
+
+  app.post('/outline-changes/:id/decide', async (request, reply) => {
+    const body = bodyOf(request);
+    return send(
+      reply,
+      request,
+      await runtime.decideOutlineChange(
+        params(request).id ?? '',
+        typeof body.decision === 'string' ? body.decision : '',
+        chapterInputs(body.applied),
+      ),
+    );
+  });
+
   // ── 素材（#48） ────────────────────────────────────────────────────────
   app.get('/works/:id/materials', async (request, reply) => {
     const query = queryOf(request);

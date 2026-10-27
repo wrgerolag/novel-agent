@@ -38,6 +38,10 @@ import type {
   MaterialRecord,
   OutlineChapterInput,
   OutlineChapterRecord,
+  OutlineChangeChapter,
+  OutlineChangeRecord,
+  CreateOutlineChangeInput,
+  DecideOutlineChangeInput,
   OutlineDetailRecord,
   OutlineRecord,
   Page,
@@ -751,11 +755,104 @@ const toOutlineChapter = (row: OutlineChapterRow): OutlineChapterRecord => ({
   status: row.status,
 });
 
+/**
+ * 章纲快照 → 提案用的输入形状。
+ *
+ * 库里存的是我们自己写进去的 jsonb，但仍要防御性解析：一条被手工改脏的行
+ * 不该让整个审批列表 500。缺合法 `chapterNo` 的元素直接丢掉。
+ */
+function toChapterSnapshot(value: unknown): OutlineChangeChapter[] {
+  if (!Array.isArray(value)) return [];
+  const out: OutlineChangeChapter[] = [];
+  for (const item of value) {
+    if (typeof item !== 'object' || item === null) continue;
+    const raw = item as Record<string, unknown>;
+    const chapterNo = typeof raw.chapterNo === 'number' ? raw.chapterNo : Number(raw.chapterNo);
+    if (!Number.isInteger(chapterNo) || chapterNo <= 0) continue;
+    out.push({
+      chapterNo,
+      title: typeof raw.title === 'string' ? raw.title : null,
+      events: raw.events ?? null,
+      characters: raw.characters ?? null,
+      infoGain: typeof raw.infoGain === 'string' ? raw.infoGain : null,
+      hook: typeof raw.hook === 'string' ? raw.hook : null,
+      wordTarget: typeof raw.wordTarget === 'number' ? raw.wordTarget : null,
+      function: typeof raw.function === 'string' ? raw.function : null,
+    });
+  }
+  return out;
+}
+
+/** 章纲快照 → 落库用的 JSON（与 `toChapterSnapshot` 对偶，字段名保持一致）。 */
+function chapterSnapshotToJson(chapters: readonly OutlineChangeChapter[]): Record<string, unknown>[] {
+  return chapters.map((chapter) => ({
+    chapterNo: chapter.chapterNo,
+    title: chapter.title ?? null,
+    events: chapter.events ?? null,
+    characters: chapter.characters ?? null,
+    infoGain: chapter.infoGain ?? null,
+    hook: chapter.hook ?? null,
+    wordTarget: chapter.wordTarget ?? null,
+    function: chapter.function ?? null,
+  }));
+}
+
+/** 章纲快照的规范化指纹：两侧（库里的当前章纲 / 提案里的 original）走同一个序列化再比。 */
+function chapterKey(chapters: readonly OutlineChangeChapter[]): string {
+  return JSON.stringify(chapterSnapshotToJson(chapters));
+}
+
+const toChapterInput = (row: OutlineChapterRow): OutlineChangeChapter => ({
+  chapterNo: row.chapter_no,
+  title: row.title,
+  events: row.events_json ?? null,
+  characters: row.characters_json ?? null,
+  infoGain: row.info_gain,
+  hook: row.hook,
+  wordTarget: row.word_target,
+  function: row.function,
+});
+
+interface OutlineChangeRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  proposed_at_chapter: number | null;
+  original_json: unknown;
+  proposed_json: unknown;
+  affected_from_chapter: number | null;
+  affected_to_chapter: number | null;
+  status: string;
+  applied_json: unknown;
+  outline_id: string | null;
+  decided_at: Date | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+const toOutlineChange = (row: OutlineChangeRow): OutlineChangeRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  proposedAtChapter: row.proposed_at_chapter,
+  original: toChapterSnapshot(row.original_json),
+  proposed: toChapterSnapshot(row.proposed_json),
+  // 两列都是 NOT NULL，但读回来仍判一次：类型说「有」而库里是 null 时，
+  // 宁可退化成 0 让上层报错，也不要让列表整条 500。
+  affectedFromChapter: row.affected_from_chapter ?? 0,
+  affectedToChapter: row.affected_to_chapter ?? 0,
+  status:
+    row.status === 'accepted' || row.status === 'rejected' || row.status === 'partial'
+      ? row.status
+      : 'pending',
+  applied: row.applied_json === null ? null : toChapterSnapshot(row.applied_json),
+  outlineId: row.outline_id,
+  createdAt: row.created_at,
+  decidedAt: row.decided_at,
+});
+
 interface MaterialRow extends Record<string, unknown> {
   id: string;
   work_id: string;
-  kind: MaterialRecord['kind'];
-  title: string | null;
+  kind: MaterialRecord['kind'];  title: string | null;
   content: string;
   tags_json: unknown;
   source_json: unknown;
@@ -2013,6 +2110,197 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
       );
       const row = result.rows[0];
       return row === undefined ? null : toOutline(row);
+    },
+
+    async createOutlineChange(input: CreateOutlineChangeInput) {
+      return inTransaction(pool, async (client) => {
+        // 同作品同时只留一条待裁决：两条区可能重叠，采纳哪条都会覆盖另一条的假设。
+        const pending = await client.query<{ id: string }>(
+          `SELECT id FROM outline_change_requests WHERE work_id = $1 AND status = 'pending' LIMIT 1`,
+          [input.workId],
+        );
+        if (pending.rows[0] !== undefined) {
+          throw new StateConflictError(
+            'outline_change_requests',
+            '该作品已有一条待确认的改纲提案，请先裁决它再提新的',
+          );
+        }
+        const inserted = await client.query<OutlineChangeRow>(
+          `INSERT INTO outline_change_requests
+             (work_id, proposed_at_chapter, original_json, proposed_json, affected_from_chapter, affected_to_chapter)
+           VALUES ($1,$2,$3::jsonb,$4::jsonb,$5,$6) RETURNING *`,
+          [
+            input.workId,
+            input.proposedAtChapter ?? null,
+            JSON.stringify(chapterSnapshotToJson(input.original)),
+            JSON.stringify(chapterSnapshotToJson(input.proposed)),
+            input.affectedFromChapter,
+            input.affectedToChapter,
+          ],
+        );
+        const row = inserted.rows[0];
+        if (row === undefined) throw new StateConflictError('outline_change_requests', '改纲提案插入失败');
+        return toOutlineChange(row);
+      });
+    },
+
+    async listOutlineChanges(workId, status) {
+      const result =
+        status === undefined
+          ? await pool.query<OutlineChangeRow>(
+              `SELECT * FROM outline_change_requests WHERE work_id = $1 ORDER BY created_at, id`,
+              [workId],
+            )
+          : await pool.query<OutlineChangeRow>(
+              `SELECT * FROM outline_change_requests WHERE work_id = $1 AND status = $2 ORDER BY created_at, id`,
+              [workId, status],
+            );
+      return result.rows.map(toOutlineChange);
+    },
+
+    async getOutlineChange(id) {
+      const result = await pool.query<OutlineChangeRow>(
+        'SELECT * FROM outline_change_requests WHERE id = $1',
+        [id],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toOutlineChange(row);
+    },
+
+    /**
+     * 裁决改纲提案（FR-06.4：提议 → 确认 → 更新后续章纲 → 继续）。
+     *
+     * 采纳走的是与 `updateOutline` 相同的路子——**新建一个 draft 版本 + 把旧版标 superseded**，
+     * 而不是就地改章纲：章纲是逐章执行的输入，覆盖式修改会让「改纲前正在写的那一版」消失。
+     * 旧版的 `superseded` 与 L2 无下级需要失效（`updateOutline` 里 L2 的 descendantLevels 为空）
+     * 这两点在这里同样成立。
+     *
+     * `original_json` 在这里第二次发挥作用：它是**采纳基线**。区间内容已与它不符，说明提案
+     * 生成之后有人又动过纲，此时拒绝而不是拿提案覆盖别人的编辑——那正是 FR-06.4 要避免的事故。
+     */
+    async decideOutlineChange(id, input: DecideOutlineChangeInput) {
+      return inTransaction(pool, async (client) => {
+        const found = await client.query<OutlineChangeRow>(
+          'SELECT * FROM outline_change_requests WHERE id = $1 FOR UPDATE',
+          [id],
+        );
+        const request = found.rows[0];
+        if (request === undefined) {
+          throw new StateConflictError('outline_change_requests', `改纲提案 ${id} 不存在`);
+        }
+        if (request.status !== 'pending') {
+          throw new StateConflictError('outline_change_requests', `提案 ${id} 已处理（${request.status}）`);
+        }
+
+        if (input.decision === 'reject') {
+          const rejected = await client.query<OutlineChangeRow>(
+            `UPDATE outline_change_requests
+                SET status = 'rejected', decided_at = now(), updated_at = now()
+              WHERE id = $1 RETURNING *`,
+            [id],
+          );
+          const row = rejected.rows[0];
+          if (row === undefined) throw new StateConflictError('outline_change_requests', '裁决回写失败');
+          return toOutlineChange(row);
+        }
+
+        const applied =
+          input.decision === 'partial'
+            ? toChapterSnapshot(input.applied ?? [])
+            : toChapterSnapshot(request.proposed_json);
+        if (applied.length === 0) {
+          throw new StateConflictError(
+            'outline_change_requests',
+            input.decision === 'partial' ? 'partial 采纳需要至少一条章纲' : '提案的 proposed 为空，无内容可采纳',
+          );
+        }
+
+        const from = request.affected_from_chapter ?? 0;
+        const to = request.affected_to_chapter ?? 0;
+        if (to < from) {
+          throw new StateConflictError(
+            'outline_change_requests',
+            `受影响区间不合法（${String(from)} → ${String(to)}）`,
+          );
+        }
+
+        // 基线：作品当前的 L2 章纲（draft/confirmed 里版本最高的一份）。
+        const baseResult = await client.query<OutlineRow>(
+          `SELECT * FROM outlines
+            WHERE work_id = $1 AND level = 'L2' AND status IN ('draft','confirmed')
+            ORDER BY version DESC LIMIT 1`,
+          [request.work_id],
+        );
+        const base = baseResult.rows[0];
+        if (base === undefined) {
+          throw new StateConflictError('outlines', '该作品还没有 L2 章纲，无法采纳改纲');
+        }
+        const chapters = await client.query<OutlineChapterRow>(
+          'SELECT * FROM outline_chapters WHERE outline_id = $1 ORDER BY chapter_no',
+          [base.id],
+        );
+        const inRange = chapters.rows.filter((row) => row.chapter_no >= from && row.chapter_no <= to);
+        if (chapterKey(inRange.map(toChapterInput)) !== chapterKey(toChapterSnapshot(request.original_json))) {
+          throw new StateConflictError(
+            'outline_change_requests',
+            `第 ${String(from)}–${String(to)} 章的章纲在提案之后被改动过，提案基线已不成立；请对照最新章纲重新提案`,
+          );
+        }
+
+        // 区间语义按裁决分两种，混用会丢章：
+        // · `accept` 整段换成提案——提案比区间短就是「删掉后面那几章」，这是改纲的正当操作；
+        // · `partial` 只覆盖作者点名的章号，区间内他没提的章**保持原样**
+        //   （partial 的含义是「我只接受一部分」，把没提的删掉等于替他做了他没做的决定）。
+        // 两种情况下 applied 里出现的章号都以 applied 为准，否则 UNIQUE(outline_id, chapter_no) 会撞。
+        const replaceRange = input.decision === 'accept';
+        const appliedNos = new Set(applied.map((chapter) => chapter.chapterNo));
+        const kept = chapters.rows.filter(
+          (row) =>
+            !(replaceRange && row.chapter_no >= from && row.chapter_no <= to) &&
+            !appliedNos.has(row.chapter_no),
+        );
+        const merged = [...kept.map(toChapterInput), ...applied].sort(
+          (left, right) => left.chapterNo - right.chapterNo,
+        );
+
+        const versionResult = await client.query<{ version: number }>(
+          'SELECT COALESCE(MAX(version), 0) + 1 AS version FROM outlines WHERE work_id = $1 AND level = $2',
+          [request.work_id, 'L2'],
+        );
+        const nextVersion = versionResult.rows[0]?.version ?? base.version + 1;
+        const inserted = await client.query<OutlineRow>(
+          `INSERT INTO outlines (work_id, level, version, status, parent_id, payload_json, outline_version_tag)
+           VALUES ($1,'L2',$2,'draft',$3,$4::jsonb,$5) RETURNING *`,
+          [
+            request.work_id,
+            nextVersion,
+            base.parent_id,
+            base.payload_json === null ? null : JSON.stringify(base.payload_json),
+            `L2-v${String(nextVersion)}`,
+          ],
+        );
+        const next = inserted.rows[0];
+        if (next === undefined) throw new StateConflictError('outlines', '新章纲版本插入失败');
+        await insertOutlineChapters(client, next.id, merged, 'draft');
+        await client.query(`UPDATE outlines SET status = 'superseded', updated_at = now() WHERE id = $1`, [
+          base.id,
+        ]);
+
+        const decided = await client.query<OutlineChangeRow>(
+          `UPDATE outline_change_requests
+              SET status = $2, applied_json = $3::jsonb, outline_id = $4, decided_at = now(), updated_at = now()
+            WHERE id = $1 RETURNING *`,
+          [
+            id,
+            input.decision === 'accept' ? 'accepted' : 'partial',
+            JSON.stringify(chapterSnapshotToJson(applied)),
+            next.id,
+          ],
+        );
+        const row = decided.rows[0];
+        if (row === undefined) throw new StateConflictError('outline_change_requests', '裁决回写失败');
+        return toOutlineChange(row);
+      });
     },
 
     async listMaterials(input: ListMaterialsInput) {
