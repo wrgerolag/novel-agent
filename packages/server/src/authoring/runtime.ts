@@ -35,7 +35,7 @@ import {
   type ExtractionStepReceipt,
 } from '@novel/ai-engine';
 import { L4_OUTLINE_TEMPLATE_V2, renderTemplate } from '@novel/prompt-kit';
-import { MODEL_TASK_LABELS, MODEL_TASK_TYPES, type ModelTaskType } from '@novel/shared-types';
+import { MODEL_TASK_LABELS, MODEL_TASK_TYPES, defaultEmbeddingTimeoutMs, type ModelTaskType } from '@novel/shared-types';
 import {
   createAuthoringStore,
   createPoolExecutor,
@@ -63,7 +63,7 @@ import {
 import type { AppConfig } from '../config';
 import type { Logger } from '../logger';
 import { resolveChatModel } from '../models/resolver';
-import { resolveEmbeddingProvider } from '../models/embedding-factory';
+import { resolveEmbeddingProvider, embeddingTimeoutMs } from '../models/embedding-factory';
 import { ApiError, limitError, notFoundError, validationError } from '../api/errors';
 
 export const MAX_REF_WORDS = 1_000_000;
@@ -2116,9 +2116,11 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       if (baseUrl === '' || model === '') {
         throw validationError('baseUrl / model 均不能为空');
       }
-      // 重排服务（TEI / 自写 CrossEncoder）通常没有鉴权
-      if (input.kind !== 'rerank' && key === '') {
-        throw validationError('chat/embedding 模型必须填写 Key');
+      // 只有 chat 强制 Key：嵌入/重排的本机服务（Ollama / TEI）没有鉴权，
+      // 在这里拦成「必填 Key」只会逼人给本机模型塞一个假 Key。
+      // 真需要 Key 的远端服务会在探活时以 401 明确报出来，那才是准确信息。
+      if (input.kind === 'chat' && key === '') {
+        throw validationError('chat 模型必须填写 Key');
       }
       if (!/^https?:\/\//u.test(baseUrl)) throw validationError('baseUrl 必须是 http(s) 地址');
       if (input.kind !== 'chat' && input.kind !== 'embedding' && input.kind !== 'rerank') {
@@ -2151,12 +2153,13 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
           // 用两条文档探活：只回一条也能验证端点与响应壳
           await rerank.rerank({ query: 'ping', documents: ['ping', 'pong'] });
         } else {
+          // 探活超时与生成期同源：本机 Ollama 首次调用要把模型载入显存，10s 必然误判成「配不通」。
           const embedding = createOpenAiCompatibleEmbeddingProvider({
             baseUrl,
             apiKey: key,
             model,
             provider,
-            timeoutMs: 10_000,
+            timeoutMs: defaultEmbeddingTimeoutMs(baseUrl),
           });
           await embedding.embed(['ping']);
         }
@@ -2389,9 +2392,9 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const record = await reposStore.models.getById(id);
       if (record === null) throw notFoundError(`模型配置 ${id} 不存在`);
       const key = (await vault.get(id)) ?? '';
-      // 重排服务（TEI / 自写 CrossEncoder）通常没有鉴权：不能因为没 Key 就挡住探活，
-      // 否则「配好了本地重排却在设置页永远测不通」，而生成期其实能用（装配侧不要求 Key）。
-      if (record.kind !== 'rerank' && key.trim() === '') {
+      // 只有 chat 探活需要 Key：嵌入/重排的本机服务（Ollama / TEI）没有鉴权，
+      // 挡住探活就等于「配好了本机模型却在设置页永远测不通」，而生成期其实能用。
+      if (record.kind === 'chat' && key.trim() === '') {
         throw new ApiError(409, 'E_KEY_MISSING', '该模型没有可用 Key（可能已删除）', {
           actionUrl: '/settings/models',
         });
@@ -2429,7 +2432,8 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
             apiKey: key,
             model: record.modelName,
             provider: record.provider,
-            timeoutMs: 10_000,
+            // 与生成期同一套超时（含本机 5 分钟兜底），否则本机模型冷启动必然测不通
+            timeoutMs: embeddingTimeoutMs(record.capabilities, record.baseUrl),
           });
           await embedding.embed(['ping']);
         }

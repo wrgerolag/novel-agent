@@ -1189,12 +1189,23 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(unknownKind.statusCode).toBe(400);
     expect(errorCode(unknownKind)).toBe('E_VALIDATION');
 
+    // 嵌入同重排：本机 Ollama 没有鉴权，缺 Key 不能挡探活
     const embeddingWithoutKey = await app.inject({
       method: 'POST',
       url: '/api/v1/models/test',
-      payload: { kind: 'embedding', baseUrl: 'http://127.0.0.1:11434/v1', model: 'x' },
+      payload: { kind: 'embedding', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen3-embedding:4b' },
     });
-    expect(embeddingWithoutKey.statusCode).toBe(400);
+    expect(embeddingWithoutKey.statusCode).toBe(200);
+    expect((dataOf(embeddingWithoutKey) as { ok: boolean }).ok).toBe(true);
+
+    // chat 仍然必须有 Key：那是收钱的一条，缺 Key 直接 400 比让远端回 401 更早说清
+    const chatWithoutKey = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models/test',
+      payload: { kind: 'chat', baseUrl: 'https://example.invalid/v1', model: 'x' },
+    });
+    expect(chatWithoutKey.statusCode).toBe(400);
+    expect(errorCode(chatWithoutKey)).toBe('E_VALIDATION');
   });
 
   it('全局设置：#52 GET/PUT（exfiltrationAck 幂等）；非法值 400', async () => {

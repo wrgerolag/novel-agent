@@ -1,8 +1,8 @@
 /**
  * 重排提供方装配（P3：召回 50 → 重排 → top-12）。
  *
- * 与嵌入的关键差别：**本地重排服务通常不要 Key**（TEI / 自写 CrossEncoder 都没有鉴权），
- * 所以这里不能沿用 `resolveEmbeddingModel` 的「拿不到 Key 就跳过」——
+ * 与嵌入同一条规则：**本地服务通常不要 Key**（TEI / 自写 CrossEncoder 都没有鉴权），
+ * 所以这里不能沿用 chat 的「拿不到 Key 就跳过」——
  * 否则用户配好本地重排也会被静默忽略，且表现是「重排好像没生效」，很难查。
  *
  * 选配置的顺序：`verified` 优先 → 模式偏好（byok → platform）→ `priority` 降序。

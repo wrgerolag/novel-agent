@@ -1,7 +1,8 @@
 /**
  * 设置页（S1-UI-05）：模型 / 创作参数 / 提示词 / 数据。
  *
- * - 模型：chat/embedding 分别配置与连通性测试；Key 只在内存中用于测试，落库仅 last4；
+ * - 模型：chat/embedding/rerank 分别配置与连通性测试；Key 只在内存中用于测试，落库仅 last4；
+ *   向量两类（嵌入/重排）本机服务不收钱、Key 可留空，只有对话模型强制填 Key；
  * - 流水线（S2-AI-06）：记忆官/主笔/巡检官三角色绑定、记忆频率与巡检开关；
  * - 参数：参考书 11 本拦截、6–10 本质量提示；保存走工作设置 API；
  * - 提示词：模板内容保存即生成新版本并生效；
@@ -80,21 +81,46 @@ const MODEL_META: Record<ModelKindUi, { title: string; short: string; keyRequire
     title: '对话模型（主笔/大纲）',
     short: '对话',
     keyRequired: true,
-    hint: 'Key 加密保存在本机 KeyVault（keys.enc），页面只显示后 4 位；删除模型会同时删除 Key。',
+    hint: '全书只有这一环收钱。Key 加密保存在本机 KeyVault（keys.enc），页面只显示后 4 位；删除模型会同时删除 Key。',
   },
   embedding: {
     title: '嵌入模型（检索）',
     short: '嵌入',
-    keyRequired: true,
-    hint: '维度由库内列类型决定（2560），这里不用填；Key 只显示后 4 位。',
+    keyRequired: false,
+    hint: '本机跑（Ollama / TEI）不收钱，Key 留空即按无鉴权访问；维度由库内列类型决定（2560），这里不用填。',
   },
   rerank: {
     title: '重排模型（召回精排，可选）',
     short: '重排',
     keyRequired: false,
-    hint: '填一个 TEI / Cohere 兼容的 /rerank 服务地址即可；本地服务通常不需要 Key，留空也能保存。未配置或调用失败时自动回退到 RRF 顺序。',
+    hint: '填一个 TEI / Cohere 兼容的 /rerank 服务地址即可；本机服务不收钱、不需要 Key，留空也能保存。未配置或调用失败时自动回退到 RRF 顺序。',
   },
 };
+
+/**
+ * 本机向量服务的一键预设：向量这条路本机就能跑，不该逼人填付费配置。
+ * 地址与模型名对齐本项目已实测的 Ollama / TEI 部署。
+ */
+const LOCAL_VECTOR_PRESETS: Record<'embedding' | 'rerank', ModelDraft> = {
+  embedding: {
+    ...defaultModel(),
+    provider: 'ollama',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    model: 'qwen3-embedding:4b',
+  },
+  rerank: {
+    ...defaultModel(),
+    provider: 'tei',
+    baseUrl: 'http://127.0.0.1:8090',
+    model: 'BAAI/bge-reranker-v2-m3',
+  },
+};
+
+function baseUrlPlaceholder(kind: ModelKindUi): string {
+  if (kind === 'rerank') return LOCAL_VECTOR_PRESETS.rerank.baseUrl;
+  if (kind === 'embedding') return LOCAL_VECTOR_PRESETS.embedding.baseUrl;
+  return 'https://api.example.com/v1';
+}
 
 interface ModelDraft {
   id: string;
@@ -376,7 +402,7 @@ export function SettingsPage(): ReactElement {
       }
       return;
     }
-    // 重排服务（TEI / 自写 CrossEncoder）通常没有鉴权，Key 可以不填
+    // 嵌入/重排走本机服务时没有鉴权，Key 可以不填；只有 chat 强制
     if (
       draft.baseUrl.trim() === '' ||
       draft.model.trim() === '' ||
@@ -828,7 +854,7 @@ export function SettingsPage(): ReactElement {
                             <input
                               id={`${kind}-base`}
                               value={draft.baseUrl}
-                              placeholder={kind === 'rerank' ? 'http://127.0.0.1:8080' : 'https://api.example.com/v1'}
+                              placeholder={baseUrlPlaceholder(kind)}
                               onChange={(event) => setDraft({ ...draft, baseUrl: event.target.value })}
                             />
                           </div>
@@ -896,6 +922,20 @@ export function SettingsPage(): ReactElement {
                             </span>
                           </div>
                           <div className="row">
+                            {kind === 'chat' ? null : (
+                              <Button
+                                variant="ghost"
+                                onClick={() =>
+                                  setDraft({
+                                    ...LOCAL_VECTOR_PRESETS[kind],
+                                    id: draft.id,
+                                    keyLast4: draft.keyLast4,
+                                  })
+                                }
+                              >
+                                填入本机预设
+                              </Button>
+                            )}
                             <Button onClick={() => void testModel(kind)}>测试连通性</Button>
                             {draft.id === '' ? null : (
                               <Button variant="ghost" onClick={() => void removeModel(kind)}>删除模型</Button>

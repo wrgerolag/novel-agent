@@ -1,13 +1,14 @@
 /**
  * 模型解析单测（S2-API-01）：
- * - 只选有 baseUrl 且 KeyVault 能解出 Key 的配置；
+ * - chat：只选有 baseUrl 且 KeyVault 能解出 Key 的配置；
+ * - embedding：有 Key 的优先，全无 Key 时回退无 Key 配置（本机 Ollama 没有鉴权）；
  * - 优先 preferredMode（byok/platform），同 mode 按 priority；
  * - 全部不可用 → null（调用方据此返回 E_KEY_MISSING）。
  */
 import { describe, expect, it } from 'vitest';
 import { MemoryVault } from '@novel/storage';
 import type { ModelConfigRecord, RepositorySet } from '@novel/storage';
-import { resolveChatCandidates, resolveChatModel } from './resolver';
+import { resolveChatCandidates, resolveChatModel, resolveEmbeddingModel } from './resolver';
 
 function config(overrides: Partial<ModelConfigRecord> & { id: string }): ModelConfigRecord {
   return {
@@ -134,5 +135,40 @@ describe('resolveChatModel', () => {
     });
     const candidates = await resolveChatCandidates(repos, vault, { taskType: 'writer' });
     expect(candidates[0]?.config.id).toBe('m2');
+  });
+});
+
+describe('resolveEmbeddingModel', () => {
+  const embedding = (overrides: Partial<ModelConfigRecord> & { id: string }) =>
+    config({
+      ...overrides,
+      kind: 'embedding',
+      baseUrl: overrides.baseUrl === undefined ? 'http://127.0.0.1:11434/v1' : overrides.baseUrl,
+      provider: overrides.provider ?? 'ollama',
+      modelName: overrides.modelName ?? 'qwen3-embedding:4b',
+    });
+
+  it('本机服务没有 Key：无 Vault 也照样选出配置（apiKey 为空串）', async () => {
+    const resolved = await resolveEmbeddingModel(reposOf([embedding({ id: 'e1' })]), null);
+    expect(resolved?.config.id).toBe('e1');
+    expect(resolved?.apiKey).toBe('');
+  });
+
+  it('有 Key 的优先，全无 Key 才回退（不因为某条没 Key 就整条链路当没配）', async () => {
+    const vault = new MemoryVault();
+    await vault.set('e2', 'sk-remote', 'qwen');
+    const models = [embedding({ id: 'e1', priority: 90 }), embedding({ id: 'e2', priority: 1 })];
+    const resolved = await resolveEmbeddingModel(reposOf(models), vault);
+    expect(resolved?.config.id).toBe('e2');
+    expect(resolved?.apiKey).toBe('sk-remote');
+  });
+
+  it('disabled 或没有 baseUrl 的配置不参与回退', async () => {
+    const disabled = await resolveEmbeddingModel(
+      reposOf([embedding({ id: 'e1', status: 'disabled' })]),
+      null,
+    );
+    expect(disabled).toBeNull();
+    expect(await resolveEmbeddingModel(reposOf([embedding({ id: 'e2', baseUrl: null })]), null)).toBeNull();
   });
 });

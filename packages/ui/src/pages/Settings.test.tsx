@@ -344,6 +344,35 @@ describe('S1-UI-05 设置页', () => {
     expect(modelPosts.filter((post) => post.kind === 'rerank')).toHaveLength(savedCount);
   });
 
+  it('嵌入用本机预设：不填 Key 也能测通并保存（本机向量服务没有鉴权）', async () => {
+    await renderSettings();
+    const section = document.querySelector<HTMLElement>('section[aria-label="嵌入模型"]') as HTMLElement;
+    const byLabel = (text: string): HTMLButtonElement =>
+      [...section.querySelectorAll<HTMLButtonElement>('button')].find((item) => item.textContent === text) as HTMLButtonElement;
+
+    await click(byLabel('填入本机预设'));
+    expect(document.querySelector<HTMLInputElement>('#embedding-base')?.value).toBe('http://127.0.0.1:11434/v1');
+    expect(document.querySelector<HTMLInputElement>('#embedding-model')?.value).toBe('qwen3-embedding:4b');
+
+    // 早先这里被前端「必须填 Key」拦住，逼人给本机模型塞一个假 Key
+    await click(byLabel('测试连通性'));
+    await waitFor(() => section.textContent?.includes('连通正常') === true);
+    const probe = modelTests.find((item) => item.kind === 'embedding') as { key?: string };
+    expect(probe.key).toBe('');
+
+    await click(buttonByText('保存模型设置'));
+    await waitFor(() => modelPosts.some((post) => post.kind === 'embedding'));
+    const post = modelPosts.find((post) => post.kind === 'embedding') as {
+      provider: string;
+      key?: string;
+      capabilities?: { timeout_ms?: number };
+    };
+    expect(post.provider).toBe('ollama');
+    expect(post.key).toBeUndefined();
+    // 本机地址 → 300s 超时随预设一起落库，免得又在生成期被 60s 掐断
+    expect(post.capabilities?.timeout_ms).toBe(300_000);
+  });
+
   it('11 本被拦、6 本质量提示；参数保存走工作设置', async () => {
     await renderSettings();
     await click(buttonByText('创作参数'));

@@ -748,9 +748,9 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     if (typeof body.baseUrl !== 'string' || typeof body.model !== 'string') {
       throw validationError('baseUrl / model 必传');
     }
-    // 重排服务（TEI / 自写 CrossEncoder）通常没有鉴权，Key 可缺省；chat 与嵌入仍必须有 Key
-    if (typeof body.key !== 'string' && kind !== 'rerank') {
-      throw validationError('chat/embedding 必须传 key');
+    // 只有 chat 必须有 Key：嵌入/重排走本机服务（Ollama / TEI）时没有鉴权
+    if (typeof body.key !== 'string' && kind === 'chat') {
+      throw validationError('chat 必须传 key');
     }
     return send(
       reply,

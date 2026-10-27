@@ -1,5 +1,5 @@
 /**
- * OpenAI 兼容的 `/embeddings`（BYOK；DeepSeek/Qwen/任意兼容端点）。
+ * OpenAI 兼容的 `/embeddings`（DeepSeek/Qwen/任意兼容端点，含无鉴权的本机服务）。
  *
  * 与 ChatGateway 共用三件事：fetch seam（0 真实网络调用的可断言性）、
  * 超时 AbortController、HTTP 错误码映射。差异只有响应形状与「批次」。
@@ -15,6 +15,7 @@ import type { EmbeddingProvider, EmbeddingResult } from './types';
 export interface OpenAiEmbeddingOptions {
   /** 形如 `https://api.deepseek.com/v1`（末尾斜杠会被去掉）。 */
   readonly baseUrl: string;
+  /** 空字符串 = 本机服务无鉴权，此时不发 `authorization` 头。 */
   readonly apiKey: string;
   readonly model: string;
   readonly provider?: string;
@@ -74,7 +75,11 @@ export function createOpenAiCompatibleEmbeddingProvider(
               method: 'POST',
               headers: {
                 'content-type': 'application/json',
-                authorization: `Bearer ${options.apiKey}`,
+                // 无 Key 时整个头都不发：`Bearer `（空值）会被部分网关判成坏请求，
+                // 而本机服务（Ollama / TEI）的语义就是不带鉴权。
+                ...(options.apiKey.trim() === ''
+                  ? {}
+                  : { authorization: `Bearer ${options.apiKey}` }),
               },
               body: JSON.stringify({ model: options.model, input: batch }),
               signal: controller.signal,

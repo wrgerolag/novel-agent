@@ -136,7 +136,12 @@ export async function resolveChatModel(
   return candidates[0] ?? null;
 }
 
-/** embedding 配置解析（`kind='embedding'`，同样支持平台 Key；无 Vault 也可用平台模式）。 */
+/**
+ * embedding 配置解析（`kind='embedding'`，同样支持平台 Key；无 Vault 也可用平台模式）。
+ *
+ * 返回 `apiKey: ''` 表示「这条配置没有鉴权 Key」，是本机服务（Ollama / TEI）的正常形态，
+ * 不是错误：调用方照常装配 provider，只是不发 `authorization` 头。
+ */
 export async function resolveEmbeddingModel(
   repos: RepositorySet,
   vault: KeyVault | null,
@@ -152,9 +157,15 @@ export async function resolveEmbeddingModel(
     const byMode = rank(a) - rank(b);
     return byMode !== 0 ? byMode : b.priority - a.priority;
   });
+  // 带 Key 的优先（保持原有的主备顺序），一个都没有时退回第一个无 Key 的配置：
+  // 本机服务（Ollama / TEI）本来就没有鉴权。早先这里只认有 Key 的，等于强制「嵌入必须填 Key」，
+  // 结果就是给人家的本机模型塞一个假 Key（库里那行 key_last4=ocal 是这么来的）。
+  // 远端 provider 缺 Key 会在连通性测试里以 401 明确报出来，那时说清楚比在这里拦掉更准。
+  let keyless: ModelConfigRecord | null = null;
   for (const config of candidates) {
     const apiKey = await keyFor(config, vault, opts.platformKeys);
     if (apiKey !== null) return { config, apiKey };
+    if (keyless === null) keyless = config;
   }
-  return null;
+  return keyless === null ? null : { config: keyless, apiKey: '' };
 }

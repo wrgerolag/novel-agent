@@ -1,12 +1,12 @@
 /**
  * 嵌入通道单测（S1-AI-03）：
  * ① 确定性哈希嵌入：同文本同向量、共享短语相似度更高、2 字查询可命中；
- * ② OpenAI 兼容 provider：批次顺序、维度校验、错误码映射；
- * ③ 配置守卫：kind/baseUrl/Key。
+ * ② OpenAI 兼容 provider：批次顺序、维度校验、错误码映射、无 Key 不发鉴权头；
+ * ③ 配置守卫：kind/baseUrl（Key 允许为空 = 本机服务）。
  */
 import { describe, expect, it } from 'vitest';
 import { ScriptedFetch } from '@novel/storage/probes/fakes';
-import type { ModelConfigRecord } from '@novel/storage';
+import type { FetchStub, ModelConfigRecord } from '@novel/storage';
 import { createEmbeddingProviderFromConfig } from './from-config';
 import { cosineSimilarity } from '../sql/vector';
 import { createHashEmbeddingProvider, hashEmbedding, hashSimilarity } from './hash';
@@ -112,6 +112,31 @@ describe('② OpenAI 兼容 /embeddings', () => {
     ).rejects.toMatchObject({ code: 'E_RATE_LIMIT', httpStatus: 429 });
   });
 
+  it('Key 为空就不发 authorization 头（本机 Ollama/TEI），有 Key 才带 Bearer', async () => {
+    const headers: Array<Record<string, string>> = [];
+    const capture: FetchStub = {
+      async fetch(_input, init) {
+        headers.push(Object.fromEntries(new Headers(init?.headers).entries()));
+        return new Response(
+          JSON.stringify({ data: [{ index: 0, embedding: vectorOfLength(4) }], usage: { prompt_tokens: 1 } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    };
+    const provider = (apiKey: string) =>
+      createOpenAiCompatibleEmbeddingProvider({
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        apiKey,
+        model: 'qwen3-embedding:4b',
+        dim: 4,
+        fetchStub: capture,
+      });
+    await provider('').embed(['甲']);
+    await provider('sk-remote').embed(['甲']);
+    expect(headers[0]).not.toHaveProperty('authorization');
+    expect(headers[1]?.['authorization']).toBe('Bearer sk-remote');
+  });
+
   it('空输入不发请求', async () => {
     const scripted = new ScriptedFetch();
     const result = await providerWith(scripted).embed([]);
@@ -146,10 +171,10 @@ describe('③ 配置装配守卫', () => {
     ).toThrowError(/kind=chat/);
   });
 
-  it('缺 baseUrl → E_EMBEDDING_MISSING；空 Key → E_KEY_INVALID', () => {
+  it('缺 baseUrl → E_EMBEDDING_MISSING；空 Key 合法（本机 Ollama/TEI 无鉴权）', () => {
     expect(() => createEmbeddingProviderFromConfig({ ...base, baseUrl: null }, 'sk-test')).toThrowError(
       /baseUrl/,
     );
-    expect(() => createEmbeddingProviderFromConfig(base, '  ')).toThrowError(/Key/);
+    expect(() => createEmbeddingProviderFromConfig(base, '  ')).not.toThrow();
   });
 });
