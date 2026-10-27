@@ -371,6 +371,9 @@ async function attachLocalModelServices(apiBase: string): Promise<void> {
         detached: false,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
+        // 中文 Windows 上 python 默认按 GBK 写管道，而我们按 UTF-8 解码 ⇒ 日志里全是乱码。
+        // 显式要 UTF-8，设置页与 desktop.log 才读得懂重排服务在说什么。
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' },
       });
       rerankChild = child;
       // 子进程输出按行落日志：uvicorn/tqdm 会连发空行与进度刷新，整块原样写会把 desktop.log
