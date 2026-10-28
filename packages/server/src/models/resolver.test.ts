@@ -70,6 +70,31 @@ describe('resolveChatModel', () => {
     expect(withBadBase).toBeNull();
   });
 
+  it('本机回环 chat 没有 Key 也进候选（远端没 Key 仍不进，避免 401 混进故障切换链）', async () => {
+    const local = config({
+      id: 'c-local',
+      provider: 'ollama',
+      modelName: 'Hermes-4-14B',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      priority: 5,
+    });
+    const resolved = await resolveChatModel(reposOf([local]), null);
+    expect(resolved?.config.id).toBe('c-local');
+    expect(resolved?.apiKey).toBe('');
+
+    // 有 Key 的远端与无 Key 的本机并存时，两者都进候选，顺序仍按声明的优先级
+    const vault = new MemoryVault();
+    await vault.set('m-remote', 'sk-real', 'deepseek');
+    const both = await resolveChatCandidates(
+      reposOf([local, config({ id: 'm-remote', priority: 10 })]),
+      vault,
+    );
+    expect(both.map((item) => item.config.id)).toEqual(['m-remote', 'c-local']);
+
+    // 远端缺 Key：维持原口径直接跳过
+    expect(await resolveChatModel(reposOf([config({ id: 'm-remote' })]), null)).toBeNull();
+  });
+
   it('优先 byok；同 mode 内按 priority 降序', async () => {
     const vault = new MemoryVault();
     await vault.set('p1', 'sk-platform', 'qwen');

@@ -50,7 +50,7 @@ import {
   type StyleFindingRecord,
   type TaskSummaryRecord,
 } from '@novel/storage';
-import type { ModelTaskType } from '@novel/shared-types';
+import { estimateOutputTokensForChars, normalizeSampling, resolveContextWindow, resolveTokenRatio, type ModelTaskType } from '@novel/shared-types';
 
 import {
   L4_CONTINUATION_TEMPLATE_V2,
@@ -81,7 +81,6 @@ import { outlineRecallTerms, recallReferencesForChapter } from './ref-recall';
 import { recallOwnPassages } from './own-recall';
 import { createGenerationHub, type GenerationHub } from './sse-hub';
 
-const MODEL_WINDOW = 128_000;
 const WORD_TARGET = 3000;
 const FAKE_CHAPTER_TEXT =
   '雨落在旧档案馆的瓦上，林晚把最后一封信收进抽屉。她记得这封信的字迹，却记不起写信的人。\n\n'.repeat(45);
@@ -400,7 +399,8 @@ function archiveStyleSamples(raw: unknown): string[] {
 }
 
 function isRetryable(code: string): boolean {
-  return ['E_MODEL_TIMEOUT', 'E_MODEL_5XX', 'E_RATE_LIMIT', 'E_STREAM_TRUNCATED'].includes(code);
+  // E_EMPTY_BODY 也算可重试：本机思考型模型常「思考有、正文空」，换下一个候选模型往往就能出字。
+  return ['E_MODEL_TIMEOUT', 'E_MODEL_5XX', 'E_RATE_LIMIT', 'E_STREAM_TRUNCATED', 'E_EMPTY_BODY'].includes(code);
 }
 
 export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRuntime {
@@ -655,6 +655,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     prompt: Parameters<typeof generateChapter>[1]['prompt'];
     promptVersions: Record<string, string>;
     ruleContext: Parameters<typeof generateChapter>[1]['ruleContext'];
+    /** 本章输出预算（token）：与输出预留同值，真正发到请求的 max_tokens 上。 */
+    maxTokens: number;
   }> {
     const authoringStore = requireAuthoring();
     const chapterStore = requireStore();
@@ -885,8 +887,31 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         .catch(() => undefined);
     }
 
+    // 窗口与输出预留都取「主笔路由候选里最小的那个窗口」：只按主选算，
+    // 一旦故障切换到小窗口模型（本机档 24K）组装好的上下文就会直接超窗。
+    const reposForWindow = requireRepos();
+    const writerRoute = await reposForWindow.modelRoutes.get('writer').catch(() => null);
+    const candidateIds = [writerRoute?.primaryModelId ?? null, ...(writerRoute?.fallbackModelIds ?? [])].filter(
+      (id): id is string => typeof id === 'string' && id !== '',
+    );
+    const windows: number[] = [];
+    let primaryCapabilities: unknown = null;
+    for (const [index, id] of candidateIds.entries()) {
+      const cfg = await reposForWindow.models.getById(id).catch(() => null);
+      if (cfg === null) continue;
+      if (index === 0) primaryCapabilities = cfg.capabilities;
+      windows.push(resolveContextWindow(cfg.capabilities));
+    }
+    const modelWindow = windows.length === 0 ? resolveContextWindow(null) : Math.min(...windows);
+    // 输出预留按章目标算，不按窗口比例：24K 窗口下 9% 只有 ~1.8K token，
+    // 而写满 3000 字要 ~2.1K，按比例缩放的结果就是正文被截断（2026-10-28 实测踩过）。
+    const writerOutputTokens = estimateOutputTokensForChars(WORD_TARGET);
+
     const context: Parameters<typeof generateChapter>[1]['context'] = {
-      modelWindow: MODEL_WINDOW,
+      modelWindow,
+      outputReserveTokens: writerOutputTokens,
+      // k 也走 capabilities.token_ratio：不同分词器的模型按 1.7 一律算会系统性偏差
+      k: resolveTokenRatio(primaryCapabilities),
       bible: bibleItems,
       outline: [{ id: `outline-${String(chapter.chapterNo)}`, content: outlineText, tokens: 160 }],
       previousChapter: previousChapterItems,
@@ -974,7 +999,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         },
       },
       vars: { chapterNo: chapter.chapterNo, wordTarget: WORD_TARGET },
-      budget: { window: MODEL_WINDOW, reservedTokens: 10_000 },
+      budget: { window: modelWindow, reservedTokens: writerOutputTokens },
     };
 
     const ruleContext: Parameters<typeof generateChapter>[1]['ruleContext'] = {
@@ -992,6 +1017,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       context,
       prompt,
       promptVersions,
+      maxTokens: writerOutputTokens,
       ruleContext,
     };
   }
@@ -1127,6 +1153,18 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
               content: section.text,
             }));
 
+      // 「主笔」路由参数 → 采样旋钮（top_p / 重复惩罚 / 种子 / 关思考）。
+      // 越界值由 normalizeSampling 丢掉并记警告：一个手滑的数字不该让整章失败，
+      // 但悄悄发一个没意义的数上去更难查。
+      const routeParams = await repository.modelRoutes
+        .get('writer')
+        .then((route) => (route?.params ?? null) as Record<string, unknown> | null)
+        .catch(() => null);
+      const { sampling: writerSampling, dropped } = normalizeSampling(routeParams);
+      if (dropped.length > 0) {
+        logger.warn('主笔路由参数有非法采样值，已丢弃', { dropped });
+      }
+
       const result = await generateChapter(repository, {
         workId: params.workId,
         chapterId: params.chapterId,
@@ -1156,6 +1194,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         ...(calibration?.temperature === null || calibration?.temperature === undefined
           ? {}
           : { temperature: calibration.temperature }),
+        ...(Object.keys(writerSampling).length === 0 ? {} : { sampling: writerSampling }),
+        maxTokens: prepared.maxTokens,
         priceResolver: (modelId) => (modelId === null ? null : params.prices.get(modelId) ?? null),
         currentModelId: () => failover.lastUsed()?.modelId ?? null,
         currentMode: () => failover.lastUsed()?.mode ?? params.primaryMode,
@@ -1227,6 +1267,22 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           staleReason: result.staleReason,
         })
         .catch(() => undefined);
+      if (result.truncated) {
+        // 半章不能蒙混成完稿：正文保留（重跑代价更大），但必须留痕且前端可见。
+        hub.publish(params.generationId, 'warning', {
+          code: 'E_BODY_TRUNCATED',
+          message:
+            `本章在输出上限处被切断（正文 ${String(result.text.length)} 字，` +
+            '结束原因 length），不是写完。要么提高该路由的 max_tokens，要么换更快的模型，或走分段续写',
+          chars: result.text.length,
+          reasoningChars: result.reasoningChars,
+        });
+        logger.warn('章节正文被输出上限截断', {
+          generationId: params.generationId,
+          chars: result.text.length,
+          reasoningChars: result.reasoningChars,
+        });
+      }
       await repository.tasks.complete(params.taskId).catch(() => undefined);
 
       hub.publish(params.generationId, 'phase', {

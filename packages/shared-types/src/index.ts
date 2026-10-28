@@ -68,6 +68,144 @@ export function defaultEmbeddingTimeoutMs(baseUrl: string): number {
 }
 
 /**
+ * 上下文窗口缺省值（token）。与 `ai-engine/context/budget.ts` 的 `REFERENCE_BASE_WINDOW` 同值：
+ * 那个是「预算比例的缩放基准」，这个是「模型没声明时的兜底窗口」，两者别混用。
+ */
+export const DEFAULT_CONTEXT_WINDOW = 128_000;
+export const CONTEXT_WINDOW_MIN = 4_096;
+export const CONTEXT_WINDOW_MAX = 2_000_000;
+
+/**
+ * 从 `model_configs.capabilities_json` 读模型真实窗口。
+ * 本机模型的窗口由 llama.cpp 的 `-c` 决定（8GB 显存实测只能到 24–32K），
+ * 而历史实现把 128K 写死在代码里——预算按 102K 组装，模型只有 24K，
+ * 上游会直接报错或截断。非法/缺失一律回落到 128K，保持远端模型行为不变。
+ */
+export function resolveContextWindow(capabilities: unknown): number {
+  const raw =
+    typeof capabilities === 'object' && capabilities !== null
+      ? (capabilities as Record<string, unknown>)['context_window']
+      : undefined;
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_CONTEXT_WINDOW;
+  const value = Math.floor(raw);
+  if (value < CONTEXT_WINDOW_MIN || value > CONTEXT_WINDOW_MAX) return DEFAULT_CONTEXT_WINDOW;
+  return value;
+}
+
+/** 中文 token 估算系数（PRD 口径：1 token ≈ 1.7 字），与 ai-engine 的 DEFAULT_TOKEN_RATIO 一致。 */
+export const CHARS_PER_TOKEN = 1.7;
+
+/**
+ * 一章正文需要多少输出 token（给 `output_reserve` 与请求 `max_tokens` 同一口径用）。
+ * 只按字数比例缩放是不够的：预留随窗口等比缩小，而一章的固定字数目标不随窗口变——
+ * 24K 窗口下 9% 预留只有 ~1.8K token，写 3000 字要 ~2118，正文必被截断。
+ * 1.2 的余量留给模型「多写一点」与标点/分段的 token 波动。
+ */
+export function estimateOutputTokensForChars(chars: number): number {
+  if (!Number.isFinite(chars) || chars <= 0) return 0;
+  return Math.ceil((chars / CHARS_PER_TOKEN) * 1.2);
+}
+
+export const TOKEN_RATIO_MIN = 0.5;
+export const TOKEN_RATIO_MAX = 5;
+
+export const CHAT_TIMEOUT_DEFAULT_MS = 60_000;
+export const CHAT_TIMEOUT_MIN_MS = 10_000;
+/** 上限 1 小时：本机 27B 实测一章 27 分钟（预填充 4–8 分钟 + 解码 20 分钟），60 秒必被掐断。 */
+export const CHAT_TIMEOUT_MAX_MS = 3_600_000;
+
+/**
+ * 从 capabilities 读对话调用超时（键 `timeout_ms`，与嵌入/重排同一个键）。
+ * 嵌入与重排早就按这个键配（300s / 75s），只有 chat 一直吃网关默认 60s——
+ * 本机主笔一章要二十多分钟，默认值下第一个字还没吐完就被判超时。
+ */
+export function resolveChatTimeoutMs(capabilities: unknown): number {
+  const raw =
+    typeof capabilities === 'object' && capabilities !== null
+      ? (capabilities as Record<string, unknown>)['timeout_ms']
+      : undefined;
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return CHAT_TIMEOUT_DEFAULT_MS;
+  if (raw < CHAT_TIMEOUT_MIN_MS || raw > CHAT_TIMEOUT_MAX_MS) return CHAT_TIMEOUT_DEFAULT_MS;
+  return Math.floor(raw);
+}
+
+/**
+ * 从 capabilities 读 token 估算系数 k（默认 1.7）。
+ * 与 `context_window` 同一类问题：注释里写着"可来自 capabilities.token_ratio"，
+ * 但历史上没有任何地方读它——于是所有模型的 token 估算都按 1.7 算，
+ * 中英混排或不同分词器的模型会被系统性低估/高估。
+ */
+export function resolveTokenRatio(capabilities: unknown): number {
+  const raw =
+    typeof capabilities === 'object' && capabilities !== null
+      ? (capabilities as Record<string, unknown>)['token_ratio']
+      : undefined;
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return CHARS_PER_TOKEN;
+  return raw >= TOKEN_RATIO_MIN && raw <= TOKEN_RATIO_MAX ? raw : CHARS_PER_TOKEN;
+}
+
+/**
+ * 采样参数（本机主笔必需，远端也一样能用）。
+ * 本机模型没有厂商那层「服务端默认」，复读与思考全靠这几个旋钮：
+ * - `topP`：核采样。实测 9B 长章容易在低 top_p 下塌成套话，需要能调。
+ * - `repeatPenalty`：重复惩罚。单章 3000 token 以上时它决定章尾有没有复读段。
+ * - `seed`：固定种子，A/B 复现的前提（否则两遍之间的差异无法归因）。
+ * - `think`：思考开关。四个候选模型的 chat template 都含 think 标签，
+ *   而网关只读 `delta.content`，思考一开正文就可能为空，所以必须能从请求侧关掉。
+ */
+export interface ChatSampling {
+  readonly topP?: number;
+  readonly repeatPenalty?: number;
+  readonly seed?: number;
+  readonly think?: 'on' | 'off';
+}
+
+export const TOP_P_MIN_EXCLUSIVE = 0;
+export const TOP_P_MAX = 1;
+/** 下限 0.8：低于它就等于鼓励重复，配了不如不配。 */
+export const REPEAT_PENALTY_MIN = 0.8;
+export const REPEAT_PENALTY_MAX = 2;
+export const SEED_MAX = 2_147_483_647;
+
+/**
+ * 把路由里存的用户参数（`model_routes.params_json`）解析成采样参数。
+ * 越界或类型不对的值**丢掉并回报键名**，不抛错：一个坏值不该让整章生成失败，
+ * 但也不能悄悄发一个没意义的数上去。
+ */
+export function normalizeSampling(
+  raw: Readonly<Record<string, unknown> | null | undefined>,
+): { readonly sampling: ChatSampling; readonly dropped: readonly string[] } {
+  const dropped: string[] = [];
+  const pick = (srcKey: string, ok: (v: number) => boolean): number | undefined => {
+    const value = raw?.[srcKey];
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== 'number' || !Number.isFinite(value) || !ok(value)) {
+      dropped.push(srcKey);
+      return undefined;
+    }
+    return value;
+  };
+  const topP = pick('top_p', (v) => v > TOP_P_MIN_EXCLUSIVE && v <= TOP_P_MAX);
+  const repeatPenalty = pick('repeat_penalty', (v) => v >= REPEAT_PENALTY_MIN && v <= REPEAT_PENALTY_MAX);
+  const seed = pick('seed', (v) => Number.isInteger(v) && v >= 0 && v <= SEED_MAX);
+  const rawThink = raw?.['think'];
+  let think: 'on' | 'off' | undefined;
+  if (rawThink === 'on' || rawThink === 'off') {
+    think = rawThink;
+  } else if (rawThink !== undefined && rawThink !== null) {
+    dropped.push('think');
+  }
+  // 只收设过且合法的键：空对象即「不发任何采样字段」，网关保持原样
+  const sampling: ChatSampling = {
+    ...(topP === undefined ? {} : { topP }),
+    ...(repeatPenalty === undefined ? {} : { repeatPenalty }),
+    ...(seed === undefined ? {} : { seed }),
+    ...(think === undefined ? {} : { think }),
+  };
+  return { sampling, dropped };
+}
+
+/**
  * 上下文 manifest 的段类型白名单（架构 §9.6 / UI-05「会发送哪些内容」同源）。
  * AI-05 组装器与设置页都从这里取，禁止各写一份。
  */
@@ -283,6 +421,8 @@ export interface DesktopInfo {
    * 与嵌入分两条报：重排缺席只是精排不生效（回落 RRF），嵌入缺席是整条语义检索没有。
    */
   readonly rerank?: DesktopRerankStatus | null;
+  /** 本机主笔状态；缺省或 `null` = 还没跑过这一步。 */
+  readonly writer?: DesktopWriterStatus | null;
 }
 
 /** 与 `desktop-runtime` 的 `LocalVectorStatus.state` 同集合；`probing` 是「正在确认」的中间态。 */
@@ -301,6 +441,19 @@ export interface DesktopVectorStatus {
 /** 本机重排服务（`ops/rerank-server.py`）的状态；缺席时检索回落 RRF，不报错。 */
 export interface DesktopRerankStatus {
   readonly state: 'ready' | 'not_installed' | 'deps_missing' | 'weights_missing' | 'failed';
+  readonly model: string;
+  readonly baseUrl: string;
+  readonly note: string;
+  /** 本次由本应用拉起——只有自己起的才允许本应用停。 */
+  readonly startedByUs: boolean;
+}
+
+/**
+ * 本机主笔（llama.cpp）的状态；缺席只意味着「本机写不了」，远端模型照常。
+ * `not_configured` 是常态：需要 `NOVEL_LLAMA_SERVER` 与 `NOVEL_LLAMA_MODEL` 两个环境变量指路。
+ */
+export interface DesktopWriterStatus {
+  readonly state: 'ready' | 'not_configured' | 'exe_missing' | 'model_missing' | 'failed';
   readonly model: string;
   readonly baseUrl: string;
   readonly note: string;

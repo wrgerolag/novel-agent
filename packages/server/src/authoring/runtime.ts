@@ -35,7 +35,7 @@ import {
   type ExtractionStepReceipt,
 } from '@novel/ai-engine';
 import { L4_OUTLINE_TEMPLATE_V2, renderTemplate } from '@novel/prompt-kit';
-import { MODEL_TASK_LABELS, MODEL_TASK_TYPES, defaultEmbeddingTimeoutMs, type ModelTaskType } from '@novel/shared-types';
+import { MODEL_TASK_LABELS, MODEL_TASK_TYPES, defaultEmbeddingTimeoutMs, isLocalBaseUrl, type ModelTaskType } from '@novel/shared-types';
 import {
   createAuthoringStore,
   createPoolExecutor,
@@ -2116,11 +2116,11 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       if (baseUrl === '' || model === '') {
         throw validationError('baseUrl / model 均不能为空');
       }
-      // 只有 chat 强制 Key：嵌入/重排的本机服务（Ollama / TEI）没有鉴权，
-      // 在这里拦成「必填 Key」只会逼人给本机模型塞一个假 Key。
+      // chat 只有在**非本机地址**时才强制 Key：嵌入/重排/本机 chat（Ollama、llama.cpp）
+      // 都没有鉴权，在这里拦成「必填 Key」只会逼人给本机模型塞一个假 Key。
       // 真需要 Key 的远端服务会在探活时以 401 明确报出来，那才是准确信息。
-      if (input.kind === 'chat' && key === '') {
-        throw validationError('chat 模型必须填写 Key');
+      if (input.kind === 'chat' && key === '' && !isLocalBaseUrl(baseUrl)) {
+        throw validationError('远端 chat 模型必须填写 Key（本机回环地址可留空）');
       }
       if (!/^https?:\/\//u.test(baseUrl)) throw validationError('baseUrl 必须是 http(s) 地址');
       if (input.kind !== 'chat' && input.kind !== 'embedding' && input.kind !== 'rerank') {
@@ -2392,10 +2392,10 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const record = await reposStore.models.getById(id);
       if (record === null) throw notFoundError(`模型配置 ${id} 不存在`);
       const key = (await vault.get(id)) ?? '';
-      // 只有 chat 探活需要 Key：嵌入/重排的本机服务（Ollama / TEI）没有鉴权，
-      // 挡住探活就等于「配好了本机模型却在设置页永远测不通」，而生成期其实能用。
-      if (record.kind === 'chat' && key.trim() === '') {
-        throw new ApiError(409, 'E_KEY_MISSING', '该模型没有可用 Key（可能已删除）', {
+      // 只有 chat 且**非本机地址**时才需要 Key：嵌入/重排/本机 chat 的服务（Ollama / TEI / llama.cpp）
+      // 没有鉴权，挡住探活就等于「配好了本机模型却在设置页永远测不通」，而生成期其实能用。
+      if (record.kind === 'chat' && key.trim() === '' && !isLocalBaseUrl(record.baseUrl ?? '')) {
+        throw new ApiError(409, 'E_KEY_MISSING', '该远端模型没有可用 Key（可能已删除）', {
           actionUrl: '/settings/models',
         });
       }

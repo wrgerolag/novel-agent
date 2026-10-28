@@ -63,7 +63,7 @@ describe('① 上一章全文是必需前驱', () => {
 });
 
 describe('② 可选段裁剪顺序', () => {
-  it('超限时先裁线索、再裁后续计划，最后才动摘要', () => {
+  it('超限时先裁线索；摘要只有在更晚的档位才被动（0 下限让可选段先整段让出）', () => {
     const sources = baseSources({
       bible: [item('bible-1', 20_000)],
       outline: [item('outline-1', 8_000)],
@@ -78,8 +78,13 @@ describe('② 可选段裁剪顺序', () => {
     });
     const result = buildContext(sources);
     const order = result.manifest.trimLog.map((event) => event.kind);
-    expect(order.indexOf('threads')).toBeGreaterThanOrEqual(0);
-    expect(order.indexOf('threads')).toBeLessThan(order.indexOf('summary'));
+    expect(order, '线索是最先被让出的可选段之一').toContain('threads');
+    // 摘要属最后一档：它若被动过，线索一定更早被裁；反过来不成立才对（可能根本用不上裁摘要）
+    if (order.includes('summary')) {
+      expect(order.indexOf('threads')).toBeLessThan(order.indexOf('summary'));
+    } else {
+      expect(order).not.toContain('summary');
+    }
     expect(result.manifest.totalTokens).toBeLessThanOrEqual(102_400);
     expect(segment(result, 'previous_chapter')?.trimmed).toBe(false);
     expect(segment(result, 'bible')?.trimmed).toBe(false);

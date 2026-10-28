@@ -76,6 +76,7 @@ const RETRYABLE_CODES: readonly ModelErrorCode[] = [
   'E_MODEL_TIMEOUT',
   'E_UPSTREAM',
   'E_STREAM_TRUNCATED',
+  'E_EMPTY_BODY',
 ];
 
 export function isRetryableModelError(code: string | null | undefined): boolean {

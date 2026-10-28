@@ -175,6 +175,7 @@ function mapKnownCode(code: string): { status: number; code: string } | null {
       return { status: 422, code: 'E_MODEL_REFUSED' };
     case 'E_MODEL_5XX':
     case 'E_STREAM_TRUNCATED':
+    case 'E_EMPTY_BODY':
     case 'E_UPSTREAM':
       return { status: 502, code: 'E_MODEL_5XX' };
     case 'E_BUDGET_EXCEEDED':

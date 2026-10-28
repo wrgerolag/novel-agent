@@ -12,7 +12,7 @@
 'use strict';
 
 import { createGatewayFromConfig, type ChatGateway } from '@novel/ai-engine';
-import { MODEL_TASK_ALIASES, type ModelTaskType } from '@novel/shared-types';
+import { isLocalBaseUrl, MODEL_TASK_ALIASES, type ModelTaskType } from '@novel/shared-types';
 import type { KeyVault, ModelConfigRecord, RepositorySet } from '@novel/storage';
 
 export interface ResolvedChatModel {
@@ -113,8 +113,12 @@ export async function resolveChatCandidates(
 
   const resolved: ResolvedChatModel[] = [];
   for (const config of ordered) {
-    const apiKey = await keyFor(config, vault, opts.platformKeys);
-    if (apiKey === null) continue;
+    const stored = await keyFor(config, vault, opts.platformKeys);
+    // 本机服务（Ollama / llama.cpp）没有鉴权：无 Key 的回环配置照样进候选，
+    // 否则「设好了本机主笔，却等于没配任何模型」。远端缺 Key 仍然跳过——
+    // 让 401 混进故障切换链会把一次本可成功的生成拖成整章失败。
+    if (stored === null && !isLocalBaseUrl(config.baseUrl ?? '')) continue;
+    const apiKey = stored ?? '';
     resolved.push({
       gateway: createGatewayFromConfig(config, apiKey),
       config,

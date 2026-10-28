@@ -18,7 +18,7 @@ export type EngineId = NovelId;
 export { classifyFetchFailure, errorForStatus, ModelGatewayError, parseRetryAfterMs } from './gateway/errors';
 export type { ModelErrorCode, ModelErrorOptions } from './gateway/errors';
 export { createFakeGateway, FAKE_CHUNK_SIZE } from './gateway/fake-provider';
-export { createGatewayFromConfig } from './gateway/from-config';
+export { createGatewayFromConfig, resolveGatewayTimeoutMs } from './gateway/from-config';
 export type { FromConfigOptions } from './gateway/from-config';
 export type { FakeGateway, FakeTurn } from './gateway/fake-provider';
 export { createOpenAiCompatibleFileAdapter } from './gateway/files';

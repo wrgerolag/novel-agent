@@ -405,12 +405,19 @@ function buildWarnings(
   if (trims.length === 0 && trimmedSegments.length === 0) return [];
 
   const details: ContextWarningDetails = { trims, usableTokens, inputTokens, totalTokens };
+  // 摘要必须从裁剪记录推导，不能从 segments 找：整段被让出（count=0）时该段不在 segments 里，
+  // 按旧写法「参考书 12→0」「样本 3→0」会整条从文案里消失——发生了却说没发生。
+  const trimSummaryOf = (kind: (typeof TRIM_ORDER)[number]): string | null => {
+    const events = trims.filter((event) => event.kind === kind);
+    if (events.length === 0) return null;
+    const first = events[0]!;
+    const last = events[events.length - 1]!;
+    return `${CONTEXT_SECTION_LABELS[kind]} ${String(first.fromCount)}→${String(last.toCount)}`;
+  };
   const summaryParts: string[] = [];
   for (const kind of TRIM_ORDER) {
-    const segment = segments.find((candidate) => candidate.kind === kind);
-    if (segment !== undefined && segment.trimmed) {
-      summaryParts.push(`${CONTEXT_SECTION_LABELS[kind]} ${String(segment.originalCount)}→${String(segment.count)}`);
-    }
+    const line = trimSummaryOf(kind);
+    if (line !== null) summaryParts.push(line);
   }
   const warnings: ContextWarning[] = [
     {
@@ -423,11 +430,12 @@ function buildWarnings(
     },
   ];
 
-  const sample = segments.find((segment) => segment.kind === 'sample');
-  if (sample !== undefined && sample.trimmed) {
+  // 样本被整段让出时 segments 里已经没有它，旧写法会让「裁得最狠」的那次反而没有警告。
+  const sampleLine = trimSummaryOf('sample');
+  if (sampleLine !== null) {
     warnings.push({
       code: 'E_STYLE_SAMPLES_TRIMMED',
-      message: `L3 样本已裁剪：${String(sample.originalCount)}→${String(sample.count)}（风格漂移风险）`,
+      message: `L3 样本已裁剪：${sampleLine.replace(`${CONTEXT_SECTION_LABELS.sample} `, '')}（风格漂移风险）`,
       details,
     });
   }

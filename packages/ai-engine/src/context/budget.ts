@@ -86,7 +86,7 @@ export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
     minTokens: 200,
     cacheable: false,
     maxCount: 6,
-    trimCounts: [6, 3, 1],
+    trimCounts: [6, 3, 1, 0],
   },
   summary: {
     kind: 'summary',
@@ -104,7 +104,7 @@ export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
     minTokens: 2_000,
     cacheable: false,
     maxCount: 8,
-    trimCounts: [8, 5],
+    trimCounts: [8, 5, 0],
   },
   reference: {
     kind: 'reference',
@@ -114,7 +114,7 @@ export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
     minTokens: 1_000,
     cacheable: false,
     maxCount: 12,
-    trimCounts: [12, 6, 3],
+    trimCounts: [12, 6, 3, 0],
   },
   prompt: {
     kind: 'prompt',
@@ -138,7 +138,7 @@ export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
      */
     maxCount: 5,
     /** 阶梯首值 5 对轻/中档是空转（条目不足即跳过），中档可观测到的仍是 3→2→1。 */
-    trimCounts: [5, 3, 2, 1],
+    trimCounts: [5, 3, 2, 1, 0],
   },
   /**
    * 灵感素材（S3-UI-02 / FR-20）：作者手工整理并打标签的片段。
@@ -151,7 +151,7 @@ export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
     minTokens: 0,
     cacheable: false,
     maxCount: 6,
-    trimCounts: [6, 3, 1],
+    trimCounts: [6, 3, 1, 0],
   },
   output_reserve: {
     kind: 'output_reserve',
@@ -181,7 +181,14 @@ export const SEGMENT_ORDER: readonly ContextSegmentKind[] = [
   'output_reserve',
 ];
 
-/** 裁剪顺序（严格）：素材 → 参考书 → 样本 → 召回 → 线索 → 后续计划 → 摘要。 */
+/**
+ * 裁剪顺序（严格）：素材 → 参考书 → 样本 → 召回 → 线索 → 后续计划 → 摘要。
+ *
+ * ⚠️ 每级的 `trimCounts` **必须以 0 收尾**：阶梯按「条数」递减，若末值大于段内实际条数，
+ * 这一步就是空转——段里有 2 条而阶梯从 3 起步时，它永远不会被裁。2026-10-28 的 24K 拥堵用例
+ * 就是这么撞出 413 的（参考书 2 大块 + 召回 2 大块，谁都裁不掉）。0 = 整段让出，
+ * 让「宁可少给参考书，也不裁设定」在条数很少时同样成立。
+ */
 export const TRIM_ORDER: readonly ContextSegmentKind[] = [
   'material',
   'reference',

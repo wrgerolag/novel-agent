@@ -11,7 +11,13 @@ export type ModelErrorCode =
   | 'E_RATE_LIMIT'
   | 'E_MODEL_TIMEOUT'
   | 'E_UPSTREAM'
-  | 'E_STREAM_TRUNCATED';
+  | 'E_STREAM_TRUNCATED'
+  /**
+   * 模型连上、流也走完了，但正文一个都没有（本机思考型模型的典型失效形态：
+   * 思维全进 `reasoning_content`，而网关只取 `delta.content`）。
+   * 可重试：换下一个候选模型或下一 attempt 常能出正文；三次都空才让章节失败。
+   */
+  | 'E_EMPTY_BODY';
 
 export interface ModelErrorOptions {
   /** 上游 HTTP 状态（无则 undefined）。 */
@@ -42,9 +48,14 @@ export class ModelGatewayError extends Error {
     if (options.cause !== undefined) (this as { cause?: unknown }).cause = options.cause;
   }
 
-  /** 是否值得重试（429 与超时可重试；Key 无效重试无意义）。 */
+  /** 是否值得重试（429 与超时可重试；Key 无效重试无意义；空正文可重试——换候选模型常能出字）。 */
   get retryable(): boolean {
-    return this.code === 'E_RATE_LIMIT' || this.code === 'E_MODEL_TIMEOUT' || this.code === 'E_UPSTREAM';
+    return (
+      this.code === 'E_RATE_LIMIT' ||
+      this.code === 'E_MODEL_TIMEOUT' ||
+      this.code === 'E_UPSTREAM' ||
+      this.code === 'E_EMPTY_BODY'
+    );
   }
 }
 
@@ -55,6 +66,7 @@ const HTTP_STATUS_BY_CODE: Readonly<Record<ModelErrorCode, number>> = {
   E_MODEL_TIMEOUT: 504,
   E_UPSTREAM: 502,
   E_STREAM_TRUNCATED: 502,
+  E_EMPTY_BODY: 502,
 };
 
 /** 解析 Retry-After（秒或 HTTP 日期；只支持秒，够用且无歧义）。 */

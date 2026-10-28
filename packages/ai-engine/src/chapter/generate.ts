@@ -15,7 +15,7 @@
 'use strict';
 
 import type { ChapterRecord, RepositorySet } from '@novel/storage';
-import { WORD_COUNT_UNIT_VERSION } from '@novel/shared-types';
+import { WORD_COUNT_UNIT_VERSION, type ChatSampling } from '@novel/shared-types';
 import { assemblePrompt } from '@novel/prompt-kit';
 import type { PromptAssembleInput, PromptBundle } from '@novel/prompt-kit';
 import { buildContext, CONTEXT_SECTION_LABELS } from '../context/assembler';
@@ -74,6 +74,14 @@ export interface ChapterGenerationInput {
   readonly priceResolver?: (modelId: string | null) => PriceRule | null;
   /** 采样温度（S2-AI-02 按模型校准；不传用网关默认）。 */
   readonly temperature?: number;
+  /** 采样旋钮（来自「主笔」路由参数）：本机模型的复读与思考开关全靠这里。 */
+  readonly sampling?: ChatSampling;
+  /**
+   * 输出预算（token），直接作为请求的 `max_tokens`。
+   * 与上下文 `outputReserveTokens` 同值：不显式发的话，模型的输出只受服务端窗口约束，
+   * 而预留只是「算账」不是「限流」，超出的部分会被服务端硬切（`finish_reason=length`）。
+   */
+  readonly maxTokens?: number;
 }
 
 export interface ChapterGenerationResult {
@@ -94,6 +102,12 @@ export interface ChapterGenerationResult {
   /** 源稿在生成期间被修改：版本落 pending，未覆盖当前正文。 */
   readonly stale: boolean;
   readonly staleReason: string | null;
+  /** 上游给的结束原因（`stop` 写完 / `length` 被输出上限切断 / 厂商标差异）。 */
+  readonly finishReason: string | null;
+  /** `finish_reason=length`：正文是半章，照提交但不能当完稿。 */
+  readonly truncated: boolean;
+  /** 思考块字符数（正文为空时用于区分「没答」与「答案躲在思考块里」）。 */
+  readonly reasoningChars: number;
 }
 
 /**
@@ -180,6 +194,8 @@ export async function generateChapter(
       {
         messages: messagesFromBundle(promptBundle, context.parts),
         ...(input.temperature === undefined ? {} : { temperature: input.temperature }),
+        ...(input.sampling === undefined ? {} : { sampling: input.sampling }),
+        ...(input.maxTokens === undefined ? {} : { maxTokens: input.maxTokens }),
       },
       input.onToken,
     );
@@ -257,6 +273,11 @@ export async function generateChapter(
       style,
       rules,
       durationMs: Date.now() - startedAt,
+      finishReason: chat.finishReason,
+      // 输出上限耗尽（finish_reason=length）的章是「半章」：正文照提交（丢掉更贵），
+      // 但不能当完整稿蒙混过去，所以带出 truncated 让调用方留痕并提示返修。
+      truncated: chat.finishReason === 'length',
+      reasoningChars: chat.reasoningChars ?? 0,
       usedModelId,
       usedMode,
       stale,

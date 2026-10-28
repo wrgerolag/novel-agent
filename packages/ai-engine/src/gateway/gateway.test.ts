@@ -3,13 +3,15 @@
  * ① SSE 拼接与 `[DONE]`；② 401/429/超时/5xx/流中断的错误码映射；③ FakeProvider 三次重放一致且 0 次真实网络调用。
  */
 import { describe, expect, it } from 'vitest';
+import type { FetchStub } from '@novel/storage';
 import { ScriptedFetch } from '@novel/storage/probes/fakes';
 import { ModelGatewayError } from './errors';
 import { createFakeGateway } from './fake-provider';
-import { createGatewayFromConfig } from './from-config';
+import { createGatewayFromConfig, resolveGatewayTimeoutMs } from './from-config';
+import { isRetryableModelError } from './failover';
 import { createOpenAiCompatibleGateway } from './openai-compatible';
 import { parseFrame, parseSse } from './sse';
-import type { ChatRequest } from './types';
+import type { ChatRequest, ChatGateway } from './types';
 
 const REQUEST: ChatRequest = {
   messages: [
@@ -202,10 +204,140 @@ describe('从 model_configs 行装配（FR-13）', () => {
     expect(result.text).toBe('出字');
   });
 
-  it('kind 不符 / 缺 baseUrl / 空 Key → 立刻报配置错误（不等第一次生成）', () => {
+  it('kind 不符 / 缺 baseUrl / 远端空 Key → 立刻报配置错误（不等第一次生成）', () => {
     expect(() => createGatewayFromConfig({ ...record, kind: 'embedding' }, 'sk-test')).toThrow(/kind=embedding/);
     expect(() => createGatewayFromConfig({ ...record, baseUrl: null }, 'sk-test')).toThrow(/baseUrl/);
-    expect(() => createGatewayFromConfig(record, '  ')).toThrow(/没有可用 Key/);
+    expect(() => createGatewayFromConfig(record, '  ')).toThrow(/不是本机地址/);
+  });
+
+  it('sampling 只发设过的键；think=off 落到 chat_template_kwargs.enable_thinking', async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const capture: FetchStub = {
+      async fetch(_input, init) {
+        bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return new Response(sseBody(['出字'], { finish: 'stop' }), {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      },
+    };
+    const gw = (req: Parameters<ChatGateway['streamChat']>[0]) =>
+      createOpenAiCompatibleGateway({
+        baseUrl: 'http://127.0.0.1:8137/v1',
+        apiKey: '',
+        model: 'local-writer',
+        fetchStub: capture,
+      }).streamChat(req);
+
+    await gw({ messages: [{ role: 'user', content: '写' }], temperature: 0.9 });
+    await gw({
+      messages: [{ role: 'user', content: '写' }],
+      sampling: { topP: 0.92, repeatPenalty: 1.12, seed: 7, think: 'off' },
+    });
+    await gw({ messages: [{ role: 'user', content: '写' }], sampling: { think: 'on' } });
+
+    const plain = bodies[0]!;
+    expect(plain).not.toHaveProperty('top_p');
+    expect(plain).not.toHaveProperty('repeat_penalty');
+    expect(plain).not.toHaveProperty('chat_template_kwargs');
+    expect(plain['temperature']).toBe(0.9);
+
+    const full = bodies[1]!;
+    expect(full['top_p']).toBe(0.92);
+    expect(full['repeat_penalty']).toBe(1.12);
+    expect(full['seed']).toBe(7);
+    expect(full['chat_template_kwargs']).toEqual({ enable_thinking: false });
+    // 只设 think 时不应顺手把别的采样键发出去（本机服务收到未知键虽无害，但请求体要能解释）
+    expect(bodies[2]).not.toHaveProperty('repeat_penalty');
+    expect(bodies[2]!['chat_template_kwargs']).toEqual({ enable_thinking: true });
+  });
+
+  it('超时口径：显式覆盖 > capabilities.timeout_ms > 默认 60s', () => {
+    const local27b = { ...record, capabilities: { stream: true, timeout_ms: 1_800_000 } };
+    expect(resolveGatewayTimeoutMs(local27b)).toBe(1_800_000);
+    expect(resolveGatewayTimeoutMs(local27b, 10_000), '探活传 10s 时要压过配置').toBe(10_000);
+    expect(resolveGatewayTimeoutMs({ ...record, capabilities: null })).toBe(60_000);
+  });
+
+  it('本机回环 baseUrl + 空 Key → 可用，且整个 authorization 头都不发', async () => {
+    const headers: Array<Record<string, string>> = [];
+    const capture: FetchStub = {
+      async fetch(_input, init) {
+        headers.push(Object.fromEntries(new Headers(init?.headers).entries()));
+        return new Response(sseBody(['本机出字'], { finish: 'stop' }), {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      },
+    };
+    const local = { ...record, provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1' };
+    const result = await createGatewayFromConfig(local, '', { fetchStub: capture }).streamChat(REQUEST);
+    expect(result.text).toBe('本机出字');
+    expect(headers[0]).not.toHaveProperty('authorization');
+    // 同一台本机服务若真存了 Key，仍照旧带 Bearer
+    await createGatewayFromConfig(local, 'sk-local', { fetchStub: capture }).streamChat(REQUEST);
+    expect(headers[1]?.['authorization']).toBe('Bearer sk-local');
+  });
+});
+
+/** 拼一个含思考通道的 SSE 响应体（llama.cpp `--reasoning-format deepseek` 的形状）。 */
+function sseReasoning(reasoning: readonly string[], content: readonly string[]): string {
+  const frames = [
+    ...reasoning.map((d) => `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: d } }] })}\n\n`),
+    ...content.map((d) => `data: ${JSON.stringify({ choices: [{ delta: { content: d } }] })}\n\n`),
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`,
+    'data: [DONE]\n\n',
+  ];
+  return frames.join('');
+}
+
+function localGw(scripted: FetchStub) {
+  return createOpenAiCompatibleGateway({
+    baseUrl: 'http://127.0.0.1:8137/v1',
+    apiKey: '',
+    model: 'local-writer',
+    fetchStub: scripted,
+  });
+}
+
+describe('空正文与思考通道（本机思考型模型的两种失效形态）', () => {
+  const onlyReasoning: FetchStub = {
+    async fetch() {
+      return new Response(sseReasoning(['让我想想这个场景该怎么展开。', '先写环境再写动作。'], []), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    },
+  };
+  const bothStreams: FetchStub = {
+    async fetch() {
+      return new Response(sseReasoning(['思考了这么多。'], ['正文第一段。', '第二段。']), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    },
+  };
+
+  it('正文为空但收到思考 → E_EMPTY_BODY，且提示指向关思考而不是换措辞', async () => {
+    const error = await localGw(onlyReasoning).streamChat(REQUEST).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ModelGatewayError);
+    const err = error as ModelGatewayError;
+    expect(err.code).toBe('E_EMPTY_BODY');
+    expect(err.httpStatus).toBe(502);
+    expect(err.retryable).toBe(true);
+    expect(err.message).toContain('think:"off"');
+    expect(err.message).toContain(`${'让我想想这个场景该怎么展开。'.length + '先写环境再写动作。'.length} 字`);
+  });
+
+  it('思考与正文都有 → 正文不含思考，reasoningChars 单独计数', async () => {
+    const result = await localGw(bothStreams).streamChat(REQUEST);
+    expect(result.text).toBe('正文第一段。第二段。');
+    expect(result.reasoningChars).toBe('思考了这么多。'.length);
+    expect(result.finishReason).toBe('stop');
+  });
+
+  it('E_EMPTY_BODY 进故障切换的可重试集合（换下一个候选模型，而不是整章失败）', () => {
+    expect(isRetryableModelError('E_EMPTY_BODY')).toBe(true);
   });
 });
 

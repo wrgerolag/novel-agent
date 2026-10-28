@@ -118,24 +118,24 @@ describe('② 裁剪阶梯与不可裁段', () => {
     });
   }
 
-  it('严格顺序：参考书 12→6→3、样本 3→2→1、召回 8→5、摘要 6→1', () => {
+  it('严格顺序：参考书 12→6→3→0、样本 3→2→1→0、召回 8→5（0 下限让整段也能让出）', () => {
     const result = buildContext(trimSources());
     expect(result.manifest.totalTokens).toBeLessThanOrEqual(102_400);
     expect(result.manifest.trimmed).toBe(true);
     expect(result.manifest.trimLog.map((event) => event.kind)).toEqual([
       'reference',
       'reference',
+      'reference',
+      'sample',
       'sample',
       'sample',
       'recall',
-      'summary',
     ]);
-    expect(segment(result, 'reference')?.count).toBe(3);
-    expect(segment(result, 'sample')?.count).toBe(1);
+    // 参考书与样本整段让出后，摘要这一档这次根本用不上——顺序对了才会这样
+    expect(segment(result, 'reference')).toBeUndefined();
+    expect(segment(result, 'sample')).toBeUndefined();
     expect(segment(result, 'recall')?.count).toBe(5);
-    expect(segment(result, 'summary')?.count).toBe(1);
-    expect(segment(result, 'summary')?.tokens).toBe(5_000);
-    expect(result.parts.find((part) => part.kind === 'summary')?.content).toBe('volume');
+    expect(result.manifest.trimLog.some((event) => event.kind === 'summary')).toBe(false);
   });
 
   it('圣经/章纲 trimmed=false，约束包也不裁', () => {
@@ -205,11 +205,12 @@ describe('③ 超限与 warning 帧', () => {
       'E_CONTEXT_COMPRESSED',
       'E_STYLE_SAMPLES_TRIMMED',
     ]);
-    expect(result.warnings[0]?.message).toContain('参考书片段 12→3');
-    expect(result.warnings[0]?.message).toContain('L3 样本 3→1');
+    expect(result.warnings[0]?.message).toContain('参考书片段 12→0');
+    expect(result.warnings[0]?.message).toContain('L3 样本 3→0');
     expect(result.warnings[0]?.message).toContain('召回片段 8→5');
-    expect(result.warnings[0]?.message).toContain('前文摘要 6→1');
-    expect(result.warnings[1]?.message).toContain('3→1');
+    expect(result.warnings[0]?.message).not.toContain('前文摘要');
+    // 整段被让出时片段不在 segments 里，旧实现会让这条警告静默消失——这里钉住它必须还在
+    expect(result.warnings[1]?.message).toContain('3→0');
 
     const frames = toSseWarningFrames(result.warnings);
     expect(frames).toHaveLength(2);
@@ -259,7 +260,7 @@ describe('③ 超限与 warning 帧', () => {
     expect(fakeProvider.calls).toBe(0);
   });
 
-  it('裁剪阶梯走完仍超限 → 仍抛 E_CONTEXT_OVERFLOW', () => {
+  it('可选段整段让出后刚好装下：0 下限生效，不再误报 413（413 由受保护段超限那条覆盖）', () => {
     const sources: ContextSources = {
       modelWindow: 128_000,
       bible: items('bible', 12, 5_000), // 60k
@@ -271,7 +272,12 @@ describe('③ 超限与 warning 帧', () => {
       samples: items('sample', 3, 2_000),
       promptCore: [],
     };
-    expect(() => buildContext(sources)).toThrowError(ContextAssemblerError);
+    const result = buildContext(sources);
+    expect(result.manifest.totalTokens).toBeLessThanOrEqual(result.manifest.usableTokens);
+    expect(result.manifest.trimmed).toBe(true);
+    // 参考书整段让出：宁可少给参考书，也不裁设定
+    expect(segment(result, 'reference')).toBeUndefined();
+    expect(segment(result, 'bible')?.trimmed).toBe(false);
   });
 
   it('memory_degraded=true 且无约束内容 → manifest 无 constraint 段但标记降级', () => {
@@ -311,9 +317,9 @@ describe('④ token 估算与预算缩放', () => {
     expect(bible?.minTokens).toBe(4_000);
     expect(output?.targetTokens).toBe(9_216);
     expect(output?.minTokens).toBe(5_000);
-    expect(BUDGET_SPECS.reference.trimCounts).toEqual([12, 6, 3]);
+    expect(BUDGET_SPECS.reference.trimCounts).toEqual([12, 6, 3, 0]);
     // 首值 5 = 「重」档上限（PRD 7.4：轻 1–2 / 中 2–3 / 重 3–5）；中档可观测阶梯仍是 3→2→1。
-    expect(BUDGET_SPECS.sample.trimCounts).toEqual([5, 3, 2, 1]);
+    expect(BUDGET_SPECS.sample.trimCounts).toEqual([5, 3, 2, 1, 0]);
     expect(BUDGET_SPECS.sample.maxCount).toBe(5);
   });
 

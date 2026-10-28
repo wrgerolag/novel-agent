@@ -31,7 +31,13 @@ export interface OpenAiCompatibleOptions {
 
 interface OpenAiChunk {
   readonly choices?: readonly {
-    readonly delta?: { readonly content?: string | null };
+    readonly delta?: {
+      readonly content?: string | null;
+      /** llama.cpp 的思考通道（`--reasoning-format deepseek`）。 */
+      readonly reasoning_content?: string | null;
+      /** Ollama 兼容层的思考通道，字段名与上面不同。 */
+      readonly reasoning?: string | null;
+    };
     readonly finish_reason?: string | null;
   }[];
   readonly usage?: {
@@ -53,6 +59,23 @@ function toApiMessages(request: ChatRequest): unknown {
   );
 }
 
+/**
+ * 采样参数转请求体字段（只发设过的键）。
+ * `repeat_penalty` / `seed` 不是 OpenAI 标准字段，但 llama.cpp 与 Ollama 的兼容层都直接收；
+ * 远端厂商收到不认识的键会忽略，所以这里不做 provider 分支。
+ * `think` 走 `chat_template_kwargs.enable_thinking`：模板里带 think 标签的模型
+ * （本机四个候选全是）一旦开思考，正文就可能只出现在思考块里，而本网关只取 `delta.content`。
+ */
+function samplingBody(sampling: ChatRequest['sampling']): Record<string, unknown> {
+  if (sampling === undefined) return {};
+  const body: Record<string, unknown> = {};
+  if (sampling.topP !== undefined) body['top_p'] = sampling.topP;
+  if (sampling.repeatPenalty !== undefined) body['repeat_penalty'] = sampling.repeatPenalty;
+  if (sampling.seed !== undefined) body['seed'] = sampling.seed;
+  if (sampling.think !== undefined) body['chat_template_kwargs'] = { enable_thinking: sampling.think === 'on' };
+  return body;
+}
+
 export function createOpenAiCompatibleGateway(options: OpenAiCompatibleOptions): ChatGateway {
   const base = options.baseUrl.replace(/\/+$/, '');
   const url = `${base}/chat/completions`;
@@ -72,6 +95,7 @@ export function createOpenAiCompatibleGateway(options: OpenAiCompatibleOptions):
       let text = '';
       let chunkIndex = 0;
       let finishReason: string | null = null;
+      let reasoningChars = 0;
       let tokensIn = 0;
       let tokensOut = 0;
 
@@ -80,7 +104,11 @@ export function createOpenAiCompatibleGateway(options: OpenAiCompatibleOptions):
           method: 'POST',
           headers: {
             'content-type': 'application/json',
-            authorization: `Bearer ${options.apiKey}`,
+            // 无 Key 时整个头都不发：`Bearer `（空值）会被部分网关判成坏请求，
+            // 而本机服务（Ollama / llama.cpp）的语义就是不带鉴权。
+            ...(options.apiKey.trim() === ''
+              ? {}
+              : { authorization: `Bearer ${options.apiKey}` }),
           },
           body: JSON.stringify({
             model: options.model,
@@ -89,6 +117,7 @@ export function createOpenAiCompatibleGateway(options: OpenAiCompatibleOptions):
             stream_options: { include_usage: true },
             ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
             ...(request.maxTokens === undefined ? {} : { max_tokens: request.maxTokens }),
+            ...samplingBody(request.sampling),
           }),
           signal: controller.signal,
         });
@@ -118,6 +147,10 @@ export function createOpenAiCompatibleGateway(options: OpenAiCompatibleOptions):
             }
             const choice = chunk.choices?.[0];
             const delta = choice?.delta?.content ?? '';
+            // 思考通道只计数，不进 text、不上屏、不入库：正文为空时要靠它判断
+            // 是「模型没答」还是「答案全躲在思考块里」（后者的修法是关思考，不是重试措辞）。
+            const reasoningDelta = choice?.delta?.reasoning_content ?? choice?.delta?.reasoning ?? '';
+            if (reasoningDelta !== '') reasoningChars += reasoningDelta.length;
             if (delta !== '') {
               if (ttftMs === null) ttftMs = Date.now() - startedAt;
               text += delta;
@@ -137,10 +170,25 @@ export function createOpenAiCompatibleGateway(options: OpenAiCompatibleOptions):
           });
         }
 
+        if (text.trim() === '') {
+          // 空正文在这里拦，不在生成层拦：故障切换只在网关抛错时才会换下一个候选模型，
+          // 放到用例层抛就成了「整章失败」而不是「换个模型再试」。
+          throw new ModelGatewayError(
+            'E_EMPTY_BODY',
+            reasoningChars > 0
+              ? `模型 ${options.model} 正文为空，但收到 ${String(reasoningChars)} 字思考内容——` +
+                '答案全躲在思考块里（网关只取 delta.content）。给该模型路由加 think:"off"，' +
+                '或让本机服务带 --reasoning off 启动'
+              : `模型 ${options.model} 正文为空（未收到任何内容增量）`,
+            { partialText: '' },
+          );
+        }
+
         return {
           text,
           usage: { tokensIn, tokensOut },
           finishReason,
+          reasoningChars,
           model: options.model,
           ttftMs,
           durationMs: Date.now() - startedAt,

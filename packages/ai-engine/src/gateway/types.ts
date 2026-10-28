@@ -9,6 +9,8 @@
  */
 'use strict';
 
+import type { ChatSampling } from '@novel/shared-types';
+
 /** 支持的角色（与 OpenAI 兼容协议一致）。 */
 export type ChatRole = 'system' | 'user' | 'assistant';
 
@@ -21,6 +23,13 @@ export interface ChatRequest {
   readonly messages: readonly ChatMessage[];
   readonly temperature?: number;
   readonly maxTokens?: number;
+  /**
+   * 采样旋钮（本机模型没有厂商侧默认值，复读与思考全靠这里）。
+   * 由 `shared-types.normalizeSampling` 从路由参数校验产出；`think:'off'` 对应
+   * `chat_template_kwargs.enable_thinking=false`——四个本机候选模板里都有 think 标签，
+   * 而本网关只取 `delta.content`，思考一开正文就可能为空。
+   */
+  readonly sampling?: ChatSampling;
   /**
    * 前缀缓存分界（v1.5 `generations.cache_prefix_hash` 的输入；S1 只透传不解释）。
    * 协议侧对应 `cache_prefix` / `prompt_cache_key` 之类的厂商扩展。
@@ -49,6 +58,12 @@ export interface ChatResult {
   /** 首字延迟（ms）；流式才有。 */
   readonly ttftMs: number | null;
   readonly durationMs: number;
+  /**
+   * 思考块字符数（`delta.reasoning_content` / `delta.reasoning` 的长度合计，**不进正文、不入库**）。
+   * 只留计数不留文本：正文为空时要靠它区分「模型没答」还是「答案躲在思考块里」，
+   * 而把思维存进章节版本是另一种污染。
+   */
+  readonly reasoningChars?: number;
 }
 
 /** 流式回调（每收到一段增量调用一次；SSE 帧序与文本一一对应）。 */
