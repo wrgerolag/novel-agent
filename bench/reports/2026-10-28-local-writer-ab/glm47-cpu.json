@@ -1,0 +1,30 @@
+{
+  "label": "glm47-cpu",
+  "prompt_chars": 31345,
+  "prompt_tokens": 20331,
+  "completion_tokens": 3000,
+  "finish": "length",
+  "ttft_s": 1434.47,
+  "total_s": 3900.1,
+  "prefill_tok_s": 14.2,
+  "decode_tok_s": 1.22,
+  "delta_fields": [
+    "reasoning_content",
+    "role"
+  ],
+  "content_chars": 0,
+  "reasoning_chars": 4640,
+  "min_free_ram_gb": 0.21,
+  "usage": {
+    "completion_tokens": 3000,
+    "prompt_tokens": 20331,
+    "total_tokens": 23331,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "model_file": "GLM-4.7-Flash-UD-Q4_K_XL.gguf",
+  "model_file_gb": 16.32,
+  "ctx": 24576,
+  "server_log": "D:\\models\\llm\\ab\\glm47-cpu.server.log"
+}

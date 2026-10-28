@@ -1,0 +1,30 @@
+{
+  "label": "qwen38-prefill-recheck",
+  "prompt_chars": 31345,
+  "prompt_tokens": 19652,
+  "completion_tokens": 64,
+  "finish": "length",
+  "ttft_s": 259.23,
+  "total_s": 287.2,
+  "prefill_tok_s": 75.8,
+  "decode_tok_s": 2.29,
+  "delta_fields": [
+    "content",
+    "role"
+  ],
+  "content_chars": 109,
+  "reasoning_chars": 0,
+  "min_free_ram_gb": 7.98,
+  "usage": {
+    "completion_tokens": 64,
+    "prompt_tokens": 19652,
+    "total_tokens": 19716,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "model_file": "Qwen3.8-27B-UD-Q4_K_XL.gguf",
+  "model_file_gb": 16.35,
+  "ctx": 24576,
+  "server_log": "D:\\models\\llm\\ab\\qwen38-prefill-recheck.server.log"
+}

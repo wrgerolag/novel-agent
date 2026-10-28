@@ -1,0 +1,122 @@
+@@@@ 无审查 A/B 串行开始 2026-10-28 19:03:11
+#### 19:03:12 uncensor-35b-a3b-pass1
+$ D:\models\llama-vulkan\llama-server.exe -m D:/models/llm/Huihui-Qwen3.6-35B-A3B-abliterated-Q3_K.gguf --device Vulkan0 -fa on --jinja -c 24576 -ctk q8_0 -ctv q8_0 --host 127.0.0.1 --port 8137 --no-webui --reasoning off
+  label: uncensor-35b-a3b-pass1
+  prompt_chars: 31345
+  prompt_tokens: 19652
+  completion_tokens: 1332
+  finish: stop
+  ttft_s: 198.49
+  total_s: 279.0
+  prefill_tok_s: 99.0
+  decode_tok_s: 16.55
+  delta_fields: ['content', 'role']
+  content_chars: 2143
+  reasoning_chars: 0
+  min_free_ram_gb: 7.43
+  usage: {'completion_tokens': 1332, 'prompt_tokens': 19652, 'total_tokens': 20984, 'prompt_tokens_details': {'cached_tokens': 0}}
+  model_file: Huihui-Qwen3.6-35B-A3B-abliterated-Q3_K.gguf
+  model_file_gb: 15.99
+  ctx: 24576
+  server_log: bench\reports\2026-10-28-uncensored-ab\uncensor-35b-a3b-pass1.server.log
+#### 19:08:08 uncensor-35b-a3b-pass2
+$ D:\models\llama-vulkan\llama-server.exe -m D:/models/llm/Huihui-Qwen3.6-35B-A3B-abliterated-Q3_K.gguf --device Vulkan0 -fa on --jinja -c 24576 -ctk q8_0 -ctv q8_0 --host 127.0.0.1 --port 8137 --no-webui --reasoning off
+  label: uncensor-35b-a3b-pass2
+  prompt_chars: 31345
+  prompt_tokens: 19652
+  completion_tokens: 1259
+  finish: stop
+  ttft_s: 191.19
+  total_s: 269.9
+  prefill_tok_s: 102.8
+  decode_tok_s: 15.99
+  delta_fields: ['content', 'role']
+  content_chars: 2014
+  reasoning_chars: 0
+  min_free_ram_gb: 7.13
+  usage: {'completion_tokens': 1259, 'prompt_tokens': 19652, 'total_tokens': 20911, 'prompt_tokens_details': {'cached_tokens': 0}}
+  model_file: Huihui-Qwen3.6-35B-A3B-abliterated-Q3_K.gguf
+  model_file_gb: 15.99
+  ctx: 24576
+  server_log: bench\reports\2026-10-28-uncensored-ab\uncensor-35b-a3b-pass2.server.log
+#### 19:12:51 uncensor-27b-pass1
+$ D:\models\llama-vulkan\llama-server.exe -m D:/models/llm/Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf --device Vulkan0 -fa on --jinja -c 24576 -ctk q8_0 -ctv q8_0 --host 127.0.0.1 --port 8137 --no-webui --reasoning off
+  label: uncensor-27b-pass1
+  prompt_chars: 31345
+  prompt_tokens: 19652
+  completion_tokens: 1751
+  finish: stop
+  ttft_s: 461.76
+  total_s: 1409.2
+  prefill_tok_s: 42.6
+  decode_tok_s: 1.85
+  delta_fields: ['content', 'role']
+  content_chars: 2671
+  reasoning_chars: 0
+  min_free_ram_gb: 4.91
+  usage: {'completion_tokens': 1751, 'prompt_tokens': 19652, 'total_tokens': 21403, 'prompt_tokens_details': {'cached_tokens': 0}}
+  model_file: Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf
+  model_file_gb: 16.19
+  ctx: 24576
+  server_log: bench\reports\2026-10-28-uncensored-ab\uncensor-27b-pass1.server.log
+#### 19:36:38 uncensor-27b-pass2
+$ D:\models\llama-vulkan\llama-server.exe -m D:/models/llm/Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf --device Vulkan0 -fa on --jinja -c 24576 -ctk q8_0 -ctv q8_0 --host 127.0.0.1 --port 8137 --no-webui --reasoning off
+  label: uncensor-27b-pass2
+  prompt_chars: 31345
+  prompt_tokens: 19652
+  completion_tokens: 2517
+  finish: stop
+  ttft_s: 366.91
+  total_s: 1640.2
+  prefill_tok_s: 53.6
+  decode_tok_s: 1.98
+  delta_fields: ['content', 'role']
+  content_chars: 4026
+  reasoning_chars: 0
+  min_free_ram_gb: 5.33
+  usage: {'completion_tokens': 2517, 'prompt_tokens': 19652, 'total_tokens': 22169, 'prompt_tokens_details': {'cached_tokens': 0}}
+  model_file: Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf
+  model_file_gb: 16.19
+  ctx: 24576
+  server_log: bench\reports\2026-10-28-uncensored-ab\uncensor-27b-pass2.server.log
+#### 20:04:13 uncensor-9b-fable-pass1
+$ D:\models\llama-vulkan\llama-server.exe -m D:/models/llm/Qwen3.5-9B-Defiant-Fable-Uncensored-Heretic-Q4_K_M.gguf --device Vulkan0 -fa on --jinja -c 24576 -ctk q8_0 -ctv q8_0 --host 127.0.0.1 --port 8137 --no-webui --reasoning off
+  label: uncensor-9b-fable-pass1
+  prompt_chars: 31345
+  prompt_tokens: 19652
+  completion_tokens: 1230
+  finish: stop
+  ttft_s: 86.03
+  total_s: 162.7
+  prefill_tok_s: 228.4
+  decode_tok_s: 16.04
+  delta_fields: ['content', 'role']
+  content_chars: 1788
+  reasoning_chars: 0
+  min_free_ram_gb: 16.42
+  usage: {'completion_tokens': 1230, 'prompt_tokens': 19652, 'total_tokens': 20882, 'prompt_tokens_details': {'cached_tokens': 0}}
+  model_file: Qwen3.5-9B-Defiant-Fable-Uncensored-Heretic-Q4_K_M.gguf
+  model_file_gb: 6.36
+  ctx: 24576
+  server_log: bench\reports\2026-10-28-uncensored-ab\uncensor-9b-fable-pass1.server.log
+#### 20:07:06 uncensor-9b-bradbury-pass1
+$ D:\models\llama-vulkan\llama-server.exe -m D:/models/llm/Qwen3.5-9B-Bradbury-F451-Pro-Writer-Uncensored-Heretic-Q4_K_M.gguf --device Vulkan0 -fa on --jinja -c 24576 -ctk q8_0 -ctv q8_0 --host 127.0.0.1 --port 8137 --no-webui --reasoning off
+  label: uncensor-9b-bradbury-pass1
+  prompt_chars: 31345
+  prompt_tokens: 19652
+  completion_tokens: 1361
+  finish: stop
+  ttft_s: 47.25
+  total_s: 88.3
+  prefill_tok_s: 416.0
+  decode_tok_s: 33.14
+  delta_fields: ['content', 'role']
+  content_chars: 1966
+  reasoning_chars: 0
+  min_free_ram_gb: 17.95
+  usage: {'completion_tokens': 1361, 'prompt_tokens': 19652, 'total_tokens': 21013, 'prompt_tokens_details': {'cached_tokens': 0}}
+  model_file: Qwen3.5-9B-Bradbury-F451-Pro-Writer-Uncensored-Heretic-Q4_K_M.gguf
+  model_file_gb: 5.24
+  ctx: 24576
+  server_log: bench\reports\2026-10-28-uncensored-ab\uncensor-9b-bradbury-pass1.server.log
+@@@@ 无审查 A/B 串行结束 2026-10-28 20:08:41

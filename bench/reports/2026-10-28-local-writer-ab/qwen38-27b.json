@@ -1,0 +1,31 @@
+{
+  "label": "qwen38-27b",
+  "prompt_chars": 31345,
+  "prompt_tokens": 19692,
+  "completion_tokens": 3000,
+  "finish": "length",
+  "ttft_s": 202.52,
+  "total_s": 1556.7,
+  "prefill_tok_s": 97.2,
+  "decode_tok_s": 2.22,
+  "delta_fields": [
+    "content",
+    "reasoning_content",
+    "role"
+  ],
+  "content_chars": 466,
+  "reasoning_chars": 4291,
+  "min_free_ram_gb": 5.11,
+  "usage": {
+    "completion_tokens": 3000,
+    "prompt_tokens": 19692,
+    "total_tokens": 22692,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "model_file": "Qwen3.8-27B-UD-Q4_K_XL.gguf",
+  "model_file_gb": 16.35,
+  "ctx": 24576,
+  "server_log": "D:\\models\\llm\\ab\\qwen38-27b.server.log"
+}

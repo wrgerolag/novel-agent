@@ -1,0 +1,30 @@
+{
+  "label": "qwen36-35b-a3b-pass2",
+  "prompt_chars": 31345,
+  "prompt_tokens": 19652,
+  "completion_tokens": 2413,
+  "finish": "stop",
+  "ttft_s": 128.73,
+  "total_s": 269.1,
+  "prefill_tok_s": 152.7,
+  "decode_tok_s": 17.19,
+  "delta_fields": [
+    "content",
+    "role"
+  ],
+  "content_chars": 3838,
+  "reasoning_chars": 0,
+  "min_free_ram_gb": 7.84,
+  "usage": {
+    "completion_tokens": 2413,
+    "prompt_tokens": 19652,
+    "total_tokens": 22065,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "model_file": "Qwen3.6-35B-A3B-UD-Q3_K_XL.gguf",
+  "model_file_gb": 15.69,
+  "ctx": 24576,
+  "server_log": "D:\\models\\llm\\ab\\qwen36-35b-a3b-pass2.server.log"
+}

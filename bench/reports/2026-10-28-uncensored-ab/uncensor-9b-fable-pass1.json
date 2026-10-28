@@ -1,0 +1,30 @@
+{
+  "label": "uncensor-9b-fable-pass1",
+  "prompt_chars": 31345,
+  "prompt_tokens": 19652,
+  "completion_tokens": 1230,
+  "finish": "stop",
+  "ttft_s": 86.03,
+  "total_s": 162.7,
+  "prefill_tok_s": 228.4,
+  "decode_tok_s": 16.04,
+  "delta_fields": [
+    "content",
+    "role"
+  ],
+  "content_chars": 1788,
+  "reasoning_chars": 0,
+  "min_free_ram_gb": 16.42,
+  "usage": {
+    "completion_tokens": 1230,
+    "prompt_tokens": 19652,
+    "total_tokens": 20882,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "model_file": "Qwen3.5-9B-Defiant-Fable-Uncensored-Heretic-Q4_K_M.gguf",
+  "model_file_gb": 6.36,
+  "ctx": 24576,
+  "server_log": "bench\\reports\\2026-10-28-uncensored-ab\\uncensor-9b-fable-pass1.server.log"
+}

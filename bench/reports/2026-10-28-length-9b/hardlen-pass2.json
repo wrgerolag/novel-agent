@@ -1,0 +1,31 @@
+{
+  "label": "hardlen-pass2",
+  "prompt_chars": 31450,
+  "prompt_tokens": 19727,
+  "completion_tokens": 4000,
+  "finish": "length",
+  "ttft_s": 47.64,
+  "total_s": 169.4,
+  "prefill_tok_s": 414.0,
+  "decode_tok_s": 32.85,
+  "delta_fields": [
+    "content",
+    "reasoning_content",
+    "role"
+  ],
+  "content_chars": 2669,
+  "reasoning_chars": 7992,
+  "min_free_ram_gb": 15.74,
+  "usage": {
+    "completion_tokens": 4000,
+    "prompt_tokens": 19727,
+    "total_tokens": 23727,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "model_file": "Qwen3.5-9B-Bradbury-F451-Pro-Writer-Uncensored-Heretic-Q4_K_M.gguf",
+  "model_file_gb": 5.24,
+  "ctx": 24576,
+  "server_log": "bench\\reports\\2026-10-28-length-9b\\hardlen-pass2.server.log"
+}

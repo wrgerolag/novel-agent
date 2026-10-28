@@ -1,0 +1,426 @@
+0.00.073.835 I srv  llama_server: initializing ...
+0.00.073.847 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.074.004 I srv  init_listene: The UI is disabled
+0.00.074.004 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.074.109 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.082.080 I srv    load_model: loading model 'D:/models/llm/Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf'
+0.02.960.987 W model has unused tensor blk.64.attn_norm.weight (size = 20480 bytes) -- ignoring
+0.02.961.002 W model has unused tensor blk.64.post_attention_norm.weight (size = 20480 bytes) -- ignoring
+0.02.961.037 W model has unused tensor blk.64.attn_q.weight (size = 51609600 bytes) -- ignoring
+0.02.961.051 W model has unused tensor blk.64.attn_k.weight (size = 5570560 bytes) -- ignoring
+0.02.961.066 W model has unused tensor blk.64.attn_v.weight (size = 5570560 bytes) -- ignoring
+0.02.961.098 W model has unused tensor blk.64.attn_output.weight (size = 25804800 bytes) -- ignoring
+0.02.961.113 W model has unused tensor blk.64.attn_q_norm.weight (size = 1024 bytes) -- ignoring
+0.02.961.127 W model has unused tensor blk.64.attn_k_norm.weight (size = 1024 bytes) -- ignoring
+0.02.961.138 W model has unused tensor blk.64.ffn_gate.weight (size = 73113600 bytes) -- ignoring
+0.02.961.147 W model has unused tensor blk.64.ffn_down.weight (size = 73113600 bytes) -- ignoring
+0.02.961.155 W model has unused tensor blk.64.ffn_up.weight (size = 73113600 bytes) -- ignoring
+0.02.961.164 W model has unused tensor blk.64.nextn.eh_proj.weight (size = 43008000 bytes) -- ignoring
+0.02.961.173 W model has unused tensor blk.64.nextn.enorm.weight (size = 20480 bytes) -- ignoring
+0.02.961.181 W model has unused tensor blk.64.nextn.hnorm.weight (size = 20480 bytes) -- ignoring
+0.02.961.216 W model has unused tensor blk.64.nextn.shared_head_norm.weight (size = 20480 bytes) -- ignoring
+0.08.843.587 I cmn          init: llama threadpool init, n_threads = 8
+0.11.303.329 I srv    load_model: initializing, n_slots = 4, n_ctx_slot = 24576, kv_unified = 'true'
+0.11.310.965 W srv          init: chat template supports preserving reasoning, it is enabled by default (may use more tokens, disable via --no-reasoning-preserve)
+0.11.310.994 I srv  server_run_i: model loaded
+0.11.310.998 I srv  server_on_li: listening on http://127.0.0.1:8137
+0.12.649.234 I slot get_availabl: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.12.649.298 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
+0.55.458.331 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   2048, progress = 0.10, t =  42.81 s / 47.84 tokens per second
+1.40.951.989 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   4096, progress = 0.21, t =  88.30 s / 46.39 tokens per second
+2.27.261.879 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   6144, progress = 0.31, t = 134.61 s / 45.64 tokens per second
+3.16.084.277 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   8192, progress = 0.42, t = 183.43 s / 44.66 tokens per second
+4.04.883.567 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  10240, progress = 0.52, t = 232.23 s / 44.09 tokens per second
+4.46.980.703 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  12288, progress = 0.63, t = 274.33 s / 44.79 tokens per second
+5.09.867.231 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  14336, progress = 0.73, t = 297.21 s / 48.24 tokens per second
+5.34.183.074 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  16384, progress = 0.83, t = 321.53 s / 50.96 tokens per second
+5.59.870.205 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  18432, progress = 0.94, t = 347.21 s / 53.09 tokens per second
+6.10.862.352 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  19136, progress = 0.97, t = 358.21 s / 53.42 tokens per second
+6.16.559.416 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  19648, progress = 1.00, t = 363.90 s / 53.99 tokens per second
+7.10.203.256 I slot print_timing: id  0 | task 0 | n_gen =    100, tg =   1.95 t/s, tg_3s =   1.97 t/s
+7.13.342.407 I slot print_timing: id  0 | task 0 | n_gen =    106, tg =   1.95 t/s, tg_3s =   1.91 t/s
+7.16.411.981 I slot print_timing: id  0 | task 0 | n_gen =    112, tg =   1.95 t/s, tg_3s =   1.95 t/s
+7.19.695.081 I slot print_timing: id  0 | task 0 | n_gen =    118, tg =   1.94 t/s, tg_3s =   1.83 t/s
+7.23.063.284 I slot print_timing: id  0 | task 0 | n_gen =    124, tg =   1.94 t/s, tg_3s =   1.78 t/s
+7.26.191.257 I slot print_timing: id  0 | task 0 | n_gen =    130, tg =   1.93 t/s, tg_3s =   1.92 t/s
+7.29.693.588 I slot print_timing: id  0 | task 0 | n_gen =    137, tg =   1.94 t/s, tg_3s =   2.00 t/s
+7.32.726.822 I slot print_timing: id  0 | task 0 | n_gen =    143, tg =   1.94 t/s, tg_3s =   1.98 t/s
+7.35.840.311 I slot print_timing: id  0 | task 0 | n_gen =    149, tg =   1.94 t/s, tg_3s =   1.93 t/s
+7.39.077.894 I slot print_timing: id  0 | task 0 | n_gen =    155, tg =   1.94 t/s, tg_3s =   1.85 t/s
+7.42.442.606 I slot print_timing: id  0 | task 0 | n_gen =    161, tg =   1.93 t/s, tg_3s =   1.78 t/s
+7.45.760.200 I slot print_timing: id  0 | task 0 | n_gen =    167, tg =   1.92 t/s, tg_3s =   1.81 t/s
+7.49.036.769 I slot print_timing: id  0 | task 0 | n_gen =    173, tg =   1.92 t/s, tg_3s =   1.83 t/s
+7.52.290.132 I slot print_timing: id  0 | task 0 | n_gen =    179, tg =   1.92 t/s, tg_3s =   1.84 t/s
+7.55.305.357 I slot print_timing: id  0 | task 0 | n_gen =    184, tg =   1.91 t/s, tg_3s =   1.66 t/s
+7.58.538.929 I slot print_timing: id  0 | task 0 | n_gen =    190, tg =   1.91 t/s, tg_3s =   1.86 t/s
+8.01.759.326 I slot print_timing: id  0 | task 0 | n_gen =    196, tg =   1.91 t/s, tg_3s =   1.86 t/s
+8.04.995.881 I slot print_timing: id  0 | task 0 | n_gen =    202, tg =   1.91 t/s, tg_3s =   1.85 t/s
+8.08.064.259 I slot print_timing: id  0 | task 0 | n_gen =    208, tg =   1.91 t/s, tg_3s =   1.96 t/s
+8.11.160.926 I slot print_timing: id  0 | task 0 | n_gen =    214, tg =   1.91 t/s, tg_3s =   1.94 t/s
+8.14.262.574 I slot print_timing: id  0 | task 0 | n_gen =    220, tg =   1.91 t/s, tg_3s =   1.93 t/s
+8.17.341.969 I slot print_timing: id  0 | task 0 | n_gen =    226, tg =   1.91 t/s, tg_3s =   1.95 t/s
+8.20.437.232 I slot print_timing: id  0 | task 0 | n_gen =    232, tg =   1.91 t/s, tg_3s =   1.94 t/s
+8.23.571.078 I slot print_timing: id  0 | task 0 | n_gen =    238, tg =   1.91 t/s, tg_3s =   1.91 t/s
+8.26.646.379 I slot print_timing: id  0 | task 0 | n_gen =    244, tg =   1.91 t/s, tg_3s =   1.95 t/s
+8.29.709.752 I slot print_timing: id  0 | task 0 | n_gen =    250, tg =   1.91 t/s, tg_3s =   1.96 t/s
+8.32.778.292 I slot print_timing: id  0 | task 0 | n_gen =    256, tg =   1.91 t/s, tg_3s =   1.96 t/s
+8.35.813.267 I slot print_timing: id  0 | task 0 | n_gen =    262, tg =   1.91 t/s, tg_3s =   1.98 t/s
+8.39.296.741 I slot print_timing: id  0 | task 0 | n_gen =    269, tg =   1.92 t/s, tg_3s =   2.01 t/s
+8.42.420.394 I slot print_timing: id  0 | task 0 | n_gen =    275, tg =   1.92 t/s, tg_3s =   1.92 t/s
+8.45.506.605 I slot print_timing: id  0 | task 0 | n_gen =    281, tg =   1.92 t/s, tg_3s =   1.94 t/s
+8.48.708.168 I slot print_timing: id  0 | task 0 | n_gen =    287, tg =   1.92 t/s, tg_3s =   1.87 t/s
+8.51.843.167 I slot print_timing: id  0 | task 0 | n_gen =    293, tg =   1.92 t/s, tg_3s =   1.91 t/s
+8.55.021.356 I slot print_timing: id  0 | task 0 | n_gen =    299, tg =   1.92 t/s, tg_3s =   1.89 t/s
+8.58.156.889 I slot print_timing: id  0 | task 0 | n_gen =    305, tg =   1.92 t/s, tg_3s =   1.91 t/s
+9.01.246.754 I slot print_timing: id  0 | task 0 | n_gen =    311, tg =   1.92 t/s, tg_3s =   1.94 t/s
+9.04.501.211 I slot print_timing: id  0 | task 0 | n_gen =    317, tg =   1.92 t/s, tg_3s =   1.84 t/s
+9.07.626.363 I slot print_timing: id  0 | task 0 | n_gen =    323, tg =   1.92 t/s, tg_3s =   1.92 t/s
+9.10.733.952 I slot print_timing: id  0 | task 0 | n_gen =    329, tg =   1.92 t/s, tg_3s =   1.93 t/s
+9.13.841.288 I slot print_timing: id  0 | task 0 | n_gen =    335, tg =   1.92 t/s, tg_3s =   1.93 t/s
+9.17.133.752 I slot print_timing: id  0 | task 0 | n_gen =    341, tg =   1.91 t/s, tg_3s =   1.82 t/s
+9.20.442.601 I slot print_timing: id  0 | task 0 | n_gen =    347, tg =   1.91 t/s, tg_3s =   1.81 t/s
+9.23.624.879 I slot print_timing: id  0 | task 0 | n_gen =    353, tg =   1.91 t/s, tg_3s =   1.89 t/s
+9.26.649.703 I slot print_timing: id  0 | task 0 | n_gen =    359, tg =   1.91 t/s, tg_3s =   1.98 t/s
+9.29.697.588 I slot print_timing: id  0 | task 0 | n_gen =    365, tg =   1.91 t/s, tg_3s =   1.97 t/s
+9.32.715.175 I slot print_timing: id  0 | task 0 | n_gen =    371, tg =   1.92 t/s, tg_3s =   1.99 t/s
+9.35.717.237 I slot print_timing: id  0 | task 0 | n_gen =    377, tg =   1.92 t/s, tg_3s =   2.00 t/s
+9.38.742.233 I slot print_timing: id  0 | task 0 | n_gen =    383, tg =   1.92 t/s, tg_3s =   1.98 t/s
+9.41.762.960 I slot print_timing: id  0 | task 0 | n_gen =    389, tg =   1.92 t/s, tg_3s =   1.99 t/s
+9.44.788.732 I slot print_timing: id  0 | task 0 | n_gen =    395, tg =   1.92 t/s, tg_3s =   1.98 t/s
+9.47.892.530 I slot print_timing: id  0 | task 0 | n_gen =    401, tg =   1.92 t/s, tg_3s =   1.93 t/s
+9.50.905.935 I slot print_timing: id  0 | task 0 | n_gen =    407, tg =   1.92 t/s, tg_3s =   1.99 t/s
+9.54.029.331 I slot print_timing: id  0 | task 0 | n_gen =    413, tg =   1.92 t/s, tg_3s =   1.92 t/s
+9.57.058.296 I slot print_timing: id  0 | task 0 | n_gen =    419, tg =   1.92 t/s, tg_3s =   1.98 t/s
+10.00.089.583 I slot print_timing: id  0 | task 0 | n_gen =    425, tg =   1.92 t/s, tg_3s =   1.98 t/s
+10.03.234.795 I slot print_timing: id  0 | task 0 | n_gen =    431, tg =   1.92 t/s, tg_3s =   1.91 t/s
+10.06.395.348 I slot print_timing: id  0 | task 0 | n_gen =    437, tg =   1.92 t/s, tg_3s =   1.90 t/s
+10.09.889.875 I slot print_timing: id  0 | task 0 | n_gen =    444, tg =   1.92 t/s, tg_3s =   2.00 t/s
+10.13.344.862 I slot print_timing: id  0 | task 0 | n_gen =    451, tg =   1.92 t/s, tg_3s =   2.03 t/s
+10.16.763.022 I slot print_timing: id  0 | task 0 | n_gen =    458, tg =   1.93 t/s, tg_3s =   2.05 t/s
+10.20.186.707 I slot print_timing: id  0 | task 0 | n_gen =    465, tg =   1.93 t/s, tg_3s =   2.04 t/s
+10.23.202.591 I slot print_timing: id  0 | task 0 | n_gen =    471, tg =   1.93 t/s, tg_3s =   1.99 t/s
+10.26.684.335 I slot print_timing: id  0 | task 0 | n_gen =    478, tg =   1.93 t/s, tg_3s =   2.01 t/s
+10.29.720.077 I slot print_timing: id  0 | task 0 | n_gen =    484, tg =   1.93 t/s, tg_3s =   1.98 t/s
+10.33.176.096 I slot print_timing: id  0 | task 0 | n_gen =    491, tg =   1.93 t/s, tg_3s =   2.03 t/s
+10.36.309.010 I slot print_timing: id  0 | task 0 | n_gen =    497, tg =   1.93 t/s, tg_3s =   1.92 t/s
+10.39.758.626 I slot print_timing: id  0 | task 0 | n_gen =    504, tg =   1.93 t/s, tg_3s =   2.03 t/s
+10.43.110.775 I slot print_timing: id  0 | task 0 | n_gen =    511, tg =   1.93 t/s, tg_3s =   2.09 t/s
+10.46.535.437 I slot print_timing: id  0 | task 0 | n_gen =    518, tg =   1.94 t/s, tg_3s =   2.04 t/s
+10.49.964.046 I slot print_timing: id  0 | task 0 | n_gen =    525, tg =   1.94 t/s, tg_3s =   2.04 t/s
+10.53.080.775 I slot print_timing: id  0 | task 0 | n_gen =    531, tg =   1.94 t/s, tg_3s =   1.93 t/s
+10.56.572.966 I slot print_timing: id  0 | task 0 | n_gen =    537, tg =   1.93 t/s, tg_3s =   1.72 t/s
+11.00.132.818 I slot print_timing: id  0 | task 0 | n_gen =    543, tg =   1.93 t/s, tg_3s =   1.69 t/s
+11.03.245.785 I slot print_timing: id  0 | task 0 | n_gen =    549, tg =   1.93 t/s, tg_3s =   1.93 t/s
+11.06.267.121 I slot print_timing: id  0 | task 0 | n_gen =    555, tg =   1.93 t/s, tg_3s =   1.99 t/s
+11.09.267.711 I slot print_timing: id  0 | task 0 | n_gen =    561, tg =   1.93 t/s, tg_3s =   2.00 t/s
+11.12.680.101 I slot print_timing: id  0 | task 0 | n_gen =    568, tg =   1.93 t/s, tg_3s =   2.05 t/s
+11.16.164.262 I slot print_timing: id  0 | task 0 | n_gen =    575, tg =   1.93 t/s, tg_3s =   2.01 t/s
+11.19.208.388 I slot print_timing: id  0 | task 0 | n_gen =    581, tg =   1.94 t/s, tg_3s =   1.97 t/s
+11.22.245.333 I slot print_timing: id  0 | task 0 | n_gen =    587, tg =   1.94 t/s, tg_3s =   1.98 t/s
+11.25.505.999 I slot print_timing: id  0 | task 0 | n_gen =    593, tg =   1.93 t/s, tg_3s =   1.84 t/s
+11.28.574.745 I slot print_timing: id  0 | task 0 | n_gen =    599, tg =   1.93 t/s, tg_3s =   1.96 t/s
+11.31.575.758 I slot print_timing: id  0 | task 0 | n_gen =    605, tg =   1.94 t/s, tg_3s =   2.00 t/s
+11.34.642.495 I slot print_timing: id  0 | task 0 | n_gen =    611, tg =   1.94 t/s, tg_3s =   1.96 t/s
+11.38.126.596 I slot print_timing: id  0 | task 0 | n_gen =    618, tg =   1.94 t/s, tg_3s =   2.01 t/s
+11.41.627.891 I slot print_timing: id  0 | task 0 | n_gen =    625, tg =   1.94 t/s, tg_3s =   2.00 t/s
+11.45.087.969 I slot print_timing: id  0 | task 0 | n_gen =    632, tg =   1.94 t/s, tg_3s =   2.02 t/s
+11.48.541.818 I slot print_timing: id  0 | task 0 | n_gen =    639, tg =   1.94 t/s, tg_3s =   2.03 t/s
+11.51.607.406 I slot print_timing: id  0 | task 0 | n_gen =    645, tg =   1.94 t/s, tg_3s =   1.96 t/s
+11.54.869.253 I slot print_timing: id  0 | task 0 | n_gen =    651, tg =   1.94 t/s, tg_3s =   1.84 t/s
+11.57.893.397 I slot print_timing: id  0 | task 0 | n_gen =    657, tg =   1.94 t/s, tg_3s =   1.98 t/s
+12.00.950.963 I slot print_timing: id  0 | task 0 | n_gen =    663, tg =   1.94 t/s, tg_3s =   1.96 t/s
+12.04.012.154 I slot print_timing: id  0 | task 0 | n_gen =    669, tg =   1.94 t/s, tg_3s =   1.96 t/s
+12.07.095.343 I slot print_timing: id  0 | task 0 | n_gen =    675, tg =   1.94 t/s, tg_3s =   1.95 t/s
+12.10.114.917 I slot print_timing: id  0 | task 0 | n_gen =    681, tg =   1.94 t/s, tg_3s =   1.99 t/s
+12.13.143.761 I slot print_timing: id  0 | task 0 | n_gen =    687, tg =   1.94 t/s, tg_3s =   1.98 t/s
+12.16.184.664 I slot print_timing: id  0 | task 0 | n_gen =    693, tg =   1.94 t/s, tg_3s =   1.97 t/s
+12.19.686.597 I slot print_timing: id  0 | task 0 | n_gen =    700, tg =   1.94 t/s, tg_3s =   2.00 t/s
+12.22.758.672 I slot print_timing: id  0 | task 0 | n_gen =    706, tg =   1.94 t/s, tg_3s =   1.95 t/s
+12.25.814.764 I slot print_timing: id  0 | task 0 | n_gen =    712, tg =   1.94 t/s, tg_3s =   1.96 t/s
+12.28.828.654 I slot print_timing: id  0 | task 0 | n_gen =    718, tg =   1.94 t/s, tg_3s =   1.99 t/s
+12.31.828.909 I slot print_timing: id  0 | task 0 | n_gen =    724, tg =   1.94 t/s, tg_3s =   2.00 t/s
+12.34.852.373 I slot print_timing: id  0 | task 0 | n_gen =    730, tg =   1.94 t/s, tg_3s =   1.98 t/s
+12.37.873.636 I slot print_timing: id  0 | task 0 | n_gen =    736, tg =   1.94 t/s, tg_3s =   1.99 t/s
+12.40.894.426 I slot print_timing: id  0 | task 0 | n_gen =    742, tg =   1.94 t/s, tg_3s =   1.99 t/s
+12.43.925.730 I slot print_timing: id  0 | task 0 | n_gen =    748, tg =   1.94 t/s, tg_3s =   1.98 t/s
+12.46.937.283 I slot print_timing: id  0 | task 0 | n_gen =    754, tg =   1.94 t/s, tg_3s =   1.99 t/s
+12.49.976.375 I slot print_timing: id  0 | task 0 | n_gen =    760, tg =   1.94 t/s, tg_3s =   1.97 t/s
+12.53.077.911 I slot print_timing: id  0 | task 0 | n_gen =    766, tg =   1.94 t/s, tg_3s =   1.93 t/s
+12.56.134.989 I slot print_timing: id  0 | task 0 | n_gen =    772, tg =   1.94 t/s, tg_3s =   1.96 t/s
+12.59.159.011 I slot print_timing: id  0 | task 0 | n_gen =    778, tg =   1.94 t/s, tg_3s =   1.98 t/s
+13.02.208.744 I slot print_timing: id  0 | task 0 | n_gen =    784, tg =   1.94 t/s, tg_3s =   1.97 t/s
+13.05.296.880 I slot print_timing: id  0 | task 0 | n_gen =    790, tg =   1.94 t/s, tg_3s =   1.94 t/s
+13.08.365.085 I slot print_timing: id  0 | task 0 | n_gen =    796, tg =   1.94 t/s, tg_3s =   1.96 t/s
+13.11.434.381 I slot print_timing: id  0 | task 0 | n_gen =    802, tg =   1.94 t/s, tg_3s =   1.95 t/s
+13.14.472.334 I slot print_timing: id  0 | task 0 | n_gen =    808, tg =   1.94 t/s, tg_3s =   1.98 t/s
+13.17.491.290 I slot print_timing: id  0 | task 0 | n_gen =    814, tg =   1.95 t/s, tg_3s =   1.99 t/s
+13.20.500.963 I slot print_timing: id  0 | task 0 | n_gen =    820, tg =   1.95 t/s, tg_3s =   1.99 t/s
+13.23.542.496 I slot print_timing: id  0 | task 0 | n_gen =    826, tg =   1.95 t/s, tg_3s =   1.97 t/s
+13.26.625.405 I slot print_timing: id  0 | task 0 | n_gen =    832, tg =   1.95 t/s, tg_3s =   1.95 t/s
+13.29.658.733 I slot print_timing: id  0 | task 0 | n_gen =    838, tg =   1.95 t/s, tg_3s =   1.98 t/s
+13.32.700.608 I slot print_timing: id  0 | task 0 | n_gen =    844, tg =   1.95 t/s, tg_3s =   1.97 t/s
+13.35.779.298 I slot print_timing: id  0 | task 0 | n_gen =    850, tg =   1.95 t/s, tg_3s =   1.95 t/s
+13.38.831.807 I slot print_timing: id  0 | task 0 | n_gen =    856, tg =   1.95 t/s, tg_3s =   1.97 t/s
+13.41.879.028 I slot print_timing: id  0 | task 0 | n_gen =    862, tg =   1.95 t/s, tg_3s =   1.97 t/s
+13.44.913.313 I slot print_timing: id  0 | task 0 | n_gen =    868, tg =   1.95 t/s, tg_3s =   1.98 t/s
+13.47.961.308 I slot print_timing: id  0 | task 0 | n_gen =    874, tg =   1.95 t/s, tg_3s =   1.97 t/s
+13.51.059.439 I slot print_timing: id  0 | task 0 | n_gen =    880, tg =   1.95 t/s, tg_3s =   1.94 t/s
+13.54.178.801 I slot print_timing: id  0 | task 0 | n_gen =    886, tg =   1.95 t/s, tg_3s =   1.92 t/s
+13.57.249.577 I slot print_timing: id  0 | task 0 | n_gen =    892, tg =   1.95 t/s, tg_3s =   1.95 t/s
+14.00.278.545 I slot print_timing: id  0 | task 0 | n_gen =    898, tg =   1.95 t/s, tg_3s =   1.98 t/s
+14.03.334.276 I slot print_timing: id  0 | task 0 | n_gen =    904, tg =   1.95 t/s, tg_3s =   1.96 t/s
+14.06.437.409 I slot print_timing: id  0 | task 0 | n_gen =    910, tg =   1.95 t/s, tg_3s =   1.93 t/s
+14.09.606.602 I slot print_timing: id  0 | task 0 | n_gen =    916, tg =   1.95 t/s, tg_3s =   1.89 t/s
+14.12.642.096 I slot print_timing: id  0 | task 0 | n_gen =    922, tg =   1.95 t/s, tg_3s =   1.98 t/s
+14.15.678.521 I slot print_timing: id  0 | task 0 | n_gen =    928, tg =   1.95 t/s, tg_3s =   1.98 t/s
+14.18.704.391 I slot print_timing: id  0 | task 0 | n_gen =    934, tg =   1.95 t/s, tg_3s =   1.98 t/s
+14.21.750.898 I slot print_timing: id  0 | task 0 | n_gen =    940, tg =   1.95 t/s, tg_3s =   1.97 t/s
+14.24.892.969 I slot print_timing: id  0 | task 0 | n_gen =    946, tg =   1.95 t/s, tg_3s =   1.91 t/s
+14.27.941.037 I slot print_timing: id  0 | task 0 | n_gen =    952, tg =   1.95 t/s, tg_3s =   1.97 t/s
+14.31.026.482 I slot print_timing: id  0 | task 0 | n_gen =    958, tg =   1.95 t/s, tg_3s =   1.94 t/s
+14.34.105.244 I slot print_timing: id  0 | task 0 | n_gen =    964, tg =   1.95 t/s, tg_3s =   1.95 t/s
+14.37.203.311 I slot print_timing: id  0 | task 0 | n_gen =    970, tg =   1.95 t/s, tg_3s =   1.94 t/s
+14.40.309.179 I slot print_timing: id  0 | task 0 | n_gen =    976, tg =   1.95 t/s, tg_3s =   1.93 t/s
+14.43.332.185 I slot print_timing: id  0 | task 0 | n_gen =    982, tg =   1.95 t/s, tg_3s =   1.98 t/s
+14.46.343.689 I slot print_timing: id  0 | task 0 | n_gen =    988, tg =   1.95 t/s, tg_3s =   1.99 t/s
+14.49.391.876 I slot print_timing: id  0 | task 0 | n_gen =    994, tg =   1.95 t/s, tg_3s =   1.97 t/s
+14.52.418.324 I slot print_timing: id  0 | task 0 | n_gen =   1000, tg =   1.95 t/s, tg_3s =   1.98 t/s
+14.55.540.197 I slot print_timing: id  0 | task 0 | n_gen =   1006, tg =   1.95 t/s, tg_3s =   1.92 t/s
+14.59.036.307 I slot print_timing: id  0 | task 0 | n_gen =   1013, tg =   1.95 t/s, tg_3s =   2.00 t/s
+15.02.078.058 I slot print_timing: id  0 | task 0 | n_gen =   1019, tg =   1.95 t/s, tg_3s =   1.97 t/s
+15.05.143.969 I slot print_timing: id  0 | task 0 | n_gen =   1025, tg =   1.95 t/s, tg_3s =   1.96 t/s
+15.08.187.425 I slot print_timing: id  0 | task 0 | n_gen =   1031, tg =   1.95 t/s, tg_3s =   1.97 t/s
+15.11.243.997 I slot print_timing: id  0 | task 0 | n_gen =   1037, tg =   1.95 t/s, tg_3s =   1.96 t/s
+15.14.734.557 I slot print_timing: id  0 | task 0 | n_gen =   1044, tg =   1.95 t/s, tg_3s =   2.01 t/s
+15.17.770.117 I slot print_timing: id  0 | task 0 | n_gen =   1050, tg =   1.95 t/s, tg_3s =   1.98 t/s
+15.20.809.973 I slot print_timing: id  0 | task 0 | n_gen =   1056, tg =   1.95 t/s, tg_3s =   1.97 t/s
+15.23.924.849 I slot print_timing: id  0 | task 0 | n_gen =   1062, tg =   1.95 t/s, tg_3s =   1.93 t/s
+15.26.971.677 I slot print_timing: id  0 | task 0 | n_gen =   1068, tg =   1.95 t/s, tg_3s =   1.97 t/s
+15.29.990.362 I slot print_timing: id  0 | task 0 | n_gen =   1074, tg =   1.95 t/s, tg_3s =   1.99 t/s
+15.33.013.835 I slot print_timing: id  0 | task 0 | n_gen =   1080, tg =   1.95 t/s, tg_3s =   1.98 t/s
+15.36.083.123 I slot print_timing: id  0 | task 0 | n_gen =   1086, tg =   1.95 t/s, tg_3s =   1.95 t/s
+15.39.102.187 I slot print_timing: id  0 | task 0 | n_gen =   1092, tg =   1.95 t/s, tg_3s =   1.99 t/s
+15.42.590.955 I slot print_timing: id  0 | task 0 | n_gen =   1099, tg =   1.95 t/s, tg_3s =   2.01 t/s
+15.46.088.671 I slot print_timing: id  0 | task 0 | n_gen =   1106, tg =   1.95 t/s, tg_3s =   2.00 t/s
+15.49.093.024 I slot print_timing: id  0 | task 0 | n_gen =   1112, tg =   1.95 t/s, tg_3s =   2.00 t/s
+15.52.103.891 I slot print_timing: id  0 | task 0 | n_gen =   1118, tg =   1.95 t/s, tg_3s =   1.99 t/s
+15.55.169.510 I slot print_timing: id  0 | task 0 | n_gen =   1124, tg =   1.95 t/s, tg_3s =   1.96 t/s
+15.58.186.895 I slot print_timing: id  0 | task 0 | n_gen =   1130, tg =   1.95 t/s, tg_3s =   1.99 t/s
+16.01.332.875 I slot print_timing: id  0 | task 0 | n_gen =   1136, tg =   1.95 t/s, tg_3s =   1.91 t/s
+16.04.365.990 I slot print_timing: id  0 | task 0 | n_gen =   1142, tg =   1.95 t/s, tg_3s =   1.98 t/s
+16.07.439.470 I slot print_timing: id  0 | task 0 | n_gen =   1148, tg =   1.95 t/s, tg_3s =   1.95 t/s
+16.10.528.269 I slot print_timing: id  0 | task 0 | n_gen =   1154, tg =   1.95 t/s, tg_3s =   1.94 t/s
+16.13.565.167 I slot print_timing: id  0 | task 0 | n_gen =   1160, tg =   1.95 t/s, tg_3s =   1.98 t/s
+16.16.609.822 I slot print_timing: id  0 | task 0 | n_gen =   1166, tg =   1.95 t/s, tg_3s =   1.97 t/s
+16.19.624.093 I slot print_timing: id  0 | task 0 | n_gen =   1172, tg =   1.95 t/s, tg_3s =   1.99 t/s
+16.23.106.323 I slot print_timing: id  0 | task 0 | n_gen =   1179, tg =   1.95 t/s, tg_3s =   2.01 t/s
+16.26.107.210 I slot print_timing: id  0 | task 0 | n_gen =   1185, tg =   1.95 t/s, tg_3s =   2.00 t/s
+16.29.597.592 I slot print_timing: id  0 | task 0 | n_gen =   1192, tg =   1.95 t/s, tg_3s =   2.01 t/s
+16.32.630.944 I slot print_timing: id  0 | task 0 | n_gen =   1198, tg =   1.95 t/s, tg_3s =   1.98 t/s
+16.35.659.487 I slot print_timing: id  0 | task 0 | n_gen =   1204, tg =   1.95 t/s, tg_3s =   1.98 t/s
+16.38.712.052 I slot print_timing: id  0 | task 0 | n_gen =   1210, tg =   1.95 t/s, tg_3s =   1.97 t/s
+16.41.830.164 I slot print_timing: id  0 | task 0 | n_gen =   1216, tg =   1.95 t/s, tg_3s =   1.92 t/s
+16.45.112.528 I slot print_timing: id  0 | task 0 | n_gen =   1222, tg =   1.95 t/s, tg_3s =   1.83 t/s
+16.48.261.605 I slot print_timing: id  0 | task 0 | n_gen =   1228, tg =   1.95 t/s, tg_3s =   1.91 t/s
+16.51.322.161 I slot print_timing: id  0 | task 0 | n_gen =   1234, tg =   1.95 t/s, tg_3s =   1.96 t/s
+16.54.482.786 I slot print_timing: id  0 | task 0 | n_gen =   1240, tg =   1.95 t/s, tg_3s =   1.90 t/s
+16.57.675.690 I slot print_timing: id  0 | task 0 | n_gen =   1246, tg =   1.95 t/s, tg_3s =   1.88 t/s
+17.00.689.301 I slot print_timing: id  0 | task 0 | n_gen =   1252, tg =   1.95 t/s, tg_3s =   1.99 t/s
+17.03.713.507 I slot print_timing: id  0 | task 0 | n_gen =   1258, tg =   1.95 t/s, tg_3s =   1.98 t/s
+17.06.768.282 I slot print_timing: id  0 | task 0 | n_gen =   1264, tg =   1.95 t/s, tg_3s =   1.96 t/s
+17.09.811.225 I slot print_timing: id  0 | task 0 | n_gen =   1270, tg =   1.95 t/s, tg_3s =   1.97 t/s
+17.12.853.111 I slot print_timing: id  0 | task 0 | n_gen =   1276, tg =   1.95 t/s, tg_3s =   1.97 t/s
+17.16.285.136 I slot print_timing: id  0 | task 0 | n_gen =   1283, tg =   1.95 t/s, tg_3s =   2.04 t/s
+17.19.347.483 I slot print_timing: id  0 | task 0 | n_gen =   1289, tg =   1.95 t/s, tg_3s =   1.96 t/s
+17.22.855.939 I slot print_timing: id  0 | task 0 | n_gen =   1296, tg =   1.95 t/s, tg_3s =   2.00 t/s
+17.26.332.531 I slot print_timing: id  0 | task 0 | n_gen =   1303, tg =   1.95 t/s, tg_3s =   2.01 t/s
+17.29.789.625 I slot print_timing: id  0 | task 0 | n_gen =   1310, tg =   1.95 t/s, tg_3s =   2.02 t/s
+17.33.250.282 I slot print_timing: id  0 | task 0 | n_gen =   1317, tg =   1.95 t/s, tg_3s =   2.02 t/s
+17.36.685.741 I slot print_timing: id  0 | task 0 | n_gen =   1324, tg =   1.95 t/s, tg_3s =   2.04 t/s
+17.40.162.724 I slot print_timing: id  0 | task 0 | n_gen =   1331, tg =   1.95 t/s, tg_3s =   2.01 t/s
+17.43.617.194 I slot print_timing: id  0 | task 0 | n_gen =   1338, tg =   1.95 t/s, tg_3s =   2.03 t/s
+17.47.046.248 I slot print_timing: id  0 | task 0 | n_gen =   1345, tg =   1.95 t/s, tg_3s =   2.04 t/s
+17.50.469.122 I slot print_timing: id  0 | task 0 | n_gen =   1352, tg =   1.96 t/s, tg_3s =   2.05 t/s
+17.53.522.406 I slot print_timing: id  0 | task 0 | n_gen =   1358, tg =   1.96 t/s, tg_3s =   1.97 t/s
+17.56.952.795 I slot print_timing: id  0 | task 0 | n_gen =   1365, tg =   1.96 t/s, tg_3s =   2.04 t/s
+18.00.381.501 I slot print_timing: id  0 | task 0 | n_gen =   1372, tg =   1.96 t/s, tg_3s =   2.04 t/s
+18.03.840.246 I slot print_timing: id  0 | task 0 | n_gen =   1379, tg =   1.96 t/s, tg_3s =   2.02 t/s
+18.07.305.169 I slot print_timing: id  0 | task 0 | n_gen =   1386, tg =   1.96 t/s, tg_3s =   2.02 t/s
+18.10.410.593 I slot print_timing: id  0 | task 0 | n_gen =   1392, tg =   1.96 t/s, tg_3s =   1.93 t/s
+18.13.876.890 I slot print_timing: id  0 | task 0 | n_gen =   1399, tg =   1.96 t/s, tg_3s =   2.02 t/s
+18.17.367.301 I slot print_timing: id  0 | task 0 | n_gen =   1406, tg =   1.96 t/s, tg_3s =   2.01 t/s
+18.20.800.177 I slot print_timing: id  0 | task 0 | n_gen =   1413, tg =   1.96 t/s, tg_3s =   2.04 t/s
+18.23.839.668 I slot print_timing: id  0 | task 0 | n_gen =   1419, tg =   1.96 t/s, tg_3s =   1.97 t/s
+18.27.327.470 I slot print_timing: id  0 | task 0 | n_gen =   1426, tg =   1.96 t/s, tg_3s =   2.01 t/s
+18.30.769.737 I slot print_timing: id  0 | task 0 | n_gen =   1433, tg =   1.96 t/s, tg_3s =   2.03 t/s
+18.33.778.698 I slot print_timing: id  0 | task 0 | n_gen =   1439, tg =   1.96 t/s, tg_3s =   1.99 t/s
+18.37.229.404 I slot print_timing: id  0 | task 0 | n_gen =   1446, tg =   1.96 t/s, tg_3s =   2.03 t/s
+18.40.721.266 I slot print_timing: id  0 | task 0 | n_gen =   1453, tg =   1.96 t/s, tg_3s =   2.00 t/s
+18.44.203.224 I slot print_timing: id  0 | task 0 | n_gen =   1460, tg =   1.96 t/s, tg_3s =   2.01 t/s
+18.47.675.912 I slot print_timing: id  0 | task 0 | n_gen =   1467, tg =   1.96 t/s, tg_3s =   2.02 t/s
+18.51.093.767 I slot print_timing: id  0 | task 0 | n_gen =   1474, tg =   1.96 t/s, tg_3s =   2.05 t/s
+18.54.144.228 I slot print_timing: id  0 | task 0 | n_gen =   1480, tg =   1.96 t/s, tg_3s =   1.97 t/s
+18.57.623.049 I slot print_timing: id  0 | task 0 | n_gen =   1487, tg =   1.96 t/s, tg_3s =   2.01 t/s
+19.01.069.296 I slot print_timing: id  0 | task 0 | n_gen =   1494, tg =   1.96 t/s, tg_3s =   2.03 t/s
+19.04.069.429 I slot print_timing: id  0 | task 0 | n_gen =   1500, tg =   1.96 t/s, tg_3s =   2.00 t/s
+19.07.540.989 I slot print_timing: id  0 | task 0 | n_gen =   1507, tg =   1.96 t/s, tg_3s =   2.02 t/s
+19.11.050.457 I slot print_timing: id  0 | task 0 | n_gen =   1514, tg =   1.96 t/s, tg_3s =   1.99 t/s
+19.14.055.006 I slot print_timing: id  0 | task 0 | n_gen =   1520, tg =   1.96 t/s, tg_3s =   2.00 t/s
+19.17.520.924 I slot print_timing: id  0 | task 0 | n_gen =   1527, tg =   1.96 t/s, tg_3s =   2.02 t/s
+19.20.989.286 I slot print_timing: id  0 | task 0 | n_gen =   1534, tg =   1.96 t/s, tg_3s =   2.02 t/s
+19.24.035.170 I slot print_timing: id  0 | task 0 | n_gen =   1540, tg =   1.96 t/s, tg_3s =   1.97 t/s
+19.27.503.454 I slot print_timing: id  0 | task 0 | n_gen =   1547, tg =   1.96 t/s, tg_3s =   2.02 t/s
+19.30.950.558 I slot print_timing: id  0 | task 0 | n_gen =   1554, tg =   1.96 t/s, tg_3s =   2.03 t/s
+19.34.411.576 I slot print_timing: id  0 | task 0 | n_gen =   1561, tg =   1.96 t/s, tg_3s =   2.02 t/s
+19.37.415.405 I slot print_timing: id  0 | task 0 | n_gen =   1567, tg =   1.96 t/s, tg_3s =   2.00 t/s
+19.40.857.963 I slot print_timing: id  0 | task 0 | n_gen =   1574, tg =   1.96 t/s, tg_3s =   2.03 t/s
+19.43.863.410 I slot print_timing: id  0 | task 0 | n_gen =   1580, tg =   1.96 t/s, tg_3s =   2.00 t/s
+19.47.290.315 I slot print_timing: id  0 | task 0 | n_gen =   1587, tg =   1.96 t/s, tg_3s =   2.04 t/s
+19.50.747.966 I slot print_timing: id  0 | task 0 | n_gen =   1594, tg =   1.96 t/s, tg_3s =   2.02 t/s
+19.53.814.387 I slot print_timing: id  0 | task 0 | n_gen =   1600, tg =   1.96 t/s, tg_3s =   1.96 t/s
+19.57.236.089 I slot print_timing: id  0 | task 0 | n_gen =   1607, tg =   1.96 t/s, tg_3s =   2.05 t/s
+20.00.242.636 I slot print_timing: id  0 | task 0 | n_gen =   1613, tg =   1.96 t/s, tg_3s =   2.00 t/s
+20.03.696.595 I slot print_timing: id  0 | task 0 | n_gen =   1620, tg =   1.96 t/s, tg_3s =   2.03 t/s
+20.07.149.114 I slot print_timing: id  0 | task 0 | n_gen =   1627, tg =   1.96 t/s, tg_3s =   2.03 t/s
+20.10.199.215 I slot print_timing: id  0 | task 0 | n_gen =   1633, tg =   1.96 t/s, tg_3s =   1.97 t/s
+20.13.243.270 I slot print_timing: id  0 | task 0 | n_gen =   1639, tg =   1.96 t/s, tg_3s =   1.97 t/s
+20.16.718.996 I slot print_timing: id  0 | task 0 | n_gen =   1646, tg =   1.96 t/s, tg_3s =   2.01 t/s
+20.19.733.189 I slot print_timing: id  0 | task 0 | n_gen =   1652, tg =   1.96 t/s, tg_3s =   1.99 t/s
+20.22.772.105 I slot print_timing: id  0 | task 0 | n_gen =   1658, tg =   1.97 t/s, tg_3s =   1.97 t/s
+20.25.790.948 I slot print_timing: id  0 | task 0 | n_gen =   1664, tg =   1.97 t/s, tg_3s =   1.99 t/s
+20.29.277.318 I slot print_timing: id  0 | task 0 | n_gen =   1671, tg =   1.97 t/s, tg_3s =   2.01 t/s
+20.32.748.368 I slot print_timing: id  0 | task 0 | n_gen =   1678, tg =   1.97 t/s, tg_3s =   2.02 t/s
+20.36.209.948 I slot print_timing: id  0 | task 0 | n_gen =   1685, tg =   1.97 t/s, tg_3s =   2.02 t/s
+20.39.222.980 I slot print_timing: id  0 | task 0 | n_gen =   1691, tg =   1.97 t/s, tg_3s =   1.99 t/s
+20.42.647.335 I slot print_timing: id  0 | task 0 | n_gen =   1698, tg =   1.97 t/s, tg_3s =   2.04 t/s
+20.46.126.929 I slot print_timing: id  0 | task 0 | n_gen =   1705, tg =   1.97 t/s, tg_3s =   2.01 t/s
+20.49.622.325 I slot print_timing: id  0 | task 0 | n_gen =   1712, tg =   1.97 t/s, tg_3s =   2.00 t/s
+20.53.123.421 I slot print_timing: id  0 | task 0 | n_gen =   1719, tg =   1.97 t/s, tg_3s =   2.00 t/s
+20.56.127.612 I slot print_timing: id  0 | task 0 | n_gen =   1725, tg =   1.97 t/s, tg_3s =   2.00 t/s
+20.59.584.835 I slot print_timing: id  0 | task 0 | n_gen =   1732, tg =   1.97 t/s, tg_3s =   2.02 t/s
+21.03.043.421 I slot print_timing: id  0 | task 0 | n_gen =   1739, tg =   1.97 t/s, tg_3s =   2.02 t/s
+21.06.490.852 I slot print_timing: id  0 | task 0 | n_gen =   1746, tg =   1.97 t/s, tg_3s =   2.03 t/s
+21.09.558.214 I slot print_timing: id  0 | task 0 | n_gen =   1752, tg =   1.97 t/s, tg_3s =   1.96 t/s
+21.12.567.046 I slot print_timing: id  0 | task 0 | n_gen =   1758, tg =   1.97 t/s, tg_3s =   1.99 t/s
+21.16.038.868 I slot print_timing: id  0 | task 0 | n_gen =   1765, tg =   1.97 t/s, tg_3s =   2.02 t/s
+21.19.045.883 I slot print_timing: id  0 | task 0 | n_gen =   1771, tg =   1.97 t/s, tg_3s =   2.00 t/s
+21.22.527.716 I slot print_timing: id  0 | task 0 | n_gen =   1778, tg =   1.97 t/s, tg_3s =   2.01 t/s
+21.25.649.062 I slot print_timing: id  0 | task 0 | n_gen =   1784, tg =   1.97 t/s, tg_3s =   1.92 t/s
+21.29.119.526 I slot print_timing: id  0 | task 0 | n_gen =   1791, tg =   1.97 t/s, tg_3s =   2.02 t/s
+21.32.128.757 I slot print_timing: id  0 | task 0 | n_gen =   1797, tg =   1.97 t/s, tg_3s =   1.99 t/s
+21.35.613.613 I slot print_timing: id  0 | task 0 | n_gen =   1804, tg =   1.97 t/s, tg_3s =   2.01 t/s
+21.39.096.186 I slot print_timing: id  0 | task 0 | n_gen =   1811, tg =   1.97 t/s, tg_3s =   2.01 t/s
+21.42.550.227 I slot print_timing: id  0 | task 0 | n_gen =   1818, tg =   1.97 t/s, tg_3s =   2.03 t/s
+21.46.019.347 I slot print_timing: id  0 | task 0 | n_gen =   1825, tg =   1.97 t/s, tg_3s =   2.02 t/s
+21.49.501.932 I slot print_timing: id  0 | task 0 | n_gen =   1832, tg =   1.97 t/s, tg_3s =   2.01 t/s
+21.53.005.813 I slot print_timing: id  0 | task 0 | n_gen =   1839, tg =   1.97 t/s, tg_3s =   2.00 t/s
+21.56.027.437 I slot print_timing: id  0 | task 0 | n_gen =   1845, tg =   1.97 t/s, tg_3s =   1.99 t/s
+21.59.505.923 I slot print_timing: id  0 | task 0 | n_gen =   1852, tg =   1.97 t/s, tg_3s =   2.01 t/s
+22.02.951.934 I slot print_timing: id  0 | task 0 | n_gen =   1859, tg =   1.97 t/s, tg_3s =   2.03 t/s
+22.06.408.801 I slot print_timing: id  0 | task 0 | n_gen =   1866, tg =   1.97 t/s, tg_3s =   2.02 t/s
+22.09.460.679 I slot print_timing: id  0 | task 0 | n_gen =   1872, tg =   1.97 t/s, tg_3s =   1.97 t/s
+22.12.505.231 I slot print_timing: id  0 | task 0 | n_gen =   1878, tg =   1.97 t/s, tg_3s =   1.97 t/s
+22.15.523.007 I slot print_timing: id  0 | task 0 | n_gen =   1884, tg =   1.97 t/s, tg_3s =   1.99 t/s
+22.18.964.489 I slot print_timing: id  0 | task 0 | n_gen =   1891, tg =   1.97 t/s, tg_3s =   2.03 t/s
+22.21.970.438 I slot print_timing: id  0 | task 0 | n_gen =   1897, tg =   1.97 t/s, tg_3s =   2.00 t/s
+22.25.037.060 I slot print_timing: id  0 | task 0 | n_gen =   1903, tg =   1.97 t/s, tg_3s =   1.96 t/s
+22.28.473.149 I slot print_timing: id  0 | task 0 | n_gen =   1910, tg =   1.97 t/s, tg_3s =   2.04 t/s
+22.31.938.674 I slot print_timing: id  0 | task 0 | n_gen =   1917, tg =   1.97 t/s, tg_3s =   2.02 t/s
+22.35.421.870 I slot print_timing: id  0 | task 0 | n_gen =   1924, tg =   1.97 t/s, tg_3s =   2.01 t/s
+22.38.890.441 I slot print_timing: id  0 | task 0 | n_gen =   1931, tg =   1.97 t/s, tg_3s =   2.02 t/s
+22.42.360.026 I slot print_timing: id  0 | task 0 | n_gen =   1938, tg =   1.97 t/s, tg_3s =   2.02 t/s
+22.45.835.574 I slot print_timing: id  0 | task 0 | n_gen =   1945, tg =   1.97 t/s, tg_3s =   2.01 t/s
+22.49.326.742 I slot print_timing: id  0 | task 0 | n_gen =   1952, tg =   1.97 t/s, tg_3s =   2.01 t/s
+22.52.842.351 I slot print_timing: id  0 | task 0 | n_gen =   1959, tg =   1.97 t/s, tg_3s =   1.99 t/s
+22.55.880.585 I slot print_timing: id  0 | task 0 | n_gen =   1965, tg =   1.97 t/s, tg_3s =   1.97 t/s
+22.59.346.668 I slot print_timing: id  0 | task 0 | n_gen =   1972, tg =   1.97 t/s, tg_3s =   2.02 t/s
+23.02.805.206 I slot print_timing: id  0 | task 0 | n_gen =   1979, tg =   1.97 t/s, tg_3s =   2.02 t/s
+23.06.273.281 I slot print_timing: id  0 | task 0 | n_gen =   1986, tg =   1.97 t/s, tg_3s =   2.02 t/s
+23.09.289.626 I slot print_timing: id  0 | task 0 | n_gen =   1992, tg =   1.97 t/s, tg_3s =   1.99 t/s
+23.12.308.677 I slot print_timing: id  0 | task 0 | n_gen =   1998, tg =   1.97 t/s, tg_3s =   1.99 t/s
+23.15.312.717 I slot print_timing: id  0 | task 0 | n_gen =   2004, tg =   1.97 t/s, tg_3s =   2.00 t/s
+23.18.819.164 I slot print_timing: id  0 | task 0 | n_gen =   2011, tg =   1.97 t/s, tg_3s =   2.00 t/s
+23.22.314.285 I slot print_timing: id  0 | task 0 | n_gen =   2018, tg =   1.97 t/s, tg_3s =   2.00 t/s
+23.25.391.689 I slot print_timing: id  0 | task 0 | n_gen =   2024, tg =   1.97 t/s, tg_3s =   1.95 t/s
+23.28.864.877 I slot print_timing: id  0 | task 0 | n_gen =   2031, tg =   1.97 t/s, tg_3s =   2.02 t/s
+23.32.326.666 I slot print_timing: id  0 | task 0 | n_gen =   2038, tg =   1.97 t/s, tg_3s =   2.02 t/s
+23.35.796.305 I slot print_timing: id  0 | task 0 | n_gen =   2045, tg =   1.97 t/s, tg_3s =   2.02 t/s
+23.39.283.308 I slot print_timing: id  0 | task 0 | n_gen =   2052, tg =   1.97 t/s, tg_3s =   2.01 t/s
+23.42.750.751 I slot print_timing: id  0 | task 0 | n_gen =   2059, tg =   1.97 t/s, tg_3s =   2.02 t/s
+23.45.755.776 I slot print_timing: id  0 | task 0 | n_gen =   2065, tg =   1.97 t/s, tg_3s =   2.00 t/s
+23.49.227.898 I slot print_timing: id  0 | task 0 | n_gen =   2072, tg =   1.97 t/s, tg_3s =   2.02 t/s
+23.52.724.466 I slot print_timing: id  0 | task 0 | n_gen =   2079, tg =   1.97 t/s, tg_3s =   2.00 t/s
+23.55.817.240 I slot print_timing: id  0 | task 0 | n_gen =   2085, tg =   1.97 t/s, tg_3s =   1.94 t/s
+23.59.297.473 I slot print_timing: id  0 | task 0 | n_gen =   2092, tg =   1.97 t/s, tg_3s =   2.01 t/s
+24.02.771.379 I slot print_timing: id  0 | task 0 | n_gen =   2099, tg =   1.97 t/s, tg_3s =   2.02 t/s
+24.05.774.509 I slot print_timing: id  0 | task 0 | n_gen =   2105, tg =   1.97 t/s, tg_3s =   2.00 t/s
+24.09.244.728 I slot print_timing: id  0 | task 0 | n_gen =   2112, tg =   1.97 t/s, tg_3s =   2.02 t/s
+24.12.308.074 I slot print_timing: id  0 | task 0 | n_gen =   2118, tg =   1.97 t/s, tg_3s =   1.96 t/s
+24.15.320.332 I slot print_timing: id  0 | task 0 | n_gen =   2124, tg =   1.97 t/s, tg_3s =   1.99 t/s
+24.18.776.631 I slot print_timing: id  0 | task 0 | n_gen =   2131, tg =   1.97 t/s, tg_3s =   2.03 t/s
+24.22.247.528 I slot print_timing: id  0 | task 0 | n_gen =   2138, tg =   1.97 t/s, tg_3s =   2.02 t/s
+24.25.309.656 I slot print_timing: id  0 | task 0 | n_gen =   2144, tg =   1.97 t/s, tg_3s =   1.96 t/s
+24.28.797.706 I slot print_timing: id  0 | task 0 | n_gen =   2151, tg =   1.97 t/s, tg_3s =   2.01 t/s
+24.32.292.229 I slot print_timing: id  0 | task 0 | n_gen =   2158, tg =   1.97 t/s, tg_3s =   2.00 t/s
+24.35.767.980 I slot print_timing: id  0 | task 0 | n_gen =   2165, tg =   1.97 t/s, tg_3s =   2.01 t/s
+24.39.240.907 I slot print_timing: id  0 | task 0 | n_gen =   2172, tg =   1.97 t/s, tg_3s =   2.02 t/s
+24.42.696.580 I slot print_timing: id  0 | task 0 | n_gen =   2179, tg =   1.97 t/s, tg_3s =   2.03 t/s
+24.46.176.358 I slot print_timing: id  0 | task 0 | n_gen =   2186, tg =   1.97 t/s, tg_3s =   2.01 t/s
+24.49.636.581 I slot print_timing: id  0 | task 0 | n_gen =   2193, tg =   1.97 t/s, tg_3s =   2.02 t/s
+24.52.644.466 I slot print_timing: id  0 | task 0 | n_gen =   2199, tg =   1.97 t/s, tg_3s =   1.99 t/s
+24.55.713.780 I slot print_timing: id  0 | task 0 | n_gen =   2205, tg =   1.97 t/s, tg_3s =   1.95 t/s
+24.58.722.604 I slot print_timing: id  0 | task 0 | n_gen =   2211, tg =   1.97 t/s, tg_3s =   1.99 t/s
+25.02.211.062 I slot print_timing: id  0 | task 0 | n_gen =   2218, tg =   1.97 t/s, tg_3s =   2.01 t/s
+25.05.223.335 I slot print_timing: id  0 | task 0 | n_gen =   2224, tg =   1.97 t/s, tg_3s =   1.99 t/s
+25.08.695.578 I slot print_timing: id  0 | task 0 | n_gen =   2231, tg =   1.97 t/s, tg_3s =   2.02 t/s
+25.11.773.978 I slot print_timing: id  0 | task 0 | n_gen =   2237, tg =   1.97 t/s, tg_3s =   1.95 t/s
+25.14.818.107 I slot print_timing: id  0 | task 0 | n_gen =   2243, tg =   1.97 t/s, tg_3s =   1.97 t/s
+25.18.288.086 I slot print_timing: id  0 | task 0 | n_gen =   2250, tg =   1.97 t/s, tg_3s =   2.02 t/s
+25.21.781.656 I slot print_timing: id  0 | task 0 | n_gen =   2257, tg =   1.98 t/s, tg_3s =   2.00 t/s
+25.24.845.776 I slot print_timing: id  0 | task 0 | n_gen =   2263, tg =   1.97 t/s, tg_3s =   1.96 t/s
+25.27.856.423 I slot print_timing: id  0 | task 0 | n_gen =   2269, tg =   1.98 t/s, tg_3s =   1.99 t/s
+25.30.916.027 I slot print_timing: id  0 | task 0 | n_gen =   2275, tg =   1.98 t/s, tg_3s =   1.96 t/s
+25.34.404.186 I slot print_timing: id  0 | task 0 | n_gen =   2282, tg =   1.98 t/s, tg_3s =   2.01 t/s
+25.37.415.265 I slot print_timing: id  0 | task 0 | n_gen =   2288, tg =   1.98 t/s, tg_3s =   1.99 t/s
+25.40.417.271 I slot print_timing: id  0 | task 0 | n_gen =   2294, tg =   1.98 t/s, tg_3s =   2.00 t/s
+25.43.879.943 I slot print_timing: id  0 | task 0 | n_gen =   2301, tg =   1.98 t/s, tg_3s =   2.02 t/s
+25.47.368.309 I slot print_timing: id  0 | task 0 | n_gen =   2308, tg =   1.98 t/s, tg_3s =   2.01 t/s
+25.50.389.273 I slot print_timing: id  0 | task 0 | n_gen =   2314, tg =   1.98 t/s, tg_3s =   1.99 t/s
+25.53.421.008 I slot print_timing: id  0 | task 0 | n_gen =   2320, tg =   1.98 t/s, tg_3s =   1.98 t/s
+25.56.427.695 I slot print_timing: id  0 | task 0 | n_gen =   2326, tg =   1.98 t/s, tg_3s =   2.00 t/s
+25.59.437.648 I slot print_timing: id  0 | task 0 | n_gen =   2332, tg =   1.98 t/s, tg_3s =   1.99 t/s
+26.02.474.910 I slot print_timing: id  0 | task 0 | n_gen =   2338, tg =   1.98 t/s, tg_3s =   1.98 t/s
+26.05.650.099 I slot print_timing: id  0 | task 0 | n_gen =   2344, tg =   1.98 t/s, tg_3s =   1.89 t/s
+26.09.136.131 I slot print_timing: id  0 | task 0 | n_gen =   2351, tg =   1.98 t/s, tg_3s =   2.01 t/s
+26.12.253.894 I slot print_timing: id  0 | task 0 | n_gen =   2357, tg =   1.98 t/s, tg_3s =   1.92 t/s
+26.15.323.227 I slot print_timing: id  0 | task 0 | n_gen =   2363, tg =   1.98 t/s, tg_3s =   1.95 t/s
+26.18.351.129 I slot print_timing: id  0 | task 0 | n_gen =   2369, tg =   1.98 t/s, tg_3s =   1.98 t/s
+26.21.385.059 I slot print_timing: id  0 | task 0 | n_gen =   2375, tg =   1.98 t/s, tg_3s =   1.98 t/s
+26.24.443.948 I slot print_timing: id  0 | task 0 | n_gen =   2381, tg =   1.98 t/s, tg_3s =   1.96 t/s
+26.27.920.726 I slot print_timing: id  0 | task 0 | n_gen =   2388, tg =   1.98 t/s, tg_3s =   2.01 t/s
+26.30.940.663 I slot print_timing: id  0 | task 0 | n_gen =   2394, tg =   1.98 t/s, tg_3s =   1.99 t/s
+26.33.954.344 I slot print_timing: id  0 | task 0 | n_gen =   2400, tg =   1.98 t/s, tg_3s =   1.99 t/s
+26.36.958.814 I slot print_timing: id  0 | task 0 | n_gen =   2406, tg =   1.98 t/s, tg_3s =   2.00 t/s
+26.40.432.554 I slot print_timing: id  0 | task 0 | n_gen =   2413, tg =   1.98 t/s, tg_3s =   2.02 t/s
+26.43.439.763 I slot print_timing: id  0 | task 0 | n_gen =   2419, tg =   1.98 t/s, tg_3s =   2.00 t/s
+26.46.934.151 I slot print_timing: id  0 | task 0 | n_gen =   2426, tg =   1.98 t/s, tg_3s =   2.00 t/s
+26.50.413.115 I slot print_timing: id  0 | task 0 | n_gen =   2433, tg =   1.98 t/s, tg_3s =   2.01 t/s
+26.53.476.540 I slot print_timing: id  0 | task 0 | n_gen =   2439, tg =   1.98 t/s, tg_3s =   1.96 t/s
+26.56.480.012 I slot print_timing: id  0 | task 0 | n_gen =   2445, tg =   1.98 t/s, tg_3s =   2.00 t/s
+26.59.978.816 I slot print_timing: id  0 | task 0 | n_gen =   2452, tg =   1.98 t/s, tg_3s =   2.00 t/s
+27.02.998.405 I slot print_timing: id  0 | task 0 | n_gen =   2458, tg =   1.98 t/s, tg_3s =   1.99 t/s
+27.06.069.081 I slot print_timing: id  0 | task 0 | n_gen =   2464, tg =   1.98 t/s, tg_3s =   1.95 t/s
+27.09.552.990 I slot print_timing: id  0 | task 0 | n_gen =   2471, tg =   1.98 t/s, tg_3s =   2.01 t/s
+27.12.610.683 I slot print_timing: id  0 | task 0 | n_gen =   2477, tg =   1.98 t/s, tg_3s =   1.96 t/s
+27.15.647.897 I slot print_timing: id  0 | task 0 | n_gen =   2483, tg =   1.98 t/s, tg_3s =   1.98 t/s
+27.18.671.700 I slot print_timing: id  0 | task 0 | n_gen =   2489, tg =   1.98 t/s, tg_3s =   1.98 t/s
+27.21.708.699 I slot print_timing: id  0 | task 0 | n_gen =   2495, tg =   1.98 t/s, tg_3s =   1.98 t/s
+27.24.781.823 I slot print_timing: id  0 | task 0 | n_gen =   2501, tg =   1.98 t/s, tg_3s =   1.95 t/s
+27.28.251.065 I slot print_timing: id  0 | task 0 | n_gen =   2508, tg =   1.98 t/s, tg_3s =   2.02 t/s
+27.31.266.029 I slot print_timing: id  0 | task 0 | n_gen =   2514, tg =   1.98 t/s, tg_3s =   1.99 t/s
+27.32.751.649 I slot print_timing: id  0 | task 0 | prompt eval time =  366847.36 ms / 19652 tokens (   18.67 ms per token,    53.57 tokens per second)
+27.32.751.655 I slot print_timing: id  0 | task 0 |        eval time = 1273226.25 ms /  2517 tokens (  506.05 ms per token,     1.98 tokens per second)
+27.32.751.657 I slot print_timing: id  0 | task 0 |       total time = 1640073.60 ms / 22169 tokens
+27.32.751.664 I slot print_timing: id  0 | task 0 |    graphs reused =       2506
+27.32.751.665 I slot print_timing: id  0 | task 0 |   graph reallocs =         48    /     0        (same size) / (changed size)
+27.32.752.642 I slot      release: id  0 | task 0 | stop processing: n_tokens = 22168, truncated = 0

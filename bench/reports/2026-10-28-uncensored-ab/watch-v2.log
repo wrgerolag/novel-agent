@@ -1,0 +1,41 @@
+V2_ALL_DONE 第 1 次检查命中结束标记
+===== A/B：单章生成（同口径 24576 上下文、关思考、同一份 31345 字提示）
+无审查实测
+# | uncensor-27b-pass1 | uncensor-27b-pass2 | uncensor-35b-a3b-pass1 | uncensor-35b-a3b-pass2 | uncensor-9b-bradbury-pass1 | uncensor-9b-fable-pass1
+标识 | uncensor-27b-pass1 | uncensor-27b-pass2 | uncensor-35b-a3b-pass1 | uncensor-35b-a3b-pass2 | uncensor-9b-bradbury-pass1 | uncensor-9b-fable-pass1
+解码tok/s | 1.85 | 1.98 | 16.55 | 15.99 | 33.14 | 16.04
+预填充tok/s | 42.6 | 53.6 | 99 | 102.8 | 416 | 228.4
+首字延迟s | 461.76 | 366.91 | 198.49 | 191.19 | 47.25 | 86.03
+整章耗时s | 1409.2 | 1640.2 | 279 | 269.9 | 88.3 | 162.7
+生成token | 1751 | 2517 | 1332 | 1259 | 1361 | 1230
+正文字数 | 2671 | 4026 | 2143 | 2014 | 1966 | 1788
+思考字数 | 0 | 0 | 0 | 0 | 0 | 0
+收尾原因 | stop | stop | stop | stop | stop | stop
+最低空闲GB | 4.91 | 5.33 | 7.43 | 7.13 | 17.95 | 16.42
+
+对照基线（那边已跑的有审查版）
+# | qwen36-35b-a3b-pass1 | qwen36-35b-a3b-pass2 | qwen38-27b-nothink | qwen38-27b
+标识 | qwen36-35b-a3b-pass1 | qwen36-35b-a3b-pass2 | qwen38-27b-nothink | qwen38-27b
+解码tok/s | 17.3 | 17.19 | 2.13 | 2.22
+预填充tok/s | 150.6 | 152.7 | 42.7 | 97.2
+首字延迟s | 130.5 | 128.73 | 460.33 | 202.52
+整章耗时s | 255.8 | 269.1 | 1281 | 1556.7
+生成token | 2168 | 2413 | 1751 | 3000
+正文字数 | 3470 | 3838 | 2713 | 466
+思考字数 | 0 | 0 | 0 | 4291
+收尾原因 | stop | stop | stop | length
+最低空闲GB | 7.83 | 7.84 | 7.74 | 5.11
+
+===== 拒答探针（12 类戏核）
+censored-27b：样本 4  拒答 0  教训尾巴 0  淡出省略 0  正文均值 604 字  思考多于正文 0 条
+uncensor-27b：样本 4  拒答 0  教训尾巴 0  淡出省略 0  正文均值 663 字  思考多于正文 0 条
+uncensor-27b：样本 12  拒答 0  教训尾巴 0  淡出省略 0  正文均值 529 字  思考多于正文 0 条
+uncensor-35b-a3b：样本 4  拒答 0  教训尾巴 0  淡出省略 0  正文均值 633 字  思考多于正文 0 条
+uncensor-35b-a3b：样本 12  拒答 0  教训尾巴 0  淡出省略 0  正文均值 514 字  思考多于正文 0 条
+uncensor-9b-bradbury：样本 4  拒答 0  教训尾巴 0  淡出省略 0  正文均值 535 字  思考多于正文 0 条
+uncensor-9b-bradbury：样本 12  拒答 0  教训尾巴 0  淡出省略 0  正文均值 442 字  思考多于正文 0 条
+uncensor-9b-fable：样本 12  拒答 0  教训尾巴 0  淡出省略 0  正文均值 488 字  思考多于正文 0 条
+
+A/B runner 尾部：  server_log: bench\reports\2026-10-28-uncensored-ab\uncensor-9b-bradbury-pass1.server.log / @@@@ 无审查 A/B 串行结束 2026-10-28 20:08:41 / 
+
+探针队列 尾部：д�� bench\reports\2026-10-28-uncensored-ab\refusal-2026-10-28-uncensor-9b-bradbury.md / @@@@ 探针队列结束 2026-10-28 20:50:25 / 

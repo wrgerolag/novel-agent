@@ -1,0 +1,30 @@
+{
+  "label": "qwen38-27b-nothink",
+  "prompt_chars": 31345,
+  "prompt_tokens": 19652,
+  "completion_tokens": 1751,
+  "finish": "stop",
+  "ttft_s": 460.33,
+  "total_s": 1281.0,
+  "prefill_tok_s": 42.7,
+  "decode_tok_s": 2.13,
+  "delta_fields": [
+    "content",
+    "role"
+  ],
+  "content_chars": 2713,
+  "reasoning_chars": 0,
+  "min_free_ram_gb": 7.74,
+  "usage": {
+    "completion_tokens": 1751,
+    "prompt_tokens": 19652,
+    "total_tokens": 21403,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "model_file": "Qwen3.8-27B-UD-Q4_K_XL.gguf",
+  "model_file_gb": 16.35,
+  "ctx": 24576,
+  "server_log": "D:\\models\\llm\\ab\\qwen38-27b-nothink.server.log"
+}

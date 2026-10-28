@@ -1,0 +1,30 @@
+{
+  "label": "uncensor-27b-pass1",
+  "prompt_chars": 31345,
+  "prompt_tokens": 19652,
+  "completion_tokens": 1751,
+  "finish": "stop",
+  "ttft_s": 461.76,
+  "total_s": 1409.2,
+  "prefill_tok_s": 42.6,
+  "decode_tok_s": 1.85,
+  "delta_fields": [
+    "content",
+    "role"
+  ],
+  "content_chars": 2671,
+  "reasoning_chars": 0,
+  "min_free_ram_gb": 4.91,
+  "usage": {
+    "completion_tokens": 1751,
+    "prompt_tokens": 19652,
+    "total_tokens": 21403,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "model_file": "Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf",
+  "model_file_gb": 16.19,
+  "ctx": 24576,
+  "server_log": "bench\\reports\\2026-10-28-uncensored-ab\\uncensor-27b-pass1.server.log"
+}
