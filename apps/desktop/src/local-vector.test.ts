@@ -5,8 +5,8 @@
  * 写出去的那条不带 key 字段；真连线的事实在 desktop-runtime 与集成测试那边验。
  */
 import { describe, expect, it } from 'vitest';
-import type { LocalRerankStatus, LocalVectorStatus } from '@novel/desktop-runtime';
-import { ensureLocalVectorConfigs, planRerankSeed, planVectorSeed, type ExistingModelRow } from './local-vector';
+import type { LocalRerankStatus, LocalVectorStatus, LocalWriterStatus } from '@novel/desktop-runtime';
+import { ensureLocalVectorConfigs, planRerankSeed, planVectorSeed, planWriterSeed, type ExistingModelRow } from './local-vector';
 
 function status(overrides: Partial<LocalVectorStatus> = {}): LocalVectorStatus {
   return {
@@ -290,5 +290,70 @@ describe('重排这条（服务起了但库里没行，生成期照样不会用�
     });
     expect('rerankAction' in report).toBe(false);
     expect('rerankNote' in report).toBe(false);
+  });
+});
+
+describe('本机主笔这条：已有 chat 配置绝不被覆盖', () => {
+  const writerStatus = (overrides: Partial<LocalWriterStatus> = {}): LocalWriterStatus => ({
+    provider: 'llamacpp',
+    model: 'local-writer',
+    baseUrl: 'http://127.0.0.1:8137/v1',
+    state: 'ready',
+    exePath: 'D:/models/llama-vulkan/llama-server.exe',
+    modelPath: 'D:/models/llm/writer.gguf',
+    startedByUs: true,
+    pid: 1234,
+    note: '就绪',
+    ...overrides,
+  });
+
+  it('库里已有任意 chat 行 → reuse，哪怕它指向云端', () => {
+    const plan = planWriterSeed(writerStatus(), [
+      { id: 'm1', kind: 'chat', modelName: 'glm-5.3', baseUrl: 'https://api.zhipu.ai/v1' },
+    ]);
+    if (plan.kind !== 'reuse') throw new Error(`应复用已有配置，实际 ${plan.kind}`);
+    expect(plan.reason).toContain('glm-5.3');
+  });
+
+  it('服务没就绪 → skip，文案用服务自己的结论', () => {
+    const plan = planWriterSeed(writerStatus({ state: 'not_configured', note: '需要设 NOVEL_LLAMA_MODEL' }), []);
+    if (plan.kind !== 'skip') throw new Error(`应跳过，实际 ${plan.kind}`);
+    expect(plan.reason).toContain('NOVEL_LLAMA_MODEL');
+  });
+
+  it('就绪且没有 chat 行 → 写出带窗口与超时的 chat 配置', () => {
+    const plan = planWriterSeed(writerStatus(), []);
+    expect(plan.kind).toBe('seed');
+    if (plan.kind !== 'seed') return;
+    expect(plan.payload.kind).toBe('chat');
+    expect(plan.payload.capabilities).toEqual({
+      stream: true,
+      context_window: 24_576,
+      timeout_ms: 1_800_000,
+    });
+  });
+
+  it('落库走同一份 POST /models 契约，且报告里有 writer 三项', async () => {
+    const calls: string[] = [];
+    const report = await ensureLocalVectorConfigs({
+      apiBase: 'http://127.0.0.1:3000',
+      status: status({ state: 'skip-me' as never }),
+      writer: writerStatus(),
+      fetchImpl: async (url, init) => {
+        calls.push(`${init?.method ?? 'GET'} ${url}`);
+        if (url.endsWith('/models') && init?.method === 'POST') {
+          return new Response(JSON.stringify({ data: { id: 'w-1' } }), { status: 201 });
+        }
+        if (url.endsWith('/models') ) {
+          return new Response(JSON.stringify({ data: { items: [] } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ data: { ok: true, latencyMs: 12 } }), { status: 200 });
+      },
+      log: () => undefined,
+    });
+    expect(calls.some((line) => line === 'POST http://127.0.0.1:3000/api/v1/models')).toBe(true);
+    expect(report.writerAction).toBe('seed');
+    expect(report.writerModelId).toBe('w-1');
+    expect(report.writerNote).toContain('主笔');
   });
 });

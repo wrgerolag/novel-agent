@@ -12,6 +12,7 @@ import {
   classifyOllamaFailure,
   ensureLocalRerankService,
   ensureLocalVectorService,
+  ensureLocalWriterService,
   findOllamaExecutable,
   findPythonExecutable,
   huggingFaceWeightsPath,
@@ -297,5 +298,138 @@ describe('本机重排服务（python + 随包 rerank-server.py）', () => {
     });
     expect(status.state).toBe('failed');
     expect(status.note).toContain('包里缺重排脚本');
+  });
+});
+
+describe('本机主笔（llama.cpp）自动拉起', () => {
+  const writerEnv: NodeJS.ProcessEnv = {
+    ...envBase,
+    NOVEL_LLAMA_SERVER: 'D:/models/llama-vulkan/llama-server.exe',
+    NOVEL_LLAMA_MODEL: 'D:/models/llm/writer.gguf',
+  };
+  const never = async (): Promise<boolean> => false;
+  const okHealth = async (): Promise<{ ok: boolean }> => ({ ok: true });
+
+  it('端口上已有健康服务 → 复用且绝不拉起、绝不记录 pid', async () => {
+    let spawned = 0;
+    const status = await ensureLocalWriterService({
+      tcpOpen: async () => true,
+      health: okHealth,
+      spawnService: () => {
+        spawned += 1;
+        return 1;
+      },
+      env: writerEnv,
+      exists: () => true,
+    });
+    expect(status.state).toBe('ready');
+    expect(status.startedByUs).toBe(false);
+    expect(status.pid).toBeNull();
+    expect(spawned).toBe(0);
+    expect(status.note).toContain('不是本应用起的');
+  });
+
+  it('端口有程序但 health 不应答 → failed 且不接管', async () => {
+    let spawned = 0;
+    const status = await ensureLocalWriterService({
+      tcpOpen: async () => true,
+      health: async () => ({ ok: false, body: 'not llama.cpp' }),
+      spawnService: () => {
+        spawned += 1;
+        return 1;
+      },
+      env: writerEnv,
+      exists: () => true,
+    });
+    expect(status.state).toBe('failed');
+    expect(spawned).toBe(0);
+    expect(status.note).toContain('not llama.cpp');
+  });
+
+  it('没设 NOVEL_LLAMA_SERVER / NOVEL_LLAMA_MODEL → not_configured，且文案说明不猜路径不下载', async () => {
+    const status = await ensureLocalWriterService({
+      tcpOpen: never,
+      health: okHealth,
+      spawnService: () => 1,
+      env: envBase,
+      exists: () => true,
+    });
+    expect(status.state).toBe('not_configured');
+    expect(status.note).toContain('NOVEL_LLAMA_SERVER');
+    expect(status.note).toContain('不会替你下载');
+  });
+
+  it('可执行文件或权重缺失分别报 exe_missing / model_missing', async () => {
+    const noExe = await ensureLocalWriterService({
+      tcpOpen: never,
+      health: okHealth,
+      spawnService: () => 1,
+      env: writerEnv,
+      exists: (p) => !p.endsWith('.exe'),
+    });
+    expect(noExe.state).toBe('exe_missing');
+    const noModel = await ensureLocalWriterService({
+      tcpOpen: never,
+      health: okHealth,
+      spawnService: () => 1,
+      env: writerEnv,
+      exists: (p) => !p.endsWith('.gguf'),
+    });
+    expect(noModel.state).toBe('model_missing');
+  });
+
+  it('正常拉起：参数必须带 --reasoning off 与 24K 上下文（少一个就正文空/超窗）', async () => {
+    let args: readonly string[] = [];
+    let opened = 0;
+    const status = await ensureLocalWriterService({
+      tcpOpen: async () => {
+        opened += 1;
+        return opened > 1; // 第一次探测端口（未被占用），拉起之后才就绪
+      },
+      health: okHealth,
+      spawnService: (_exe, spawnArgs) => {
+        args = spawnArgs;
+        return 4321;
+      },
+      env: writerEnv,
+      exists: () => true,
+      readyTimeoutMs: 5_000,
+      sleep: async () => undefined,
+    });
+    expect(status.state).toBe('ready');
+    expect(status.startedByUs).toBe(true);
+    expect(status.pid).toBe(4321);
+    expect(args).toContain('--reasoning');
+    expect(args[args.indexOf('--reasoning') + 1]).toBe('off');
+    expect(args[args.indexOf('-c') + 1]).toBe('24576');
+    expect(args[args.indexOf('-m') + 1]).toBe('D:/models/llm/writer.gguf');
+    expect(args).toContain('--jinja');
+  });
+
+  it('拉起失败（拿不到 pid）→ failed，不冒充可用', async () => {
+    const status = await ensureLocalWriterService({
+      tcpOpen: never,
+      health: okHealth,
+      spawnService: () => null,
+      env: writerEnv,
+      exists: () => true,
+    });
+    expect(status.state).toBe('failed');
+    expect(status.note).toContain('没能拉起');
+  });
+
+  it('拉起后一直不就绪 → 超时报 failed，但 startedByUs=true 以便退出时清理', async () => {
+    const status = await ensureLocalWriterService({
+      tcpOpen: never,
+      health: async () => ({ ok: false }),
+      spawnService: () => 999,
+      env: writerEnv,
+      exists: () => true,
+      readyTimeoutMs: 0,
+      sleep: async () => undefined,
+    });
+    expect(status.state).toBe('failed');
+    expect(status.startedByUs).toBe(true);
+    expect(status.pid).toBe(999);
   });
 });

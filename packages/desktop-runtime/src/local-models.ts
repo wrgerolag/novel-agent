@@ -485,3 +485,214 @@ export async function ensureLocalRerankService(deps: EnsureRerankDeps): Promise<
     )} 秒上限）；检索本轮按 RRF 顺序回落。`,
   };
 }
+
+/**
+ * 本机主笔（llama.cpp）的自动拉起。
+ *
+ * 与嵌入/重排同一条纪律：**端口上已有服务就复用、绝不接管、也绝不停别人起的进程**；
+ * 只有本应用亲手拉起的才允许在退出时停。区别在于它比前两者多两个前提：
+ * ① 必须有 llama-server 可执行文件与一个本地 GGUF——两条都靠环境变量指路，不猜路径、不替你下载
+ * （几十 GB 的权重静默下载是灾难）；② 启动参数必须带 `--reasoning off`，
+ * 否则思考型模型的正文全进 reasoning_content，网关只取 delta.content，章节会拿到空正文
+ * （2026-10-28 真机四选一实测：请求级只有 chat_template_kwargs.enable_thinking 生效，
+ * 而服务端这条是保底，两边都不能少）。
+ */
+export const LOCAL_WRITER_DEFAULTS = Object.freeze({
+  provider: 'llamacpp',
+  host: '127.0.0.1',
+  port: 8137,
+  model: 'local-writer',
+  /** 与 §8.4 实测一致：8GB 显存 + 32GB 内存下 24K 是能稳跑的档位。 */
+  ctx: 24_576,
+  /** 27B 冷载入实测数分钟，给 5 分钟上限。 */
+  readyTimeoutMs: 300_000,
+  /** 单次调用超时：27B 一章实测 21–28 分钟，60 秒默认值必被掐断。 */
+  timeoutMs: 1_800_000,
+});
+
+export function localWriterBaseUrl(port: number = LOCAL_WRITER_DEFAULTS.port): string {
+  return `http://${LOCAL_WRITER_DEFAULTS.host}:${String(port)}/v1`;
+}
+
+export function localWriterHealthUrl(port: number = LOCAL_WRITER_DEFAULTS.port): string {
+  return `http://${LOCAL_WRITER_DEFAULTS.host}:${String(port)}/health`;
+}
+
+export type LocalWriterState = 'ready' | 'not_configured' | 'exe_missing' | 'model_missing' | 'failed';
+
+export interface LocalWriterStatus {
+  readonly provider: string;
+  readonly model: string;
+  readonly baseUrl: string;
+  readonly state: LocalWriterState;
+  readonly exePath: string | null;
+  readonly modelPath: string | null;
+  readonly startedByUs: boolean;
+  readonly pid: number | null;
+  readonly note: string;
+}
+
+export interface EnsureWriterDeps {
+  readonly tcpOpen: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
+  readonly health: (url: string) => Promise<{ ok: boolean; body?: string }>;
+  /** 拉起 llama-server，返回 pid（拿不到返回 null，状态按 failed 报）。 */
+  readonly spawnService: (exePath: string, args: readonly string[]) => number | null;
+  readonly port?: number;
+  readonly model?: string;
+  readonly ctx?: number;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly exists: (path: string) => boolean;
+  readonly readyTimeoutMs?: number;
+  readonly sleep?: (ms: number) => Promise<void>;
+}
+
+/** `llama-server` 的启动参数：与 2026-10-28 实测配方逐项一致。 */
+export function localWriterServerArgs(input: {
+  readonly modelPath: string;
+  readonly port: number;
+  readonly ctx: number;
+}): readonly string[] {
+  return [
+    '-m',
+    input.modelPath,
+    '--device',
+    'Vulkan0',
+    '-fa',
+    'on',
+    '--jinja',
+    '-c',
+    String(input.ctx),
+    '-ctk',
+    'q8_0',
+    '-ctv',
+    'q8_0',
+    '--host',
+    LOCAL_WRITER_DEFAULTS.host,
+    '--port',
+    String(input.port),
+    '--no-webui',
+    // 保底关思考：少了它，正文会全进 reasoning_content，章节拿到空正文（E_EMPTY_BODY）。
+    '--reasoning',
+    'off',
+  ];
+}
+
+/**
+ * 确保本机主笔服务可用。永不抛错：主笔缺席只是「本机写不了」，远端模型与其它功能照常。
+ */
+export async function ensureLocalWriterService(deps: EnsureWriterDeps): Promise<LocalWriterStatus> {
+  const port = deps.port ?? LOCAL_WRITER_DEFAULTS.port;
+  const model = deps.model ?? LOCAL_WRITER_DEFAULTS.model;
+  const ctx = deps.ctx ?? LOCAL_WRITER_DEFAULTS.ctx;
+  const baseUrl = localWriterBaseUrl(port);
+  const env = deps.env ?? process.env;
+  const readyTimeoutMs = deps.readyTimeoutMs ?? LOCAL_WRITER_DEFAULTS.readyTimeoutMs;
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const base = { provider: LOCAL_WRITER_DEFAULTS.provider, model, baseUrl };
+  const healthUrl = localWriterHealthUrl(port);
+
+  if (await deps.tcpOpen(LOCAL_WRITER_DEFAULTS.host, port, 1_000)) {
+    const probe = await deps.health(healthUrl);
+    if (probe.ok) {
+      return {
+        ...base,
+        state: 'ready',
+        exePath: null,
+        modelPath: null,
+        startedByUs: false,
+        pid: null,
+        note: `本机主笔服务已在运行（${baseUrl}），不是本应用起的，本应用不会停它。`,
+      };
+    }
+    return {
+      ...base,
+      state: 'failed',
+      exePath: null,
+      modelPath: null,
+      startedByUs: false,
+      pid: null,
+      note: `端口 ${String(port)} 上有程序但 ${healthUrl} 不应答${
+        probe.body === undefined || probe.body === '' ? '' : `：${probe.body.slice(0, 120)}`
+      }（可能不是 llama-server，本应用不接管）。`,
+    };
+  }
+
+  const exePath = (env.NOVEL_LLAMA_SERVER ?? '').trim();
+  const modelPath = (env.NOVEL_LLAMA_MODEL ?? '').trim();
+  if (exePath === '' || modelPath === '') {
+    return {
+      ...base,
+      state: 'not_configured',
+      exePath: exePath === '' ? null : exePath,
+      modelPath: modelPath === '' ? null : modelPath,
+      startedByUs: false,
+      pid: null,
+      note:
+        '本机主笔未配置：需要同时设 NOVEL_LLAMA_SERVER（llama-server 可执行文件）与 ' +
+        'NOVEL_LLAMA_MODEL（本地 GGUF 路径）。本应用不猜路径，也不会替你下载几十 GB 权重。',
+    };
+  }
+  if (!deps.exists(exePath)) {
+    return {
+      ...base,
+      state: 'exe_missing',
+      exePath,
+      modelPath,
+      startedByUs: false,
+      pid: null,
+      note: `NOVEL_LLAMA_SERVER 指向的文件不存在：${exePath}`,
+    };
+  }
+  if (!deps.exists(modelPath)) {
+    return {
+      ...base,
+      state: 'model_missing',
+      exePath,
+      modelPath,
+      startedByUs: false,
+      pid: null,
+      note: `NOVEL_LLAMA_MODEL 指向的权重不存在：${modelPath}`,
+    };
+  }
+
+  const pid = deps.spawnService(exePath, localWriterServerArgs({ modelPath, port, ctx }));
+  if (pid === null) {
+    return {
+      ...base,
+      state: 'failed',
+      exePath,
+      modelPath,
+      startedByUs: false,
+      pid: null,
+      note: `没能拉起 llama-server（${exePath}），本机主笔本轮不可用。`,
+    };
+  }
+  const deadline = Date.now() + readyTimeoutMs;
+  for (;;) {
+    if (await deps.tcpOpen(LOCAL_WRITER_DEFAULTS.host, port, 1_000)) {
+      const probe = await deps.health(healthUrl);
+      if (probe.ok) {
+        return {
+          ...base,
+          state: 'ready',
+          exePath,
+          modelPath,
+          startedByUs: true,
+          pid,
+          note: `本机主笔已由本应用起好（${baseUrl}，24K 上下文，关思考，PID ${String(pid)}）。`,
+        };
+      }
+    }
+    if (Date.now() > deadline) break;
+    await sleep(1_000);
+  }
+  return {
+    ...base,
+    state: 'failed',
+    exePath,
+    modelPath,
+    startedByUs: true,
+    pid,
+    note: `llama-server 已拉起但 ${String(Math.round(readyTimeoutMs / 1000))} 秒内未就绪（首次载入大模型可能超时），本机主笔本轮不可用。`,
+  };
+}

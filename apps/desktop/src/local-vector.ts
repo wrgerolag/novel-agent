@@ -17,8 +17,10 @@
 import {
   LOCAL_EMBEDDING_DEFAULTS,
   LOCAL_RERANK_DEFAULTS,
+  LOCAL_WRITER_DEFAULTS,
   type LocalRerankStatus,
   type LocalVectorStatus,
+  type LocalWriterStatus,
 } from '@novel/desktop-runtime';
 
 /** 服务 `/models` 返回里我们关心的字段（不复制整张表，只够做「有没有这条配置」的判断）。 */
@@ -46,6 +48,19 @@ export type ModelSeedPayload =
       readonly modelName: string;
       readonly baseUrl: string;
       readonly capabilities: { readonly candidateLimit: number; readonly timeout_ms: number };
+    }
+  | {
+      readonly mode: 'byok';
+      readonly provider: string;
+      readonly kind: 'chat';
+      readonly modelName: string;
+      readonly baseUrl: string;
+      /** 本机主笔必须声明真实窗口与超时，否则预算按 128K 组装、调用 60 秒被掐断。 */
+      readonly capabilities: {
+        readonly stream: true;
+        readonly context_window: number;
+        readonly timeout_ms: number;
+      };
     };
 
 export type VectorSeedAction =
@@ -129,6 +144,41 @@ export function planRerankSeed(
     },
   };
 }
+/**
+ * 本机主笔这条的同一套规矩，但**更保守**：只要库里已有任何一条 `kind='chat'` 配置
+ * （哪怕指向云端），就绝不自动补本机行——主笔是作者明确选定的，不能因为「本机起了个服务」就被改掉。
+ */
+export function planWriterSeed(
+  writer: LocalWriterStatus,
+  existing: readonly ExistingModelRow[],
+): VectorSeedAction {
+  const row = existing.find((item) => item.kind === 'chat');
+  if (row !== undefined) {
+    return {
+      kind: 'reuse',
+      reason: `库里已有对话模型（${row.modelName}${row.baseUrl === null ? '' : ` @ ${row.baseUrl}`}），本机主笔不自动补配。`,
+    };
+  }
+  if (writer.state !== 'ready') {
+    return { kind: 'skip', reason: writer.note };
+  }
+  return {
+    kind: 'seed',
+    payload: {
+      mode: 'byok',
+      provider: LOCAL_WRITER_DEFAULTS.provider,
+      kind: 'chat',
+      modelName: writer.model,
+      baseUrl: writer.baseUrl,
+      capabilities: {
+        stream: true,
+        context_window: LOCAL_WRITER_DEFAULTS.ctx,
+        timeout_ms: LOCAL_WRITER_DEFAULTS.timeoutMs,
+      },
+    },
+  };
+}
+
 export interface VectorSeedReport {
   readonly action: VectorSeedAction['kind'];
   readonly state: LocalVectorStatus['state'];
@@ -139,6 +189,10 @@ export interface VectorSeedReport {
   readonly rerankAction?: VectorSeedAction['kind'];
   readonly rerankModelId?: string | null;
   readonly rerankNote?: string;
+  /** 传了 `writer` 才有这三项：本机主笔与向量服务分开报，缺席只影响「本机写作」。 */
+  readonly writerAction?: VectorSeedAction['kind'];
+  readonly writerModelId?: string | null;
+  readonly writerNote?: string;
 }
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
@@ -149,6 +203,8 @@ interface SeedDeps {
   readonly status: LocalVectorStatus;
   /** 本机重排服务的结论；不给就不碰 rerank 这条（浏览器/测试形态）。 */
   readonly rerank?: LocalRerankStatus;
+  /** 本机主笔的结论；不给就不碰 chat 这条。 */
+  readonly writer?: LocalWriterStatus;
   readonly fetchImpl?: FetchLike;
   readonly log?: (line: string) => void;
 }
@@ -262,6 +318,10 @@ export async function ensureLocalVectorConfigs(deps: SeedDeps): Promise<VectorSe
     deps.rerank === undefined
       ? null
       : await seedOne(planRerankSeed(deps.rerank, existing), '重排', fetchImpl, base, log);
+  const writer =
+    deps.writer === undefined
+      ? null
+      : await seedOne(planWriterSeed(deps.writer, existing), '主笔', fetchImpl, base, log);
 
   return {
     action: embedding.action,
@@ -274,5 +334,8 @@ export async function ensureLocalVectorConfigs(deps: SeedDeps): Promise<VectorSe
     ...(rerank === null
       ? {}
       : { rerankAction: rerank.action, rerankModelId: rerank.modelId, rerankNote: rerank.note }),
+    ...(writer === null
+      ? {}
+      : { writerAction: writer.action, writerModelId: writer.modelId, writerNote: writer.note }),
   };
 }

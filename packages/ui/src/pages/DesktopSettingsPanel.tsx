@@ -40,6 +40,15 @@ const RERANK_LABEL: Record<NonNullable<DesktopInfo['rerank']>['state'], string> 
   failed: '未能就绪',
 };
 
+/** 本机主笔这条：缺席只影响「本机写作」，不影响远端模型与其它功能。 */
+const WRITER_LABEL: Record<NonNullable<DesktopInfo['writer']>['state'], string> = {
+  ready: '已就绪（本机，不收钱）',
+  not_configured: '未配置（需两个环境变量）',
+  exe_missing: '找不到 llama-server',
+  model_missing: '找不到 GGUF 权重',
+  failed: '未能就绪',
+};
+
 interface DatabaseDraft {
   source: 'bundled' | 'external';
   host: string;
@@ -180,6 +189,15 @@ export function DesktopSettingsPanel(): ReactElement | null {
               <Row label="重排模型" value={`${info.rerank.model} @ ${info.rerank.baseUrl}`} />
               <li>
                 <span className="muted">{info.rerank.note}</span>
+              </li>
+            </>
+          )}
+          {info.writer === null || info.writer === undefined ? null : (
+            <>
+              <Row label="本机主笔服务" value={WRITER_LABEL[info.writer.state]} />
+              <Row label="主笔模型" value={`${info.writer.model} @ ${info.writer.baseUrl}`} />
+              <li>
+                <span className="muted">{info.writer.note}</span>
               </li>
             </>
           )}

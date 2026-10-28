@@ -22,6 +22,7 @@ import {
   RERANK_TIMEOUT_MIN_MS,
   RERANK_TIMEOUT_PER_CANDIDATE_MS,
   defaultEmbeddingTimeoutMs,
+  isLocalBaseUrl,
 } from '@novel/shared-types';
 import {
   api,
@@ -96,6 +97,11 @@ const MODEL_META: Record<ModelKindUi, { title: string; short: string; keyRequire
     hint: '填一个 TEI / Cohere 兼容的 /rerank 服务地址即可；本机服务不收钱、不需要 Key，留空也能保存。未配置或调用失败时自动回退到 RRF 顺序。',
   },
 };
+
+/** 只有「chat + 远端地址」才必须要 Key：本机 Ollama / llama.cpp 没有鉴权，逼着填 Key 只会塞进假 Key。 */
+function needsApiKey(meta: { keyRequired: boolean }, baseUrl: string): boolean {
+  return meta.keyRequired && !isLocalBaseUrl(baseUrl);
+}
 
 /**
  * 本机向量服务的一键预设：向量这条路本机就能跑，不该逼人填付费配置。
@@ -402,15 +408,16 @@ export function SettingsPage(): ReactElement {
       }
       return;
     }
-    // 嵌入/重排走本机服务时没有鉴权，Key 可以不填；只有 chat 强制
+    // 嵌入/重排走本机服务时没有鉴权，Key 可以不填；chat 只有远端地址才强制
+    const keyNeeded = needsApiKey(meta, draft.baseUrl);
     if (
       draft.baseUrl.trim() === '' ||
       draft.model.trim() === '' ||
-      (meta.keyRequired && draft.key.trim() === '')
+      (keyNeeded && draft.key.trim() === '')
     ) {
       setDraft({
         ...draft,
-        status: meta.keyRequired
+        status: keyNeeded
           ? '请填写 baseUrl / 模型名 / Key 后再测试'
           : '请填写 baseUrl / 模型名后再测试',
         latencyMs: null,
@@ -909,7 +916,7 @@ export function SettingsPage(): ReactElement {
                               value={draft.key}
                               autoComplete="off"
                               placeholder={
-                                meta.keyRequired
+                                needsApiKey(meta, draft.baseUrl)
                                   ? draft.keyLast4 === ''
                                     ? '输入 Key（仅内存测试，不落库）'
                                     : `已保存 ••••••••${draft.keyLast4}`

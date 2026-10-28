@@ -21,8 +21,10 @@ import {
   ensureDatabase,
   ensureLocalRerankService,
   ensureLocalVectorService,
+  ensureLocalWriterService,
   localEmbeddingBaseUrl,
   localRerankBaseUrl,
+  type LocalWriterStatus,
   probeTcpOpen,
   startRuntime,
   type LocalVectorStatus,
@@ -51,6 +53,7 @@ import type {
   DesktopInfo,
   DesktopRerankStatus,
   DesktopVectorStatus,
+  DesktopWriterStatus,
 } from '@shared';
 
 interface RuntimeStatus {
@@ -303,6 +306,10 @@ let vectorSnapshot: DesktopVectorStatus | null = null;
 let rerankSnapshot: DesktopRerankStatus | null = null;
 /** 本应用亲手起的重排子进程——只有自己起的才允许自己停（别人的照旧不动）。 */
 let rerankChild: ChildProcess | null = null;
+/** 本应用亲手起的 llama-server——同上，只有自己起的才允许自己停。 */
+let writerChild: ChildProcess | null = null;
+/** 本机主笔的结论（设置页「桌面」分栏读它；未跑过时为 null）。 */
+let writerSnapshot: DesktopWriterStatus | null = null;
 
 /** 随包重排脚本：打包态在 `resources/models/`，开发态直接用仓库里的 `ops/`。 */
 function rerankScriptPath(): string {
@@ -404,10 +411,50 @@ async function attachLocalModelServices(apiBase: string): Promise<void> {
   };
   console.log(`[desktop] 本机重排服务：${rerank.note}`);
 
-  const report = await ensureLocalVectorConfigs({ apiBase, status, rerank });
+  // 本机主笔：与嵌入/重排同一条纪律（复用/不接管/只停自己的），
+  // 额外两条前提——没有 NOVEL_LLAMA_SERVER + NOVEL_LLAMA_MODEL 就什么都不做（不猜路径、不下权重），
+  // 拉起时必须带 --reasoning off，否则思考型模型正文全进 reasoning_content，章节会拿到空正文。
+  const writer: LocalWriterStatus = await ensureLocalWriterService({
+    tcpOpen: probeTcpOpen,
+    health: probeHealth,
+    exists: (path) => existsSync(path),
+    spawnService: (exePath, args) => {
+      const child = spawn(exePath, [...args], {
+        detached: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      writerChild = child;
+      // llama.cpp 的日志是 UTF-8；按行落盘，避免一次大刷屏把 desktop.log 冲成空行。
+      const pipe = (level: 'log' | 'warn') => (chunk: Buffer) => {
+        let pending = '';
+        pending += chunk.toString('utf8');
+        for (const line of pending.split(/\r?\n/u)) {
+          const text = line.trim();
+          if (text !== '') console[level](`[llama] ${text}`);
+        }
+      };
+      child.stdout?.on('data', pipe('log'));
+      child.stderr?.on('data', pipe('warn'));
+      return child.pid ?? null;
+    },
+  });
+  writerSnapshot = {
+    state: writer.state,
+    model: writer.model,
+    baseUrl: writer.baseUrl,
+    note: writer.note,
+    startedByUs: writer.startedByUs,
+  };
+  console.log(`[desktop] 本机主笔：${writer.note}`);
+
+  const report = await ensureLocalVectorConfigs({ apiBase, status, rerank, writer });
   vectorSnapshot = { ...vectorSnapshot, seeded: report.action === 'seed' && report.modelId !== null };
   if (report.rerankNote !== undefined && report.rerankModelId != null) {
     rerankSnapshot = { ...rerankSnapshot, note: report.rerankNote };
+  }
+  if (report.writerNote !== undefined) {
+    console.log(`[desktop] 本机主笔落库：${report.writerNote}`);
   }
 }
 
@@ -566,19 +613,37 @@ async function stopBackend(): Promise<void> {
   const stoppingService = service;
   const stoppingRuntime = runtime;
   const stoppingRerank = rerankChild;
+  const stoppingWriter = writerChild;
   service = null;
   runtime = null;
   rerankChild = null;
+  writerChild = null;
   backendRunning = false;
   await Promise.allSettled([
     stoppingService?.stop() ?? Promise.resolve(),
     stoppingRuntime?.stop() ?? Promise.resolve(),
     // 只停自己起的那一个：8090 上若是用户自己起的重排服务，收进托盘时不能替他把服务关了。
     stoppingRerank !== null ? stopOwnedRerank(stoppingRerank) : Promise.resolve(),
+    // 主笔同理：8137 上若是用户自己起的 llama-server，绝不替他把服务关掉。
+    stoppingWriter !== null ? stopOwnedWriter(stoppingWriter) : Promise.resolve(),
   ]);
 }
 
 /** python 子进程收尾：先好声好气 kill，5 秒没走再强杀（与 PG 的分步容错同一思路）。 */
+async function stopOwnedWriter(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise<void>((resolve) => {
+    child.once('exit', () => resolve());
+    setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      resolve();
+    }, 5_000);
+  });
+  child.kill();
+  await exited;
+  console.log('[desktop] 已停掉本应用起的本机主笔服务');
+}
+
 async function stopOwnedRerank(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return;
   const exited = new Promise<void>((resolve) => {
@@ -961,6 +1026,7 @@ function desktopInfo(): DesktopInfo {
     passwordSaved: existsSync(dbCredentialPath()),
     vector: vectorSnapshot,
     rerank: rerankSnapshot,
+    writer: writerSnapshot,
   };
 }
 

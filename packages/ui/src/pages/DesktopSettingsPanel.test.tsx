@@ -246,6 +246,28 @@ describe('DesktopSettingsPanel', () => {
     expect(text).toContain('不是本应用起的');
   });
 
+  it('本机主笔状态：未配置时显示两个环境变量，而不是只说「失败」', async () => {
+    stubBridge(
+      fullBridge({
+        getInfo: async () => ({
+          ...INFO,
+          writer: {
+            state: 'not_configured',
+            model: 'local-writer',
+            baseUrl: 'http://127.0.0.1:8137/v1',
+            note: '本机主笔未配置：需要同时设 NOVEL_LLAMA_SERVER 与 NOVEL_LLAMA_MODEL。',
+            startedByUs: false,
+          },
+        }),
+      }),
+    );
+    await renderPanel();
+    const text = container.textContent ?? '';
+    expect(text).toContain('本机主笔服务');
+    expect(text).toContain('未配置（需两个环境变量）');
+    expect(text).toContain('NOVEL_LLAMA_SERVER');
+  });
+
   it('缺依赖/缺权重时把安装动作显示出来，不停在「失败」两个字上', async () => {
     stubBridge(
       fullBridge({
