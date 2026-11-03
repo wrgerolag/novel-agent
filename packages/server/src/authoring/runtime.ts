@@ -9,9 +9,8 @@
  */
 'use strict';
 
-import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { copyFile, mkdir, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { copyFile, mkdir, rename, unlink } from 'node:fs/promises';
 import { basename, extname, join } from 'node:path';
 
 import {
@@ -29,13 +28,39 @@ import {
   extractArchive,
   mergeExtraction,
   computeStyleMetrics,
+  VECTOR_COLUMN_DIM,
   type ArchiveExtraction,
   type ChatGateway,
   type EmbeddingProvider,
+  type ExtractionOutage,
   type ExtractionStepReceipt,
 } from '@novel/ai-engine';
-import { L4_OUTLINE_TEMPLATE_V2, renderTemplate } from '@novel/prompt-kit';
-import { MODEL_TASK_LABELS, MODEL_TASK_TYPES, defaultEmbeddingTimeoutMs, isLocalBaseUrl, type ModelTaskType } from '@novel/shared-types';
+import {
+  L4_OUTLINE_CANDIDATES_TEMPLATE_V1,
+  L4_OUTLINE_EXPAND_TEMPLATE_V1,
+  L4_OUTLINE_REFINE_TEMPLATE_V1,
+  L4_OUTLINE_TEMPLATE_V2,
+  renderTemplate,
+} from '@novel/prompt-kit';
+import {
+  MODEL_SLOT_KIND,
+  MODEL_SLOT_LABELS,
+  MODEL_SLOT_REQUIRED_CAPABILITIES,
+  MODEL_SLOT_TASKS,
+  MODEL_SLOT_TYPES,
+  MODEL_TASK_LABELS,
+  MODEL_TASK_TYPES,
+  defaultEmbeddingTimeoutMs,
+  isLocalBaseUrl,
+  refFileNameFor,
+  resolveChatSampling,
+  type ChatSampling,
+  type ModelSlotSelection,
+  type ModelSlotType,
+  type ModelTaskType,
+  type RefFileFormat,
+} from '@novel/shared-types';
+import { hashFile, tidyRefFiles, type RefTidyReport } from './ref-files';
 import {
   createAuthoringStore,
   createPoolExecutor,
@@ -49,6 +74,8 @@ import {
   type BibleEntity,
   type BibleRecord,
   type MaterialRecord,
+  type OutlineCandidate,
+  type OutlineCandidateBatchRecord,
   type OutlineChapterInput,
   type OutlineDetailRecord,
   type OutlineRecord,
@@ -65,6 +92,28 @@ import type { Logger } from '../logger';
 import { resolveChatModel } from '../models/resolver';
 import { resolveEmbeddingProvider, embeddingTimeoutMs } from '../models/embedding-factory';
 import { ApiError, limitError, notFoundError, validationError } from '../api/errors';
+import { recallReferencePassages } from '../chapter/ref-recall';
+import {
+  L0_REQUIRED_FIELDS,
+  OUTLINE_CANDIDATE_COUNT_MAX,
+  OUTLINE_CANDIDATE_COUNT_MIN,
+  OUTLINE_REFERENCE_DIGEST_MAX_CHARS,
+  OUTLINE_REFERENCE_EXCERPTS_MAX_CHARS,
+  buildCurrentOutlineText,
+  buildParentOutlineText,
+  buildReferenceDigest,
+  buildReferenceExcerpts,
+  candidateMaxTokens,
+  normalizeOutlinePrompt,
+  parseOutlineCandidateOutput,
+  pickOutlineAngles,
+  resolveCandidateChapterCount,
+  validateOutlineCandidate,
+  type OutlineLevel,
+  type OutlineReferenceArchive,
+} from './outline-candidates';
+
+export { L0_REQUIRED_FIELDS } from './outline-candidates';
 
 export const MAX_REF_WORDS = 1_000_000;
 /** 单次档案抽取的章节上限（超出的章节留到下次运行，避免一次抽整本烧钱）。 */
@@ -74,20 +123,40 @@ export const MAX_REFS_PER_WORK = 10;
 /** 圣经四大实体（路由与运行时共用的唯一口径）。 */
 const BIBLE_ENTITIES: readonly BibleEntity[] = ['characters', 'world', 'timeline', 'foreshadows'];
 
-export const L0_REQUIRED_FIELDS = [
-  'genre',
-  'theme',
-  'centralConflict',
-  'ending',
-  'pov',
-  'pacing',
-  'lengthTarget',
-  'mainCharacters',
-  'worldHook',
-  'sellingPoint',
-] as const;
-
 export type GatewayKind = 'clarify' | 'outline' | 'archive';
+
+export interface OutlineCandidateInput {
+  readonly level?: OutlineLevel;
+  readonly count?: number;
+  readonly prompt?: string;
+  readonly refIds?: readonly string[];
+  readonly baseOn?: string | null;
+}
+
+export type OutlineRefineMode = 'complete' | 'revise' | 'elaborate';
+
+export interface OutlineRefinementInput {
+  readonly feedback?: string;
+  readonly mode?: OutlineRefineMode;
+  readonly refIds?: readonly string[];
+}
+
+export interface OutlineExpansionInput {
+  readonly feedback?: string;
+  readonly refIds?: readonly string[];
+}
+
+const OUTLINE_REFINE_MODE_LABELS: Readonly<Record<OutlineRefineMode, string>> = {
+  complete: '只补全',
+  revise: '按建议修改',
+  elaborate: '修改并细化',
+};
+
+const OUTLINE_REFINE_MODE_DIRECTIVES: Readonly<Record<OutlineRefineMode, string>> = {
+  complete: '只填缺失或空字段，不改变已填内容；不新增剧情。',
+  revise: '只改建议涉及的部分，其余保持原样；做最小改动。',
+  elaborate: '落实建议，并在当前层级内补足事件、信息增量、钩子、章功能与目标字数等可执行细节。',
+};
 
 export interface AuthoringRuntimeOptions {
   readonly config: AppConfig;
@@ -147,6 +216,12 @@ export interface AuthoringRuntime {
     workId: string,
     input?: { q?: string; limit?: number; offset?: number },
   ): Promise<Record<string, unknown>>;
+  /** 全库素材池清单（不需要作品上下文，参考书总览用）：带挂载作品数、向量块数与挂载着它的作品 id。 */
+  listRefPool(
+    input?: { q?: string; limit?: number; offset?: number },
+  ): Promise<Record<string, unknown>>;
+  /** 把库里的参考书文件改成「书名-<哈希前8位>」的可读名（默认 dry-run，只出计划）。 */
+  tidyRefFiles(input?: { apply?: boolean }): Promise<RefTidyReport>;
   /** 把库里已有的书挂到本作品（不重传、不重解析；已 ready 的书零成本）。 */
   attachRef(workId: string, refId: string): Promise<Record<string, unknown>>;
   createRef(input: {
@@ -236,6 +311,32 @@ export interface AuthoringRuntime {
   updateOutline(id: string, input: { payload?: Record<string, unknown>; chapters?: readonly OutlineChapterInput[] }): Promise<OutlineRecord>;
   confirmOutline(id: string): Promise<OutlineRecord>;
   regenerateOutline(id: string): Promise<{ outlineId: string; version: number }>;
+  /** 大纲候选：一次生成 N 份，作者选定后才落 outlines 草稿。 */
+  startOutlineCandidates(
+    workId: string,
+    input: OutlineCandidateInput,
+  ): Promise<{ batchId: string; taskId: string }>;
+  listOutlineCandidates(
+    workId: string,
+    input: { level?: OutlineLevel; batchId?: string },
+  ): Promise<{ batch: OutlineCandidateBatchRecord | null }>;
+  selectOutlineCandidate(
+    batchId: string,
+    ordinal: number,
+  ): Promise<{ batch: OutlineCandidateBatchRecord; outline: OutlineRecord }>;
+  /** 基于某份当前大纲生成一份修订候选（kind='refine'）。 */
+  startOutlineRefinement(
+    outlineId: string,
+    input: OutlineRefinementInput,
+  ): Promise<{ batchId: string; taskId: string }>;
+  listOutlineRefinements(outlineId: string): Promise<{ batch: OutlineCandidateBatchRecord | null }>;
+  /** 把已确认的 L0/L1 展开为下一级（L1/L2）候选。 */
+  startOutlineExpansion(
+    outlineId: string,
+    input: OutlineExpansionInput,
+  ): Promise<{ batchId: string; taskId: string }>;
+  listOutlineExpansions(outlineId: string): Promise<{ batch: OutlineCandidateBatchRecord | null }>;
+  discardOutlineCandidate(batchId: string): Promise<OutlineCandidateBatchRecord>;
 
   /**
    * 改纲提案（契约 §6.3 #44 / FR-06.4）：智能体提议 → 用户确认 → 更新后续章纲 → 继续。
@@ -302,9 +403,12 @@ export interface AuthoringRuntime {
 
   /** 模型管理（S2-API-01）：列表/保存/测试已保存配置/删除。 */
   listModels(): Promise<{ items: readonly Record<string, unknown>[] }>;
-  /** 9 类任务的主备模型路由（S2-API-02）。 */
+  /** 任务主备模型路由（S2-API-02）。 */
   listModelRoutes(): Promise<{ items: readonly Record<string, unknown>[] }>;
   saveModelRoute(input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** 五槽“模型编制”：选择写入 model_routes，并回读解析后的模型信息。 */
+  getModelSlots(): Promise<Record<string, unknown>>;
+  saveModelSlots(input: ModelSlotSelection): Promise<Record<string, unknown>>;
   /** 价目表（手工录入；成本看板/预算的唯一价格源）。 */
   listPrices(): Promise<{ items: readonly Record<string, unknown>[] }>;
   savePrice(input: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -396,17 +500,6 @@ function archiveAsExtraction(archive: ArchiveRecord): ArchiveExtraction {
   };
 }
 
-async function hashFile(path: string): Promise<string> {
-  const hash = createHash('sha256');
-  await new Promise<void>((resolve, reject) => {
-    const stream = createReadStream(path);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('error', reject);
-    stream.on('end', () => resolve());
-  });
-  return hash.digest('hex');
-}
-
 function validateRefCount(value: unknown): number {
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > MAX_REFS_PER_WORK) {
@@ -434,6 +527,21 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
     return provider;
   };
 
+  /** 生成/修订共用的参考书范围：显式 refIds > 参与融合；只允许本作品已挂载的书。 */
+  const resolveRequestedRefIds = async (
+    workId: string,
+    requested: readonly string[] | undefined,
+  ): Promise<readonly string[]> => {
+    const store = requireStore();
+    const refs = await store.listRefs(workId);
+    const attached = new Set(refs.map((ref) => ref.id));
+    const refIds =
+      requested === undefined ? await store.listParticipatingRefIds(workId) : [...new Set(requested)];
+    const invalid = refIds.find((refId) => !attached.has(refId));
+    if (invalid !== undefined) throw validationError(`参考书 ${invalid} 不属于本作品`);
+    return refIds;
+  };
+
   /**
    * 批次 3.2：章纲模板走提示词版本库（作品模板 > 全局模板），库缺失或读取失败回落内置 v2。
    * 只影响「章纲生成」这一条路径，不动章正文的 L4。
@@ -449,6 +557,157 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
     } catch {
       return L4_OUTLINE_TEMPLATE_V2;
     }
+  };
+
+  const resolveOutlineCandidateTemplate = async (
+    workId: string,
+  ): Promise<{ content: string; versionId: string }> => {
+    const fallback = {
+      content: L4_OUTLINE_CANDIDATES_TEMPLATE_V1,
+      versionId: 'builtin-l4-outline-candidates-v1',
+    };
+    if (pool === null) return fallback;
+    try {
+      const { items } = await createPromptStore(pool).listTemplates(workId);
+      const candidates = items.filter((item) => item.key === 'L4.outline_candidates');
+      const chosen =
+        candidates.find((item) => item.scope === 'work') ??
+        candidates.find((item) => item.scope === 'global');
+      const content = chosen?.currentVersion?.content;
+      if (typeof content !== 'string' || content.trim() === '') return fallback;
+      return {
+        content,
+        versionId: chosen?.currentVersion?.id ?? fallback.versionId,
+      };
+    } catch {
+      return fallback;
+    }
+  };
+
+  const resolveOutlineRefineTemplate = async (
+    workId: string,
+  ): Promise<{ content: string; versionId: string }> => {
+    const fallback = {
+      content: L4_OUTLINE_REFINE_TEMPLATE_V1,
+      versionId: 'builtin-l4-outline-refine-v1',
+    };
+    if (pool === null) return fallback;
+    try {
+      const { items } = await createPromptStore(pool).listTemplates(workId);
+      const candidates = items.filter((item) => item.key === 'L4.outline_refine');
+      const chosen =
+        candidates.find((item) => item.scope === 'work') ??
+        candidates.find((item) => item.scope === 'global');
+      const content = chosen?.currentVersion?.content;
+      if (typeof content !== 'string' || content.trim() === '') return fallback;
+      return {
+        content,
+        versionId: chosen?.currentVersion?.id ?? fallback.versionId,
+      };
+    } catch {
+      return fallback;
+    }
+  };
+
+  const resolveOutlineExpandTemplate = async (
+    workId: string,
+  ): Promise<{ content: string; versionId: string }> => {
+    const fallback = {
+      content: L4_OUTLINE_EXPAND_TEMPLATE_V1,
+      versionId: 'builtin-l4-outline-expand-v1',
+    };
+    if (pool === null) return fallback;
+    try {
+      const { items } = await createPromptStore(pool).listTemplates(workId);
+      const candidates = items.filter((item) => item.key === 'L4.outline_expand');
+      const chosen =
+        candidates.find((item) => item.scope === 'work') ??
+        candidates.find((item) => item.scope === 'global');
+      const content = chosen?.currentVersion?.content;
+      if (typeof content !== 'string' || content.trim() === '') return fallback;
+      return {
+        content,
+        versionId: chosen?.currentVersion?.id ?? fallback.versionId,
+      };
+    } catch {
+      return fallback;
+    }
+  };
+
+  /** 把参考书档案/片段与上级大纲压成候选模板变量；检索失败只降级为空片段。 */
+  const buildOutlineCandidateContext = async (input: {
+    readonly workId: string;
+    readonly level: OutlineLevel;
+    readonly prompt: string;
+    readonly refIds: readonly string[];
+    readonly parent: OutlineDetailRecord | null;
+  }): Promise<{
+    readonly referenceDigest: string;
+    readonly referenceExcerpts: string;
+    readonly parentOutline: string;
+    readonly chapterCount: number;
+    readonly archiveIds: readonly string[];
+    readonly passageRefIds: readonly string[];
+  }> => {
+    const store = requireStore();
+    const [refs, archives] = await Promise.all([
+      store.listRefs(input.workId),
+      store.listLatestArchives(input.workId).catch(() => [] as const),
+    ]);
+    const titleById = new Map(refs.map((ref) => [ref.id, ref.title]));
+    const selectedArchives = archives.filter(
+      (archive) => archive.refId !== null && input.refIds.includes(archive.refId),
+    );
+    const digestInputs: OutlineReferenceArchive[] = selectedArchives.map((archive) => ({
+      refTitle: titleById.get(archive.refId ?? '') ?? '参考书',
+      plotSummary: archive.plotSummary,
+      characters: archive.characters.map((item) => ({
+        name: item.name,
+        role: item.role,
+        identity: item.identity,
+      })),
+      world: archive.world.map((item) => ({ name: item.name, rule: item.rule })),
+      styleFeatures: Array.isArray(archive.style?.features)
+        ? archive.style.features.filter((item): item is string => typeof item === 'string')
+        : [],
+    }));
+
+    let excerpts: readonly { refTitle: string; content: string }[] = [];
+    let passageRefIds: readonly string[] = [];
+    if (pool !== null && input.refIds.length > 0) {
+      const embedding = await resolveEmbedding().catch(() => null);
+      const query = `${input.prompt}\n${input.parent === null ? '' : buildParentOutlineText(input.parent, 600)}`
+        .trim()
+        .slice(0, 400);
+      const recall = await recallReferencePassages(
+        { db: asSqlDb(pool), embedding },
+        {
+          refIds: input.refIds,
+          workId: input.workId,
+          query,
+          limit: 6,
+        },
+      ).catch((error: unknown) => {
+        logger.warn('大纲候选参考书检索降级', { err: errorMessageOf(error) });
+        return null;
+      });
+      if (recall !== null) {
+        excerpts = recall.passages.map((passage) => ({
+          refTitle: titleById.get(passage.refId) ?? '参考书',
+          content: passage.content,
+        }));
+        passageRefIds = recall.refIds;
+      }
+    }
+
+    return {
+      referenceDigest: buildReferenceDigest(digestInputs, OUTLINE_REFERENCE_DIGEST_MAX_CHARS),
+      referenceExcerpts: buildReferenceExcerpts(excerpts, OUTLINE_REFERENCE_EXCERPTS_MAX_CHARS),
+      parentOutline: buildParentOutlineText(input.parent),
+      chapterCount: resolveCandidateChapterCount(input.level, input.parent),
+      archiveIds: selectedArchives.map((archive) => archive.id),
+      passageRefIds,
+    };
   };
 
   const fakeTurnsByKind: Record<GatewayKind, string> = {
@@ -489,19 +748,41 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
     }),
   };
 
-  async function gatewayFor(kind: GatewayKind): Promise<ChatGateway | null> {
-    if (options.gatewayFactory !== undefined) return options.gatewayFactory(kind);
+  /**
+   * 解析模型并**连同采样旋钮一起返回**：采样取自该任务路由的 `params_json`
+   * （`think` 缺省 `off`，因为网关只读正文增量，见 `resolveChatSampling`）。
+   * 每个调用点自己去查路由会漏（大纲候选就是漏了这份，三份候选全部拿到空正文）。
+   */
+  async function gatewayFor(
+    kind: GatewayKind,
+  ): Promise<{ readonly gateway: ChatGateway; readonly sampling: ChatSampling } | null> {
+    const taskType = kind === 'archive' ? 'summary' : 'outline';
+    const samplingFor = async (): Promise<ChatSampling> => {
+      if (repos === null) return resolveChatSampling(null);
+      const params = await repos.modelRoutes
+        .get(taskType)
+        .then((route) => (route?.params ?? null) as Record<string, unknown> | null)
+        .catch(() => null);
+      return resolveChatSampling(params);
+    };
+    if (options.gatewayFactory !== undefined) {
+      const injected = await options.gatewayFactory(kind);
+      return injected === null ? null : { gateway: injected, sampling: await samplingFor() };
+    }
     if (config.fakeModel) {
-      return createFakeGateway([{ text: fakeTurnsByKind[kind], tokensIn: 40, tokensOut: 80 }]);
+      return {
+        gateway: createFakeGateway([{ text: fakeTurnsByKind[kind], tokensIn: 40, tokensOut: 80 }]),
+        sampling: await samplingFor(),
+      };
     }
     if (repos === null) return null;
-    // 9 类任务路由（S2-API-02）：档案抽取走 summary、大纲/澄清走 outline；平台模式无需用户 Key。
-    const taskType = kind === 'archive' ? 'summary' : 'outline';
+    // 任务路由（S2-API-02）：档案抽取走 summary、大纲/澄清走 outline；平台模式无需用户 Key。
     const resolved = await resolveChatModel(repos, options.vault ?? null, {
       taskType,
       platformKeys: config.platformKeys,
     });
-    return resolved?.gateway ?? null;
+    if (resolved === undefined || resolved === null) return null;
+    return { gateway: resolved.gateway, sampling: await samplingFor() };
   }
 
   function requireVault(): KeyVault {
@@ -748,7 +1029,11 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
           [taskId, unitKey],
         );
       }
-      await tasks.complete(taskId);
+      // 取消的任务不盖章完成：状态机里 `cancelled` 不是 `running` 的后继，
+      // `tasks.complete()` 会抛冲突并被 `failTask` 误写成 failed——作者看到的就成了「失败」而不是「我取消的」。
+      if ((await tasks.getById(taskId).catch(() => null))?.status !== 'cancelled') {
+        await tasks.complete(taskId);
+      }
     } catch (error) {
       await failTask(taskId, unitKey, error);
     }
@@ -982,6 +1267,42 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       };
     },
 
+    async listRefPool(input = {}) {
+      const store = requireStore();
+      const page = await store.listPoolRefs({
+        ...(input.q === undefined ? {} : { q: input.q }),
+        limit: input.limit ?? 30,
+        offset: input.offset ?? 0,
+      });
+      return {
+        items: page.items.map((item) => ({
+          id: item.id,
+          title: item.title,
+          format: item.format,
+          sizeBytes: item.sizeBytes,
+          wordCount: item.wordCount,
+          chapterCount: item.chapterCount,
+          excludedChapters: item.excludedChapters,
+          status: item.status,
+          errorCode: item.errorCode,
+          createdAt: item.createdAt,
+          workCount: item.workCount,
+          vectorChunks: item.vectorChunks,
+          workIds: item.workIds,
+          // 书确实存在本项目数据目录里，界面把文件名与完整路径给出来才算「找得到」
+          fileName: basename(item.filePath),
+          filePath: item.filePath,
+        })),
+        total: page.total,
+        limit: MAX_REFS_PER_WORK,
+      };
+    },
+
+    async tidyRefFiles(input = {}) {
+      const store = requireStore();
+      return tidyRefFiles(store, { ...(input.apply === undefined ? {} : { apply: input.apply }) });
+    },
+
     async attachRef(workId, refId) {
       const store = requireStore();
       const repos = requireRepos();
@@ -1037,12 +1358,28 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       if (format === null) {
         throw new ApiError(415, 'E_UNSUPPORTED_FORMAT', `不支持的格式：${ext || '(无扩展名)'}（仅 txt/docx/epub）`);
       }
-      // 书是库级资产：文件放 library/，同一本书全库只存一份
+      // 书是库级资产：文件放 library/，同一本书全库只存一份。
+      // 文件名给「书名 + 内容哈希前 8 位」，作者在资源管理器里就能认出是哪本，
+      // 不必反过来查库（哈希相同即同一本内容，去重语义与 file_hash 一致）。
       const targetDir = join(config.dataDir, 'refs', 'library');
       await mkdir(targetDir, { recursive: true });
-      const targetPath = join(targetDir, `${randomUUID()}${format === 'txt' ? '.txt' : `.${format}`}`);
-      await copyFile(input.filePath, targetPath);
-      const fileHash = await hashFile(targetPath);
+      const stagedPath = join(targetDir, `${randomUUID()}.staging`);
+      await copyFile(input.filePath, stagedPath);
+      const fileHash = await hashFile(stagedPath);
+      const existing = await repos.refs.findByHash(fileHash);
+      if (existing !== null) {
+        // 库里已有同一本：把刚复制的副本丢掉，复用原路径（不重解析、不重嵌入），
+        // 也不让旧文件变成没人指的孤儿。
+        await unlink(stagedPath).catch(() => undefined);
+        await repos.refs.attach(input.workId, existing.id);
+        return { refId: existing.id, status: existing.status, reused: true };
+      }
+      const targetPath = join(targetDir, refFileNameFor({
+        title: input.title ?? basename(input.fileName, extname(input.fileName)),
+        fileHash,
+        format: format as RefFileFormat,
+      }));
+      await rename(stagedPath, targetPath);
       const created = await repos.refs.create({
         title: input.title ?? basename(input.fileName) ?? basename(targetPath),
         format,
@@ -1050,11 +1387,8 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         fileHash,
         sizeBytes: input.sizeBytes,
       });
-      const reused = created.filePath !== targetPath;
-      // 库里已有同一本：刚复制的副本丢掉，直接复用（不重解析、不重嵌入）
-      if (reused) await unlink(targetPath).catch(() => undefined);
       await repos.refs.attach(input.workId, created.id);
-      return { refId: created.id, status: created.status, reused };
+      return { refId: created.id, status: created.status, reused: false };
     },
 
     async startRefParse(workId, refId) {
@@ -1193,12 +1527,13 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const repos = requireRepos();
       const work = await store.getWork(workId);
       if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
-      const gateway = await gatewayFor('archive');
-      if (gateway === null) {
+      const resolvedArchive = await gatewayFor('archive');
+      if (resolvedArchive === null) {
         throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法抽取档案', {
           actionUrl: '/settings/models',
         });
       }
+      const { gateway, sampling: archiveSamplingOfRoute } = resolvedArchive;
       await requireExfiltrationAck();
       // 两个来源：
       // - reference：参与融合的参考书（原有口径，一本一档）；
@@ -1387,6 +1722,22 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
             resume?.steps.filter(
               (step) => step.status === 'skipped' && step.errorCode === 'E_ARCHIVE_EMPTY',
             ).length ?? 0;
+          let wasAborted = false;
+          /**
+           * 上游熔断：模型服务死了以后，一章只要 3 毫秒就失败。不拦的话整批会被记成一堆
+           * 「跳过」、任务还以 completed 收尾（2026-11-03 实测：主笔进程被回收，196 个单元里
+           * 194 个瞬间 skipped/E_UPSTREAM，任务显示完成，实际只抽了 1 章）。
+           */
+          let outageSeen: ExtractionOutage | null = null;
+          /**
+           * 作者点「取消抽取」是为了停花钱（PRD v1.10）。任务状态写在库里，执行器跑在内存里，
+           * 两者不同步的话「cancelled」就只是个标签——实测取消后执行器仍一路跑到 ch30。
+           * 每章开头查一次：命中即停手，本章不写收据，续跑会重抽它。
+           */
+          const isAborted = async (): Promise<boolean> => {
+            const current = await repos.tasks.getById(task.id).catch(() => null);
+            return current?.status === 'cancelled';
+          };
           try {
             const onStep = async (receipt: ExtractionStepReceipt): Promise<void> => {
               await store.recordExtractionStep({
@@ -1454,6 +1805,8 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
                   body: row.body,
                 })),
                 onStep,
+                isAborted,
+                sampling: archiveSamplingOfRoute,
               });
 
               const extraction = result.extraction;
@@ -1555,6 +1908,38 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
               skippedChapters += result.receipts.filter(
                 (receipt) => receipt.status === 'skipped' && receipt.errorCode === 'E_ARCHIVE_EMPTY',
               ).length;
+              // 本章已付的钱要先落账（档案照写），再停掉后续书——不然取消等于把已抽的也丢了
+              if (result.aborted) {
+                wasAborted = true;
+                break;
+              }
+              if (result.outage !== null) {
+                outageSeen = result.outage;
+                break;
+              }
+            }
+
+            if (outageSeen !== null) {
+              // 抛出去：executeTask 把任务落 failed + 真实错误码，外层 catch 把运行落 failed。
+              // 不抛就等于承认「跑完了」——那正是 194 章空转却显示 completed 的来路。
+              throw Object.assign(
+                new Error(
+                  `模型服务连续 ${String(outageSeen.chapters.length)} 章不可用（${outageSeen.code}），已停止本批；` +
+                    `这些章节没被记成跳过，服务恢复后续跑会重抽。`,
+                ),
+                { code: outageSeen.code },
+              );
+            }
+
+            if (wasAborted) {
+              // 取消不是「抽完了」：落 failed 并留错误码，`running` 会把续跑永久挡在 409 之外
+              await store.finishExtractionRun(run.id, {
+                status: 'failed',
+                doneChapters,
+                skippedChapters,
+                errorCode: 'E_TASK_CANCELED',
+              });
+              return;
             }
 
             await store.finishExtractionRun(run.id, {
@@ -1758,12 +2143,13 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         });
         return { outlineId: outline.id, taskId: null };
       }
-      const gateway = await gatewayFor('outline');
-      if (gateway === null) {
+      const resolvedOutline = await gatewayFor('outline');
+      if (resolvedOutline === null) {
         throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法生成大纲', {
           actionUrl: '/settings/models',
         });
       }
+      const { gateway, sampling } = resolvedOutline;
       await prepareTask(workId, 'outline_generate');
       const task = await repos.tasks.create({
         workId,
@@ -1788,6 +2174,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
               },
             ],
             temperature: 0.4,
+            sampling,
           });
           const parsed = parseJsonObject(result.text);
           const payload =
@@ -1860,6 +2247,438 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       return { outlineId: regenerated.id, version: regenerated.version };
     },
 
+    async startOutlineCandidates(workId, input) {
+      const store = requireStore();
+      const repos = requireRepos();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+
+      const level = input.level ?? 'L0';
+      if (!['L0', 'L1', 'L2'].includes(level)) throw validationError('level 必须是 L0/L1/L2');
+      const count = Math.min(
+        Math.max(Math.trunc(Number(input.count ?? 3)), OUTLINE_CANDIDATE_COUNT_MIN),
+        OUTLINE_CANDIDATE_COUNT_MAX,
+      );
+      const prompt = normalizeOutlinePrompt(input.prompt);
+      if (prompt === '') throw validationError('prompt 不能为空（先写创作提示词再生成）');
+
+      const requestedRefIds = await resolveRequestedRefIds(workId, input.refIds);
+
+      let parent: OutlineDetailRecord | null = null;
+      if (level !== 'L0') {
+        const parentLevel = level === 'L1' ? 'L0' : 'L1';
+        const parentRecord =
+          input.baseOn === undefined || input.baseOn === null || input.baseOn === ''
+            ? await store.getLatestConfirmedOutline(workId, parentLevel)
+            : await store.getOutline(input.baseOn);
+        if (
+          parentRecord === null ||
+          parentRecord.workId !== workId ||
+          parentRecord.level !== parentLevel ||
+          parentRecord.status !== 'confirmed'
+        ) {
+          throw new ApiError(409, 'E_STATE_CONFLICT', `生成 ${level} 前需先确认 ${parentLevel}`);
+        }
+        parent = await store.getOutline(parentRecord.id);
+      }
+
+      const resolvedCandidates = await gatewayFor('outline');
+      if (resolvedCandidates === null) {
+        throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法生成大纲候选', {
+          actionUrl: '/settings/models',
+        });
+      }
+      const { gateway, sampling } = resolvedCandidates;
+      await requireExfiltrationAck();
+
+      const template = await resolveOutlineCandidateTemplate(workId);
+      await prepareTask(workId, 'outline_candidates_generate');
+      const batch = await store.createOutlineCandidateBatch({
+        workId,
+        level,
+        parentOutlineId: parent?.id ?? null,
+        prompt,
+        source: {
+          count,
+          level,
+          refIds: requestedRefIds,
+          parentOutlineId: parent?.id ?? null,
+          templateKey: 'L4.outline_candidates',
+          templateVersionId: template.versionId,
+        },
+      });
+      const task = await repos.tasks.create({
+        workId,
+        type: 'outline_candidates_generate',
+        totalUnits: 1,
+        payload: {
+          batchId: batch.id,
+          level,
+          count,
+          refIds: requestedRefIds,
+          parentOutlineId: parent?.id ?? null,
+        },
+      });
+      // 双向指认：任务用 `payload.batchId` 找批次，批次用 `task_id` 让前端切页/刷新后能接回进度。
+      await store.updateOutlineCandidateBatch(batch.id, { taskId: task.id });
+
+      track(
+        executeTask(task.id, null, async () => {
+          const context = await buildOutlineCandidateContext({
+            workId,
+            level,
+            prompt,
+            refIds: requestedRefIds,
+            parent,
+          });
+          const angles = pickOutlineAngles(count);
+          const candidates: OutlineCandidate[] = [];
+          const failures: string[] = [];
+          const maxTokens = candidateMaxTokens(level, 32_000);
+          for (const [index, angle] of angles.entries()) {
+            try {
+              const systemContent = renderTemplate(
+                template.content,
+                {
+                  workTitle: work.title,
+                  level,
+                  candidateNo: index + 1,
+                  candidateCount: angles.length,
+                  angle: angle.label,
+                  angleDirective: angle.directive,
+                  userBrief: prompt,
+                  referenceDigest: context.referenceDigest,
+                  referenceExcerpts: context.referenceExcerpts,
+                  parentOutline: context.parentOutline,
+                  chapterCount: context.chapterCount,
+                },
+                { strict: false },
+              );
+              const result = await gateway.streamChat({
+                messages: [
+                  { role: 'system', content: systemContent },
+                  {
+                    role: 'user',
+                    content: `请生成第 ${String(index + 1)}/${String(angles.length)} 个候选（${angle.label}）。只输出 JSON。`,
+                  },
+                ],
+                temperature: Math.min(0.6 + index * 0.08, 0.9),
+                maxTokens,
+                sampling,
+              });
+              const parsed = parseOutlineCandidateOutput(result.text);
+              const invalid = validateOutlineCandidate(level, parsed.payload, parsed.chapters);
+              if (invalid !== null) throw new Error(invalid);
+              candidates.push({
+                ordinal: candidates.length + 1,
+                angle: angle.label,
+                angleDirective: angle.directive,
+                payload: parsed.payload,
+                chapters: parsed.chapters,
+              });
+              await store.updateOutlineCandidateBatch(batch.id, { candidates });
+            } catch (error) {
+              failures.push(`${angle.label}：${errorMessageOf(error)}`);
+            }
+          }
+          if (candidates.length === 0) {
+            throw new Error(`候选生成全部失败：${failures.join('；')}`);
+          }
+          await store.updateOutlineCandidateBatch(batch.id, {
+            candidates,
+            source: {
+              ...batch.source,
+              generated: candidates.length,
+              failures,
+              archiveIds: context.archiveIds,
+              passageRefIds: context.passageRefIds,
+              chapterCount: context.chapterCount,
+            },
+          });
+          await store.expireOutlineCandidateBatches(workId, level, batch.id);
+        }),
+      );
+      return { batchId: batch.id, taskId: task.id };
+    },
+
+    async listOutlineCandidates(workId, input) {
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      if (input.batchId !== undefined) {
+        const batch = await store.getOutlineCandidateBatch(input.batchId);
+        if (batch === null || batch.workId !== workId) {
+          throw notFoundError(`候选批次 ${input.batchId} 不存在`);
+        }
+        return { batch };
+      }
+      const level = input.level ?? 'L0';
+      if (!['L0', 'L1', 'L2'].includes(level)) throw validationError('level 必须是 L0/L1/L2');
+      return { batch: await store.getLatestOutlineCandidateBatch(workId, level) };
+    },
+
+    async selectOutlineCandidate(batchId, ordinal) {
+      const store = requireStore();
+      if (!Number.isInteger(ordinal) || ordinal <= 0) {
+        throw validationError('ordinal 必须是正整数');
+      }
+      return store.selectOutlineCandidate(batchId, ordinal);
+    },
+
+    async startOutlineRefinement(outlineId, input) {
+      const store = requireStore();
+      const repos = requireRepos();
+      const base = await store.getOutline(outlineId, { chapterLimit: 500 });
+      if (base === null) throw notFoundError(`大纲 ${outlineId} 不存在`);
+      if (base.status !== 'draft' && base.status !== 'confirmed') {
+        throw new ApiError(409, 'E_STATE_CONFLICT', `大纲 ${outlineId} 已失效（${base.status}），不能修订`);
+      }
+      const work = await store.getWork(base.workId);
+      if (work === null) throw notFoundError(`作品 ${base.workId} 不存在`);
+
+      const mode = input.mode ?? 'elaborate';
+      if (!['complete', 'revise', 'elaborate'].includes(mode)) {
+        throw validationError('mode 必须是 complete/revise/elaborate');
+      }
+      const feedback = normalizeOutlinePrompt(input.feedback);
+      if (mode !== 'complete' && feedback === '') {
+        throw validationError('反馈不能为空（只补全模式可留空）');
+      }
+      const refIds = await resolveRequestedRefIds(base.workId, input.refIds);
+      const parent = base.parentId === null ? null : await store.getOutline(base.parentId);
+      if (base.level !== 'L0' && parent === null) {
+        throw new ApiError(409, 'E_STATE_CONFLICT', `${base.level} 缺少上级大纲，无法修订`);
+      }
+
+      const resolvedRefine = await gatewayFor('outline');
+      if (resolvedRefine === null) {
+        throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法修订大纲', {
+          actionUrl: '/settings/models',
+        });
+      }
+      const { gateway, sampling } = resolvedRefine;
+      await requireExfiltrationAck();
+
+      const template = await resolveOutlineRefineTemplate(base.workId);
+      const modeLabel = OUTLINE_REFINE_MODE_LABELS[mode];
+      const modeDirective = OUTLINE_REFINE_MODE_DIRECTIVES[mode];
+      await prepareTask(base.workId, 'outline_refine_generate');
+      const batch = await store.createOutlineCandidateBatch({
+        workId: base.workId,
+        level: base.level,
+        kind: 'refine',
+        parentOutlineId: base.parentId,
+        baseOutlineId: base.id,
+        prompt: feedback === '' ? modeLabel : feedback,
+        source: {
+          mode,
+          modeLabel,
+          modeDirective,
+          refIds,
+          baseOutlineId: base.id,
+          baseVersion: base.version,
+          baseLevel: base.level,
+          templateKey: 'L4.outline_refine',
+          templateVersionId: template.versionId,
+        },
+      });
+      const task = await repos.tasks.create({
+        workId: base.workId,
+        type: 'outline_refine_generate',
+        totalUnits: 1,
+        payload: { batchId: batch.id, outlineId: base.id, mode, refIds },
+      });
+      await store.updateOutlineCandidateBatch(batch.id, { taskId: task.id });
+
+      track(
+        executeTask(task.id, null, async () => {
+          const context = await buildOutlineCandidateContext({
+            workId: base.workId,
+            level: base.level,
+            prompt: feedback === '' ? modeLabel : feedback,
+            refIds,
+            parent,
+          });
+          const systemContent = renderTemplate(
+            template.content,
+            {
+              workTitle: work.title,
+              level: base.level,
+              mode: modeLabel,
+              modeDirective,
+              feedback: feedback === '' ? '（无具体建议，按模式补全缺失字段）' : feedback,
+              currentOutline: buildCurrentOutlineText(base),
+              referenceDigest: context.referenceDigest,
+              referenceExcerpts: context.referenceExcerpts,
+              parentOutline: context.parentOutline,
+            },
+            { strict: false },
+          );
+          const result = await gateway.streamChat({
+            messages: [
+              { role: 'system', content: systemContent },
+              { role: 'user', content: `请按「${modeLabel}」输出完整修订稿。只输出 JSON。` },
+            ],
+            temperature: 0.35,
+            maxTokens: candidateMaxTokens(base.level, 32_000),
+            sampling,
+          });
+          const parsed = parseOutlineCandidateOutput(result.text);
+          const invalid = validateOutlineCandidate(base.level, parsed.payload, parsed.chapters, {
+            minL2Chapters: 1,
+          });
+          if (invalid !== null) throw new Error(invalid);
+          const candidate: OutlineCandidate = {
+            ordinal: 1,
+            angle: modeLabel,
+            angleDirective: modeDirective,
+            payload: parsed.payload,
+            chapters: parsed.chapters,
+          };
+          await store.updateOutlineCandidateBatch(batch.id, {
+            candidates: [candidate],
+            source: {
+              ...batch.source,
+              warnings: parsed.warnings,
+              archiveIds: context.archiveIds,
+              passageRefIds: context.passageRefIds,
+            },
+          });
+        }),
+      );
+      return { batchId: batch.id, taskId: task.id };
+    },
+
+    async listOutlineRefinements(outlineId) {
+      const store = requireStore();
+      const outline = await store.getOutline(outlineId);
+      if (outline === null) throw notFoundError(`大纲 ${outlineId} 不存在`);
+      return { batch: await store.getLatestOutlineRefinement(outlineId) };
+    },
+
+    async startOutlineExpansion(outlineId, input) {
+      const store = requireStore();
+      const repos = requireRepos();
+      const source = await store.getOutline(outlineId, { chapterLimit: 500 });
+      if (source === null) throw notFoundError(`大纲 ${outlineId} 不存在`);
+      if (source.status !== 'confirmed') {
+        throw new ApiError(409, 'E_STATE_CONFLICT', '展开到下一级前需先确认当前大纲');
+      }
+      const targetLevel = source.level === 'L0' ? 'L1' : source.level === 'L1' ? 'L2' : null;
+      if (targetLevel === null) throw validationError('L2 没有下一级可展开');
+      const work = await store.getWork(source.workId);
+      if (work === null) throw notFoundError(`作品 ${source.workId} 不存在`);
+
+      const feedback = normalizeOutlinePrompt(input.feedback);
+      const refIds = await resolveRequestedRefIds(source.workId, input.refIds);
+      const resolvedExpand = await gatewayFor('outline');
+      if (resolvedExpand === null) {
+        throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法展开大纲', {
+          actionUrl: '/settings/models',
+        });
+      }
+      const { gateway, sampling } = resolvedExpand;
+      await requireExfiltrationAck();
+
+      const template = await resolveOutlineExpandTemplate(source.workId);
+      const targetLabel = targetLevel === 'L1' ? 'L1 卷纲' : 'L2 章纲';
+      await prepareTask(source.workId, 'outline_expand_generate');
+      const batch = await store.createOutlineCandidateBatch({
+        workId: source.workId,
+        level: targetLevel,
+        kind: 'expand',
+        parentOutlineId: source.id,
+        baseOutlineId: source.id,
+        prompt: feedback === '' ? '按上级大纲展开' : feedback,
+        source: {
+          sourceLevel: source.level,
+          sourceVersion: source.version,
+          targetLevel,
+          feedback,
+          refIds,
+          templateKey: 'L4.outline_expand',
+          templateVersionId: template.versionId,
+        },
+      });
+      const task = await repos.tasks.create({
+        workId: source.workId,
+        type: 'outline_expand_generate',
+        totalUnits: 1,
+        payload: { batchId: batch.id, outlineId: source.id, targetLevel, refIds },
+      });
+      await store.updateOutlineCandidateBatch(batch.id, { taskId: task.id });
+
+      track(
+        executeTask(task.id, null, async () => {
+          const context = await buildOutlineCandidateContext({
+            workId: source.workId,
+            level: targetLevel,
+            prompt: feedback === '' ? '按上级大纲展开' : feedback,
+            refIds,
+            parent: source,
+          });
+          const systemContent = renderTemplate(
+            template.content,
+            {
+              workTitle: work.title,
+              sourceLevel: source.level,
+              targetLevel,
+              feedback: feedback === '' ? '（无补充建议，按上级大纲自然展开）' : feedback,
+              sourceOutline: buildCurrentOutlineText(source),
+              referenceDigest: context.referenceDigest,
+              referenceExcerpts: context.referenceExcerpts,
+              chapterCount: context.chapterCount,
+            },
+            { strict: false },
+          );
+          const result = await gateway.streamChat({
+            messages: [
+              { role: 'system', content: systemContent },
+              { role: 'user', content: `请把 ${source.level} 大纲展开为 ${targetLabel}。只输出 JSON。` },
+            ],
+            temperature: 0.5,
+            maxTokens: candidateMaxTokens(targetLevel, 32_000),
+            sampling,
+          });
+          const parsed = parseOutlineCandidateOutput(result.text);
+          const invalid = validateOutlineCandidate(targetLevel, parsed.payload, parsed.chapters, {
+            minL2Chapters: 3,
+          });
+          if (invalid !== null) throw new Error(invalid);
+          const candidate: OutlineCandidate = {
+            ordinal: 1,
+            angle: `展开到 ${targetLabel}`,
+            angleDirective: '按上级大纲与补充建议展开',
+            payload: parsed.payload,
+            chapters: parsed.chapters,
+          };
+          await store.updateOutlineCandidateBatch(batch.id, {
+            candidates: [candidate],
+            source: {
+              ...batch.source,
+              warnings: parsed.warnings,
+              archiveIds: context.archiveIds,
+              passageRefIds: context.passageRefIds,
+              chapterCount: context.chapterCount,
+            },
+          });
+        }),
+      );
+      return { batchId: batch.id, taskId: task.id };
+    },
+
+    async listOutlineExpansions(outlineId) {
+      const store = requireStore();
+      const outline = await store.getOutline(outlineId);
+      if (outline === null) throw notFoundError(`大纲 ${outlineId} 不存在`);
+      return { batch: await store.getLatestOutlineExpansion(outlineId) };
+    },
+
+    async discardOutlineCandidate(batchId) {
+      const store = requireStore();
+      return store.discardOutlineCandidateBatch(batchId);
+    },
+
     async createOutlineChange(workId, input) {
       const store = requireStore();
       const work = await store.getWork(workId);
@@ -1929,12 +2748,13 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
       if (messages.length === 0) throw validationError('messages 不能为空');
       if (messages.length > 30) throw limitError('单轮澄清最多 30 条消息');
-      const gateway = await gatewayFor('clarify');
-      if (gateway === null) {
+      const resolvedClarify = await gatewayFor('clarify');
+      if (resolvedClarify === null) {
         throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法进行需求澄清', {
           actionUrl: '/settings/models',
         });
       }
+      const { gateway, sampling } = resolvedClarify;
       await requireExfiltrationAck();
       const result = await gateway.streamChat({
         messages: [
@@ -1946,6 +2766,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
           ...messages.map((message) => ({ role: message.role, content: message.content })),
         ],
         temperature: 0.5,
+        sampling,
       });
       const parsed = parseJsonObject(result.text);
       if (Array.isArray(parsed.questions)) {
@@ -2209,13 +3030,219 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       };
     },
 
+    async getModelSlots() {
+      const reposStore = requireRepos();
+      const [routes, models] = await Promise.all([
+        reposStore.modelRoutes.list(),
+        reposStore.models.listAll(),
+      ]);
+      const activeTasks =
+        options.pool === null
+          ? 0
+          : (
+              await options.pool
+                .query<{ n: number }>(
+                  `SELECT (
+                     (SELECT count(*) FROM generations WHERE status = 'running')
+                     + (SELECT count(*) FROM audit_runs WHERE status = 'running')
+                   )::int AS n`,
+                )
+                .catch(() => null)
+            )?.rows[0]?.n ?? 0;
+      const byId = new Map(models.map((model) => [model.id, model]));
+      const slots = {} as Record<ModelSlotType, Record<string, unknown> | null>;
+      const configured = {} as Record<ModelSlotType, boolean>;
+      for (const slot of MODEL_SLOT_TYPES) {
+        const route = routes.find((item) => item.taskType === MODEL_SLOT_TASKS[slot]) ?? null;
+        configured[slot] = route !== null;
+        const model = route?.primaryModelId === null || route?.primaryModelId === undefined
+          ? null
+          : byId.get(route.primaryModelId) ?? null;
+        if (model === null) {
+          slots[slot] = null;
+          continue;
+        }
+        const missing = MODEL_SLOT_REQUIRED_CAPABILITIES[slot].filter(
+          (key) => model.capabilities?.[key] !== true,
+        );
+        const local =
+          (typeof model.capabilities?.local === 'object' && model.capabilities.local !== null) ||
+          isLocalBaseUrl(model.baseUrl ?? '') ||
+          ['ollama', 'tei', 'llamacpp'].includes(model.provider);
+        slots[slot] = {
+          ...modelBrief(model),
+          kind: model.kind,
+          baseUrl: model.baseUrl,
+          capabilities: model.capabilities,
+          local,
+          requiredCapabilities: MODEL_SLOT_REQUIRED_CAPABILITIES[slot],
+          missingCapabilities: missing,
+          ready: missing.length === 0,
+        };
+      }
+      return { slots, configured, activeTasks };
+    },
+
+    async saveModelSlots(input) {
+      const reposStore = requireRepos();
+      const models = await reposStore.models.listAll();
+      const byId = new Map(models.map((model) => [model.id, model]));
+      const entries = Object.entries(input).filter(
+        ([slot]) => (MODEL_SLOT_TYPES as readonly string[]).includes(slot),
+      );
+      if (entries.length === 0) throw validationError('至少提交一个模型槽位');
+
+      // 换模型会停掉正在服务的本机进程；有生成/巡检在跑时先拒绝，避免把进行中的章节打断。
+      if (options.pool !== null) {
+        const active = await options.pool
+          .query<{ n: number }>(
+            `SELECT (
+               (SELECT count(*) FROM generations WHERE status = 'running')
+               + (SELECT count(*) FROM audit_runs WHERE status = 'running')
+             )::int AS n`,
+          )
+          .catch(() => null);
+        const running = active?.rows[0]?.n ?? 0;
+        if (running > 0) {
+          throw new ApiError(
+            409,
+            'E_MODEL_SWITCH_BUSY',
+            `当前有 ${String(running)} 个生成/巡检任务在跑，完成或取消后再切换模型`,
+            { activeTasks: running },
+          );
+        }
+      }
+
+      const problems: string[] = [];
+      for (const [rawSlot, rawId] of entries) {
+        const slot = rawSlot as ModelSlotType;
+        const label = MODEL_SLOT_LABELS[slot];
+        if (rawId === null || rawId === undefined || rawId === '') continue;
+        const model = byId.get(String(rawId));
+        if (model === undefined) {
+          problems.push(`${label}绑定的模型不存在`);
+          continue;
+        }
+        if (model.status === 'disabled') {
+          problems.push(`${label}绑定的模型 ${model.modelName} 已停用`);
+          continue;
+        }
+        if (model.kind !== MODEL_SLOT_KIND[slot]) {
+          problems.push(`${label}需要 ${MODEL_SLOT_KIND[slot]} 模型，${model.modelName} 是 ${model.kind}`);
+          continue;
+        }
+        const local = model.capabilities?.['local'];
+        if (
+          typeof local === 'object'
+          && local !== null
+          && (local as Record<string, unknown>)['compatible'] === false
+        ) {
+          const note = (local as Record<string, unknown>)['compatibilityNote'];
+          problems.push(
+            `${label}「${model.modelName}」当前运行时不可用${typeof note === 'string' && note !== '' ? `：${note}` : ''}`,
+          );
+          continue;
+        }
+        const missing = MODEL_SLOT_REQUIRED_CAPABILITIES[slot].filter(
+          (key) => model.capabilities?.[key] !== true,
+        );
+        if (missing.length > 0) {
+          problems.push(`${label}「${model.modelName}」缺少能力：${missing.join('、')}`);
+          continue;
+        }
+        if (slot === 'embedding') {
+          const rawDim = model.capabilities?.embedding_dim ?? model.capabilities?.dim;
+          const dim = typeof rawDim === 'number' && Number.isInteger(rawDim) && rawDim > 0
+            ? rawDim
+            : VECTOR_COLUMN_DIM;
+          if (dim !== VECTOR_COLUMN_DIM) {
+            problems.push(`${label}「${model.modelName}」维度 ${String(dim)} ≠ 库内 ${String(VECTOR_COLUMN_DIM)}`);
+          }
+        }
+      }
+      if (problems.length > 0) {
+        throw new ApiError(409, 'E_MODEL_SLOT_INVALID', `模型槽位未保存：${problems.join('；')}`, {
+          problems,
+        });
+      }
+
+      // 换嵌入模型不是换一个进程那么简单：旧向量由另一模型生成，查询向量不可比。
+      // 有存量向量时先拒绝，等重建流程完成再切换；宁可检索降级，也不混用两套向量。
+      //
+      // 判据只拦「明确登记过、且属于另一个模型」的行。`model_id IS NULL` 是**来源未留痕**
+      // （2026-10-29 之前的写入路径全都没传 modelId，真机库 45669 行无一例外），
+      // 把它们也算成"旧模型产物"会让这个守卫永远满足不了——重嵌一遍写完还是 NULL，
+      // 于是嵌入槽位再也保存不了，还会连带把同一次 PUT 里的重排槽位一起回滚。
+      // 维度一致性由上面的槽位校验和列约束 `dim = 2560` 单独保证，不靠这个判据。
+      const embeddingEntry = entries.find(([slot]) => slot === 'embedding');
+      if (embeddingEntry !== undefined && options.pool !== null) {
+        const nextEmbeddingId =
+          embeddingEntry[1] === null || embeddingEntry[1] === undefined || embeddingEntry[1] === ''
+            ? null
+            : String(embeddingEntry[1]);
+        const previous = await reposStore.modelRoutes.get('embedding').catch(() => null);
+        if (nextEmbeddingId !== null && previous?.primaryModelId !== nextEmbeddingId) {
+          const counted = await options.pool
+            .query<{ stale: number; untracked: number }>(
+              `SELECT
+                 count(*) FILTER (WHERE model_id IS NOT NULL AND model_id <> $1)::int AS stale,
+                 count(*) FILTER (WHERE model_id IS NULL)::int AS untracked
+               FROM chunk_vec`,
+              [nextEmbeddingId],
+            )
+            .catch(() => null);
+          const stale = counted?.rows[0]?.stale ?? 0;
+          const untracked = counted?.rows[0]?.untracked ?? 0;
+          if (stale > 0) {
+            throw new ApiError(
+              409,
+              'E_EMBEDDING_REBUILD_REQUIRED',
+              `库里有 ${String(stale)} 条**另一个嵌入模型**生成的向量，换模型必须先重建向量；本次未保存任何槽位`,
+              { staleVectors: stale, untrackedVectors: untracked },
+            );
+          }
+          if (untracked > 0) {
+            logger.warn('切换嵌入模型：存量向量没有登记来源模型，按未留痕放行', {
+              untrackedVectors: untracked,
+              nextEmbeddingId,
+            });
+          }
+        }
+      }
+
+      // 先全部校验再写，避免一条坏配置把另外四条已写进路由。
+      for (const [rawSlot, rawId] of entries) {
+        const slot = rawSlot as ModelSlotType;
+        const taskType = MODEL_SLOT_TASKS[slot];
+        const primaryModelId = rawId === null || rawId === undefined || rawId === '' ? null : String(rawId);
+        const existing = await reposStore.modelRoutes.get(taskType).catch(() => null);
+        const fallback =
+          slot === 'writer' || slot === 'auditor' || slot === 'memory'
+            ? (existing?.fallbackModelIds ?? []).filter((id) => {
+                if (id === primaryModelId) return false;
+                // 旧路由里可能留着未选中的本机备援；本机模型只能由槽位显式选中，
+                // 否则故障切换会切到一个没有进程的端口。
+                const model = byId.get(id);
+                return model !== undefined && !isLocalBaseUrl(model.baseUrl ?? '');
+              })
+            : [];
+        await reposStore.modelRoutes.upsert({
+          taskType,
+          primaryModelId,
+          fallbackModelIds: fallback,
+          params: existing?.params ?? null,
+        });
+      }
+      return this.getModelSlots();
+    },
+
     async saveModelRoute(input) {
       const rawTask = String(input.taskType ?? input.task_type ?? '');
       if (!(MODEL_TASK_TYPES as readonly string[]).includes(rawTask)) {
-        throw validationError(`taskType 必须是 9 类之一：${MODEL_TASK_TYPES.join('/')}`);
+        throw validationError(`taskType 必须是任务类型之一：${MODEL_TASK_TYPES.join('/')}`);
       }
       const taskType = rawTask as ModelTaskType;
-      const kind = taskType === 'embedding' ? 'embedding' : 'chat';
+      const kind = taskType === 'embedding' ? 'embedding' : taskType === 'rerank' ? 'rerank' : 'chat';
       const reposStore = requireRepos();
       const models = await reposStore.models.listAll();
       const byId = new Map(models.map((model) => [model.id, model]));

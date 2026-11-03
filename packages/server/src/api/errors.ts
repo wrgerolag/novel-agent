@@ -184,8 +184,6 @@ function mapKnownCode(code: string): { status: number; code: string } | null {
       return { status: 409, code: 'E_EMBEDDING_MISSING' };
     case 'E_CONTEXT_OVERFLOW':
       return { status: 413, code: 'E_CONTEXT_OVERFLOW' };
-    case 'E_PROMPT_IMPURE':
-      return { status: 422, code: 'E_PROMPT_IMPURE' };
     case 'E_EXFIL_UNACKED':
       return { status: 409, code: 'E_EXFIL_UNACKED' };
     default:

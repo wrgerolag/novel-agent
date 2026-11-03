@@ -1,7 +1,7 @@
 /**
  * 模型解析（S2-API-01 / S2-API-02 的公共入口）。
  *
- * 唯一职责：按 **任务路由（9 类）→ 模式偏好 → 优先级** 选出可用配置 → 取 Key → 装配网关。
+ * 唯一职责：按 **任务路由 → 模式偏好 → 优先级** 选出可用配置 → 取 Key → 装配网关。
  * - byok：Key 从 KeyVault 解（`model_configs.id` 为键）；
  * - platform：Key 从服务端环境（`NOVEL_PLATFORM_KEY[_PROVIDER]`）取，**用户无需填 Key**；
  * - 不缓存明文 Key；每次调用取一次，避免长驻内存。
@@ -26,7 +26,7 @@ export interface ResolvedChatModel {
 }
 
 export interface ResolveChatOptions {
-  /** 任务类型（9 类之一）；未配置路由时回落到全局优先级。 */
+  /** 任务类型之一；未配置路由时回落到全局优先级。 */
   readonly taskType?: ModelTaskType;
   readonly preferredMode?: 'byok' | 'platform';
   /** 服务端平台 Key（`'*'` 为通用兜底）。 */
@@ -99,16 +99,41 @@ export async function resolveChatCandidates(
   for (const taskType of taskTypes) {
     const route = await repos.modelRoutes.get(taskType).catch(() => null);
     if (route === null) continue;
-    if (route.primaryModelId !== null) push(byId.get(route.primaryModelId));
-    for (const id of route.fallbackModelIds) push(byId.get(id));
+    if (route.primaryModelId !== null) {
+      push(byId.get(route.primaryModelId));
+    }
+    for (const id of route.fallbackModelIds) {
+      const fallback = byId.get(id);
+      // 备援链只放云端：本机服务只有被槽位选中时才有进程，备援切过去只会命中空端口。
+      if (fallback !== undefined && isLocalBaseUrl(fallback.baseUrl ?? '')) continue;
+      push(fallback);
+    }
+  }
+
+  // 本机模型只有“被槽位选中（writer/auditor/memory）”或当前任务显式路由选中时才跑得起来。
+  // 其它任务（大纲/摘要等）可以复用已启动的本机槽位模型，但不能捡起一份没在运行的本机配置。
+  const localSlotIds = new Set<string>();
+  for (const slotTask of ['writer', 'fullbook_audit', 'memory_extract'] as const) {
+    const route = await repos.modelRoutes?.get(slotTask).catch(() => null) ?? null;
+    if (route?.primaryModelId !== null && route?.primaryModelId !== undefined) {
+      localSlotIds.add(route.primaryModelId);
+    }
   }
 
   const preferredMode = opts.preferredMode ?? 'byok';
-  const rest = [...all].sort((a, b) => {
-    const rank = (config: ModelConfigRecord): number => (config.mode === preferredMode ? 0 : 1);
-    const byMode = rank(a) - rank(b);
-    return byMode !== 0 ? byMode : b.priority - a.priority;
-  });
+  const rest = all
+    .filter(
+      (config) =>
+        !isLocalBaseUrl(config.baseUrl ?? '')
+        || opts.taskType === undefined
+        || seen.has(config.id)
+        || localSlotIds.has(config.id),
+    )
+    .sort((a, b) => {
+      const rank = (config: ModelConfigRecord): number => (config.mode === preferredMode ? 0 : 1);
+      const byMode = rank(a) - rank(b);
+      return byMode !== 0 ? byMode : b.priority - a.priority;
+    });
   for (const config of rest) push(config);
 
   const resolved: ResolvedChatModel[] = [];
@@ -119,8 +144,13 @@ export async function resolveChatCandidates(
     // 让 401 混进故障切换链会把一次本可成功的生成拖成整章失败。
     if (stored === null && !isLocalBaseUrl(config.baseUrl ?? '')) continue;
     const apiKey = stored ?? '';
+    const timeoutMs = chatTimeoutMs(config);
     resolved.push({
-      gateway: createGatewayFromConfig(config, apiKey),
+      gateway: createGatewayFromConfig(
+        config,
+        apiKey,
+        timeoutMs === undefined ? {} : { timeoutMs },
+      ),
       config,
       apiKey,
       mode: config.mode,
@@ -128,6 +158,16 @@ export async function resolveChatCandidates(
     });
   }
   return resolved;
+}
+
+/**
+ * 本机主笔首章可达 4–5 分钟，远端默认 60s 会必被掐断。
+ * 配置里显式写了合法 timeout_ms 就用它；上限 1 小时，防止手滑填一个天文数字。
+ */
+function chatTimeoutMs(config: ModelConfigRecord): number | undefined {
+  const raw = config.capabilities?.timeout_ms;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
+  return Math.min(Math.round(raw), 3_600_000);
 }
 
 /** 选第一个可用 chat 模型（无 → null，调用方返回 E_KEY_MISSING）。 */
@@ -161,10 +201,22 @@ export async function resolveEmbeddingModel(
     const byMode = rank(a) - rank(b);
     return byMode !== 0 ? byMode : b.priority - a.priority;
   });
-  // 带 Key 的优先（保持原有的主备顺序），一个都没有时退回第一个无 Key 的配置：
-  // 本机服务（Ollama / TEI）本来就没有鉴权。早先这里只认有 Key 的，等于强制「嵌入必须填 Key」，
-  // 结果就是给人家的本机模型塞一个假 Key（库里那行 key_last4=ocal 是这么来的）。
-  // 远端 provider 缺 Key 会在连通性测试里以 401 明确报出来，那时说清楚比在这里拦掉更准。
+
+  // 向量模型必须**精确**按槽位选择：不同嵌入模型的向量不可比，绝不能按优先级
+  // 切到另一条配置。路由存在但主模型为空 = 用户主动解绑，也不回退。
+  const route = await repos.modelRoutes?.get('embedding').catch(() => null) ?? null;
+  if (route !== null) {
+    if (route.primaryModelId === null) return null;
+    const picked = candidates.find((config) => config.id === route.primaryModelId);
+    if (picked === undefined) return null;
+    const apiKey = await keyFor(picked, vault, opts.platformKeys);
+    if (apiKey === null && !isLocalBaseUrl(picked.baseUrl ?? '')) return null;
+    return { config: picked, apiKey: apiKey ?? '' };
+  }
+
+  // 迁移期兼容：还没有槽位路由的历史库，保持原来的优先级选择。
+  // 带 Key 的优先，一个都没有时退回第一个无 Key 的配置：
+  // 本机服务（Ollama / TEI）本来就没有鉴权。
   let keyless: ModelConfigRecord | null = null;
   for (const config of candidates) {
     const apiKey = await keyFor(config, vault, opts.platformKeys);

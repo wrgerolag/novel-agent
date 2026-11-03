@@ -196,4 +196,82 @@ describe('resolveEmbeddingModel', () => {
     expect(disabled).toBeNull();
     expect(await resolveEmbeddingModel(reposOf([embedding({ id: 'e2', baseUrl: null })]), null)).toBeNull();
   });
+
+  it('槽位路由存在时精确选择主模型，不按 priority / 有无 Key 改选另一条', async () => {
+    const vault = new MemoryVault();
+    await vault.set('e2', 'sk-remote', 'qwen');
+    const models = [embedding({ id: 'e1', priority: 90 }), embedding({ id: 'e2', priority: 1 })];
+    const resolved = await resolveEmbeddingModel(
+      reposOf(models, { embedding: { primaryModelId: 'e1', fallbackModelIds: [] } }),
+      vault,
+    );
+    expect(resolved?.config.id).toBe('e1');
+    expect(resolved?.apiKey).toBe('');
+  });
+
+  it('向量槽位主模型为空 = 主动解绑，不回退到其它嵌入模型', async () => {
+    const models = [embedding({ id: 'e1' }), embedding({ id: 'e2' })];
+    const resolved = await resolveEmbeddingModel(
+      reposOf(models, { embedding: { primaryModelId: null, fallbackModelIds: [] } }),
+      null,
+    );
+    expect(resolved).toBeNull();
+  });
+
+  it('已有显式对话路由时，未选中的本机模型不进入兜底候选池', async () => {
+    const vault = new MemoryVault();
+    await vault.set('cloud', 'sk-cloud', 'deepseek');
+    const cloud = config({ id: 'cloud', priority: 1 });
+    const local = config({
+      id: 'local',
+      priority: 99,
+      baseUrl: 'http://127.0.0.1:8137/v1',
+      provider: 'llamacpp',
+      modelName: 'local-a',
+    });
+    const candidates = await resolveChatCandidates(
+      reposOf([cloud, local], { writer: { primaryModelId: 'cloud', fallbackModelIds: [] } }),
+      vault,
+      { taskType: 'writer' },
+    );
+    expect(candidates.map((item) => item.config.id)).toEqual(['cloud']);
+  });
+
+  it('大纲/摘要任务可以复用已选中的本机主笔槽位', async () => {
+    const vault = new MemoryVault();
+    await vault.set('cloud', 'sk-cloud', 'deepseek');
+    const cloud = config({ id: 'cloud', priority: 1 });
+    const local = config({
+      id: 'local',
+      priority: 0,
+      baseUrl: 'http://127.0.0.1:8137/v1',
+      provider: 'llamacpp',
+      modelName: 'local-a',
+    });
+    const candidates = await resolveChatCandidates(
+      reposOf([cloud, local], { writer: { primaryModelId: 'local', fallbackModelIds: [] } }),
+      vault,
+      { taskType: 'outline' },
+    );
+    expect(candidates.map((item) => item.config.id)).toContain('local');
+  });
+
+  it('主笔走云端时，其它任务不会捡起未运行的本机模型', async () => {
+    const vault = new MemoryVault();
+    await vault.set('cloud', 'sk-cloud', 'deepseek');
+    const cloud = config({ id: 'cloud', priority: 1 });
+    const local = config({
+      id: 'local',
+      priority: 99,
+      baseUrl: 'http://127.0.0.1:8137/v1',
+      provider: 'llamacpp',
+      modelName: 'local-a',
+    });
+    const candidates = await resolveChatCandidates(
+      reposOf([cloud, local], { writer: { primaryModelId: 'cloud', fallbackModelIds: [] } }),
+      vault,
+      { taskType: 'outline' },
+    );
+    expect(candidates.map((item) => item.config.id)).not.toContain('local');
+  });
 });

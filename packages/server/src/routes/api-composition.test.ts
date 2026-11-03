@@ -76,4 +76,31 @@ describe('API 插件组合', () => {
       expect(app.hasRoute({ method: method as 'GET', url })).toBe(true);
     }
   });
+
+  it('大纲候选路由已注册（参考书 + 提示词 → N 份候选 → 采用）', () => {
+    for (const [method, url] of [
+      ['POST', '/api/v1/works/:id/outline-candidates'],
+      ['GET', '/api/v1/works/:id/outline-candidates'],
+      ['POST', '/api/v1/outline-candidate-batches/:id/select'],
+      ['POST', '/api/v1/outline-candidate-batches/:id/discard'],
+      ['POST', '/api/v1/outlines/:id/refine'],
+      ['GET', '/api/v1/outlines/:id/refinements'],
+      ['POST', '/api/v1/outlines/:id/expand'],
+      ['GET', '/api/v1/outlines/:id/expansions'],
+    ] as const) {
+      expect(app.hasRoute({ method: method as 'GET', url })).toBe(true);
+    }
+  });
+
+  it('素材池路由已注册（作品侧清单与挂载 + 全库总览 GET /refs）', () => {
+    for (const [method, url] of [
+      ['GET', '/api/v1/works/:id/ref-library'],
+      ['POST', '/api/v1/works/:id/refs/attach'],
+      ['POST', '/api/v1/works/:id/refs/:refId/detach'],
+      ['GET', '/api/v1/refs'],
+      ['GET', '/api/v1/refs/:id/chapters'],
+    ] as const) {
+      expect(app.hasRoute({ method: method as 'GET', url })).toBe(true);
+    }
+  });
 });

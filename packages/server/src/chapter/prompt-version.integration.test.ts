@@ -151,7 +151,7 @@ afterAll(async () => {
 });
 
 describe('S2-AI-02 提示词版本库', () => {
-  it('内置模板已播种：七层主模板 + L4 的任务模板（章纲/续写/三种局部建议）', async () => {
+  it('内置模板已播种：七层主模板 + L4 的任务模板（章纲/候选/修订/展开/续写/三种局部建议）', async () => {
     const view = (await runtime.listPrompts(workId)) as {
       items: { key: string; layer: string; currentVersion: { versionNo: number } | null; versions: unknown[] }[];
     };
@@ -163,6 +163,9 @@ describe('S2-AI-02 提示词版本库', () => {
       'L4.chapter_draft',
       'L4.continuation',
       'L4.outline',
+      'L4.outline_candidates',
+      'L4.outline_expand',
+      'L4.outline_refine',
       'L4.suggest_add_action',
       'L4.suggest_next_beats',
       'L4.suggest_rewrite_dialogue',

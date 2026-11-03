@@ -22,6 +22,7 @@ import {
   priceRuleFromRow,
   memoryInterval,
   normalizePipelineConfig,
+  resolveAuditTimeoutMs,
   runFullbookAudit,
   runMemoryStage,
   shouldAudit,
@@ -44,6 +45,8 @@ import {
   type PgPool,
   type RepositorySet,
 } from '@novel/storage';
+
+import { resolveAuditFileId } from './audit-file';
 
 import { ApiError } from '../api/errors';
 import type { AppConfig } from '../config';
@@ -159,6 +162,9 @@ export interface MemoryFileView {
   readonly lastError: string | null;
   readonly orphanFileIds: readonly string[];
   readonly sizeBytes?: number;
+  /** 上传该文件的模型端点；检察官绑在别的端点时不会带这个 file-id（跨厂商守卫）。 */
+  readonly provider?: string;
+  readonly baseUrl?: string;
 }
 
 export interface MemoryRefreshResult {
@@ -299,6 +305,10 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
     readonly modelName: string;
     readonly mode: 'byok' | 'platform';
     readonly price: PriceRule | null;
+    /** 巡检调用超时；注入网关（测试）拿不到模型配置时为 null = 用 ai-engine 默认。 */
+    readonly timeoutMs: number | null;
+    /** 该角色模型的上游端点；注入网关拿不到时为 null（未知不参与同源判断）。 */
+    readonly baseUrl: string | null;
   }
 
   /** 角色模型 → 网关 + 价目；失败返回 null（由调用方降级，不抛）。 */
@@ -312,7 +322,15 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
     if (injected !== undefined) {
       return injected === null
         ? null
-        : { gateway: injected, modelId, modelName: injected.model, mode: 'byok', price: null };
+        : {
+            gateway: injected,
+            modelId,
+            modelName: injected.model,
+            mode: 'byok',
+            price: null,
+            timeoutMs: null,
+            baseUrl: null,
+          };
     }
     if (modelId === null) return null;
     const repos = requireRepos();
@@ -330,6 +348,8 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
       modelName: chosen.config.modelName,
       mode: chosen.mode,
       price: priceRow === null ? null : priceRuleFromRow(priceRow),
+      timeoutMs: resolveAuditTimeoutMs(chosen.config.capabilities),
+      baseUrl: chosen.config.baseUrl,
     };
   }
 
@@ -499,12 +519,16 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
       lastError: state.lastError ?? null,
       orphanFileIds: state.orphanFileIds ?? [],
       ...(state.sizeBytes === undefined ? {} : { sizeBytes: state.sizeBytes }),
+      ...(state.provider === undefined ? {} : { provider: state.provider }),
+      ...(state.baseUrl === undefined ? {} : { baseUrl: state.baseUrl }),
     };
   }
 
   /** 记忆文件适配器：优先注入（测试），否则按记忆官模型配置装配 OpenAI 兼容 Files API。 */
-  async function resolveFileAdapter(modelId: string | null): Promise<MemoryFileAdapter | null> {
-    if (options.fileAdapter !== undefined) return options.fileAdapter;
+  async function resolveFileAdapter(
+    modelId: string | null,
+  ): Promise<{ readonly adapter: MemoryFileAdapter; readonly provider: string; readonly baseUrl: string } | null> {
+    if (options.fileAdapter !== undefined) return { adapter: options.fileAdapter, provider: 'injected', baseUrl: '' };
     if (modelId === null) return null;
     const candidates = await resolveChatCandidates(requireRepos(), options.vault ?? null, {
       taskType: 'memory_extract',
@@ -516,7 +540,11 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
     if (capabilities?.file_reference !== true) return null;
     const baseUrl = chosen.config.baseUrl ?? '';
     if (baseUrl.trim() === '') return null;
-    return createOpenAiCompatibleFileAdapter({ baseUrl, apiKey: chosen.apiKey });
+    return {
+      adapter: createOpenAiCompatibleFileAdapter({ baseUrl, apiKey: chosen.apiKey }),
+      provider: chosen.config.provider,
+      baseUrl,
+    };
   }
 
   async function writeAuditLog(
@@ -564,8 +592,8 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
     if (capabilities?.file_reference !== true) {
       throw new ApiError(409, 'E_PIPELINE_ROLE_MISSING', '记忆官模型缺少 file_reference 能力');
     }
-    const adapter = await resolveFileAdapter(cfg.roles.memory);
-    if (adapter === null) {
+    const owner = await resolveFileAdapter(cfg.roles.memory);
+    if (owner === null) {
       throw new ApiError(409, 'E_PIPELINE_ROLE_MISSING', '记忆官模型不可用（Key 缺失或未配置）');
     }
     const chapterStore = requireStore();
@@ -603,7 +631,7 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
     });
     const unitKey = 'memory-refresh';
     await repos.tasks.addStep({ taskId: task.id, unitKey });
-    track(runMemoryRefreshJob({ taskId: task.id, unitKey, workId, contentHash, text: prior.text, adapter }));
+    track(runMemoryRefreshJob({ taskId: task.id, unitKey, workId, contentHash, text: prior.text, owner }));
     return { taskId: task.id, deduped: false, contentHash };
   }
 
@@ -613,14 +641,14 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
     readonly workId: string;
     readonly contentHash: string;
     readonly text: string;
-    readonly adapter: MemoryFileAdapter;
+    readonly owner: { readonly adapter: MemoryFileAdapter; readonly provider: string; readonly baseUrl: string };
   }): Promise<void> {
     const repos = requireRepos();
     const state = await repos.works.getMemoryFile(input.workId).catch(() => null);
     try {
       await repos.tasks.start(input.taskId);
       await repos.tasks.startStep(input.taskId, input.unitKey);
-      const uploaded = await input.adapter.uploadFile({
+      const uploaded = await input.owner.adapter.uploadFile({
         name: `novel-${input.workId.slice(0, 8)}.txt`,
         content: input.text,
         contentHash: input.contentHash,
@@ -631,7 +659,7 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
       );
       for (const fileId of retry) {
         try {
-          await input.adapter.deleteFile(fileId);
+          await input.owner.adapter.deleteFile(fileId);
         } catch {
           orphans.push(fileId);
         }
@@ -645,6 +673,8 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
         status: 'active',
         lastError: null,
         orphanFileIds: orphans,
+        provider: input.owner.provider,
+        baseUrl: input.owner.baseUrl,
       });
       await writeAuditLog('memory_file_refresh', input.workId, {
         status: 'ok',
@@ -700,7 +730,7 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
     const state = await repos.works.getMemoryFile(workId).catch(() => null);
     if (state === null) return { deleted: true, orphans: [] };
     const cfg = await loadConfig(workId).catch(() => null);
-    const adapter = await resolveFileAdapter(cfg?.roles.memory ?? null).catch(() => null);
+    const owner = await resolveFileAdapter(cfg?.roles.memory ?? null).catch(() => null);
     const ids = [...new Set([state.fileId, ...(state.orphanFileIds ?? [])])].filter(
       (fileId) => fileId.trim() !== '',
     );
@@ -708,7 +738,7 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
       await repos.works.updateMemoryFile(workId, null);
       return { deleted: true, orphans: [] };
     }
-    if (adapter === null) {
+    if (owner === null) {
       await repos.works.updateMemoryFile(workId, {
         ...state,
         fileId: '',
@@ -723,7 +753,7 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
     const failed: string[] = [];
     for (const fileId of ids) {
       try {
-        await adapter.deleteFile(fileId);
+        await owner.adapter.deleteFile(fileId);
       } catch {
         failed.push(fileId);
       }
@@ -769,15 +799,15 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
       }
       if (state === null) return;
       const cfg = await loadConfig(workId).catch(() => null);
-      const adapter = await resolveFileAdapter(cfg?.roles.memory ?? null).catch(() => null);
+      const owner = await resolveFileAdapter(cfg?.roles.memory ?? null).catch(() => null);
       const ids = [...new Set([state.fileId, ...(state.orphanFileIds ?? [])])].filter(
         (fileId) => fileId.trim() !== '',
       );
-      if (adapter !== null) {
+      if (owner !== null) {
         const failed: string[] = [];
         for (const fileId of ids) {
           try {
-            await adapter.deleteFile(fileId);
+            await owner.adapter.deleteFile(fileId);
           } catch {
             failed.push(fileId);
           }
@@ -886,6 +916,15 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
     const book = await chapterStore
       .getBookText(input.workId, { uptoChapterNo: Math.max(0, input.chapterNo - 1) })
       .catch(() => ({ text: '', chapterNos: [] as number[], chars: 0 }));
+    // 自动记忆阶段也必须能上传：以前只有手动「刷新记忆文件」会装配适配器，
+    // 于是写完新章后 fileId 一直停在旧内容上，检察官带过去的是过期全书。
+    // 注入优先（测试），否则按记忆官配置装配同一套 OpenAI 兼容 Files API；
+    // 是否真的重传由 `memory.ts` 的 contentHash 比对决定，正文没变就不会重复上传。
+    const owner =
+      options.fileAdapter === undefined
+        ? await resolveFileAdapter(cfg.roles.memory).catch(() => null)
+        : null;
+    const adapter = options.fileAdapter ?? owner?.adapter ?? null;
     const digest = await buildDigest(input.workId, input.chapterNo);
     const estimate = estimateMemoryTokens({
       memoryContentChars: book.chars,
@@ -900,7 +939,7 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
       config: cfg,
       file,
       memoryContent: book.text === '' ? null : book.text,
-      ...(options.fileAdapter === undefined ? {} : { adapter: options.fileAdapter }),
+      ...(adapter === null ? {} : { adapter }),
       digest,
       estimatedCostMicro: costOf(resolved.price, estimate.tokensIn, estimate.tokensOut),
       ...(input.force === true ? { force: true } : {}),
@@ -916,6 +955,8 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
           status: result.file.status,
           lastError: result.file.lastError ?? null,
           orphanFileIds: [...(file?.orphanFileIds ?? []), ...result.orphanFileIds],
+          // 自动装配时登记来源端点；注入适配器（测试）不写，保持既有登记形状不变
+          ...(owner === null ? {} : { provider: owner.provider, baseUrl: owner.baseUrl }),
         })
         .catch((error: unknown) => logger.warn('记忆文件登记失败', { err: errorMessage(error) }));
     }
@@ -1042,10 +1083,26 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
       throw new ApiError(400, 'E_VALIDATION', 'toChapter 必须 ≥ fromChapter');
     }
     const book = await chapterStore
-      .getBookText(input.workId, { uptoChapterNo: toChapter, maxChars: 120_000 })
+      .getBookText(input.workId, { fromChapterNo: fromChapter, uptoChapterNo: toChapter, maxChars: 120_000 })
       .catch(() => ({ text: '', chapterNos: [] as number[], chars: 0 }));
     const chapters = sliceBook(book.text, fromChapter, toChapter);
     const memoryFile = await repos.works.getMemoryFile(input.workId).catch(() => null);
+    // 跨厂商守卫：file-id 是上传方账号内的标识。记忆官在 A 家、检察官在 B 家时，
+    // 把 A 家的 fileId 塞进 B 家的请求，每次巡检都会失败并记成 skipped——
+    // 端点不同源就不带文件，巡检退回「只看窗口」这种确实有用的形态。
+    const fileIdForAudit = resolveAuditFileId(memoryFile, resolved.baseUrl);
+    if (
+      memoryFile !== null &&
+      memoryFile.fileId.trim() !== '' &&
+      fileIdForAudit === null &&
+      resolved.baseUrl !== null
+    ) {
+      logger.warn('记忆文件与检察官端点不同源，本次巡检不带 file-id', {
+        fileProvider: memoryFile.provider ?? null,
+        fileBaseUrl: memoryFile.baseUrl ?? null,
+        auditorBaseUrl: resolved.baseUrl,
+      });
+    }
     // 约束包追溯：显式 chapterId 优先；手动巡检按 toChapter 反查该章。
     const bundleChapterId =
       input.chapterId ??
@@ -1060,10 +1117,11 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
 
     const outcome = await runFullbookAudit({
       gateway: resolved.gateway,
-      fileId: memoryFile?.fileId ?? null,
+      fileId: fileIdForAudit,
       fromChapter,
       toChapter,
       chapters,
+      ...(resolved.timeoutMs === null ? {} : { timeoutMs: resolved.timeoutMs }),
       ...(bundle === null ? {} : { constraintBundleHash: bundle.hash }),
     });
 

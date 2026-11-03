@@ -15,6 +15,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import multipart from '@fastify/multipart';
 
 import type { ArchiveInput, BibleEntity, OutlineChapterInput } from '@novel/storage';
+import type { ModelSlotSelection } from '@novel/shared-types';
 import type { AuthoringRuntime } from '../authoring/runtime';
 import {
   limitError,
@@ -57,6 +58,17 @@ function intQuery(value: unknown, field: string, fallback?: number): number | un
   if (value === undefined || value === '') return fallback;
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < 1) throw validationError(`${field} 必须是正整数`);
+  return parsed;
+}
+
+/**
+ * 分页偏移的专用校验：`offset=0` 是第一页，必须合法。
+ * 不能复用 `intQuery`——它要求 ≥1，会把前端「从 0 开始翻页」的首请求打成 400。
+ */
+function offsetQuery(value: unknown, field: string): number | undefined {
+  if (value === undefined || value === '') return undefined;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 0) throw validationError(`${field} 必须是非负整数`);
   return parsed;
 }
 
@@ -352,14 +364,14 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
   app.get('/works/:id/ref-library', async (request, reply) => {
     const query = queryOf(request);
     const limit = intQuery(query.limit, 'limit');
-    const offset = intQuery(query.offset, 'offset');
+    const offset = offsetQuery(query.offset, 'offset');
     return send(
       reply,
       request,
       await runtime.listRefLibrary(params(request).id ?? '', {
         ...(typeof query.q === 'string' ? { q: query.q } : {}),
-        ...(limit === undefined ? {} : { limit: Number(query.limit) }),
-        ...(offset === undefined ? {} : { offset: Number(query.offset) }),
+        ...(limit === undefined ? {} : { limit }),
+        ...(offset === undefined ? {} : { offset }),
       }),
     );
   });
@@ -386,6 +398,22 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
       request,
       await runtime.startRefParse(params(request).id ?? '', params(request).refId ?? ''),
       202,
+    );
+  });
+
+  // 全库素材池（不带作品上下文）：一部作品都还没有时也要能看清有多少本、都是哪些。
+  app.get('/refs', async (request, reply) => {
+    const query = queryOf(request);
+    const limit = intQuery(query.limit, 'limit');
+    const offset = offsetQuery(query.offset, 'offset');
+    return send(
+      reply,
+      request,
+      await runtime.listRefPool({
+        ...(typeof query.q === 'string' ? { q: query.q } : {}),
+        ...(limit === undefined ? {} : { limit }),
+        ...(offset === undefined ? {} : { offset }),
+      }),
     );
   });
 
@@ -626,6 +654,108 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     return send(reply, request, await runtime.regenerateOutline(params(request).id ?? ''), 202);
   });
 
+  // ── 大纲候选（参考书 + 用户提示词 → N 份候选 → 采用一份） ──────────────
+  app.post('/works/:id/outline-candidates', async (request, reply) => {
+    const body = bodyOf(request);
+    const level =
+      body.level === 'L0' || body.level === 'L1' || body.level === 'L2' ? body.level : undefined;
+    const refIds = Array.isArray(body.refIds)
+      ? body.refIds.filter((item): item is string => typeof item === 'string')
+      : Array.isArray(body.ref_ids)
+        ? body.ref_ids.filter((item): item is string => typeof item === 'string')
+        : undefined;
+    const result = await runtime.startOutlineCandidates(params(request).id ?? '', {
+      ...(level === undefined ? {} : { level }),
+      ...(typeof body.count === 'number' ? { count: body.count } : {}),
+      ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
+      ...(refIds === undefined ? {} : { refIds }),
+      ...(typeof body.baseOn === 'string' || body.baseOn === null ? { baseOn: body.baseOn } : {}),
+    });
+    return send(reply, request, result, 202);
+  });
+
+  app.get('/works/:id/outline-candidates', async (request, reply) => {
+    const query = queryOf(request);
+    const level =
+      query.level === 'L0' || query.level === 'L1' || query.level === 'L2' ? query.level : undefined;
+    const batchId =
+      typeof query.batchId === 'string'
+        ? query.batchId
+        : typeof query.batch_id === 'string'
+          ? query.batch_id
+          : undefined;
+    return send(
+      reply,
+      request,
+      await runtime.listOutlineCandidates(params(request).id ?? '', {
+        ...(level === undefined ? {} : { level }),
+        ...(batchId === undefined ? {} : { batchId }),
+      }),
+    );
+  });
+
+  app.post('/outline-candidate-batches/:id/select', async (request, reply) => {
+    const body = bodyOf(request);
+    const ordinal = Number(body.ordinal);
+    if (!Number.isInteger(ordinal) || ordinal <= 0) throw validationError('ordinal 必须是正整数');
+    return send(
+      reply,
+      request,
+      await runtime.selectOutlineCandidate(params(request).id ?? '', ordinal),
+    );
+  });
+
+  app.post('/outline-candidate-batches/:id/discard', async (request, reply) => {
+    return send(
+      reply,
+      request,
+      await runtime.discardOutlineCandidate(params(request).id ?? ''),
+    );
+  });
+
+  // ── 大纲修订（同层级按建议修改并细化；结果仍是候选，采用后才落草稿） ──────
+  app.post('/outlines/:id/refine', async (request, reply) => {
+    const body = bodyOf(request);
+    const mode =
+      body.mode === 'complete' || body.mode === 'revise' || body.mode === 'elaborate'
+        ? body.mode
+        : undefined;
+    const refIds = Array.isArray(body.refIds)
+      ? body.refIds.filter((item): item is string => typeof item === 'string')
+      : Array.isArray(body.ref_ids)
+        ? body.ref_ids.filter((item): item is string => typeof item === 'string')
+        : undefined;
+    const result = await runtime.startOutlineRefinement(params(request).id ?? '', {
+      ...(typeof body.feedback === 'string' ? { feedback: body.feedback } : {}),
+      ...(mode === undefined ? {} : { mode }),
+      ...(refIds === undefined ? {} : { refIds }),
+    });
+    return send(reply, request, result, 202);
+  });
+
+  app.get('/outlines/:id/refinements', async (request, reply) => {
+    return send(reply, request, await runtime.listOutlineRefinements(params(request).id ?? ''));
+  });
+
+  // ── 大纲展开（已确认 L0 → L1 / L1 → L2；结果仍是候选） ──────────────────
+  app.post('/outlines/:id/expand', async (request, reply) => {
+    const body = bodyOf(request);
+    const refIds = Array.isArray(body.refIds)
+      ? body.refIds.filter((item): item is string => typeof item === 'string')
+      : Array.isArray(body.ref_ids)
+        ? body.ref_ids.filter((item): item is string => typeof item === 'string')
+        : undefined;
+    const result = await runtime.startOutlineExpansion(params(request).id ?? '', {
+      ...(typeof body.feedback === 'string' ? { feedback: body.feedback } : {}),
+      ...(refIds === undefined ? {} : { refIds }),
+    });
+    return send(reply, request, result, 202);
+  });
+
+  app.get('/outlines/:id/expansions', async (request, reply) => {
+    return send(reply, request, await runtime.listOutlineExpansions(params(request).id ?? ''));
+  });
+
   // ── 改纲提案（#44 / FR-06.4：提议 → 确认 → 更新后续章纲 → 继续） ────────
   app.get('/works/:id/outline-changes', async (request, reply) => {
     const status = queryOf(request).status;
@@ -782,13 +912,22 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     return send(reply, request, await runtime.deleteModel(params(request).id ?? ''));
   });
 
-  // ── 9 类任务路由 + 价目表（S2-API-02；FR-14/22） ──────────────────────
+  // ── 任务路由 + 价目表（S2-API-02；FR-14/22） ──────────────────────
   app.get('/models/routes', async (request, reply) => {
     return send(reply, request, await runtime.listModelRoutes());
   });
 
   app.put('/models/routes', async (request, reply) => {
     return send(reply, request, await runtime.saveModelRoute(bodyOf(request)));
+  });
+
+  // ── 五槽“模型编制”（主笔/检察官/记忆/向量/重排） ──────────────────────
+  app.get('/model-slots', async (request, reply) => {
+    return send(reply, request, await runtime.getModelSlots());
+  });
+
+  app.put('/model-slots', async (request, reply) => {
+    return send(reply, request, await runtime.saveModelSlots(bodyOf(request) as ModelSlotSelection));
   });
 
   app.get('/models/prices', async (request, reply) => {

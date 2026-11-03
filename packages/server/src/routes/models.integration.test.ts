@@ -219,11 +219,11 @@ describe('S2-API-02 任务路由与价目表', () => {
     expect(list.body).not.toContain('sk-');
   });
 
-  it('GET /models/routes 返回 9 类（未配置也在列）', async () => {
+  it('GET /models/routes 返回全部任务类型（未配置也在列）', async () => {
     const listed = await app.inject({ method: 'GET', url: '/api/v1/models/routes' });
     expect(listed.statusCode).toBe(200);
     const items = (dataOf(listed) as { items: { taskType: string; configured: boolean }[] }).items;
-    expect(items).toHaveLength(9);
+    expect(items).toHaveLength(10);
     expect(items.map((item) => item.taskType)).toEqual([
       'outline',
       'chapter_write',
@@ -234,6 +234,7 @@ describe('S2-API-02 任务路由与价目表', () => {
       'memory_extract',
       'writer',
       'fullbook_audit',
+      'rerank',
     ]);
     expect(items.every((item) => item.configured === false)).toBe(true);
   });
@@ -312,5 +313,284 @@ describe('S2-API-02 任务路由与价目表', () => {
       },
     });
     expect(badWindow.statusCode).toBe(400);
+  });
+});
+
+describe('五槽模型编制 /model-slots', () => {
+  const ids: Record<string, string> = {};
+
+  async function create(payload: Record<string, unknown>): Promise<string> {
+    const saved = await app.inject({ method: 'POST', url: '/api/v1/models', payload });
+    expect(saved.statusCode).toBe(201);
+    return String(dataOf(saved).id);
+  }
+
+  it('保存五个槽位并在 GET 回读；rerank 任务路由也出现', async () => {
+    ids.writer = await create({
+      mode: 'byok',
+      provider: 'slot-test',
+      kind: 'chat',
+      modelName: 'slot-writer',
+      baseUrl: 'https://api.example.com/v1',
+      capabilities: { stream: true },
+    });
+    ids.auditor = await create({
+      mode: 'byok',
+      provider: 'slot-test',
+      kind: 'chat',
+      modelName: 'slot-auditor',
+      baseUrl: 'https://api.example.com/v1',
+      capabilities: { stream: true, json_schema: true },
+    });
+    ids.embedding = await create({
+      mode: 'byok',
+      provider: 'slot-test',
+      kind: 'embedding',
+      modelName: 'slot-embedding',
+      baseUrl: 'https://api.example.com/v1',
+      capabilities: { embedding_dim: 2560 },
+    });
+    ids.rerank = await create({
+      mode: 'byok',
+      provider: 'slot-test',
+      kind: 'rerank',
+      modelName: 'slot-rerank',
+      baseUrl: 'https://api.example.com/v1',
+    });
+
+    const saved = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/model-slots',
+      payload: {
+        writer: ids.writer,
+        auditor: ids.auditor,
+        memory: null,
+        embedding: ids.embedding,
+        rerank: ids.rerank,
+      },
+    });
+    expect(saved.statusCode).toBe(200);
+    const slots = (dataOf(saved) as { slots: Record<string, { id: string } | null> }).slots;
+    expect(slots.writer?.id).toBe(ids.writer);
+    expect(slots.auditor?.id).toBe(ids.auditor);
+    expect(slots.embedding?.id).toBe(ids.embedding);
+    expect(slots.rerank?.id).toBe(ids.rerank);
+    expect(slots.memory).toBeNull();
+
+    const listed = await app.inject({ method: 'GET', url: '/api/v1/model-slots' });
+    const read = (dataOf(listed) as { slots: Record<string, { id: string } | null> }).slots;
+    expect(read.writer?.id).toBe(ids.writer);
+    expect(read.rerank?.id).toBe(ids.rerank);
+
+    const routes = await app.inject({ method: 'GET', url: '/api/v1/models/routes' });
+    const items = (dataOf(routes) as { items: { taskType: string; configured: boolean }[] }).items;
+    const rerankRoute = items.find((item) => item.taskType === 'rerank');
+    expect(rerankRoute?.configured).toBe(true);
+  });
+
+  it('检察官绑定缺 json_schema 的模型 → 409，且其它槽位不落库', async () => {
+    const bad = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/model-slots',
+      payload: { writer: ids.writer, auditor: ids.writer },
+    });
+    expect(bad.statusCode).toBe(409);
+    const body = JSON.parse(bad.body) as { code: string };
+    expect(body.code).toBe('E_MODEL_SLOT_INVALID');
+    const listed = await app.inject({ method: 'GET', url: '/api/v1/model-slots' });
+    const slots = (dataOf(listed) as { slots: Record<string, { id: string } | null> }).slots;
+    expect(slots.auditor?.id).toBe(ids.auditor);
+  });
+
+  it('向量维度不是 2560 → 409', async () => {
+    const wrong = await create({
+      mode: 'byok',
+      provider: 'slot-test',
+      kind: 'embedding',
+      modelName: 'slot-embedding-1024',
+      baseUrl: 'https://api.example.com/v1',
+      capabilities: { embedding_dim: 1024 },
+    });
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/model-slots',
+      payload: { embedding: wrong },
+    });
+    expect(res.statusCode).toBe(409);
+    expect((JSON.parse(res.body) as { code: string }).code).toBe('E_MODEL_SLOT_INVALID');
+  });
+
+  it('解绑重排后 GET 返回 null', async () => {
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/model-slots',
+      payload: { rerank: null },
+    });
+    expect(res.statusCode).toBe(200);
+    const slots = (dataOf(res) as { slots: Record<string, { id: string } | null> }).slots;
+    expect(slots.rerank).toBeNull();
+  });
+});
+
+describe('向量换模型守卫', () => {
+  it('库里有旧模型向量时拒绝切换，并返回 E_EMBEDDING_REBUILD_REQUIRED', async () => {
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: {
+        mode: 'byok',
+        provider: 'slot-test',
+        kind: 'embedding',
+        modelName: 'slot-embedding-next',
+        baseUrl: 'https://api.example.com/v1',
+        capabilities: { embedding_dim: 2560 },
+      },
+    });
+    const nextId = String(dataOf(created).id);
+    const old = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: {
+        mode: 'byok',
+        provider: 'slot-test',
+        kind: 'embedding',
+        modelName: 'slot-embedding-old',
+        baseUrl: 'https://api.example.com/v1',
+        capabilities: { embedding_dim: 2560 },
+      },
+    });
+    const oldId = String(dataOf(old).id);
+    await app.inject({
+      method: 'PUT',
+      url: '/api/v1/model-slots',
+      payload: { embedding: oldId },
+    });
+    const vector = `[${Array.from({ length: 2560 }, () => '0').join(',')}]`;
+    await db.pool.query(
+      `INSERT INTO chunk_vec (chunk_id, embedding, model_id, dim, scope, scope_id, work_id)
+       VALUES (gen_random_uuid(), $1::halfvec, $2, 2560, 'ref', gen_random_uuid(), NULL)`,
+      [vector, oldId],
+    );
+    const refused = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/model-slots',
+      payload: { embedding: nextId },
+    });
+    expect(refused.statusCode).toBe(409);
+    expect((JSON.parse(refused.body) as { code: string }).code).toBe('E_EMBEDDING_REBUILD_REQUIRED');
+    const listed = await app.inject({ method: 'GET', url: '/api/v1/model-slots' });
+    const slots = (dataOf(listed) as { slots: Record<string, { id: string } | null> }).slots;
+    expect(slots.embedding?.id).toBe(oldId);
+  });
+
+  it('model_id 未留痕（NULL）的存量向量不再拦切换；登记过且属于另一模型才拦', async () => {
+    // 2026-10-29 真机死结：写入路径以前从不登记 model_id，全库 45669 行都是 NULL，
+    // 旧判据 `model_id IS DISTINCT FROM 新模型` 把 NULL 也算成"旧模型产物"，
+    // 于是嵌入槽位永远保存不了，并把同一次 PUT 里的重排槽位一起回滚。
+    const vector = `[${Array.from({ length: 2560 }, () => '0').join(',')}]`;
+    async function embeddingModel(name: string): Promise<string> {
+      const created = await app.inject({
+        method: 'POST',
+        url: '/api/v1/models',
+        payload: {
+          mode: 'byok',
+          provider: 'slot-test',
+          kind: 'embedding',
+          modelName: name,
+          baseUrl: 'https://api.example.com/v1',
+          capabilities: { embedding_dim: 2560 },
+        },
+      });
+      return String(dataOf(created).id);
+    }
+    const insertVector = async (modelId: string | null): Promise<void> => {
+      await db.pool.query(
+        `INSERT INTO chunk_vec (chunk_id, embedding, model_id, dim, scope, scope_id, work_id)
+         VALUES (gen_random_uuid(), $1::halfvec, $2, 2560, 'ref', gen_random_uuid(), NULL)`,
+        [vector, modelId],
+      );
+    };
+
+    await db.pool.query('DELETE FROM chunk_vec');
+    const untracked = await embeddingModel('slot-embedding-untracked');
+    await app.inject({ method: 'PUT', url: '/api/v1/model-slots', payload: { embedding: untracked } });
+    await insertVector(null);
+
+    const switched = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/model-slots',
+      payload: { embedding: await embeddingModel('slot-embedding-after-untracked') },
+    });
+    expect(switched.statusCode).toBe(200);
+
+    // 换成"登记过、确实是另一个模型"的行，守卫必须仍然拦——放开 NULL 不等于放开判据
+    const other = await embeddingModel('slot-embedding-other');
+    await db.pool.query('UPDATE chunk_vec SET model_id = $1', [other]);
+    const refused = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/model-slots',
+      payload: { embedding: await embeddingModel('slot-embedding-third') },
+    });
+    expect(refused.statusCode).toBe(409);
+    expect((JSON.parse(refused.body) as { code: string }).code).toBe('E_EMBEDDING_REBUILD_REQUIRED');
+    await db.pool.query('DELETE FROM chunk_vec');
+  });
+});
+
+describe('模型切换忙碌守卫', () => {
+  it('有 running 生成时拒绝保存槽位，并在 GET 回报 activeTasks', async () => {
+    const work = await db.pool.query<{ id: string }>(
+      `INSERT INTO works (title) VALUES ('slot-busy-work') RETURNING id`,
+    );
+    const workId = work.rows[0]?.id as string;
+    await db.pool.query(
+      `INSERT INTO generations (work_id, kind, status) VALUES ($1, 'chapter', 'running')`,
+      [workId],
+    );
+    const listed = await app.inject({ method: 'GET', url: '/api/v1/model-slots' });
+    const data = dataOf(listed) as { activeTasks: number };
+    expect(data.activeTasks).toBeGreaterThanOrEqual(1);
+    const refused = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/model-slots',
+      payload: { rerank: null },
+    });
+    expect(refused.statusCode).toBe(409);
+    expect((JSON.parse(refused.body) as { code: string }).code).toBe('E_MODEL_SWITCH_BUSY');
+    // 清理活跃任务，避免影响后续用例（同一测试文件共用 schema）。
+    await db.pool.query("UPDATE generations SET status = 'failed' WHERE work_id = $1", [workId]);
+  });
+});
+
+describe('本机模型兼容性守卫', () => {
+  it('capabilities.local.compatible=false 的模型不能绑定主笔', async () => {
+    const saved = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: {
+        mode: 'byok',
+        provider: 'llamacpp',
+        kind: 'chat',
+        modelName: 'local-incompatible-test',
+        baseUrl: 'http://127.0.0.1:8137/v1',
+        capabilities: {
+          stream: true,
+          local: {
+            runtime: 'llamacpp',
+            artifactId: 'local-incompatible-test',
+            compatible: false,
+            compatibilityNote: 'Vulkan 崩溃',
+          },
+        },
+      },
+    });
+    const id = String(dataOf(saved).id);
+    const refused = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/model-slots',
+      payload: { writer: id },
+    });
+    expect(refused.statusCode).toBe(409);
+    expect((JSON.parse(refused.body) as { code: string }).code).toBe('E_MODEL_SLOT_INVALID');
   });
 });

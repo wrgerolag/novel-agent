@@ -57,6 +57,7 @@ let memoryModeOk = true;
 let bundleChapterNo = 1;
 let memoryCalls = 0;
 let auditCalls = 0;
+let auditPrompts: string[] = [];
 let uploaded: string[] = [];
 let writerPrompts: string[] = [];
 let deleted: string[] = [];
@@ -141,6 +142,8 @@ function auditorGateway(): ChatGateway {
     ...fake,
     streamChat: async (request, onChunk) => {
       auditCalls += 1;
+      // 巡检到底看了哪些正文，只能从 ChatRequest 取证：落库的章号范围证明不了送出的文本
+      auditPrompts.push(request.messages.map((message) => message.content).join('\n'));
       return fake.streamChat(request, onChunk);
     },
   };
@@ -442,6 +445,44 @@ describe('S2-AI-06 多模型流水线', () => {
     const after = await chapters.listConsistencyIssues({ workId, detector: 'fullbook_llm' });
     expect(after.length).toBe(before + 1);
     expect(auditCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  it('长书巡检：窗口按区间取文，不退化成「把开头当当前稿」', async () => {
+    // 30 章 × 约 6.2K 字 ≈ 18.5 万字，超过巡检的 12 万字符上限。
+    // 旧实现是「先拼全书（从第 1 章往后截断）再切 [28,30]」→ 切空 → 兜底把开头 4 万字
+    // 当成当前稿送出去，于是第 20 章以后的每次巡检都在检第 1 章的内容，账面还更便宜。
+    const long = await authoring.createWork({ title: '窗口回归作品' });
+    const longId = long.work.id;
+    await authoring.putPipeline(longId, {
+      roles: { memory: null, writer: null, auditor: auditorId },
+      mode: 'per_chapter',
+      checkpointEvery: 5,
+      auditEvery: 3,
+      postAudit: false,
+      memoryCostCapMicro: '300000',
+    });
+    const pad = '雾从河面漫上石阶，林晚把信折好塞进袖口，塔影一直没有动。'.repeat(220);
+    for (let no = 1; no <= 30; no += 1) {
+      const created = await chapters.createChapter({ workId: longId, chapterNo: no });
+      const mark =
+        no === 1 ? '【开头记号·不该出现在窗口】' : no === 29 ? '【窗口内记号·必须出现】' : '';
+      await chapters.saveVersion({ chapterId: created.id, body: `${mark}${pad}`, origin: 'import' });
+    }
+
+    const promptsBefore = auditPrompts.length;
+    const outcome = (await runtime.runAudit(longId, {
+      chapterNo: 30,
+      force: true,
+      fromChapter: 28,
+      toChapter: 30,
+    })) as { ran: boolean; fromChapter: number; toChapter: number };
+
+    expect(outcome.ran).toBe(true);
+    expect(outcome.fromChapter).toBe(28);
+    expect(auditPrompts).toHaveLength(promptsBefore + 1);
+    const prompt = auditPrompts.at(-1) ?? '';
+    expect(prompt).toContain('【窗口内记号·必须出现】');
+    expect(prompt).not.toContain('【开头记号·不该出现在窗口】');
   });
 
   it('记忆文件登记：前文变化即上传；频率跳过的章不重传', async () => {

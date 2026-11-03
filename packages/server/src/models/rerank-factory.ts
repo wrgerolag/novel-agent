@@ -57,7 +57,19 @@ export async function resolveRerank(
     return byRank !== 0 ? byRank : b.priority - a.priority;
   });
 
-  const config = candidates[0] as ModelConfigRecord;
+  // 重排没有持久化数据，但仍按槽位精确选择：用户选了哪条就只调哪条，
+  // 不能因为另一条 priority 更高就静默换服务。路由存在但主模型为空 = 主动关闭重排。
+  const route = await repos.modelRoutes?.get('rerank').catch(() => null) ?? null;
+  const config =
+    route === null
+      ? candidates[0]
+      : route.primaryModelId === null
+        ? undefined
+        : candidates.find((item) => item.id === route.primaryModelId);
+  if (config === undefined) {
+    if (route !== null) options.onWarn?.('重排槽位未绑定或绑定的模型不可用，本次不重排');
+    return null;
+  }
   // Key 是可选的：本地服务没有鉴权，不能因为没 Key 就跳过
   const apiKey = vault === null ? null : await vault.get(config.id).catch(() => null);
   const candidateLimit = normalizeRerankCandidateLimit(config.capabilities?.candidateLimit);

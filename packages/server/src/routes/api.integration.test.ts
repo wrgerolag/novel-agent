@@ -498,6 +498,59 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(detachItems.some((item) => item.id === poolId)).toBe(false);
   });
 
+  it('素材池总览：GET /refs 不带作品上下文也能列全，并给向量块数与挂载着它的作品', async () => {
+    const form = multipartFile({
+      filename: 'pool-global.txt',
+      content: '第一章 全局池\n\n这本书只属于素材池，任何作品都可以来挂。\n\n第二章 共用\n\n挂上去也不重解析。',
+    });
+    const uploaded = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/refs`,
+      payload: form.payload,
+      headers: form.headers,
+    });
+    expect(uploaded.statusCode).toBe(201);
+    const poolId = (dataOf(uploaded) as { refId: string }).refId;
+    await app.inject({ method: 'POST', url: `/api/v1/works/${workId}/refs/${poolId}/parse` });
+    await runtime.drain();
+    await db.pool.query('DELETE FROM work_refs WHERE ref_id = $1', [poolId]);
+
+    // offset=0 是第一页（早先用 intQuery 校验会把它打成 400，前端按 0 起翻页就直接红）
+    const listed = await app.inject({ method: 'GET', url: '/api/v1/refs?q=pool-global&limit=100&offset=0' });
+    expect(listed.statusCode).toBe(200);
+    const globalData = dataOf(listed) as {
+      items: { id: string; status: string; wordCount: number; workCount: number; vectorChunks: number; workIds: string[] }[];
+      total: number;
+      limit: number;
+    };
+    expect(globalData.total).toBe(1);
+    expect(globalData.limit).toBe(10);
+    expect(globalData.items[0]).toMatchObject({ id: poolId, status: 'ready', workCount: 0 });
+    // 解析完成 = 向量已生成，总览页直接读这两个数
+    expect(globalData.items[0]!.vectorChunks).toBeGreaterThan(0);
+    expect(globalData.items[0]!.workIds).toEqual([]);
+
+    await app.inject({ method: 'POST', url: `/api/v1/works/${workId}/refs/attach`, payload: { ref_id: poolId } });
+    const afterAttach = await app.inject({ method: 'GET', url: '/api/v1/refs?q=pool-global' });
+    const attachedRow = (dataOf(afterAttach) as { items: { id: string; workCount: number; workIds: string[] }[] })
+      .items.find((item) => item.id === poolId);
+    expect(attachedRow).toMatchObject({ workCount: 1, workIds: [workId] });
+
+    const badLimit = await app.inject({ method: 'GET', url: '/api/v1/refs?limit=0' });
+    expect(badLimit.statusCode).toBe(400);
+    expect(errorCode(badLimit)).toBe('E_VALIDATION');
+
+    const badOffset = await app.inject({ method: 'GET', url: '/api/v1/refs?offset=-1' });
+    expect(badOffset.statusCode).toBe(400);
+    expect(errorCode(badOffset)).toBe('E_VALIDATION');
+
+    await app.inject({ method: 'POST', url: `/api/v1/works/${workId}/refs/${poolId}/detach` });
+    const gone = await app.inject({ method: 'GET', url: '/api/v1/refs?q=pool-global' });
+    expect((dataOf(gone) as { items: { workCount: number }[] }).items[0]?.workCount).toBe(0);
+    const removed = await app.inject({ method: 'DELETE', url: `/api/v1/works/${workId}/refs/${poolId}` });
+    expect(removed.statusCode).toBe(200);
+  });
+
   it('参考书参与融合：逐本开关、数量上限、参数与缺失校验', async () => {
     // 两本新书：验证「参与中」计数与上限，用例结束时删除，不影响后续检索/档案断言
     const ids: string[] = [];
