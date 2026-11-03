@@ -89,8 +89,17 @@ async function main(): Promise<void> {
   const libraryDir = join(config.dataDir, 'refs', 'library');
   await mkdir(libraryDir, { recursive: true });
 
-  const work = await sql.query('SELECT id FROM works WHERE id = $1 AND deleted_at IS NULL', [workId]);
+  // 书是库级资产，作品在这里只是 anchor（importReferenceBook 要写一条挂载行）。
+  // --attach=0 时这条挂载跑完就摘掉，所以已删除的作品行也能当 anchor：
+  // 库里一部存活作品都没有时，素材池照样进得了书。
+  const work = await sql.query<{ id: string; deleted_at: string | null }>(
+    'SELECT id, deleted_at FROM works WHERE id = $1',
+    [workId],
+  );
   if (work.rowCount === 0) throw new Error(`作品 ${workId} 不存在`);
+  if (work.rows[0]?.deleted_at !== null && attachLimit > 0) {
+    throw new Error(`作品 ${workId} 已删除，不能挂书：只入素材池请加 --attach=0`);
+  }
 
   const files: string[] = [];
   for (const dir of dirs) {

@@ -1,9 +1,17 @@
 /**
  * 价目表初始化（S2-API-02；FR-13.5「手工录入」的脚本入口）。
  *
- * **重要**：下面的单价是 2026-10 检索到的**参考值**，模型厂商调价频繁——
- * 上线/真实试运行前必须按官方定价页逐条核对，再用 `PUT /models/prices` 或本脚本更新。
+ * **重要**：下面的单价按 **2026-10-29 各厂商官方定价页**核对（智谱 docs.bigmodel.cn、
+ * 阿里云百炼 model-pricing、DeepSeek api-docs、硅基流动）。厂商调价频繁，
+ * 每次真实试运行前重新核对一遍，再用 `PUT /models/prices` 或本脚本更新。
  * `effective_from` 固定为脚本内的日期，重复执行是幂等 upsert（同一模型同一生效时间）。
+ *
+ * 两个口径限制（不是遗漏，是表结构决定的）：
+ * 1. `price_table` 一个模型只有一个单价，**不支持阶梯**。阶梯计价模型（qwen3.7-flash/plus）
+ *    按「本项目实际请求落在哪一档」取值：主笔单章 ~15K token、巡检单次 ~18K token，
+ *    都在最低档；一旦把全书正文塞进单次请求（>32K/>256K）单价会跳档，账面于是**低估**成本。
+ * 2. 价目按 `model_name` 精确匹配（大小写、连字符都算），填错不报错、只是成本恒为 0。
+ *    模型名以厂商 API 的 `model` 字段为准：智谱是小写 `glm-5.3`，阿里是 `qwen3.7-flash`。
  *
  * 用法：`pnpm prices:seed --target=test`（默认 test；dev 需显式 `--target=dev`）
  */
@@ -15,37 +23,74 @@ import { Pool } from 'pg';
 
 import { parseTarget, resolveTargetUrl, targetDatabaseName } from './lib/db-target';
 
+/** DeepSeek 峰谷：工作日 9–12、14–18 单价翻倍（官方页明示，其余时段为闲时价）。 */
+const DEEPSEEK_PEAK_WINDOWS = [
+  { days: [1, 2, 3, 4, 5], start: '09:00', end: '12:00', multiplier: 2 },
+  { days: [1, 2, 3, 4, 5], start: '14:00', end: '18:00', multiplier: 2 },
+] as const;
+
 /** 参考价（微元 / 每百万 token；1 元 = 1,000,000 微元）。 */
 const REFERENCE_PRICES = [
   {
-    modelName: 'deepseek-chat',
-    inputPer1mMicro: 2_000_000n, // 2.00 元 / 百万输入
-    outputPer1mMicro: 8_000_000n, // 8.00 元 / 百万输出
-    cacheHitInputPer1mMicro: 500_000n, // 0.50 元 / 百万（缓存命中）
-    peakMultiplier: 2,
-    windows: [
-      { days: [1, 2, 3, 4, 5], start: '09:00', end: '12:00', multiplier: 2 },
-      { days: [1, 2, 3, 4, 5], start: '14:00', end: '18:00', multiplier: 2 },
-      { start: '00:30', end: '08:30', multiplier: 0.5 },
-    ],
-  },
-  {
+    // 官方在售档：输入未命中 1 / 命中 0.02 / 输出 4（高峰 ×2）；1M 上下文
     modelName: 'deepseek-flash',
-    inputPer1mMicro: 500_000n,
-    outputPer1mMicro: 2_000_000n,
-    cacheHitInputPer1mMicro: 100_000n,
+    inputPer1mMicro: 1_000_000n,
+    outputPer1mMicro: 4_000_000n,
+    cacheHitInputPer1mMicro: 20_000n,
     peakMultiplier: 2,
-    windows: [
-      { days: [1, 2, 3, 4, 5], start: '09:00', end: '12:00', multiplier: 2 },
-      { days: [1, 2, 3, 4, 5], start: '14:00', end: '18:00', multiplier: 2 },
-      { start: '00:30', end: '08:30', multiplier: 0.5 },
-    ],
+    windows: DEEPSEEK_PEAK_WINDOWS,
   },
   {
+    // 官方在售档：输入未命中 4.5 / 命中 0.15 / 输出 13.5（高峰 ×2）；替代已下架的 deepseek-chat
+    modelName: 'deepseek-v4-pro',
+    inputPer1mMicro: 4_500_000n,
+    outputPer1mMicro: 13_500_000n,
+    cacheHitInputPer1mMicro: 150_000n,
+    peakMultiplier: 2,
+    windows: DEEPSEEK_PEAK_WINDOWS,
+  },
+  {
+    // 记忆官/全书巡检默认：平档，无上下文缓存（file-id 上传免费，但每次调用全文计入输入）
     modelName: 'qwen-long',
     inputPer1mMicro: 500_000n,
     outputPer1mMicro: 2_000_000n,
     cacheHitInputPer1mMicro: null,
+    peakMultiplier: 1,
+    windows: [],
+  },
+  {
+    // 巡检官/主笔兜底首选：最低档（输入 ≤32K）；跳档见文件头限制 1
+    modelName: 'qwen3.7-flash',
+    inputPer1mMicro: 200_000n,
+    outputPer1mMicro: 800_000n,
+    cacheHitInputPer1mMicro: 40_000n,
+    peakMultiplier: 1,
+    windows: [],
+  },
+  {
+    // 主笔备档：最低档（输入 ≤256K）为 2/8，256K 以上跳到 6/24。命中价官方页未单列 → 留空不猜
+    modelName: 'qwen3.7-plus',
+    inputPer1mMicro: 2_000_000n,
+    outputPer1mMicro: 8_000_000n,
+    cacheHitInputPer1mMicro: null,
+    peakMultiplier: 1,
+    windows: [],
+  },
+  {
+    // 主笔主选（文笔档）：输入 8 / 缓存命中 2 / 输出 28，1M 上下文；智谱另有缓存存储费
+    modelName: 'glm-5.3',
+    inputPer1mMicro: 8_000_000n,
+    outputPer1mMicro: 28_000_000n,
+    cacheHitInputPer1mMicro: 2_000_000n,
+    peakMultiplier: 1,
+    windows: [],
+  },
+  {
+    // 巡检官默认：主笔的 1/10 价，1M 上下文 + 原生 JSON 训练，输出量小所以绝对额极低
+    modelName: 'glm-5.3-flash',
+    inputPer1mMicro: 800_000n,
+    outputPer1mMicro: 2_800_000n,
+    cacheHitInputPer1mMicro: 230_000n,
     peakMultiplier: 1,
     windows: [],
   },

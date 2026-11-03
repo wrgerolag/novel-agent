@@ -35,6 +35,7 @@
     "ops:embed-versions": "tsx ops/embed-versions.ts",
     "ops:embed-all-refs": "tsx ops/embed-all-refs.ts",
     "ops:reparse-refs": "tsx ops/reparse-refs.ts",
+    "ops:refs-tidy": "tsx ops/refs-tidy.ts",
     "bench:rerank": "tsx ops/bench-rerank.ts",
     "verify": "depcruise --config .dependency-cruiser.cjs --output-type err packages apps",
     "db:verify-schema": "tsx ops/verify-schema.ts",

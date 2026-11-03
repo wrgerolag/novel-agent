@@ -33,8 +33,8 @@ interface CheckResult {
   readonly detail: string;
 }
 
-/** 表数口径：56 张业务表 + `schema_migrations` 账本（0024 增 `work_refs`，55 → 56 业务）。 */
-const EXPECTED_TABLES = 57;
+/** 表数口径：57 张业务表 + `schema_migrations` 账本（0024 增 `work_refs`，0032 增 `outline_candidate_batches`）。 */
+const EXPECTED_TABLES = 58;
 
 const results: CheckResult[] = [];
 function record(id: string, name: string, pass: boolean, detail: string): void {
@@ -147,7 +147,7 @@ async function main(): Promise<void> {
 
     // ── ② 表数（54 业务表 + schema_migrations 账本）──
     const tables = await countTables(pool);
-    record('②', `表数 = ${EXPECTED_TABLES}（56 业务表 + schema_migrations）`, tables === EXPECTED_TABLES, `information_schema 计数=${tables}（已排除 __drizzle_migrations）`);
+    record('②', `表数 = ${EXPECTED_TABLES}（57 业务表 + schema_migrations）`, tables === EXPECTED_TABLES, `information_schema 计数=${tables}（已排除 __drizzle_migrations）`);
 
     // ── ③ 索引逐条比对 ──
     const hnsw = await indexDef(pool, 'chunk_vec_hnsw');
