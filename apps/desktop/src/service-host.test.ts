@@ -7,7 +7,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { parseDoctorSnapshot } from './service-host';
+import { parseDoctorSnapshot, splitLogLines } from './service-host';
 
 const item = (name: string, status: string): { name: string; status: string } => ({ name, status });
 
@@ -52,5 +52,33 @@ describe('parseDoctorSnapshot', () => {
       overall: 'ok',
       failingItems: [],
     });
+  });
+});
+
+describe('splitLogLines（服务输出按行转发）', () => {
+  it('整行全部转出，缓冲区不残留', () => {
+    const r = splitLogLines('{"level":"info","msg":"配置就绪"}\n第二行\n');
+    expect(r.lines).toEqual(['{"level":"info","msg":"配置就绪"}', '第二行']);
+    expect(r.rest).toBe('');
+  });
+
+  it('一条日志被拆成两个 chunk：半行留在缓冲区，拼完才成行', () => {
+    const first = splitLogLines('{"level":"info","ms');
+    expect(first.lines).toEqual([]);
+    expect(first.rest).toBe('{"level":"info","ms');
+    const second = splitLogLines(`${first.rest}g":"让嵌入让位"}\n`);
+    expect(second.lines).toEqual(['{"level":"info","msg":"让嵌入让位"}']);
+    expect(second.rest).toBe('');
+  });
+
+  it('空行与纯空白行丢掉（uvicorn/tqdm 的刷新会把日志冲成空白）', () => {
+    const r = splitLogLines('第一行\n\n   \n\r\n第二行\n');
+    expect(r.lines).toEqual(['第一行', '第二行']);
+  });
+
+  it('完全没有换行时整段都是半行，不抢跑印出半截', () => {
+    const r = splitLogLines('还没写完的一行');
+    expect(r.lines).toEqual([]);
+    expect(r.rest).toBe('还没写完的一行');
   });
 });

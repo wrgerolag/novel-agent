@@ -107,6 +107,17 @@ function probeHttp(port: number, timeoutMs = 1_500): Promise<boolean> {
   });
 }
 
+/**
+ * 把子进程输出按行切开：末尾没有换行的那一段是**半行**，要留在缓冲区等下一个 chunk。
+ * 一条 JSON 日志被拆成两个 chunk 时，若不这么处理就会印成两行看不懂的垃圾。
+ * 空行丢掉（uvicorn/tqdm 之类的刷新会连发空行，原先把日志冲成一屏空白）。
+ */
+export function splitLogLines(buffer: string): { readonly lines: readonly string[]; readonly rest: string } {
+  const parts = buffer.split(/\r?\n/u);
+  const rest = parts.pop() ?? '';
+  return { lines: parts.map((line) => line.trim()).filter((line) => line !== ''), rest };
+}
+
 async function pickPort(candidates: readonly number[]): Promise<number> {
   for (const port of candidates) {
     // 能探测到 HTTP 说明被占；探测不通再看 TCP 是否可绑（用 server 会与 probeHttp 重叠，简化：绑一次）
@@ -129,6 +140,18 @@ export async function startService(options: ServiceHostOptions): Promise<Service
   const port = await pickPort(options.portCandidates ?? DEFAULT_PORTS);
 
   let output = '';
+  /**
+   * 服务子进程的输出**以前只攒在内存里**（`readLog` 只在启动失败页露一次），
+   * 于是运行期那些要紧的说明——比如「抽取开始前把嵌入模型让开显存」——作者永远看不到。
+   * 现在按行转出去；攒内存的行为原样保留，失败页还要靠它拼最后 600 字。
+   */
+  const emitLines = (buffer: string): string => {
+    const { lines, rest } = splitLogLines(buffer);
+    for (const line of lines) log(`[service] ${line}`);
+    return rest;
+  };
+  let stdoutPending = '';
+  let stderrPending = '';
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     // 桌面版没有 .env：config.ts 的必填键在这里逐项给全（测试/端到端地址与主库同源）。
@@ -156,10 +179,14 @@ export async function startService(options: ServiceHostOptions): Promise<Service
     windowsHide: true,
   });
   child.stdout?.on('data', (chunk: Buffer) => {
-    output += chunk.toString('utf8');
+    const text = chunk.toString('utf8');
+    output += text;
+    stdoutPending = emitLines(stdoutPending + text);
   });
   child.stderr?.on('data', (chunk: Buffer) => {
-    output += chunk.toString('utf8');
+    const text = chunk.toString('utf8');
+    output += text;
+    stderrPending = emitLines(stderrPending + text);
   });
 
   const startedAt = Date.now();
