@@ -46,6 +46,9 @@ export const L4_CHAPTER_TEMPLATE = `任务：写{{chapterTitle}}（第{{chapterN
 export type L4TaskKind =
   | 'chapter_draft'
   | 'outline'
+  | 'outline_candidates'
+  | 'outline_refine'
+  | 'outline_expand'
   | 'continuation'
   | 'rewrite'
   | 'polish'
@@ -71,6 +74,84 @@ export const L4_OUTLINE_TEMPLATE_V2 = `任务：为作品《{{workTitle}}》生�
 若 {{level}} 为 L0，payload 还必须含 genre/theme/centralConflict/ending/pov/pacing/lengthTarget/mainCharacters/worldHook/sellingPoint。
 上一章末尾：{{previousHook}}
 只输出 JSON：{"payload":{...},"chapters":[...]}，不写正文。`;
+
+/**
+ * 大纲候选模板（v1）：一次生成一份候选，由上层换角度重复调用。
+ *
+ * 关键口径：
+ * - 用户提示词优先级最高；
+ * - 参考书只提供结构/人物功能/世界规则与文风特征，禁止照搬情节、专名与原句；
+ * - L2 的章数由上层按 L1 卷界计算后传入，模板不自行猜。
+ */
+export const L4_OUTLINE_CANDIDATES_TEMPLATE_V1 = `任务：为作品《{{workTitle}}》生成 {{level}} 级大纲候选（第 {{candidateNo}}/{{candidateCount}} 个，策略：{{angle}}）。
+用户创作提示词（最高优先级）：
+{{userBrief}}
+
+参考书资料（只借鉴结构、人物功能、世界规则与文风特征；不得照搬原书情节、专名或原句）：
+{{referenceDigest}}
+
+参考书片段（只作结构与氛围参考，不得整段复写）：
+{{referenceExcerpts}}
+
+上一级已确认大纲（必须在其框架内展开；无则写“无”）：
+{{parentOutline}}
+
+输出要求：
+- 只输出 JSON：{"payload":{...},"chapters":[...]}，不写解释或 Markdown 围栏。
+- L0：payload 必须含 genre/theme/centralConflict/ending/pov/pacing/lengthTarget/mainCharacters/worldHook/sellingPoint；chapters 输出 []。
+- L1：payload 必须含 volumes（数组，每卷含 no/title/coreEvent/chapterFrom/chapterTo/goal）；chapters 输出 []。
+- L2（仅当层级为 L2 时执行本行）：chapters 输出 {{chapterCount}} 章，每章含 chapterNo/title/events/infoGain/hook/function/wordTarget；payload 输出 {}。
+- 人物与专名必须属于本作品；本候选的结构差异：{{angleDirective}}`;
+
+/**
+ * 大纲修订模板（v1）：同一层级内按用户建议修改并细化；输出完整 JSON，不是 diff。
+ */
+export const L4_OUTLINE_REFINE_TEMPLATE_V1 = `任务：修改并细化作品《{{workTitle}}》的 {{level}} 级大纲。
+工作模式：{{mode}}（{{modeDirective}}）
+用户修改建议（必须逐条落实；若与已确认事实冲突，在 warnings 中说明）：
+{{feedback}}
+
+当前大纲（JSON，必须作为修改基线）：
+{{currentOutline}}
+
+参考书资料（只借鉴结构、人物功能、世界规则；不得照搬情节、专名或原句）：
+{{referenceDigest}}
+
+参考书片段（只作结构与氛围参考，不得整段复写）：
+{{referenceExcerpts}}
+
+上一级已确认大纲（若有，必须遵守）：
+{{parentOutline}}
+
+输出要求：
+- 只输出 JSON：{"payload":{...},"chapters":[...],"warnings":["..."]}，不写解释或 Markdown 围栏。
+- 保持 {{level}} 级 schema：L0 十字段；L1 volumes（每卷含 no/title/coreEvent/chapterFrom/chapterTo/goal）；L2 chapters（含 chapterNo/title/events/infoGain/hook/function/wordTarget）。
+- 输出必须是完整大纲，不是 diff；未要求改变的内容保持原样。
+- 不得擅自新增主要人物、改变结局方向或删除既有伏笔；确实需要时写入 warnings。
+- 只补全模式只填缺失/空字段；按建议修改模式做最小改动；修改并细化模式在建议范围内补足可执行细节。`;
+
+/**
+ * 大纲展开模板（v1）：把已确认的 L0 展开为 L1、L1 展开为 L2；输出完整目标层级 JSON。
+ */
+export const L4_OUTLINE_EXPAND_TEMPLATE_V1 = `任务：把作品《{{workTitle}}》的 {{sourceLevel}} 大纲展开为 {{targetLevel}} 大纲。
+用户补充建议（优先落实；没有则按上级大纲自然展开）：
+{{feedback}}
+
+上级大纲（JSON，必须遵守；人物、已定事实、结局方向以其为准）：
+{{sourceOutline}}
+
+参考书资料（只借鉴结构、人物功能、世界规则；不得照搬情节、专名或原句）：
+{{referenceDigest}}
+
+参考书片段（只作结构与氛围参考，不得整段复写）：
+{{referenceExcerpts}}
+
+输出要求：
+- 只输出 JSON：{"payload":{...},"chapters":[...],"warnings":["..."]}，不写解释或 Markdown 围栏。
+- 若 targetLevel 为 L1：payload 必须含 volumes（数组，每卷含 no/title/coreEvent/chapterFrom/chapterTo/goal）；chapters 输出 []。
+- 若 targetLevel 为 L2：chapters 输出 {{chapterCount}} 章，每章含 chapterNo/title/events/infoGain/hook/function/wordTarget；payload 输出 {}。
+- 不得新增主要人物、改变结局方向或删除上级已有关键事件/伏笔；确实需要时写入 warnings。
+- 输出必须是完整目标层级大纲，不是 diff。`;
 
 /**
  * 批次 3.3：续写 v2——不再只喂 `tail`，而是「前情摘要 + 这场戏要改变什么 + 下一拍 + 尾巴」。
@@ -131,6 +212,27 @@ export const BUILT_IN_L4_TASK_TEMPLATES: Readonly<Record<L4TaskKind, L4TaskTempl
     taskKind: 'outline',
     versionId: 'builtin-l4-outline-v2',
     content: L4_OUTLINE_TEMPLATE_V2,
+    cacheable: false,
+    jsonSchemaBound: false,
+  },
+  outline_candidates: {
+    taskKind: 'outline_candidates',
+    versionId: 'builtin-l4-outline-candidates-v1',
+    content: L4_OUTLINE_CANDIDATES_TEMPLATE_V1,
+    cacheable: false,
+    jsonSchemaBound: false,
+  },
+  outline_refine: {
+    taskKind: 'outline_refine',
+    versionId: 'builtin-l4-outline-refine-v1',
+    content: L4_OUTLINE_REFINE_TEMPLATE_V1,
+    cacheable: false,
+    jsonSchemaBound: false,
+  },
+  outline_expand: {
+    taskKind: 'outline_expand',
+    versionId: 'builtin-l4-outline-expand-v1',
+    content: L4_OUTLINE_EXPAND_TEMPLATE_V1,
     cacheable: false,
     jsonSchemaBound: false,
   },

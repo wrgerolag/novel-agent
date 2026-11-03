@@ -68,6 +68,146 @@ export function defaultEmbeddingTimeoutMs(baseUrl: string): number {
 }
 
 /**
+ * 取 baseUrl 的「端点原点」：只保留协议 + 主机 + 端口（不比路径、不比大小写）。
+ * 解析不出来（手填裸主机）就按字面小写返回，保证比较永远有一个稳定值。
+ */
+export function baseUrlOrigin(baseUrl: string | null | undefined): string | null {
+  const value = (baseUrl ?? '').trim();
+  if (value === '') return null;
+  try {
+    const url = new URL(value);
+    // `new URL('localhost:8080')` 会把 `localhost` 当成协议、主机为空，
+    // 那样两台不同的本机服务会被判成同一个原点 → 主机为空时按字面比。
+    if (url.hostname === '') return value.toLowerCase();
+    return `${url.protocol}//${url.host}`.toLowerCase();
+  } catch {
+    return value.toLowerCase();
+  }
+}
+
+/**
+ * 两个 baseUrl 是否同一端点。
+ *
+ * 用途是跨厂商 file-id 守卫：记忆文件是「某个厂商账号下的文件」，检察官配到另一家时，
+ * 把 fileId 带过去必然无效（每次巡检白跑一次）。
+ * 任一侧为空 → 判为同源：老数据没登记过端点、测试注入的网关没有 baseUrl，
+ * 都不能因为「不知道」就把功能关掉。同主机不同路径（如 `/compatible-mode/v1` 与别的前缀）
+ * 仍算同源——账号维度上它们就是同一家。
+ */
+export function sameBaseUrlOrigin(
+  left: string | null | undefined,
+  right: string | null | undefined,
+): boolean {
+  const a = baseUrlOrigin(left);
+  const b = baseUrlOrigin(right);
+  if (a === null || b === null) return true;
+  return a === b;
+}
+
+/**
+ * 参考书库的文件名规则（内容寻址 + 人眼可读）。
+ *
+ * 为什么要有这一层：书一律复制进 `<数据目录>/refs/library` 是既有行为，
+ * 但文件名当初直接取 `randomUUID()`，于是 74 本 58 MB 的书在磁盘上是一堆
+ * `803760d5-….txt`——书在项目里，作者却没法从文件名认出哪本是哪本。
+ * 改成 `书名-<内容哈希前8位>.<扩展名>`：同书名不同内容不撞车，
+ * 同一本书重复导入必然得到同一个文件名（哈希相同），去重语义不变。
+ */
+export type RefFileFormat = 'txt' | 'docx' | 'epub';
+
+/** Windows 不允许出现在文件名里的字符（`\ / : * ? " < > |`）、POSIX 的 `/`，外加控制符。 */
+const REF_NAME_ILLEGAL = /[<>:"/\\|?*\u0000-\u001F]/gu;
+
+/** 书名 → 文件名主干：清洗非法字符、压扁空白、去尾部的点与空格、限 60 字。 */
+export function refTitleSlug(title: string): string {
+  const cleaned = title
+    .replace(REF_NAME_ILLEGAL, '')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .replace(/[. ]+$/u, '');
+  const cut = Array.from(cleaned).slice(0, 60).join('').replace(/[. ]+$/u, '');
+  return cut === '' ? '参考书' : cut;
+}
+
+export function refFileNameFor(input: {
+  readonly title: string;
+  readonly fileHash: string;
+  readonly format: RefFileFormat;
+}): string {
+  const hash = /^[0-9a-f]{8,}$/u.test(input.fileHash) ? input.fileHash.slice(0, 8) : 'unknown';
+  return `${refTitleSlug(input.title)}-${hash}.${input.format}`;
+}
+
+/** 改名计划的最小输入（不碰磁盘，好测）。 */
+export interface RefTidyRow {
+  readonly id: string;
+  readonly title: string;
+  readonly filePath: string;
+  readonly fileHash: string;
+  readonly format: string;
+}
+
+export interface RefTidyPlan {
+  readonly renames: readonly { readonly id: string; readonly from: string; readonly to: string }[];
+  readonly alreadyTidy: readonly string[];
+  /** 目标名被两本书同时想要：整本跳过不动，交给人看。 */
+  readonly conflicts: readonly { readonly id: string; readonly to: string; readonly reason: string }[];
+}
+
+/**
+ * 生成「UUID 文件名 → 可读文件名」的改名计划（纯函数）。
+ *
+ * 目录前缀按各行自己的路径取（Windows 反斜杠、POSIX 正斜杠都支持），
+ * 未知格式或路径里没有文件名的行进 conflicts——宁可不改，也不要改坏。
+ */
+export function planRefTidy(rows: readonly RefTidyRow[]): RefTidyPlan {
+  interface Candidate {
+    readonly id: string;
+    readonly from: string;
+    readonly to: string;
+  }
+  const candidates: Candidate[] = [];
+  const conflicts: { id: string; to: string; reason: string }[] = [];
+  const alreadyTidy: string[] = [];
+  for (const row of rows) {
+    const format = row.format === 'txt' || row.format === 'docx' || row.format === 'epub' ? row.format : null;
+    if (format === null) {
+      conflicts.push({ id: row.id, to: row.filePath, reason: `未知格式 ${row.format}` });
+      continue;
+    }
+    const separator = Math.max(row.filePath.lastIndexOf('/'), row.filePath.lastIndexOf('\\'));
+    if (separator < 0) {
+      conflicts.push({ id: row.id, to: row.filePath, reason: '路径里没有文件名' });
+      continue;
+    }
+    const to = `${row.filePath.slice(0, separator + 1)}${refFileNameFor({ title: row.title, fileHash: row.fileHash, format })}`;
+    if (to === row.filePath) {
+      alreadyTidy.push(row.id);
+      continue;
+    }
+    candidates.push({ id: row.id, from: row.filePath, to });
+  }
+  // 同一目标名被多本书想要（书名清洗后同名 + 内容不同才走到这一步）：整组都不动，交给人看
+  const byTarget = new Map<string, Candidate[]>();
+  for (const item of candidates) {
+    const key = item.to.toLowerCase();
+    byTarget.set(key, [...(byTarget.get(key) ?? []), item]);
+  }
+  const renames: Candidate[] = [];
+  for (const group of byTarget.values()) {
+    if (group.length === 1) {
+      renames.push(group[0]!);
+      continue;
+    }
+    for (const item of group) {
+      conflicts.push({ id: item.id, to: item.to, reason: `目标名被 ${String(group.length)} 本书同时想要` });
+    }
+  }
+  renames.sort((left, right) => left.to.localeCompare(right.to, 'zh-CN'));
+  return { renames, alreadyTidy, conflicts };
+}
+
+/**
  * 上下文窗口缺省值（token）。与 `ai-engine/context/budget.ts` 的 `REFERENCE_BASE_WINDOW` 同值：
  * 那个是「预算比例的缩放基准」，这个是「模型没声明时的兜底窗口」，两者别混用。
  */
@@ -206,6 +346,20 @@ export function normalizeSampling(
 }
 
 /**
+ * 生成类任务的采样口径：在路由参数之上把 `think`（思考开关）缺省为 `off`。
+ * 网关只读 `delta.content`（正文增量），带 think 模板的模型一开思考，整份结果就可能只出现在
+ * `reasoning_content`（思考通道）里——实测云端 `glm-5.3` 一次候选生成三份全部
+ * 「正文为空 + 6919/6276 字思考」，大纲候选与档案抽取都因此整单失败。
+ * 作者在路由里显式写 `think: 'on'` 时不改其行为。
+ */
+export function resolveChatSampling(
+  raw: Readonly<Record<string, unknown> | null | undefined>,
+): ChatSampling {
+  const { sampling } = normalizeSampling(raw);
+  return sampling.think === undefined ? { ...sampling, think: 'off' } : sampling;
+}
+
+/**
  * 上下文 manifest 的段类型白名单（架构 §9.6 / UI-05「会发送哪些内容」同源）。
  * AI-05 组装器与设置页都从这里取，禁止各写一份。
  */
@@ -289,7 +443,132 @@ export const GENRE_TEMPLATES: readonly GenreTemplate[] = [
     taboos: '不混用后世词汇；不拿现代价值观直接评判古人',
     imitationStrength: 'medium',
   },
+  {
+    id: 'xuanhuan',
+    label: '玄幻 · 升级流',
+    genre: '玄幻',
+    pov: '第三人称限知',
+    lengthTarget: 1_200_000,
+    audience: '追境界跃迁与热血冲突的长篇读者',
+    taboos: '不写无代价变强；不让对手降智送经验',
+    imitationStrength: 'heavy',
+  },
+  {
+    id: 'xianxia',
+    label: '仙侠 · 修真',
+    genre: '仙侠',
+    pov: '第三人称限知',
+    lengthTarget: 1_000_000,
+    audience: '吃境界体系与道韵笔法的读者',
+    taboos: '境界名不堆成无人能懂的黑话；法术不留无代价白嫖',
+    imitationStrength: 'heavy',
+  },
+  {
+    id: 'beast',
+    label: '御兽 · 契约',
+    genre: '御兽',
+    pov: '第三人称限知',
+    lengthTarget: 900_000,
+    audience: '喜欢伙伴养成、图鉴收集与对战推演的读者',
+    taboos: '兽伴不当只会卖萌的背景板；契约规则不中途改口',
+    imitationStrength: 'medium',
+  },
+  {
+    id: 'infinite',
+    label: '无限流 · 副本',
+    genre: '无限流',
+    pov: '第三人称限知',
+    lengthTarget: 800_000,
+    audience: '爱规则解谜与团队博弈的读者',
+    taboos: '副本规则不自相矛盾；通关不靠主角光环硬撑',
+    imitationStrength: 'medium',
+  },
+  {
+    id: 'apocalypse',
+    label: '末世 · 求生',
+    genre: '末世',
+    pov: '第一人称',
+    lengthTarget: 700_000,
+    audience: '看资源管理与人性压力的读者',
+    taboos: '物资不凭空出现；幸存者不做无动机背景板',
+    imitationStrength: 'medium',
+  },
+  {
+    id: 'romance',
+    label: '言情 · 现代',
+    genre: '言情',
+    pov: '第三人称限知',
+    lengthTarget: 400_000,
+    audience: '要情感浓度与人物成长的读者',
+    taboos: '不靠误会硬推剧情；不把恋爱写成价值观说教',
+    imitationStrength: 'light',
+  },
+  {
+    id: 'game',
+    label: '游戏 · 竞技',
+    genre: '游戏',
+    pov: '第三人称全知',
+    lengthTarget: 600_000,
+    audience: '电竞粉与操作流读者',
+    taboos: '不用解说式术语堆砌；数值设定不前后不一',
+    imitationStrength: 'medium',
+  },
+  {
+    id: 'court',
+    label: '权谋 · 朝堂',
+    genre: '权谋',
+    pov: '第三人称全知',
+    lengthTarget: 1_000_000,
+    audience: '看布局、反杀与人心推演的读者',
+    taboos: '计谋不靠对手降智成立；人物动机不随剧情漂移',
+    imitationStrength: 'heavy',
+  },
+  {
+    id: 'era',
+    label: '年代 · 种田',
+    genre: '年代',
+    pov: '第三人称限知',
+    lengthTarget: 500_000,
+    audience: '要生活质感与慢热经营的读者',
+    taboos: '不脱离时代生产力开挂；家长里短不写成流水账',
+    imitationStrength: 'light',
+  },
+  {
+    id: 'matriarchy',
+    label: '女尊 · 男频',
+    genre: '女尊',
+    pov: '第三人称限知',
+    lengthTarget: 1_000_000,
+    audience: '男频读者：看性别秩序倒置下的权力与情感张力',
+    taboos: '性别秩序不一章一变；男性角色要有自己的动作线，不做纯工具人',
+    imitationStrength: 'medium',
+  },
+  {
+    id: 'wuxia',
+    label: '古代武侠 · 江湖',
+    genre: '武侠',
+    pov: '第三人称限知',
+    lengthTarget: 800_000,
+    audience: '看江湖规矩、招式路数与恩怨情仇的读者',
+    taboos: '武功不凭空跃升；江湖规矩与门派设定不随剧情改口',
+    imitationStrength: 'medium',
+  },
+  {
+    id: 'gaowu',
+    label: '高武 · 力量体系',
+    genre: '高武',
+    pov: '第三人称限知',
+    lengthTarget: 1_200_000,
+    audience: '看战力分层、越级战斗与体系推演的读者',
+    taboos: '战力数值前后矛盾；越级不靠对手集体失智',
+    imitationStrength: 'heavy',
+  },
 ] as const;
+
+/** 模板里出现过的题材，供「类型」输入框做候选（模板增删时这里自动跟着变）。 */
+export const TEMPLATE_GENRES: readonly string[] = Array.from(
+  new Set(GENRE_TEMPLATES.map((item) => item.genre)),
+);
 
 /** 由模板生成澄清环节的预填文本（FR-03 的五问里可确定的四项）。 */
 export function genreTemplatePrompt(template: GenreTemplate): string {
@@ -306,8 +585,10 @@ export const WORD_COUNT_UNIT_VERSION = 'cjk-v1' as const;
 export type WordCountUnitVersion = typeof WORD_COUNT_UNIT_VERSION;
 
 /**
- * 模型任务类型（S2-API-02，9 类；PRD FR-14 / FR-22）。
+ * 模型任务类型（S2-API-02；PRD FR-14 / FR-22）。
  * 每类可在 `model_routes` 配置主模型 + 备用模型，未配置时按 `model_configs.priority` 兜底。
+ *
+ * `rerank` 不是生成任务：它只承载“当前选中的重排模型”这一槽位，不写 usage_ledger。
  */
 export const MODEL_TASK_TYPES = [
   'outline',
@@ -319,6 +600,7 @@ export const MODEL_TASK_TYPES = [
   'memory_extract',
   'writer',
   'fullbook_audit',
+  'rerank',
 ] as const;
 
 export type ModelTaskType = (typeof MODEL_TASK_TYPES)[number];
@@ -333,9 +615,10 @@ export const MODEL_TASK_LABELS: Readonly<Record<ModelTaskType, string>> = {
   memory_extract: '记忆',
   writer: '主笔',
   fullbook_audit: '巡检',
+  rerank: '重排',
 };
 
-/** 任务类型 → 计量角色（usage_ledger.role 只有三值，PRD §9.4）。 */
+/** 任务类型 → 计量角色（usage_ledger.role 只有三值，PRD §9.4；rerank 不记账）。 */
 export const MODEL_TASK_ROLE: Readonly<Record<ModelTaskType, 'memory' | 'writer' | 'auditor'>> = {
   outline: 'writer',
   chapter_write: 'writer',
@@ -346,6 +629,7 @@ export const MODEL_TASK_ROLE: Readonly<Record<ModelTaskType, 'memory' | 'writer'
   memory_extract: 'memory',
   writer: 'writer',
   fullbook_audit: 'auditor',
+  rerank: 'writer',
 };
 
 /** 未配置路由时的同类别名（避免「写作」配了、「主笔」没配就掉到全局优先级）。 */
@@ -359,7 +643,60 @@ export const MODEL_TASK_ALIASES: Readonly<Record<ModelTaskType, readonly ModelTa
   memory_extract: [],
   writer: ['chapter_write'],
   fullbook_audit: ['consistency_check'],
+  rerank: [],
 };
+
+/**
+ * 用户可见的“模型编制”槽位。
+ * 槽位是选择的唯一真源；每个槽位映射到一条 `model_routes`。
+ * 记忆官暂不开放本机模型：它需要 file_reference，而 llama.cpp 没有这条能力。
+ */
+export const MODEL_SLOT_TYPES = ['writer', 'auditor', 'memory', 'embedding', 'rerank'] as const;
+
+export type ModelSlotType = (typeof MODEL_SLOT_TYPES)[number];
+
+export const MODEL_SLOT_LABELS: Readonly<Record<ModelSlotType, string>> = {
+  writer: '主笔',
+  auditor: '检察官（巡检）',
+  memory: '记忆官',
+  embedding: '向量（嵌入）',
+  rerank: '重排',
+};
+
+export const MODEL_SLOT_TASKS: Readonly<Record<ModelSlotType, ModelTaskType>> = {
+  writer: 'writer',
+  auditor: 'fullbook_audit',
+  memory: 'memory_extract',
+  embedding: 'embedding',
+  rerank: 'rerank',
+};
+
+/** 槽位要求的模型类型。 */
+export const MODEL_SLOT_KIND: Readonly<Record<ModelSlotType, 'chat' | 'embedding' | 'rerank'>> = {
+  writer: 'chat',
+  auditor: 'chat',
+  memory: 'chat',
+  embedding: 'embedding',
+  rerank: 'rerank',
+};
+
+/** 槽位要求的能力位；缺失时保存直接报 409，不在生成时才失败。 */
+export const MODEL_SLOT_REQUIRED_CAPABILITIES: Readonly<Record<ModelSlotType, readonly string[]>> = {
+  writer: ['stream'],
+  auditor: ['json_schema'],
+  memory: ['file_reference', 'json_schema'],
+  embedding: [],
+  rerank: [],
+};
+
+/** 槽位选择提交体；`null` 表示解绑（主笔解绑后无法生成）。 */
+export interface ModelSlotSelection {
+  readonly writer?: string | null;
+  readonly auditor?: string | null;
+  readonly memory?: string | null;
+  readonly embedding?: string | null;
+  readonly rerank?: string | null;
+}
 
 /* ------------------------------------------------------------------ *
  * 桌面壳契约（preload 注入的 `window.novelDesktop` 所见）
@@ -423,10 +760,79 @@ export interface DesktopInfo {
   readonly rerank?: DesktopRerankStatus | null;
   /** 本机主笔状态；缺省或 `null` = 还没跑过这一步。 */
   readonly writer?: DesktopWriterStatus | null;
+  /** 本机发现的 GGUF 对话模型（未安装的不会出现在这里）。 */
+  readonly localModels?: readonly DesktopLocalModel[] | null;
+  /** 本机运行时状态（对话/嵌入/重排各一条，未启动也在列）。 */
+  readonly modelRuntimes?: readonly DesktopModelRuntimeStatus[] | null;
+  /** 正在应用模型编制时为 true；界面据此禁用重复提交。 */
+  readonly modelRuntimeBusy?: boolean;
+}
+
+export type DesktopModelCensorship = 'censored' | 'uncensored' | 'unknown';
+
+/** 本机 GGUF 对话模型目录项；路径只在桌面壳内使用，不写入服务端数据库。 */
+export interface DesktopLocalModel {
+  readonly artifactId: string;
+  readonly displayName: string;
+  readonly path: string;
+  readonly sizeBytes: number;
+  readonly contextWindow: number;
+  readonly estimatedRamMb: number;
+  /** 是否实测支持 JSON Schema（检察官槽位需要）。未知为 false，宁可不放行。 */
+  readonly jsonSchema: boolean;
+  /** 选型排序用的质量分（0–100）与等级。 */
+  readonly qualityScore: number;
+  readonly qualityLabel: string;
+  readonly qualityNote: string;
+  readonly censorship: DesktopModelCensorship;
+  /** 当前 llama.cpp/Vulkan 组合是否可用；false 时 UI 禁用该选项。 */
+  readonly compatible: boolean;
+  readonly compatibilityNote: string;
+  readonly note: string;
+}
+
+export type DesktopModelRuntimeKind = 'local-chat' | 'local-embedding' | 'local-rerank';
+
+export type DesktopModelRuntimeState =
+  | 'stopped'
+  | 'starting'
+  | 'ready'
+  | 'stopping'
+  | 'failed'
+  /** 端口上已有别人起的服务：复用，但本应用不负责停止。 */
+  | 'external';
+
+export interface DesktopModelRuntimeStatus {
+  readonly key: string;
+  readonly kind: DesktopModelRuntimeKind;
+  readonly model: string;
+  readonly baseUrl: string;
+  readonly state: DesktopModelRuntimeState;
+  /** 只有本应用拉起的进程才允许停止。 */
+  readonly owned: boolean;
+  readonly pid: number | null;
+  readonly note: string;
+  readonly startedAt: string | null;
+}
+
+export interface DesktopModelApplyResult {
+  readonly ok: boolean;
+  readonly message: string;
+  readonly runtimes: readonly DesktopModelRuntimeStatus[];
+  /** 应用前预检发现的冲突；为空才允许真正启停。 */
+  readonly conflicts: readonly string[];
 }
 
 /** 与 `desktop-runtime` 的 `LocalVectorStatus.state` 同集合；`probing` 是「正在确认」的中间态。 */
-export type DesktopVectorState = 'probing' | 'ready' | 'model_missing' | 'not_installed' | 'failed';
+export type DesktopVectorState =
+  | 'probing'
+  | 'starting'
+  | 'ready'
+  | 'model_missing'
+  | 'not_installed'
+  | 'failed'
+  | 'stopped'
+  | 'cloud';
 
 export interface DesktopVectorStatus {
   readonly state: DesktopVectorState;
@@ -440,7 +846,15 @@ export interface DesktopVectorStatus {
 
 /** 本机重排服务（`ops/rerank-server.py`）的状态；缺席时检索回落 RRF，不报错。 */
 export interface DesktopRerankStatus {
-  readonly state: 'ready' | 'not_installed' | 'deps_missing' | 'weights_missing' | 'failed';
+  readonly state:
+    | 'starting'
+    | 'ready'
+    | 'not_installed'
+    | 'deps_missing'
+    | 'weights_missing'
+    | 'failed'
+    | 'stopped'
+    | 'cloud';
   readonly model: string;
   readonly baseUrl: string;
   readonly note: string;
@@ -453,12 +867,21 @@ export interface DesktopRerankStatus {
  * `not_configured` 是常态：需要 `NOVEL_LLAMA_SERVER` 与 `NOVEL_LLAMA_MODEL` 两个环境变量指路。
  */
 export interface DesktopWriterStatus {
-  readonly state: 'ready' | 'not_configured' | 'exe_missing' | 'model_missing' | 'failed';
+  readonly state:
+    | 'ready'
+    | 'starting'
+    | 'not_configured'
+    | 'exe_missing'
+    | 'model_missing'
+    | 'failed'
+    | 'stopped'
+    | 'cloud';
   readonly model: string;
   readonly baseUrl: string;
   readonly note: string;
   /** 本次由本应用拉起——只有自己起的才允许本应用停。 */
   readonly startedByUs: boolean;
+  readonly pid: number | null;
 }
 
 /** 可改的桌面偏好项（设置页只暴露这两条，其余走首启）。 */

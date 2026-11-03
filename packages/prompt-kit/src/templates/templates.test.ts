@@ -12,6 +12,9 @@ import {
   BUILT_IN_TEMPLATES,
   L1_SYSTEM_TEMPLATE,
   L4_CHAPTER_TEMPLATE,
+  L4_OUTLINE_CANDIDATES_TEMPLATE_V1,
+  L4_OUTLINE_EXPAND_TEMPLATE_V1,
+  L4_OUTLINE_REFINE_TEMPLATE_V1,
   L5_NEGATIVE_ITEMS,
   L5_VARIANT_COUNTS,
   negativeListForWorkSetting,
@@ -35,9 +38,12 @@ describe('L1–L5 内置模板', () => {
     expect(BUILT_IN_TEMPLATES.L4.cacheable).toBe(false);
   });
 
-  it('L4 任务模板集含 8 类，记忆/巡检/导入体检绑定 JSON Schema', () => {
-    expect(Object.keys(BUILT_IN_L4_TASK_TEMPLATES)).toHaveLength(8);
+  it('L4 任务模板集含 11 类，记忆/巡检/导入体检绑定 JSON Schema', () => {
+    expect(Object.keys(BUILT_IN_L4_TASK_TEMPLATES)).toHaveLength(11);
     expect(BUILT_IN_L4_TASK_TEMPLATES.chapter_draft.jsonSchemaBound).toBe(false);
+    expect(BUILT_IN_L4_TASK_TEMPLATES.outline_candidates.jsonSchemaBound).toBe(false);
+    expect(BUILT_IN_L4_TASK_TEMPLATES.outline_refine.jsonSchemaBound).toBe(false);
+    expect(BUILT_IN_L4_TASK_TEMPLATES.outline_expand.jsonSchemaBound).toBe(false);
     expect(BUILT_IN_L4_TASK_TEMPLATES.memory_extract.jsonSchemaBound).toBe(true);
     expect(BUILT_IN_L4_TASK_TEMPLATES.fullbook_audit.jsonSchemaBound).toBe(true);
     expect(BUILT_IN_L4_TASK_TEMPLATES.import_check.jsonSchemaBound).toBe(true);
@@ -72,6 +78,66 @@ describe('模板渲染', () => {
     expect(content).toContain('3000');
     expect(content).toContain('沈砚在桥下等人');
     expect(content).toContain('结构');
+  });
+
+  it('大纲修订模板渲染出当前大纲、建议、模式与参考书', () => {
+    const content = renderTemplate(L4_OUTLINE_REFINE_TEMPLATE_V1, {
+      workTitle: '记忆档案馆',
+      level: 'L0',
+      mode: '按建议修改',
+      modeDirective: '只改建议涉及的部分',
+      feedback: '主题改得更冷峻',
+      currentOutline: '{"payload":{"theme":"记忆"}}',
+      referenceDigest: '参考书甲：档案员视角',
+      referenceExcerpts: '片段一',
+      parentOutline: '（无）',
+    });
+    expect(content).toContain('记忆档案馆');
+    expect(content).toContain('按建议修改');
+    expect(content).toContain('主题改得更冷峻');
+    expect(content).toContain('参考书甲');
+    expect(content).toContain('当前大纲');
+  });
+
+  it('大纲展开模板渲染出上级大纲、目标层级与补充建议', () => {
+    const content = renderTemplate(L4_OUTLINE_EXPAND_TEMPLATE_V1, {
+      workTitle: '记忆档案馆',
+      sourceLevel: 'L0',
+      targetLevel: 'L1',
+      feedback: '先交代档案馆规则',
+      sourceOutline: '{"payload":{"theme":"记忆"}}',
+      referenceDigest: '参考书甲：档案员视角',
+      referenceExcerpts: '片段一',
+      chapterCount: 24,
+    });
+    expect(content).toContain('记忆档案馆');
+    expect(content).toContain('L0');
+    expect(content).toContain('L1');
+    expect(content).toContain('先交代档案馆规则');
+    expect(content).toContain('参考书甲');
+    expect(content).toContain('24 章');
+  });
+
+  it('大纲候选模板渲染出提示词、参考书、上级大纲与候选策略', () => {
+    const content = renderTemplate(L4_OUTLINE_CANDIDATES_TEMPLATE_V1, {
+      workTitle: '记忆档案馆',
+      level: 'L0',
+      candidateNo: 2,
+      candidateCount: 3,
+      angle: '冲突前置',
+      angleDirective: '尽早引爆核心冲突',
+      userBrief: '写一个档案员追查记忆的故事',
+      referenceDigest: '参考书甲：档案员视角',
+      referenceExcerpts: '片段一',
+      parentOutline: '（无）',
+      chapterCount: 0,
+    });
+    expect(content).toContain('记忆档案馆');
+    expect(content).toContain('冲突前置');
+    expect(content).toContain('写一个档案员追查记忆的故事');
+    expect(content).toContain('参考书甲');
+    expect(content).toContain('L0');
+    expect(content.length).toBeLessThan(2_000);
   });
 });
 
