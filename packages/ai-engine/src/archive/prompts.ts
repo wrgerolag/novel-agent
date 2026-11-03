@@ -47,7 +47,8 @@ export const ARCHIVE_SYSTEM_PROMPT = `你是长篇小说档案抽取器。任务
 2. 同一人物多次出现只输出一条，别名放进 aliases。
 3. 关系必须用 characters 中出现过的正式姓名；不确定的关系不要写。
 4. **文风部分禁止复述情节、角色名、专名与具体事件**；只描述语言层面的可执行特征。
-5. style 若本章样本不足（例如只有几百字），可以返回 null。`;
+5. style 若本章样本不足（例如只有几百字），可以返回 null。
+6. **禁止省略**：每个字段都要写出完整值或 null；不允许用 "..."、"…"、"等等"、"其余略" 之类占位符代替内容，也不允许因为太长就少写几个数组元素——省略一行会让整份 JSON 语法不合法，本章档案直接作废。`;
 
 export function buildArchiveUserPrompt(input: {
   readonly chapterNo: number;

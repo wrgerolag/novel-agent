@@ -1,11 +1,18 @@
 /**
- * 全书巡检（S2-AI-06）：成功解析 / JSON 非法 / 45s 超时（用小超时模拟）都不影响章节。
+ * 全书巡检（S2-AI-06）：成功解析 / JSON 非法 / 超时（用小超时模拟）都不影响章节，
+ * 以及巡检超时怎么从模型配置推导。
  */
 import { describe, expect, it } from 'vitest';
 
 import { createFakeGateway } from '../gateway/fake-provider';
 import type { ChatGateway } from '../gateway/types';
-import { runFullbookAudit } from './audit';
+import {
+  AUDIT_TIMEOUT_MAX_MS,
+  AUDIT_TIMEOUT_MIN_MS,
+  DEFAULT_AUDIT_TIMEOUT_MS,
+  resolveAuditTimeoutMs,
+  runFullbookAudit,
+} from './audit';
 
 const ISSUES = {
   issues: [
@@ -77,5 +84,26 @@ describe('runFullbookAudit', () => {
     const result = await runFullbookAudit({ gateway, ...BASE });
     expect(result.status).toBe('skipped');
     expect(result.errorCode).toBe('E_AUDIT_SKIPPED');
+  });
+});
+
+describe('resolveAuditTimeoutMs', () => {
+  it('没配 timeout_ms 时仍是 45s（云端快模型行为不变）', () => {
+    expect(resolveAuditTimeoutMs(null)).toBe(DEFAULT_AUDIT_TIMEOUT_MS);
+    expect(resolveAuditTimeoutMs(undefined)).toBe(DEFAULT_AUDIT_TIMEOUT_MS);
+    expect(resolveAuditTimeoutMs({ json_schema: true })).toBe(DEFAULT_AUDIT_TIMEOUT_MS);
+    // 坏值不等于「配过」：字符串/0/负数/NaN 一律回落默认，而不是拿 NaN 去比时间
+    expect(resolveAuditTimeoutMs({ timeout_ms: '120000' })).toBe(DEFAULT_AUDIT_TIMEOUT_MS);
+    expect(resolveAuditTimeoutMs({ timeout_ms: 0 })).toBe(DEFAULT_AUDIT_TIMEOUT_MS);
+    expect(resolveAuditTimeoutMs({ timeout_ms: -5_000 })).toBe(DEFAULT_AUDIT_TIMEOUT_MS);
+    expect(resolveAuditTimeoutMs({ timeout_ms: Number.NaN })).toBe(DEFAULT_AUDIT_TIMEOUT_MS);
+  });
+
+  it('配了就按模型自己的调用预算走，并夹在 [10s, 10min]', () => {
+    expect(resolveAuditTimeoutMs({ timeout_ms: 120_000 })).toBe(120_000);
+    expect(resolveAuditTimeoutMs({ timeout_ms: 3_000 })).toBe(AUDIT_TIMEOUT_MIN_MS);
+    // 本机主笔/巡检共用一条路由，配置可能给到 1 小时；巡检不该吊后台任务那么久
+    expect(resolveAuditTimeoutMs({ timeout_ms: 3_600_000 })).toBe(AUDIT_TIMEOUT_MAX_MS);
+    expect(resolveAuditTimeoutMs({ timeout_ms: 90_500.7 })).toBe(90_500);
   });
 });

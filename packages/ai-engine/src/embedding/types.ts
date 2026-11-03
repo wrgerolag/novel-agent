@@ -17,6 +17,12 @@ export interface EmbeddingResult {
 export interface EmbeddingProvider {
   readonly provider: string;
   readonly model: string;
+  /**
+   * 生成这批向量的 `model_configs.id`，落进 `chunk_vec.model_id`。
+   * 换嵌入模型时"旧向量不可比"的判据全靠它；不登记就永远分不清是谁生成的，
+   * 切换守卫会把全库向量一律当成旧模型产物（2026-10-29 真机就是这个死结）。
+   */
+  readonly modelId?: string | null;
   /** 输出维度（必须等于 schema_meta.vector_dim，落库前会三向校验）。 */
   readonly dim: number;
   /** 顺序与入参一一对应；空输入返回空数组。 */

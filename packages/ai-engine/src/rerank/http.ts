@@ -5,7 +5,8 @@
  * `(query, document)` 对、输出是**分数**，与「把文本映射成向量」没有任何共同语义。
  * 混在一起会让「换嵌入模型」变成「换掉整条召回链路」。
  *
- * 协议：TEI / Cohere / Jina 都提供 `POST {baseUrl}/rerank`，只是响应壳不同，
+ * 协议：TEI / Cohere / Jina / 硅基流动提供 `POST {baseUrl}/rerank`，百炼的 OpenAI 兼容重排
+ * 是复数 `{baseUrl}/reranks`，请求体都是平铺的 `query/documents/top_n`，只是响应壳不同，
  * 这里统一成 `RerankCandidate[]`（`index` 指向输入 documents 的下标）。
  */
 'use strict';
@@ -58,10 +59,16 @@ export class RerankError extends Error {
   }
 }
 
-/** `http://x:8080` → `http://x:8080/rerank`；已带 `/rerank` 则不重复拼。 */
+/**
+ * `http://x:8080` → `http://x:8080/rerank`；已带 `/rerank` 或 `/reranks` 则原样用。
+ *
+ * 复数不是笔误：百炼的 OpenAI 兼容重排在 `/compatible-api/v1/reranks`，
+ * 而 TEI/Cohere/硅基流动都是单数 `/rerank`。只认单数时，填百炼地址会被拼成
+ * `/reranks/rerank` → 404 → 走「重排失败静默回落 RRF」那条路，表现是"重排好像没生效"。
+ */
 export function rerankEndpoint(baseUrl: string): string {
   const trimmed = baseUrl.trim().replace(/\/+$/u, '');
-  return trimmed.endsWith('/rerank') ? trimmed : `${trimmed}/rerank`;
+  return /\/reranks?$/u.test(trimmed) ? trimmed : `${trimmed}/rerank`;
 }
 
 /** 兼容 TEI（数组）/ Cohere、Jina（`{results}`）/ 部分网关（`{data}`）三种响应壳。 */

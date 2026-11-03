@@ -52,6 +52,8 @@ export function createEmbeddingProviderFromConfig(
     apiKey,
     model: config.modelName,
     provider: config.provider,
+    // 来源模型 id 随 provider 一起走，调用方不可能"忘了传"——向量行的可追溯性靠这一个字段
+    modelId: config.id,
     dim: options.dim ?? dimFromCapabilities(config),
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
     ...(options.fetchStub === undefined ? {} : { fetchStub: options.fetchStub }),

@@ -4,8 +4,8 @@
  * 与单章校验的区别：巡检读**全书 file-id + 当前稿**，找跨章语义矛盾（人物/时间线/伏笔/大纲），
  * 输出 `detector='fullbook_llm'` 的 issues；**不改变章节状态**。
  *
- * 失败策略：45s 超时 / JSON 非法 / 模型报错 → `skipped`（上层 warning `E_AUDIT_SKIPPED`），
- * 绝不阻塞采纳、绝不抛错。
+ * 失败策略：超时（默认 45s，可按该模型 `capabilities.timeout_ms` 放宽）/ JSON 非法 / 模型报错
+ * → `skipped`（上层 warning `E_AUDIT_SKIPPED`），绝不阻塞采纳、绝不抛错。
  */
 'use strict';
 
@@ -15,6 +15,25 @@ import type { ChatGateway } from '../gateway/types';
 
 export const AUDIT_DETECTOR_VERSION = 'fullbook-llm-v1';
 export const DEFAULT_AUDIT_TIMEOUT_MS = 45_000;
+/** 巡检超时下界：低于这个值基本等于没跑（连首字都等不到）。 */
+export const AUDIT_TIMEOUT_MIN_MS = 10_000;
+/** 上界 10 分钟：模型侧 `timeout_ms` 可以给到 1 小时（本机主笔共用同一条路由），但巡检不该吊一个后台任务那么久。 */
+export const AUDIT_TIMEOUT_MAX_MS = 600_000;
+
+/**
+ * 巡检超时读该模型的 `capabilities.timeout_ms`（与 chat 网关、嵌入、重排同一把尺子）。
+ * 之前 45s 是写死的：慢模型或长输入的巡检必然被掐，而超时分支把 usage 记成 0，
+ * 账面上"这次没花钱"，云端却可能已经按输入计费——成本看板于是系统性少记巡检。
+ * 没显式配置时仍用 45s 默认，云端快模型的行为不变。
+ */
+export function resolveAuditTimeoutMs(capabilities: unknown): number {
+  const raw =
+    typeof capabilities === 'object' && capabilities !== null
+      ? (capabilities as Record<string, unknown>)['timeout_ms']
+      : undefined;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return DEFAULT_AUDIT_TIMEOUT_MS;
+  return Math.min(AUDIT_TIMEOUT_MAX_MS, Math.max(AUDIT_TIMEOUT_MIN_MS, Math.floor(raw)));
+}
 
 export const auditIssueSchema = z
   .strictObject({

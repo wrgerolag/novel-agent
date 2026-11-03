@@ -32,6 +32,17 @@ describe('重排提供方', () => {
     expect(rerankEndpoint('https://api.example.com/v1')).toBe('https://api.example.com/v1/rerank');
   });
 
+  it('复数端点原样保留（百炼 OpenAI 兼容是 /reranks，拼成 /reranks/rerank 会 404）', () => {
+    expect(rerankEndpoint('https://ws-1.cn-beijing.maas.aliyuncs.com/compatible-api/v1/reranks')).toBe(
+      'https://ws-1.cn-beijing.maas.aliyuncs.com/compatible-api/v1/reranks',
+    );
+    expect(rerankEndpoint('https://ws-1.cn-beijing.maas.aliyuncs.com/compatible-api/v1/reranks/')).toBe(
+      'https://ws-1.cn-beijing.maas.aliyuncs.com/compatible-api/v1/reranks',
+    );
+    // 只认结尾这一段：路径里别的 reranks 字样不能被当成端点
+    expect(rerankEndpoint('https://x.example/api/reranks/v1')).toBe('https://x.example/api/reranks/v1/rerank');
+  });
+
   it('三种响应壳都能解析，且结果统一按分数降序', () => {
     // TEI：裸数组
     expect(parseRerankResponse([{ index: 0, score: 0.2 }, { index: 2, score: 0.9 }])).toEqual([

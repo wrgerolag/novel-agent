@@ -165,6 +165,18 @@ describe('③ 配置装配守卫', () => {
     expect(provider.model).toBe('text-embedding-3-small');
   });
 
+  it('provider 带上配置行 id：向量行才有来源可查（换模型的守卫靠它）', () => {
+    expect(createEmbeddingProviderFromConfig(base, 'sk-test').modelId).toBe('cfg-1');
+    expect(
+      createOpenAiCompatibleEmbeddingProvider({
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk',
+        model: 'm',
+        dim: 4,
+      }).modelId ?? null,
+    ).toBeNull();
+  });
+
   it('kind=chat → E_EMBEDDING_MISSING', () => {
     expect(() =>
       createEmbeddingProviderFromConfig({ ...base, kind: 'chat' }, 'sk-test'),

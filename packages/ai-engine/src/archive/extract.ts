@@ -3,9 +3,12 @@
  *
  * 行为：
  * - 逐章调用；单章超长时按段落切成多段（同一章号）；
- * - 每段解析失败重试 `retries` 次（默认 1）；仍失败 → 整章 skipped，**不入累计结果**
- *   （不产出脏数据），但保留收据回答「哪一章没抽出来」；
+ * - 每段解析失败重试 `retries` 次（默认 1）；仍失败 → 整章 **failed**（不是「跳过」），
+ *   **不入累计结果**（不产出脏数据），但保留收据回答「哪一章没抽出来」；
+ * - 连续 `UPSTREAM_OUTAGE_CHAPTER_LIMIT` 章都撞上上游不可用类错误 → 熔断收尾（`outage`），
+ *   剩下的章节不写收据，等模型服务回来后由续跑重抽；
  * - 每章产出效果收据（A-10）：attempts/items/tokens/duration/errorCode；
+ * - 每次调用带输出上限（`archiveMaxTokensFor`），不传则模型能一直吐到网关掐断；
  * - 文风数值指标本地计算，不让模型编数字。
  */
 'use strict';
@@ -13,18 +16,64 @@
 import { finalizeStyle, mergeExtraction } from './merge';
 import { parseArchiveJson } from './parse';
 import { ARCHIVE_SYSTEM_PROMPT, buildArchiveUserPrompt } from './prompts';
+import { resolveChatSampling, type ChatSampling } from '@novel/shared-types';
 import {
   EMPTY_EXTRACTION,
   type ArchiveExtraction,
   type ExtractArchiveOptions,
   type ExtractArchiveResult,
   type ExtractionChapter,
+  type ExtractionOutage,
   type ExtractionStepReceipt,
 } from './types';
 
 function codeOf(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === 'string' && code !== '' ? code : 'E_ARCHIVE_CALL';
+}
+
+/**
+ * 「上游不可用」类错误码：服务没起、被掐断、限流、空正文。
+ * 它们的共同点是**换一章也一样死**——所以用来做熔断计数；
+ * 而 `E_ARCHIVE_PARSE`（模型胡写）只说明这一章不行，不该把整批停掉。
+ */
+const UPSTREAM_OUTAGE_CODES: readonly string[] = [
+  'E_UPSTREAM',
+  'E_MODEL_TIMEOUT',
+  'E_STREAM_TRUNCATED',
+  'E_EMPTY_BODY',
+  'E_RATE_LIMIT',
+];
+
+/** 连续几章撞上上游故障就熔断：2 章可能巧合，3 章是服务倒了。 */
+export const UPSTREAM_OUTAGE_CHAPTER_LIMIT = 3;
+
+export function isUpstreamOutageCode(code: string | null | undefined): boolean {
+  return code !== null && code !== undefined && UPSTREAM_OUTAGE_CODES.includes(code);
+}
+
+/**
+ * 单次调用的输出上限（token）。
+ * 实测本机档案链路：2517 字一章产 2033 token、2562 字一章产 3307 token（0.81–1.29 token/字），
+ * 按最坏值 1.29 再留 24% 余量取 1.6。不传这个字段时输出长度完全由模型自己决定，
+ * 一章能吐到超时（60 秒）而被掐断，重试再吃一遍时间——上限把「无限啰嗦」变成可预期的秒数。
+ * 8192 封顶是因为再大的档案 JSON 已经超出单章信息量，只会是模型在复读。
+ */
+export function archiveMaxTokensFor(segmentChars: number): number {
+  if (!Number.isFinite(segmentChars) || segmentChars <= 0) return 1024;
+  return Math.min(8192, Math.max(1024, Math.ceil(segmentChars * 1.6)));
+}
+
+/**
+ * 档案抽取的采样参数：沿用主笔的「路由参数 → `normalizeSampling`」口径，但 `think`（思考开关）缺省 `off`。
+ * 网关只读 `delta.content`（正文增量），带 think 模板的模型一旦开思考，整份档案 JSON 可能全躲在思考块里——
+ * 同一路由实测「正文为空 + 9916 字思考内容」，显式关思考后同一章立刻返回 1039 字可解析正文。
+ * 作者在路由里显式写了 `think: 'on'` 时尊重其选择，不硬编码覆盖。
+ */
+export function archiveSampling(
+  rawRouteParams: Readonly<Record<string, unknown> | null | undefined>,
+): ChatSampling {
+  return resolveChatSampling(rawRouteParams);
 }
 
 /** 按段落边界切段；单段仍超限时硬切。 */
@@ -64,8 +113,16 @@ export async function extractArchive(options: ExtractArchiveOptions): Promise<Ex
   const receipts: ExtractionStepReceipt[] = [];
   const skipped: number[] = [];
   let styleSamples = '';
+  let aborted = false;
+  let outage: ExtractionOutage | null = null;
+  let outageStreak = 0;
+  const outageChapters: number[] = [];
 
   for (const chapter of options.chapters) {
+    if (await options.isAborted?.()) {
+      aborted = true;
+      break;
+    }
     const startedAt = Date.now();
     const receiptBase = { refId: chapter.refId, chapterNo: chapter.chapterNo };
     if (chapter.body.trim() === '') {
@@ -114,6 +171,8 @@ export async function extractArchive(options: ExtractArchiveOptions): Promise<Ex
               },
             ],
             temperature,
+            maxTokens: archiveMaxTokensFor(segment.length),
+            ...(options.sampling === undefined ? {} : { sampling: options.sampling }),
           });
           tokensIn += result.usage.tokensIn;
           tokensOut += result.usage.tokensOut;
@@ -140,12 +199,10 @@ export async function extractArchive(options: ExtractArchiveOptions): Promise<Ex
 
     if (ok) {
       extraction = mergeExtraction(extraction, chapterAcc);
-    } else {
-      skipped.push(chapter.chapterNo);
     }
     const receipt: ExtractionStepReceipt = {
       ...receiptBase,
-      status: ok ? 'done' : 'skipped',
+      status: ok ? 'done' : 'failed',
       attempts,
       characters: ok ? chapterAcc.characters.length : 0,
       relations: ok ? chapterAcc.relations.length : 0,
@@ -158,12 +215,27 @@ export async function extractArchive(options: ExtractArchiveOptions): Promise<Ex
     };
     receipts.push(receipt);
     await options.onStep?.(receipt);
+
+    if (ok || !isUpstreamOutageCode(receipt.errorCode)) {
+      // 抽成功、或失败原因只属于这一章（模型胡写 JSON）：熔断计数清零。
+      outageStreak = 0;
+      outageChapters.length = 0;
+      continue;
+    }
+    outageStreak += 1;
+    outageChapters.push(chapter.chapterNo);
+    if (outageStreak >= UPSTREAM_OUTAGE_CHAPTER_LIMIT) {
+      outage = { code: receipt.errorCode ?? 'E_ARCHIVE_CALL', chapters: [...outageChapters] };
+      break;
+    }
   }
 
   return {
     extraction: { ...extraction, style: finalizeStyle(extraction.style, styleSamples) },
     receipts,
     skippedChapters: skipped,
+    aborted,
+    outage,
   };
 }
 

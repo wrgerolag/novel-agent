@@ -7,6 +7,7 @@
  */
 'use strict';
 
+import type { ChatSampling } from '@novel/shared-types';
 import type { ChatGateway } from '../gateway/types';
 
 export interface ExtractedCharacter {
@@ -92,13 +93,40 @@ export interface ExtractArchiveOptions {
   readonly temperature?: number;
   /** 解析失败重试次数（默认 1，即最多 2 次）。 */
   readonly retries?: number;
+  /**
+   * 采样旋钮（`top_p` / 重复惩罚 / 种子 / `think` 思考开关）。
+   * 不传等于「按模型默认」，而带 think 模板的模型默认开思考时正文会整段躲在思考块里
+   * （网关只取 `delta.content`）——调用方应传 `archiveSampling(路由参数)`，它把 `think` 缺省为 `off`。
+   */
+  readonly sampling?: ChatSampling;
+  /**
+   * 协作式中止：每章开始前查一次。作者点「取消抽取」是要停花钱的，
+   * 而一本书动辄几百章、单章一分多钟——不查就等于收据上的 `cancelled` 只是个标签，
+   * 执行器照样把整批跑完。中止时**不给本章写收据**：本章仍是「没抽过」，续跑会重抽它。
+   */
+  readonly isAborted?: () => boolean | Promise<boolean>;
   readonly onStep?: (receipt: ExtractionStepReceipt) => void | Promise<void>;
 }
 
 export interface ExtractArchiveResult {
   readonly extraction: ArchiveExtraction;
   readonly receipts: readonly ExtractionStepReceipt[];
+  /** 空正文（物理没法抽）的章号；解析/调用失败不算跳过，算失败。 */
   readonly skippedChapters: readonly number[];
+  /** 抽到一半被中止（作者取消）：调用方据此把运行落账为失败而不是完成。 */
+  readonly aborted: boolean;
+  /**
+   * 上游倒了（连续多章撞上不可用类错误）：本批提前收工，剩下的章节**不写收据**，
+   * 所以下次续跑会把它们重抽。不拦的话，一章 3 毫秒的失败会把整批记成「跳过」并让任务显示完成。
+   */
+  readonly outage: ExtractionOutage | null;
+}
+
+export interface ExtractionOutage {
+  /** 触发熔断的错误码（`E_UPSTREAM` / `E_MODEL_TIMEOUT` / …）。 */
+  readonly code: string;
+  /** 连续撞上上游故障的章号（熔断那一刻的那一段）。 */
+  readonly chapters: readonly number[];
 }
 
 export const EMPTY_EXTRACTION: ArchiveExtraction = {

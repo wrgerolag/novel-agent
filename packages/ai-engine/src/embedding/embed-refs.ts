@@ -137,7 +137,7 @@ export async function embedRefChunks(
         // 共享素材池：参考书向量不归属任何作品（chunk_vec.work_id = NULL）
         workId: null,
         embedding: result.vectors[index] ?? [],
-        modelId: options.modelId ?? null,
+        modelId: options.modelId ?? options.provider.modelId ?? null,
       }));
 
       const writeStart = Date.now();

@@ -303,9 +303,12 @@ export type {
 } from './pipeline/memory';
 export {
   AUDIT_DETECTOR_VERSION,
+  AUDIT_TIMEOUT_MAX_MS,
+  AUDIT_TIMEOUT_MIN_MS,
   DEFAULT_AUDIT_TIMEOUT_MS,
   auditIssueSchema,
   auditResultSchema,
+  resolveAuditTimeoutMs,
   runFullbookAudit,
 } from './pipeline/audit';
 export type { AuditIssue, FullbookAuditInput, FullbookAuditResult } from './pipeline/audit';
@@ -357,7 +360,7 @@ export type { BudgetAction, BudgetLevel, BudgetSnapshot } from './policies/budge
 export type { DomainId, PromptLayer, RepoId };
 
 // ── 档案抽取（S1-AI-04；FR-02） ──
-export { extractArchive, chaptersFromBodies, splitForCalls } from './archive/extract';
+export { archiveMaxTokensFor, archiveSampling, extractArchive, chaptersFromBodies, splitForCalls } from './archive/extract';
 export { finalizeStyle, mergeExtraction } from './archive/merge';
 export { parseArchiveJson } from './archive/parse';
 export { ARCHIVE_SYSTEM_PROMPT, buildArchiveUserPrompt } from './archive/prompts';

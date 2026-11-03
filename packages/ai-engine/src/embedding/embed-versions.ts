@@ -137,7 +137,7 @@ export async function embedCurrentVersions(
         refId: row.chapter_id,
         workId: options.workId,
         embedding: result.vectors[position] ?? [],
-        modelId: options.modelId ?? null,
+        modelId: options.modelId ?? options.provider.modelId ?? null,
         scope: 'work' as const,
         scopeId: row.chapter_id,
       }));

@@ -108,7 +108,24 @@ function normalizeStyle(raw: unknown): ExtractedStyle | null {
   };
 }
 
-/** 从模型输出中提取 JSON 并归一化；失败返回 reason（供重试与 skipped 收据）。 */
+/**
+ * 模型偷懒时会写一行省略号占位（实测 ch14：`"aliases": [...],` 之后紧跟一行 `"..."`），
+ * 整份 JSON 因此语法不合法、整章档案被判报废。这里只在**首次解析失败后**做一次窄口径修补：
+ * ① 删掉「整行只有一个字符串、且内容是省略号类占位」的行；
+ * ② 去掉因此暴露出来的、紧贴 `}` / `]` 的尾逗号（合法 JSON 不存在这种逗号）。
+ * 数组里合法的整行字符串（例如 `style.samples` 的每条原文）不匹配占位模式，不会被误删。
+ */
+const ELISION_LINE = /^\s*"(?:\.{2,}|…+|etc\.?|等等?|省略[^"]{0,6}|其余略)"\s*,?\s*$/u;
+
+export function repairElisions(text: string): string {
+  const kept = text
+    .split('\n')
+    .filter((line) => !ELISION_LINE.test(line))
+    .join('\n');
+  return kept.replace(/,(\s*[}\]])/gu, '$1');
+}
+
+/** 从模型输出中提取 JSON 并归一化；失败返回 reason（供重试与 skipped 收据判定）。 */
 export function parseArchiveJson(text: string, chapterNo: number): ParseArchiveResult {
   const withoutFence = text
     .replace(/^\s*```(?:json)?\s*/iu, '')
@@ -117,12 +134,20 @@ export function parseArchiveJson(text: string, chapterNo: number): ParseArchiveR
   const start = withoutFence.indexOf('{');
   const end = withoutFence.lastIndexOf('}');
   if (start < 0 || end <= start) return { ok: false, reason: 'no-json-object' };
+  const candidate = withoutFence.slice(start, end + 1);
 
   let raw: unknown;
   try {
-    raw = JSON.parse(withoutFence.slice(start, end + 1));
+    raw = JSON.parse(candidate);
   } catch (error) {
-    return { ok: false, reason: `json:${error instanceof Error ? error.message : String(error)}` };
+    const message = error instanceof Error ? error.message : String(error);
+    const repaired = repairElisions(candidate);
+    if (repaired === candidate) return { ok: false, reason: `json:${message}` };
+    try {
+      raw = JSON.parse(repaired);
+    } catch {
+      return { ok: false, reason: `json:${message}` };
+    }
   }
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return { ok: false, reason: 'not-object' };

@@ -19,6 +19,8 @@ export interface OpenAiEmbeddingOptions {
   readonly apiKey: string;
   readonly model: string;
   readonly provider?: string;
+  /** 该配置行 id；写进 `chunk_vec.model_id`，供换模型时判定向量是否可比。 */
+  readonly modelId?: string | null;
   /** 输出维度；必须与 `halfvec(2560)` 一致（落库前还会三向校验）。 */
   readonly dim?: number;
   /** 单次请求的输入条数（默认 32；厂商上限通常 64–2048）。 */
@@ -51,6 +53,7 @@ export function createOpenAiCompatibleEmbeddingProvider(
   return {
     provider: options.provider ?? 'openai-compatible',
     model: options.model,
+    modelId: options.modelId ?? null,
     dim,
 
     async embed(texts: readonly string[]): Promise<EmbeddingResult> {
