@@ -33,6 +33,13 @@ export interface DesktopConfig {
   readonly database?: DatabaseConfig;
   /** 页内「关闭」与窗口 X 的行为；缺省收回托盘（ADR-21 改向后的默认）。 */
   readonly closeAction?: DesktopCloseAction;
+  /**
+   * 本机主笔跑在哪：`gpu`（默认，快）或 `memory`（不碰显卡）。
+   * 选 `memory` 的原因是真机数据：Vulkan 长提交会触发 AMD 驱动看门狗复位，复位后
+   * llama-server 报 `device lost` 并自己断言退出（作者看到「驱动超时」弹窗）。
+   * 代价：解码 7.0 token/秒 vs 显卡 32–34，档案抽取单章 45 秒 → 约 180–220 秒。
+   */
+  readonly writerDevice?: 'gpu' | 'memory';
 }
 
 export function isUsableDataRoot(value: unknown): value is string {

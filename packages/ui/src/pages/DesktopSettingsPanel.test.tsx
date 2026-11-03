@@ -152,13 +152,30 @@ describe('DesktopSettingsPanel', () => {
     expect((container.textContent ?? '')).toContain('目标实例缺扩展：vector');
   });
 
-  it('切到「直接退出」并保存时按偏好写入', async () => {
+  it('切到「直接退出」并保存时按偏好写入（没动主笔算力时按显卡走）', async () => {
     const setPreferences = vi.fn(async () => null);
     stubBridge(fullBridge({ setPreferences }));
     await renderPanel();
     await setValue(field('desktop-close-action') as HTMLSelectElement, 'quit');
-    await clickByText('保存关闭行为');
-    expect(setPreferences).toHaveBeenCalledWith({ closeAction: 'quit' });
+    await clickByText('保存偏好');
+    expect(setPreferences).toHaveBeenCalledWith({ closeAction: 'quit', writerDevice: 'gpu' });
+  });
+
+  it('把本机主笔切到「内存」时一起写入 writerDevice（不碰显卡那档）', async () => {
+    const setPreferences = vi.fn(async () => null);
+    stubBridge(fullBridge({ setPreferences }));
+    await renderPanel();
+    await setValue(field('desktop-writer-device') as HTMLSelectElement, 'memory');
+    await clickByText('保存偏好');
+    expect(setPreferences).toHaveBeenCalledWith({ closeAction: 'tray', writerDevice: 'memory' });
+  });
+
+  it('旧版桥没回 writerDevice 时面板不崩，按显卡显示', async () => {
+    const legacy = { ...INFO } as Record<string, unknown>;
+    delete legacy.writerDevice;
+    stubBridge(fullBridge({ getInfo: async () => legacy as never }));
+    await renderPanel();
+    expect((field('desktop-writer-device') as HTMLSelectElement).value).toBe('gpu');
   });
 
   it('随包模式下不显示连接地址与密码行（那些字段对它没有意义）', async () => {

@@ -726,11 +726,18 @@ export interface LocalWriterStatus {
 export interface EnsureWriterDeps {
   readonly tcpOpen: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
   readonly health: (url: string) => Promise<{ ok: boolean; body?: string }>;
-  /** 拉起 llama-server，返回 pid（拿不到返回 null，状态按 failed 报）。 */
-  readonly spawnService: (exePath: string, args: readonly string[]) => number | null;
+  /** 拉起 llama-server，返回 pid（拿不到返回 null，状态按 failed 报）。`env` 用于内存模式禁掉 Vulkan 后端。 */
+  readonly spawnService: (
+    exePath: string,
+    args: readonly string[],
+    env: Readonly<Record<string, string>>,
+  ) => number | null;
   readonly port?: number;
   readonly model?: string;
   readonly ctx?: number;
+  /** `memory` = 不碰显卡（慢约 4 倍，但不触发驱动看门狗）。 */
+  readonly device?: LocalWriterDevice;
+  readonly threads?: number;
   /** 槽位选中的 GGUF 与 llama-server；由本机模型目录给出，优先于环境变量。 */
   readonly exePath?: string;
   readonly modelPath?: string;
@@ -742,13 +749,49 @@ export interface EnsureWriterDeps {
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
+/**
+ * 本机主笔跑在哪：
+ * - `gpu`（默认）——权重进显存，快；
+ * - `memory` ——完全不碰显卡。2026-11-03 真机：Vulkan 长提交会触发 AMD 驱动的看门狗复位，
+ *   复位后 `ggml_vulkan: device lost on Vulkan0` → 请求全变 `ErrorDeviceLost` → llama-server
+ *   自己 `GGML_ASSERT` 退出（Windows 错误报告记为 BEX64），作者看到的是「驱动超时」弹窗 +
+ *   主笔莫名其妙消失。**只加 `-ngl 0` 不算离开显卡**（实测仍加载 Vulkan 并照样报
+ *   `ErrorDeviceLost`），必须同时禁掉 Vulkan 后端（`GGML_VK_DISABLE=1`）。
+ *   代价实测：解码 7.0 token/秒（显卡健康时 32–34），档案抽取单章 45 秒 → 约 180–220 秒。
+ */
+export type LocalWriterDevice = 'gpu' | 'memory';
+
 /** `llama-server` 的启动参数：与 2026-10-28 实测配方逐项一致。 */
 export function localWriterServerArgs(input: {
   readonly modelPath: string;
   readonly port: number;
   readonly ctx: number;
   readonly cpuMoe?: boolean;
+  readonly device?: LocalWriterDevice;
+  /** 内存模式下的 CPU 线程数（默认 8；机器还要给人用的话给一半核心）。 */
+  readonly threads?: number;
 }): readonly string[] {
+  if (input.device === 'memory') {
+    // 不给 `--device`、不给 `-fa/-ctk/-ctv`（那些是显存侧的省法），并把层数压到 0。
+    return [
+      '-m',
+      input.modelPath,
+      '-ngl',
+      '0',
+      '-t',
+      String(input.threads ?? 8),
+      '--jinja',
+      '-c',
+      String(input.ctx),
+      '--host',
+      LOCAL_WRITER_DEFAULTS.host,
+      '--port',
+      String(input.port),
+      '--no-webui',
+      '--reasoning',
+      'off',
+    ];
+  }
   return [
     '-m',
     input.modelPath,
@@ -773,6 +816,14 @@ export function localWriterServerArgs(input: {
     'off',
     ...(input.cpuMoe === true ? ['--cpu-moe'] : []),
   ];
+}
+
+/**
+ * 内存模式必须连 ggml 的 Vulkan 后端一起关掉，否则 llama.cpp 仍会加载它并在复位后崩。
+ * 返回要注入子进程的环境变量；显卡模式返回空对象（不改变任何东西）。
+ */
+export function localWriterDeviceEnv(device: LocalWriterDevice | undefined): Readonly<Record<string, string>> {
+  return device === 'memory' ? { GGML_VK_DISABLE: '1' } : {};
 }
 
 /**
@@ -856,7 +907,15 @@ export async function ensureLocalWriterService(deps: EnsureWriterDeps): Promise<
 
   const pid = deps.spawnService(
     exePath,
-    localWriterServerArgs({ modelPath, port, ctx, ...(deps.cpuMoe === true ? { cpuMoe: true } : {}) }),
+    localWriterServerArgs({
+      modelPath,
+      port,
+      ctx,
+      ...(deps.cpuMoe === true ? { cpuMoe: true } : {}),
+      ...(deps.device === undefined ? {} : { device: deps.device }),
+      ...(deps.threads === undefined ? {} : { threads: deps.threads }),
+    }),
+    localWriterDeviceEnv(deps.device),
   );
   if (pid === null) {
     return {

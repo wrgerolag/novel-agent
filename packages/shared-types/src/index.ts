@@ -745,6 +745,13 @@ export interface DesktopInfo {
   readonly dataRoot: string;
   readonly backendRunning: boolean;
   readonly closeAction: DesktopCloseAction;
+  /**
+   * 本机主笔跑在显卡还是内存。缺省 = 显卡。
+   * 选内存的缘由是真机数据：Vulkan 长提交会触发 AMD 驱动看门狗复位，之后 llama-server
+   * 报设备丢失并自行退出，作者看到的是「驱动超时」弹窗；代价是解码 7.0 token/秒
+   * （显卡健康时 32–34），档案抽取单章 45 秒 → 约 180–220 秒。
+   */
+  readonly writerDevice?: 'gpu' | 'memory';
   readonly shortcut: string;
   /** 只报「有没有存过」，绝不回传内容。 */
   readonly passwordSaved: boolean;

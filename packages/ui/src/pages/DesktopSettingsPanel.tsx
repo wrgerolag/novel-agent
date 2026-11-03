@@ -96,6 +96,7 @@ export function DesktopSettingsPanel(): ReactElement | null {
   const [shell, setShell] = useState<DesktopShell | null>(null);
   const [info, setInfo] = useState<DesktopInfo | null>(null);
   const [closeAction, setCloseAction] = useState<DesktopCloseAction>('tray');
+  const [writerDevice, setWriterDevice] = useState<'gpu' | 'memory'>('gpu');
   const [draft, setDraft] = useState<DatabaseDraft>(() => draftFrom(null));
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -110,6 +111,7 @@ export function DesktopSettingsPanel(): ReactElement | null {
     setInfo(next);
     if (next !== null) {
       setCloseAction(next.closeAction);
+      setWriterDevice(next.writerDevice ?? 'gpu');
       setDraft(draftFrom(next));
     }
   }, [shell]);
@@ -134,7 +136,7 @@ export function DesktopSettingsPanel(): ReactElement | null {
 
   const savePreferences = async (): Promise<void> => {
     setBusy(true);
-    setMessage((await shell.setPreferences({ closeAction })) ?? '');
+    setMessage((await shell.setPreferences({ closeAction, writerDevice })) ?? '');
     setBusy(false);
     await refresh();
   };
@@ -229,9 +231,26 @@ export function DesktopSettingsPanel(): ReactElement | null {
           <option value="quit">{CLOSE_LABEL.quit}</option>
         </select>
       </div>
+      <div className="field">
+        <label htmlFor="desktop-writer-device">本机主笔用</label>
+        <select
+          id="desktop-writer-device"
+          value={writerDevice}
+          onChange={(event) => setWriterDevice(event.target.value as 'gpu' | 'memory')}
+        >
+          <option value="gpu">显卡（快，约 33 token/秒）</option>
+          <option value="memory">内存（完全不碰显卡，约 7 token/秒）</option>
+        </select>
+        <p className="muted">
+          选「内存」是为了避开显卡驱动超时：本机实测 Vulkan 长提交会让 AMD 驱动复位显卡，
+          之后主笔进程报「设备丢失」并自行退出（你看到的就是 AMD Software 的驱动超时提示）。
+          代价是写正文与档案抽取慢约 4 倍（单章 45 秒 → 约 180–220 秒）。
+          改这里会重启本应用自己起的那个主笔服务；不是你起的进程我们不动。
+        </p>
+      </div>
       <div className="row">
         <Button variant="primary" disabled={busy} onClick={() => void savePreferences()}>
-          保存关闭行为
+          保存偏好
         </Button>
       </div>
 

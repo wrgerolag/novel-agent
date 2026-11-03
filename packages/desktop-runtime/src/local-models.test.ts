@@ -18,6 +18,8 @@ import {
   huggingFaceWeightsPath,
   localEmbeddingBaseUrl,
   localRerankBaseUrl,
+  localWriterDeviceEnv,
+  localWriterServerArgs,
   ollamaCandidatePaths,
   ollamaHasModel,
   parseOllamaModelNames,
@@ -479,5 +481,67 @@ describe('rerankChildEnv（本机重排子进程默认离线）', () => {
   it('用户自己设过 HF_HUB_OFFLINE → 尊重现值；空串视为没设过', () => {
     expect(rerankChildEnv({ HF_HUB_OFFLINE: '0' }).HF_HUB_OFFLINE).toBe('0');
     expect(rerankChildEnv({ HF_HUB_OFFLINE: '' }).HF_HUB_OFFLINE).toBe('1');
+  });
+});
+
+describe('本机主笔：显卡 / 内存两种算力', () => {
+  const base = { modelPath: 'D:/models/llm/writer.gguf', port: 8137, ctx: 8192 };
+
+  it('显卡模式保留 --device Vulkan0 与显存侧的量化 KV 参数', () => {
+    const args = localWriterServerArgs({ ...base });
+    expect(args).toContain('--device');
+    expect(args).toContain('Vulkan0');
+    expect(args).toContain('-fa');
+    expect(args).toContain('-ctk');
+    expect(args).not.toContain('-ngl');
+  });
+
+  it('内存模式不带任何设备指定、层数压到 0，但仍带 --jinja 与 --reasoning off', () => {
+    const args = localWriterServerArgs({ ...base, device: 'memory', threads: 4 });
+    expect(args).not.toContain('--device');
+    expect(args).not.toContain('Vulkan0');
+    expect(args).not.toContain('-fa');
+    expect(args).not.toContain('-ctk');
+    const ngl = args.indexOf('-ngl');
+    expect(ngl).toBeGreaterThan(-1);
+    expect(args[ngl + 1]).toBe('0');
+    const t = args.indexOf('-t');
+    expect(args[t + 1]).toBe('4');
+    expect(args).toContain('--jinja');
+    const reasoning = args.indexOf('--reasoning');
+    expect(args[reasoning + 1]).toBe('off');
+  });
+
+  it('禁 Vulkan 后端只在内存模式下注入，显卡模式返回空', () => {
+    expect(localWriterDeviceEnv('memory')).toEqual({ GGML_VK_DISABLE: '1' });
+    expect(localWriterDeviceEnv('gpu')).toEqual({});
+    expect(localWriterDeviceEnv(undefined)).toEqual({});
+  });
+
+  it('拉起时把这份环境交给子进程：内存模式确实带上 GGML_VK_DISABLE', async () => {
+    const seen: { args: readonly string[]; env: Readonly<Record<string, string>> }[] = [];
+    // 第一次探测端口是空的（所以要拉起），拉起之后必须变成「已监听」，就绪轮询才会收工。
+    let probes = 0;
+    const status = await ensureLocalWriterService({
+      tcpOpen: async () => {
+        probes += 1;
+        return probes > 1;
+      },
+      health: async () => ({ ok: true }),
+      spawnService: (_exe, args, env) => {
+        seen.push({ args, env });
+        return 4321;
+      },
+      env: { NOVEL_LLAMA_SERVER: 'D:/models/llama-vulkan/llama-server.exe', NOVEL_LLAMA_MODEL: 'D:/models/llm/writer.gguf' },
+      exists: () => true,
+      device: 'memory',
+      threads: 6,
+    });
+    expect(status.state).toBe('ready');
+    expect(status.startedByUs).toBe(true);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.env.GGML_VK_DISABLE).toBe('1');
+    expect(seen[0]?.args).toContain('-ngl');
+    expect(seen[0]?.args).toContain('6');
   });
 });

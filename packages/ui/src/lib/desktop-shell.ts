@@ -28,7 +28,10 @@ export interface DesktopShell {
   /** 保存库来源；返回给用户看的错误文字，null 表示已保存。 */
   saveDatabase(draft: DesktopDatabaseDraft): Promise<string | null>;
   /** 改偏好；返回错误文字，null 表示已生效。 */
-  setPreferences(patch: { closeAction: DesktopCloseAction }): Promise<string | null>;
+  setPreferences(patch: {
+    closeAction: DesktopCloseAction;
+    writerDevice?: 'gpu' | 'memory';
+  }): Promise<string | null>;
   /** 应用五槽模型编制；桌面端负责本机启停与失败回滚。 */
   applyModelSelection(selection: ModelSlotSelection): Promise<DesktopModelApplyResult>;
 }

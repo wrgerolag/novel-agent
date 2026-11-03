@@ -10,7 +10,7 @@
  */
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { freemem, tmpdir, totalmem } from 'node:os';
+import { cpus, freemem, tmpdir, totalmem } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -39,6 +39,7 @@ import {
   type LocalChatModel,
   type LocalVectorStatus,
   type LocalWriterStatus,
+  type LocalWriterDevice,
   type ModelRuntimePlan,
   type RuntimeHandles,
   type RuntimeModelRow,
@@ -331,6 +332,8 @@ let databaseSnapshot: {
 } | null = null;
 /** 关闭行为偏好，设置页改完立刻生效（不用重启）。 */
 let closeAction: DesktopCloseAction = 'tray';
+/** 本机主笔跑在显卡还是内存；`memory` 用于避开 AMD 驱动看门狗（见 desktop-config 注释）。 */
+let writerDevice: LocalWriterDevice = 'gpu';
 /** 本机向量服务这一步的最新结论（设置页「桌面」分栏读它；未跑过时为 null）。 */
 let vectorSnapshot: DesktopVectorStatus | null = null;
 /** 本机重排服务的结论；与嵌入分两条，因为缺席的后果不同（重排只降精排，嵌入是没语义召回）。 */
@@ -614,10 +617,17 @@ function localModelViews(): DesktopLocalModel[] {
   }));
 }
 
-function spawnWriterChild(exePath: string, args: readonly string[]): number | null {
+function spawnWriterChild(
+  exePath: string,
+  args: readonly string[],
+  env: Readonly<Record<string, string>> = {},
+): number | null {
   const child = spawn(exePath, [...args], {
     detached: false,
     windowsHide: true,
+    // 内存模式要连 ggml 的 Vulkan 后端一起关掉：只给 `-ngl 0` 时 llama.cpp 仍会加载
+    // Vulkan，驱动复位后照样报 ErrorDeviceLost（2026-11-03 真机实测）。
+    env: { ...process.env, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   writerChild = child;
@@ -697,6 +707,9 @@ function ensureWriterFromPlan(input: {
     ctx: input.contextWindow,
     cpuMoe: input.cpuMoe,
     model: input.model,
+    device: writerDevice,
+    // 内存模式默认只吃一半逻辑处理器：整机还要给人用，别让一章的生成把机器压到点不动。
+    threads: Math.max(4, Math.floor((cpus()?.length ?? 8) / 2)),
   });
 }
 
@@ -1696,6 +1709,7 @@ function desktopInfo(): DesktopInfo {
     dataRoot: startup.dataRoot,
     backendRunning,
     closeAction,
+    writerDevice,
     shortcut: GLOBAL_SHORTCUT,
     passwordSaved: existsSync(dbCredentialPath()),
     vector: vectorSnapshot,
@@ -1785,18 +1799,35 @@ void app.whenReady().then(() => {
       }
     },
   );
-  ipcMain.handle('novel:set-preferences', (_event, payload: unknown): string | null => {
+  ipcMain.handle('novel:set-preferences', async (_event, payload: unknown): Promise<string | null> => {
     const raw = (payload ?? {}) as Record<string, unknown>;
     if (raw.closeAction !== 'tray' && raw.closeAction !== 'quit') {
       return '关闭行为只有「收进托盘」和「直接退出」两种，其余值不写入';
     }
+    const nextWriterDevice = raw.writerDevice;
+    if (nextWriterDevice !== undefined && nextWriterDevice !== 'gpu' && nextWriterDevice !== 'memory') {
+      return '本机主笔只有「用显卡」和「用内存（不碰显卡）」两种';
+    }
     closeAction = raw.closeAction;
-    writeDesktopConfig(desktopConfigPath(), { closeAction });
+    writeDesktopConfig(desktopConfigPath(), {
+      closeAction,
+      ...(nextWriterDevice === undefined ? {} : { writerDevice: nextWriterDevice }),
+    });
+    if (nextWriterDevice !== undefined && nextWriterDevice !== writerDevice) {
+      writerDevice = nextWriterDevice;
+      // 改模式必须换进程才生效：只重启**本应用自己起的**那个 llama-server，
+      // 若是用户/别的程序占着 8137，我们不动它（下次 ensure 会按「已有服务」复用）。
+      if (writerChild !== null) {
+        await stopOwnedChild(writerChild, '本机主笔');
+        writerChild = null;
+      }
+    }
     return null;
   });
 
   startup.dataRoot = dataRoot();
   closeAction = readDesktopConfig(desktopConfigPath()).closeAction ?? 'tray';
+  writerDevice = readDesktopConfig(desktopConfigPath()).writerDevice === 'memory' ? 'memory' : 'gpu';
   startup.needsDataRootChoice = shouldAskForDataRoot();
   // 卸载器需要知道数据目录；即使本次失败，也先写一份（纯文本，不带换行）。
   try {
