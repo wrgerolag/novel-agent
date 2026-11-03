@@ -62,3 +62,8 @@ bench/qa/raw/
 bench/qa/qa04-segments/
 apps/desktop/release/
 bench/tmp-desktop-build/
+
+# 会话临时产物（取证脚本、asar 换装工作区、壳日志重定向）与 IDE 本地目录
+tmp/
+.qoder/
+__pycache__/
