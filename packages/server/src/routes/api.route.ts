@@ -523,6 +523,25 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     });
   }
 
+  // 批量裁决：批准 N 条只产一个圣经版本。逐条走上面那条路径会克隆 N 份全量圣经
+  // （四张子表各抄一遍），168 条待确认就是 168 版——版本历史被审批灌满，作者没法回退。
+  app.post('/entity-proposals/decide-batch', async (request, reply) => {
+    const body = bodyOf(request);
+    const decision = body.decision === 'approve' || body.decision === 'reject' ? body.decision : null;
+    if (decision === null) throw validationError('decision 必须是 approve/reject');
+    if (!Array.isArray(body.ids) || body.ids.length === 0) {
+      throw validationError('ids 必须是非空数组');
+    }
+    if (body.ids.length > 500 || body.ids.some((id) => typeof id !== 'string' || id.trim() === '')) {
+      throw validationError('ids 只能是不重复的提案 id，单次最多 500 条');
+    }
+    return send(
+      reply,
+      request,
+      await runtime.decideEntityProposals(body.ids as readonly string[], decision),
+    );
+  });
+
   app.post('/works/:id/archives/:archiveId/versions', async (request, reply) => {
     const body = bodyOf(request);
     const rowVersion = rowVersionOf(body);

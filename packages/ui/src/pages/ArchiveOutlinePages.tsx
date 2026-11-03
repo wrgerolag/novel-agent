@@ -219,6 +219,8 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
   /** 服务端算的剩余章数（失败章计入剩余，旧数据也正确）。 */
   const [latestRemaining, setLatestRemaining] = useState(0);
   const [deciding, setDeciding] = useState('');
+  const [selectedProposalIds, setSelectedProposalIds] = useState<readonly string[]>([]);
+  const [batchBusy, setBatchBusy] = useState(false);
   const [style, setStyle] = useState({
     pov: '',
     paragraphRhythm: '',
@@ -415,6 +417,7 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     try {
       await api.decideEntityProposal(proposal.id, decision);
       setProposals((current) => current.filter((item) => item.id !== proposal.id));
+      setSelectedProposalIds((current) => current.filter((id) => id !== proposal.id));
       notify(
         decision === 'approve' ? '已写入设定圣经' : '已驳回',
         decision === 'approve' ? `${proposal.name} 已进入最新圣经版本` : `${proposal.name} 不会进入圣经`,
@@ -424,6 +427,46 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     } finally {
       setDeciding('');
     }
+  };
+
+  /**
+   * 批量裁决：批准 N 条只产一个圣经版本。逐条批准会把整份圣经克隆 N 遍
+   * （实测 168 条待确认 = 168 版全量副本），作者回退要翻上百版，历史也没法读。
+   */
+  const decideBatch = async (
+    target: readonly EntityProposalView[],
+    decision: 'approve' | 'reject',
+  ): Promise<void> => {
+    if (target.length === 0 || batchBusy) return;
+    setBatchBusy(true);
+    setError('');
+    try {
+      const result = await api.decideEntityProposals(
+        target.map((proposal) => proposal.id),
+        decision,
+      );
+      const decidedIds = new Set(target.map((proposal) => proposal.id));
+      setProposals((current) => current.filter((item) => !decidedIds.has(item.id)));
+      setSelectedProposalIds([]);
+      notify(
+        decision === 'approve' ? `已批准 ${String(result.approved)} 条` : `已驳回 ${String(result.rejected)} 条`,
+        decision === 'approve'
+          ? `${String(result.approved)} 条实体写进同一个圣经版本` +
+            (result.skipped > 0 ? `；${String(result.skipped)} 条已被处理过，跳过` : '')
+          : '这些实体不会进入圣经',
+      );
+    } catch (catchError) {
+      setError(errorText(catchError, '批量审批失败'));
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const selectedProposals = proposals.filter((proposal) => selectedProposalIds.includes(proposal.id));
+  const toggleProposal = (id: string): void => {
+    setSelectedProposalIds((current) =>
+      current.includes(id) ? current.filter((item) => item !== id) : [...current, id],
+    );
   };
 
   if (resolved.id === '') return <WorkMissing loading={resolved.loading} />;
@@ -478,11 +521,51 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
         >
           <p className="muted">
             抽取发现的新实体不会直接生效；批准后会写入最新圣经版本（可回退），驳回则丢弃。
+            勾选多条一起批准，它们进**同一个**圣经版本——逐条批准会一条条克隆整份圣经。
           </p>
+          <div className="row">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setSelectedProposalIds(
+                selectedProposalIds.length === proposals.length ? [] : proposals.map((item) => item.id),
+              )}
+              disabled={batchBusy}
+              data-testid="entity-proposal-pick-all"
+            >
+              {selectedProposalIds.length === proposals.length ? '取消全选' : `全选 ${String(proposals.length)} 条`}
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => void decideBatch(selectedProposals, 'approve')}
+              disabled={batchBusy || selectedProposals.length === 0}
+              data-testid="entity-proposal-approve-selected"
+            >
+              批准所选 {String(selectedProposals.length)} 条
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => void decideBatch(selectedProposals, 'reject')}
+              disabled={batchBusy || selectedProposals.length === 0}
+              data-testid="entity-proposal-reject-selected"
+            >
+              驳回所选
+            </Button>
+            <span className="muted">已选 {String(selectedProposals.length)} / {String(proposals.length)}</span>
+          </div>
           <ul className="list-plain" aria-label="待确认实体">
             {proposals.map((proposal) => (
               <li key={proposal.id} data-testid="entity-proposal">
                 <span>
+                  <input
+                    type="checkbox"
+                    aria-label={`选择 ${proposal.name}`}
+                    checked={selectedProposalIds.includes(proposal.id)}
+                    onChange={() => toggleProposal(proposal.id)}
+                    disabled={batchBusy}
+                    data-testid={`entity-proposal-pick-${proposal.id}`}
+                  />
                   {proposal.kind === 'character' ? '人物' : '世界观'} · {proposal.name}
                   {typeof proposal.payload.role === 'string' ? ` · ${proposal.payload.role}` : ''}
                   {' · '}
@@ -491,8 +574,8 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
                     : (refs.find((ref) => ref.id === proposal.refId)?.title ?? '参考书')}
                 </span>
                 <span className="row">
-                  <Button size="sm" onClick={() => void decide(proposal, 'approve')} disabled={deciding === proposal.id}>批准</Button>
-                  <Button size="sm" variant="ghost" onClick={() => void decide(proposal, 'reject')} disabled={deciding === proposal.id}>驳回</Button>
+                  <Button size="sm" onClick={() => void decide(proposal, 'approve')} disabled={deciding === proposal.id || batchBusy}>批准</Button>
+                  <Button size="sm" variant="ghost" onClick={() => void decide(proposal, 'reject')} disabled={deciding === proposal.id || batchBusy}>驳回</Button>
                 </span>
               </li>
             ))}

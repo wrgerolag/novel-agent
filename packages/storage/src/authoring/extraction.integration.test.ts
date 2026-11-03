@@ -152,6 +152,82 @@ describe('实体提案 → 审批 → 设定圣经', () => {
     expect(rejected).not.toBeNull();
   });
 
+  it('批量批准 N 条只产一个圣经版本（逐条批准会克隆 N 遍）', async () => {
+    const workId = await seedWork();
+    const run = await store.createExtractionRun({ workId, totalChapters: 2 });
+    const countVersions = async (): Promise<number> => {
+      const rows = await pool.query<{ n: string }>('SELECT COUNT(*)::text AS n FROM story_bible WHERE work_id = $1', [workId]);
+      return Number(rows.rows[0]?.n ?? 0);
+    };
+    const maxVersion = async (): Promise<number> => {
+      const rows = await pool.query<{ v: number | null }>(
+        'SELECT MAX(version)::int AS v FROM story_bible WHERE work_id = $1',
+        [workId],
+      );
+      return rows.rows[0]?.v ?? 0;
+    };
+    expect(await countVersions()).toBe(0);
+
+    const created = await store.createEntityProposals({
+      workId,
+      runId: run.id,
+      characters: [
+        { name: '林晚', payload: { name: '林晚', role: '档案管理员', aliases: ['小晚'] } },
+        { name: '沈鸦', payload: { name: '沈鸦', role: '情报贩子' } },
+      ],
+      world: [{ name: '夜间档案馆', payload: { name: '夜间档案馆', rule: '只在夜间开放' } }],
+    });
+    expect(created).toHaveLength(3);
+
+    const first = await store.decideEntityProposals(created.map((item) => item.id), 'approve');
+    expect(first.approved).toBe(3);
+    expect(first.rejected).toBe(0);
+    // 三条提案 → 一版圣经，不是三版
+    expect(await countVersions()).toBe(1);
+    expect(first.bible?.version).toBe(1);
+    expect(first.bible?.characters.map((character) => character.name).sort()).toEqual(['林晚', '沈鸦']);
+    expect(first.bible?.characters.find((character) => character.name === '林晚')?.notes).toContain('别名');
+    expect(first.bible?.world.map((item) => item.name)).toEqual(['夜间档案馆']);
+    expect(await store.listEntityProposals(workId)).toHaveLength(0);
+
+    // 第二批：仍只加一版，且前一版的内容被带过来（克隆一次，不是逐条各抄一遍）
+    const secondBatch = await store.createEntityProposals({
+      workId,
+      runId: run.id,
+      characters: [{ name: '周递', payload: { name: '周递', role: '快递员' } }],
+      world: [{ name: '旧城区', payload: { name: '旧城区', rule: '禁飞' } }],
+    });
+    const second = await store.decideEntityProposals(secondBatch.map((item) => item.id), 'approve');
+    expect(await countVersions()).toBe(2);
+    expect(await maxVersion()).toBe(2);
+    expect(second.bible?.characters.map((character) => character.name).sort()).toEqual(['周递', '林晚', '沈鸦']);
+    expect(second.bible?.world.map((item) => item.name).sort()).toEqual(['夜间档案馆', '旧城区']);
+
+    // 重复提交同一批 id：已处理的那几条算 skipped，不抛错、不再产版本
+    const repeat = await store.decideEntityProposals(secondBatch.map((item) => item.id), 'approve');
+    expect(repeat.approved).toBe(0);
+    expect(repeat.skipped).toBe(2);
+    expect(await countVersions()).toBe(2);
+  });
+
+  it('批量驳回不产圣经版本', async () => {
+    const workId = await seedWork();
+    const run = await store.createExtractionRun({ workId, totalChapters: 1 });
+    const created = await store.createEntityProposals({
+      workId,
+      runId: run.id,
+      characters: [{ name: '甲', payload: { name: '甲' } }, { name: '乙', payload: { name: '乙' } }],
+      world: [],
+    });
+    const before = await pool.query<{ n: string }>('SELECT COUNT(*)::text AS n FROM story_bible WHERE work_id = $1', [workId]);
+    const result = await store.decideEntityProposals(created.map((item) => item.id), 'reject');
+    const after = await pool.query<{ n: string }>('SELECT COUNT(*)::text AS n FROM story_bible WHERE work_id = $1', [workId]);
+    expect(result.rejected).toBe(2);
+    expect(result.approved).toBe(0);
+    expect(after.rows[0]?.n).toBe(before.rows[0]?.n);
+    expect(await store.listEntityProposals(workId)).toHaveLength(0);
+  });
+
   it('驳回的提案不进圣经', async () => {
     const workId = await seedWork();
     const run = await store.createExtractionRun({ workId, totalChapters: 1 });

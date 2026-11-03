@@ -1480,6 +1480,16 @@ export const api = {
     return request('POST', `/entity-proposals/${id}/${decision}`, patch === undefined ? {} : { patch });
   },
   /**
+   * 批量裁决待确认实体。批准多条只产出**一个**圣经版本——逐条批准会把整份圣经
+   * 克隆 N 遍，作者想回退到「审批前」得翻上百版。
+   */
+  decideEntityProposals(
+    ids: readonly string[],
+    decision: 'approve' | 'reject',
+  ): Promise<{ approved: number; rejected: number; skipped: number; bible: Record<string, unknown> | null }> {
+    return request('POST', '/entity-proposals/decide-batch', { ids, decision });
+  },
+  /**
    * 改纲提案列表（#44）。提案由智能体在创作过程中提出，界面只读不创建，
    * 所以这里没有 createOutlineChange——作者不该自己提一份纲来「确认」自己的提案。
    */

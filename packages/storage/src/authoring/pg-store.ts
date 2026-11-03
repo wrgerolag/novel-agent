@@ -705,6 +705,80 @@ async function insertNextBible(client: Queryable, workId: string, version: numbe
   return id;
 }
 
+/**
+ * 把**一条已锁定的待确认提案**写进指定的圣经版本（不负责建新版本）。
+ *
+ * 单条批准与批量批准共用这一段：两条路径若各写一份 INSERT，同一实体在不同入口下
+ * 会写出不同字段（别名进 notes、缺省 status 之类），事后无从对齐。
+ */
+async function applyEntityProposalToBible(
+  client: Queryable,
+  bibleId: string,
+  row: EntityProposalRow,
+  patch: Record<string, unknown>,
+): Promise<{ readonly entityId: string | undefined; readonly payload: Record<string, unknown> }> {
+  const payload: Record<string, unknown> = { ...row.payload_json, ...patch };
+  const name =
+    typeof payload['name'] === 'string' && (payload['name'] as string).trim() !== ''
+      ? (payload['name'] as string).trim()
+      : row.name;
+
+  if (row.kind === 'character') {
+    const notes: string[] = [];
+    const aliases = payload['aliases'];
+    if (Array.isArray(aliases) && aliases.length > 0) {
+      notes.push(`别名：${aliases.map((alias) => String(alias)).join('、')}`);
+    }
+    if (typeof payload['notes'] === 'string' && (payload['notes'] as string).trim() !== '') {
+      notes.push((payload['notes'] as string).trim());
+    }
+    const inserted = await client.query<{ id: string }>(
+      `INSERT INTO bible_characters
+         (bible_id, name, role, identity, traits, speech, first_chapter_no, status, notes)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8)
+       ON CONFLICT (bible_id, name) DO UPDATE SET
+         role = COALESCE(bible_characters.role, EXCLUDED.role),
+         identity = COALESCE(bible_characters.identity, EXCLUDED.identity),
+         traits = COALESCE(bible_characters.traits, EXCLUDED.traits),
+         speech = COALESCE(bible_characters.speech, EXCLUDED.speech),
+         first_chapter_no = COALESCE(bible_characters.first_chapter_no, EXCLUDED.first_chapter_no),
+         notes = COALESCE(bible_characters.notes, EXCLUDED.notes),
+         updated_at = now()
+       RETURNING id`,
+      [
+        bibleId,
+        name,
+        strOrNull(payload['role']),
+        strOrNull(payload['identity']),
+        strOrNull(payload['traits']),
+        strOrNull(payload['speech']),
+        numOrNull(payload['firstChapterNo']),
+        notes.length === 0 ? null : notes.join('；'),
+      ],
+    );
+    return { entityId: inserted.rows[0]?.id, payload };
+  }
+
+  const inserted = await client.query<{ id: string }>(
+    `INSERT INTO bible_world_rules (bible_id, name, rule, taboo)
+     SELECT $1, $2, $3, $4
+      WHERE NOT EXISTS (
+        SELECT 1 FROM bible_world_rules WHERE bible_id = $1 AND name = $2
+      )
+     RETURNING id`,
+    [bibleId, name, strOrNull(payload['rule']), strOrNull(payload['taboo'])],
+  );
+  let entityId = inserted.rows[0]?.id;
+  if (entityId === undefined) {
+    const existing = await client.query<{ id: string }>(
+      'SELECT id FROM bible_world_rules WHERE bible_id = $1 AND name = $2',
+      [bibleId, name],
+    );
+    entityId = existing.rows[0]?.id;
+  }
+  return { entityId, payload };
+}
+
 interface OutlineRow extends Record<string, unknown> {
   id: string;
   work_id: string;
@@ -1867,10 +1941,6 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
           return { proposal: toEntityProposal(updated.rows[0] as EntityProposalRow), bible: null };
         }
 
-        const payload = { ...row.payload_json, ...patch };
-        const name =
-          typeof payload.name === 'string' && payload.name.trim() !== '' ? payload.name.trim() : row.name;
-
         const latest = await client.query<BibleRow>(
           'SELECT * FROM story_bible WHERE work_id = $1 ORDER BY version DESC LIMIT 1',
           [row.work_id],
@@ -1892,67 +1962,88 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
           await cloneBibleChildren(client, old.id, bibleId);
         }
 
-        let entityId: string | undefined;
-        if (row.kind === 'character') {
-          const notes: string[] = [];
-          if (Array.isArray(payload.aliases) && payload.aliases.length > 0) {
-            notes.push(`别名：${payload.aliases.map((alias) => String(alias)).join('、')}`);
-          }
-          if (typeof payload.notes === 'string' && payload.notes.trim() !== '') notes.push(payload.notes.trim());
-          const inserted = await client.query<{ id: string }>(
-            `INSERT INTO bible_characters
-               (bible_id, name, role, identity, traits, speech, first_chapter_no, status, notes)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8)
-             ON CONFLICT (bible_id, name) DO UPDATE SET
-               role = COALESCE(bible_characters.role, EXCLUDED.role),
-               identity = COALESCE(bible_characters.identity, EXCLUDED.identity),
-               traits = COALESCE(bible_characters.traits, EXCLUDED.traits),
-               speech = COALESCE(bible_characters.speech, EXCLUDED.speech),
-               first_chapter_no = COALESCE(bible_characters.first_chapter_no, EXCLUDED.first_chapter_no),
-               notes = COALESCE(bible_characters.notes, EXCLUDED.notes),
-               updated_at = now()
-             RETURNING id`,
-            [
-              bibleId,
-              name,
-              strOrNull(payload.role),
-              strOrNull(payload.identity),
-              strOrNull(payload.traits),
-              strOrNull(payload.speech),
-              numOrNull(payload.firstChapterNo),
-              notes.length === 0 ? null : notes.join('；'),
-            ],
-          );
-          entityId = inserted.rows[0]?.id;
-        } else {
-          const inserted = await client.query<{ id: string }>(
-            `INSERT INTO bible_world_rules (bible_id, name, rule, taboo)
-             SELECT $1, $2, $3, $4
-              WHERE NOT EXISTS (
-                SELECT 1 FROM bible_world_rules WHERE bible_id = $1 AND name = $2
-              )
-             RETURNING id`,
-            [bibleId, name, strOrNull(payload.rule), strOrNull(payload.taboo)],
-          );
-          entityId = inserted.rows[0]?.id;
-          if (entityId === undefined) {
-            const existing = await client.query<{ id: string }>(
-              'SELECT id FROM bible_world_rules WHERE bible_id = $1 AND name = $2',
-              [bibleId, name],
-            );
-            entityId = existing.rows[0]?.id;
-          }
-        }
-
+        const payloadResult = await applyEntityProposalToBible(client, bibleId, row, patch);
         const updated = await client.query<EntityProposalRow>(
           `UPDATE entity_proposals
               SET status = 'approved', resolved_entity_id = $2, decided_at = now(), payload_json = $3::jsonb
             WHERE id = $1
             RETURNING *`,
-          [id, entityId ?? null, JSON.stringify(payload)],
+          [id, payloadResult.entityId ?? null, JSON.stringify(payloadResult.payload)],
         );
         const bible = await readBible(client, bibleId);
         return { proposal: toEntityProposal(updated.rows[0] as EntityProposalRow), bible };
+      });
+    },
+
+    /**
+     * 批量裁决：批准 N 条只产出**一个**新圣经版本。
+     *
+     * 单条路径每次批准都克隆一版（`cloneBibleChildren` 四张子表全抄），
+     * 面对 168 条待确认就是 168 份全量克隆——版本历史被审批动作灌满，
+     * 作者想回退到「审批前」要翻上百版，库也白长。批量把 N 条写进同一版，
+     * 历史里「一次审批 = 一版」才是人能读的粒度。
+     */
+    async decideEntityProposals(ids, decision) {
+      const uniqueIds = [...new Set(ids)];
+      if (uniqueIds.length === 0) {
+        throw new StateConflictError('entity_proposals', '没有点名的提案');
+      }
+      return inTransaction(pool, async (client) => {
+        const found = await client.query<EntityProposalRow>(
+          `SELECT * FROM entity_proposals
+            WHERE id = ANY($1::uuid[])
+            ORDER BY created_at
+            FOR UPDATE`,
+          [uniqueIds],
+        );
+        const missing = uniqueIds.length - found.rows.length;
+        if (missing > 0) {
+          throw new StateConflictError('entity_proposals', `${String(missing)} 条提案已不存在（书或运行被删过）`);
+        }
+        const pending = found.rows.filter((row) => row.status === 'pending');
+        const skipped = found.rows.length - pending.length;
+        if (pending.length === 0) {
+          return { approved: 0, rejected: 0, skipped, bible: null };
+        }
+        const workId = (pending[0] as EntityProposalRow).work_id;
+        if (pending.some((row) => row.work_id !== workId)) {
+          throw new StateConflictError('entity_proposals', '一次批量裁决只能处理同一作品的提案');
+        }
+
+        if (decision === 'reject') {
+          await client.query(
+            `UPDATE entity_proposals SET status = 'rejected', decided_at = now()
+              WHERE id = ANY($1::uuid[])`,
+            [pending.map((row) => row.id)],
+          );
+          return { approved: 0, rejected: pending.length, skipped, bible: null };
+        }
+
+        const latest = await client.query<BibleRow>(
+          'SELECT * FROM story_bible WHERE work_id = $1 ORDER BY version DESC LIMIT 1',
+          [workId],
+        );
+        const old = latest.rows[0];
+        const bibleId =
+          old === undefined
+            ? await insertNextBible(client, workId, 1)
+            : await (async () => {
+                const id = await insertNextBible(client, workId, old.version + 1);
+                await cloneBibleChildren(client, old.id, id);
+                return id;
+              })();
+
+        for (const row of pending) {
+          const { entityId, payload } = await applyEntityProposalToBible(client, bibleId, row, {});
+          await client.query(
+            `UPDATE entity_proposals
+                SET status = 'approved', resolved_entity_id = $2, decided_at = now(), payload_json = $3::jsonb
+              WHERE id = $1`,
+            [row.id, entityId ?? null, JSON.stringify(payload)],
+          );
+        }
+        const bible = await readBible(client, bibleId);
+        return { approved: pending.length, rejected: 0, skipped, bible };
       });
     },
 

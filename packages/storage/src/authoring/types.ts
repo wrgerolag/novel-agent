@@ -613,6 +613,20 @@ export interface AuthoringStore {
     patch?: Record<string, unknown>,
   ): Promise<{ proposal: EntityProposalRecord; bible: BibleRecord | null }>;
 
+  /**
+   * 批量裁决：批准多条只产出**一个**新圣经版本（单条路径每条克隆一版，168 条待确认
+   * 就是 168 份全量克隆）。已被别处处理过的条目跳过并计入 `skipped`，不当失败。
+   */
+  decideEntityProposals(
+    ids: readonly string[],
+    decision: 'approve' | 'reject',
+  ): Promise<{
+    approved: number;
+    rejected: number;
+    skipped: number;
+    bible: BibleRecord | null;
+  }>;
+
   getLatestBible(workId: string): Promise<BibleRecord | null>;
   updateBibleEntity(
     workId: string,

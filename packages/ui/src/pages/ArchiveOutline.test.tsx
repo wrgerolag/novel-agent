@@ -50,6 +50,13 @@ let libraryRows: Record<string, unknown>[] = [
 let archivesByRef: Record<string, ArchiveView> = {};
 /** 自有稿件档案（`ref_id=null` 且 `source_kind=own_manuscript`）。 */
 let ownArchive: ArchiveView | null = null;
+/**
+ * 待确认实体提案：档案页的审批面板用它。
+ * `batchDecideCalls` 记录批量裁决请求——作者点「批准所选 N 条」必须只发**一个**请求，
+ * 逐条发就成了逐条克隆整份设定圣经。
+ */
+let proposalRows: Record<string, unknown>[] = [];
+const batchDecideCalls: { ids: readonly string[]; decision: string }[] = [];
 let root: Root | null = null;
 let container: HTMLElement;
 
@@ -300,6 +307,15 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     outlines = outlines.map((item) => (item.id === 'o2' ? updated : item));
     return json(updated);
   }
+  if (method === 'GET' && path === '/works/w1/entity-proposals') {
+    return json({ items: proposalRows });
+  }
+  if (method === 'POST' && path === '/entity-proposals/decide-batch') {
+    const ids = Array.isArray(body?.['ids']) ? (body?.['ids'] as string[]) : [];
+    batchDecideCalls.push({ ids, decision: String(body?.['decision'] ?? '') });
+    return json({ approved: ids.length, rejected: 0, skipped: 0, bible: null });
+  }
+
   return failure('E_NOT_FOUND', `未覆盖的 mock 路由：${method} ${path}`, 404);
 });
 
@@ -396,6 +412,8 @@ beforeEach(() => {
   archivesByRef = {};
   ownArchive = null;
   refRows = [];
+  proposalRows = [];
+  batchDecideCalls.length = 0;
   const payload = {
     genre: '悬疑',
     theme: '记忆与身份',
@@ -434,6 +452,51 @@ afterEach(async () => {
 });
 
 describe('S1-UI-03 档案页 / 大纲页', () => {
+  it('待确认实体勾选后一次批准：只发一个请求，剩下的那条留在列表里', async () => {
+    proposalRows = [
+      { id: 'p1', refId: null, kind: 'character', name: '林晚', payload: { role: '档案员' }, status: 'pending' },
+      { id: 'p2', refId: null, kind: 'character', name: '沈鸦', payload: { role: '情报贩子' }, status: 'pending' },
+      { id: 'p3', refId: null, kind: 'world', name: '夜间档案馆', payload: { rule: '只在夜间开放' }, status: 'pending' },
+    ];
+    await renderApp('#/works/w1/archive');
+    await waitFor(() => document.body.textContent?.includes('待确认实体 3') === true);
+
+    const approveSelected = document.querySelector<HTMLButtonElement>(
+      '[data-testid="entity-proposal-approve-selected"]',
+    ) as HTMLButtonElement;
+    // 一条都没勾时批量按钮不可点：不要让作者点了没反应，也不知道为什么
+    expect(approveSelected.hasAttribute('disabled')).toBe(true);
+
+    await click(document.querySelector('[data-testid="entity-proposal-pick-p1"]') as HTMLElement);
+    await click(document.querySelector('[data-testid="entity-proposal-pick-p3"]') as HTMLElement);
+    expect(approveSelected.textContent ?? '').toContain('2');
+
+    await click(approveSelected);
+    await waitFor(() => batchDecideCalls.length === 1);
+    expect(batchDecideCalls[0]).toEqual({ ids: ['p1', 'p3'], decision: 'approve' });
+    // 没被勾的那条仍在待确认里，等作者自己决定
+    await waitFor(() => document.body.textContent?.includes('待确认实体 1') === true);
+  });
+
+  it('全选 + 批量批准：三条一次进同一个圣经版本', async () => {
+    proposalRows = [
+      { id: 'q1', refId: null, kind: 'character', name: '甲', payload: {}, status: 'pending' },
+      { id: 'q2', refId: null, kind: 'character', name: '乙', payload: {}, status: 'pending' },
+      { id: 'q3', refId: null, kind: 'world', name: '丙', payload: {}, status: 'pending' },
+    ];
+    await renderApp('#/works/w1/archive');
+    await waitFor(() => document.body.textContent?.includes('待确认实体 3') === true);
+
+    await click(document.querySelector('[data-testid="entity-proposal-pick-all"]') as HTMLElement);
+    await click(document.querySelector<HTMLButtonElement>(
+      '[data-testid="entity-proposal-approve-selected"]',
+    ) as HTMLElement);
+
+    await waitFor(() => batchDecideCalls.length === 1);
+    expect(batchDecideCalls[0]?.ids).toEqual(['q1', 'q2', 'q3']);
+    await waitFor(() => document.querySelector('[data-testid="entity-proposal"]') === null);
+  });
+
   it('四类档案编辑并保存新版本，提示仅对后续章节生效', async () => {
     await renderApp('#/works/w1/archive');
     await waitFor(() => (document.querySelector<HTMLTextAreaElement>('#archive-plot')?.value ?? '') === '初始梗概');

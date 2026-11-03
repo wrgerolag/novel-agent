@@ -1486,4 +1486,42 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(refs.statusCode).toBe(200);
     expect((dataOf(refs) as { items: unknown[] }).items).toHaveLength(0);
   });
+
+  it('批量裁决实体提案：入参边界与不存在的提案', async () => {
+    const noDecision = await app.inject({
+      method: 'POST',
+      url: '/api/v1/entity-proposals/decide-batch',
+      payload: { ids: ['11111111-1111-4111-8111-111111111111'] },
+    });
+    expect(noDecision.statusCode).toBe(400);
+
+    const emptyIds = await app.inject({
+      method: 'POST',
+      url: '/api/v1/entity-proposals/decide-batch',
+      payload: { ids: [], decision: 'approve' },
+    });
+    expect(emptyIds.statusCode).toBe(400);
+
+    const notStrings = await app.inject({
+      method: 'POST',
+      url: '/api/v1/entity-proposals/decide-batch',
+      payload: { ids: [123], decision: 'approve' },
+    });
+    expect(notStrings.statusCode).toBe(400);
+
+    const tooMany = await app.inject({
+      method: 'POST',
+      url: '/api/v1/entity-proposals/decide-batch',
+      payload: { ids: Array.from({ length: 501 }, (_unused, index) => `id-${String(index)}`), decision: 'reject' },
+    });
+    expect(tooMany.statusCode).toBe(400);
+
+    // 不存在的 id：整批拒绝，不能悄悄批准剩下那些（作者看到的数字必须等于他点的条数）
+    const missing = await app.inject({
+      method: 'POST',
+      url: '/api/v1/entity-proposals/decide-batch',
+      payload: { ids: ['22222222-2222-4222-8222-222222222222'], decision: 'approve' },
+    });
+    expect(missing.statusCode).toBe(409);
+  });
 });
