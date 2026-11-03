@@ -1390,8 +1390,9 @@ export function createChapterStore(pool: Pool): ChapterStore {
           WHERE c.work_id = $1
             AND c.deleted_at IS NULL
             AND ($2::int IS NULL OR c.chapter_no <= $2)
+            AND ($3::int IS NULL OR c.chapter_no >= $3)
           ORDER BY c.chapter_no ASC`,
-        [workId, input?.uptoChapterNo ?? null],
+        [workId, input?.uptoChapterNo ?? null, input?.fromChapterNo ?? null],
       );
       const maxChars = input?.maxChars ?? Number.MAX_SAFE_INTEGER;
       const parts: string[] = [];

@@ -212,11 +212,51 @@ describe('S1-DATA-03 对账与不变式', () => {
     });
     const before = await dataSnapshot();
 
+    // 档案抽取运行停在 running：崩溃后没人收尾，续跑会被「该抽取正在进行中」409 永久挡住（2026-11-02 实测）
+    const runRow = (
+      await pool.query<{ id: string }>(
+        `INSERT INTO archive_extraction_runs (work_id, task_id, source, status, total_chapters)
+         VALUES ($1, $2, 'reference', 'running', 3)
+         RETURNING id`,
+        [s.workId, s.taskId],
+      )
+    ).rows[0];
+    if (runRow === undefined) throw new Error('抽取运行插入失败');
+    await pool.query(
+      `INSERT INTO archive_extraction_steps (run_id, ref_id, chapter_no, status, duration_ms, error_code)
+       VALUES ($1, NULL, 1, 'done', 1000, NULL),
+              ($1, NULL, 2, 'skipped', 0, 'E_ARCHIVE_EMPTY'),
+              ($1, NULL, 3, 'skipped', 5000, 'E_STREAM_TRUNCATED')`,
+      [runRow.id],
+    );
+
     const report = await reconcileOnBoot(executor, queue);
     const step0 = report.details.find((d) => d.step === '0/orphan_generation');
     expect(step0?.repaired).toBeGreaterThanOrEqual(1); // 生成 + 章节两个都要复位
     const step1 = report.details.find((d) => d.step === '1/reset_running');
     expect(step1?.repaired).toBeGreaterThanOrEqual(1);
+
+    // 1b：运行行按收据落账，续跑的门就此打开（`done` 1 条、空正文跳过 1 条，超时那条留在剩余里）
+    const step1b = report.details.find((d) => d.step === '1b/reset_extraction_runs');
+    expect(step1b?.repaired).toBeGreaterThanOrEqual(1);
+    const finalized = await pool.query<{
+      status: string;
+      error_code: string | null;
+      done_chapters: number;
+      skipped_chapters: number;
+      fin: boolean;
+    }>(
+      `SELECT status, error_code, done_chapters, skipped_chapters, finished_at IS NOT NULL AS fin
+         FROM archive_extraction_runs WHERE id = $1`,
+      [runRow.id],
+    );
+    expect(finalized.rows[0]).toMatchObject({
+      status: 'failed',
+      error_code: 'E_QUEUE_LOST',
+      done_chapters: 1,
+      skipped_chapters: 1,
+      fin: true,
+    });
 
     const task = await repos.tasks.getById(s.taskId);
     expect(task?.status).toBe('paused');

@@ -1365,6 +1365,15 @@ export function createPgRepositories(pool: Pool): {
       return row === undefined ? null : toRef(row);
     },
 
+    async findByHash(fileHash) {
+      const result = await db.query<RefRow>(
+        `SELECT ${REF_COLUMNS} FROM refs WHERE file_hash = $1`,
+        [fileHash],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toRef(row);
+    },
+
     async attach(workId, refId, participate) {
       await db.query(
         `INSERT INTO work_refs (work_id, ref_id, participate)
@@ -1480,6 +1489,17 @@ export function createPgRepositories(pool: Pool): {
                 error_message = $3, updated_at = now()
            WHERE id = $1 RETURNING ${REF_COLUMNS}`,
         [id, errorCode, message ?? null],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('refs', `参考书 ${id} 不存在`);
+      return toRef(row);
+    },
+
+    async setFilePath(id, filePath) {
+      const result = await db.query<RefRow>(
+        `UPDATE refs SET file_path = $2, updated_at = now()
+          WHERE id = $1 RETURNING ${REF_COLUMNS}`,
+        [id, filePath],
       );
       const row = result.rows[0];
       if (row === undefined) throw new StateConflictError('refs', `参考书 ${id} 不存在`);

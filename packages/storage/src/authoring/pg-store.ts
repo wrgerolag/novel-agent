@@ -27,6 +27,7 @@ import type {
   CreateMaterialInput,
   CreateEntityProposalsInput,
   CreateExtractionRunInput,
+  CreateOutlineCandidateBatchInput,
   CreateOutlineInput,
   EntityProposalRecord,
   ExtractionRunRecord,
@@ -36,6 +37,8 @@ import type {
   ListMaterialsInput,
   ListWorksInput,
   MaterialRecord,
+  OutlineCandidate,
+  OutlineCandidateBatchRecord,
   OutlineChapterInput,
   OutlineChapterRecord,
   OutlineChangeChapter,
@@ -49,6 +52,7 @@ import type {
   RefChapterRecord,
   RefListRecord,
   UpdateMaterialInput,
+  UpdateOutlineCandidateBatchInput,
   UpdateOutlineInput,
   UpdateWorkPatch,
   UpdateWorkSettingsPatch,
@@ -755,6 +759,71 @@ const toOutlineChapter = (row: OutlineChapterRow): OutlineChapterRecord => ({
   status: row.status,
 });
 
+interface OutlineCandidateBatchRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  level: OutlineCandidateBatchRecord['level'];
+  kind: OutlineCandidateBatchRecord['kind'];
+  parent_outline_id: string | null;
+  base_outline_id: string | null;
+  prompt_text: string;
+  source_json: Record<string, unknown> | null;
+  candidates_json: unknown;
+  status: OutlineCandidateBatchRecord['status'];
+  selected_ordinal: number | null;
+  outline_id: string | null;
+  task_id: string | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+/** 候选 JSON 来自模型输出，入库前已校验；读取时仍要挡住手工改脏的行。 */
+function toOutlineCandidates(value: unknown): OutlineCandidate[] {
+  if (!Array.isArray(value)) return [];
+  const out: OutlineCandidate[] = [];
+  for (const item of value) {
+    if (typeof item !== 'object' || item === null) continue;
+    const raw = item as Record<string, unknown>;
+    const ordinal = typeof raw.ordinal === 'number' ? raw.ordinal : Number(raw.ordinal);
+    if (!Number.isInteger(ordinal) || ordinal <= 0) continue;
+    const angle = typeof raw.angle === 'string' ? raw.angle.trim() : '';
+    if (angle === '') continue;
+    const payload =
+      typeof raw.payload === 'object' && raw.payload !== null && !Array.isArray(raw.payload)
+        ? (raw.payload as Record<string, unknown>)
+        : null;
+    out.push({
+      ordinal,
+      angle,
+      angleDirective: typeof raw.angleDirective === 'string' ? raw.angleDirective : '',
+      payload,
+      chapters: toChapterSnapshot(raw.chapters),
+    });
+  }
+  return out.sort((left, right) => left.ordinal - right.ordinal);
+}
+
+const toOutlineCandidateBatch = (row: OutlineCandidateBatchRow): OutlineCandidateBatchRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  level: row.level,
+  kind: row.kind,
+  parentOutlineId: row.parent_outline_id,
+  baseOutlineId: row.base_outline_id,
+  prompt: row.prompt_text,
+  source:
+    typeof row.source_json === 'object' && row.source_json !== null && !Array.isArray(row.source_json)
+      ? row.source_json
+      : {},
+  candidates: toOutlineCandidates(row.candidates_json),
+  status: row.status,
+  selectedOrdinal: row.selected_ordinal,
+  outlineId: row.outline_id,
+  taskId: row.task_id,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
 /**
  * 章纲快照 → 提案用的输入形状。
  *
@@ -901,6 +970,82 @@ async function insertOutlineChapters(
         chapter.function ?? null,
         status,
       ],
+    );
+  }
+}
+
+/**
+ * 插入一版大纲（createOutline 与候选采用共用）。
+ *
+ * 两处必须完全同语义：同层旧 draft → superseded、版本号 MAX+1、章节同事务写入。
+ * 抽成 helper 是为了避免「采用候选」另写一份后悄悄漂移。
+ */
+async function insertOutline(
+  q: Queryable,
+  input: CreateOutlineInput,
+): Promise<OutlineRecord> {
+  let parentId = input.parentId ?? null;
+  if (input.level !== 'L0' && parentId === null) {
+    const parentLevel = input.level === 'L1' ? 'L0' : 'L1';
+    const parent = await q.query<{ id: string }>(
+      `SELECT id FROM outlines
+        WHERE work_id = $1 AND level = $2 AND status = 'confirmed'
+        ORDER BY version DESC LIMIT 1`,
+      [input.workId, parentLevel],
+    );
+    parentId = parent.rows[0]?.id ?? null;
+  }
+  await q.query(
+    `UPDATE outlines SET status = 'superseded', updated_at = now()
+      WHERE work_id = $1 AND level = $2 AND status = 'draft'`,
+    [input.workId, input.level],
+  );
+  const versionResult = await q.query<{ version: number }>(
+    'SELECT COALESCE(MAX(version), 0) + 1 AS version FROM outlines WHERE work_id = $1 AND level = $2',
+    [input.workId, input.level],
+  );
+  const version = versionResult.rows[0]?.version ?? 1;
+  const inserted = await q.query<OutlineRow>(
+    `INSERT INTO outlines (work_id, level, version, status, parent_id, payload_json, outline_version_tag)
+     VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
+     RETURNING *`,
+    [
+      input.workId,
+      input.level,
+      version,
+      input.status ?? 'draft',
+      parentId,
+      input.payload === undefined || input.payload === null
+        ? null
+        : JSON.stringify(input.payload),
+      `${input.level}-v${String(version)}`,
+    ],
+  );
+  const row = inserted.rows[0];
+  if (row === undefined) throw new StateConflictError('outlines', '大纲插入失败');
+  await insertOutlineChapters(q, row.id, input.chapters ?? [], input.status ?? 'draft');
+  return toOutline(row);
+}
+
+/** 上级大纲更新/采用后，下级 draft/confirmed 全部标记失效，并同步章纲条目状态。 */
+async function invalidateDescendantOutlines(
+  q: Queryable,
+  workId: string,
+  level: 'L0' | 'L1' | 'L2',
+): Promise<void> {
+  const descendantLevels =
+    level === 'L0' ? (['L1', 'L2'] as const) : level === 'L1' ? (['L2'] as const) : [];
+  for (const descendant of descendantLevels) {
+    await q.query(
+      `UPDATE outlines SET status = 'invalidated', invalidated_reason = '上级大纲已更新', updated_at = now()
+        WHERE work_id = $1 AND level = $2 AND status IN ('draft', 'confirmed')`,
+      [workId, descendant],
+    );
+    await q.query(
+      `UPDATE outline_chapters oc SET status = 'invalidated', updated_at = now()
+         FROM outlines o
+        WHERE oc.outline_id = o.id AND o.work_id = $1 AND o.level = $2 AND o.status = 'invalidated'`,
+      [workId, descendant],
     );
   }
 }
@@ -1248,6 +1393,86 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
         items: result.rows.map(toLibraryRef),
         total: countResult.rows[0]?.n ?? 0,
       };
+    },
+
+    async listPoolRefs(input = {}) {
+      const limit = Math.min(Math.max(input.limit ?? 30, 1), 100);
+      const offset = Math.max(input.offset ?? 0, 0);
+      const q = input.q?.trim();
+      // 与 listLibraryRefs 同一条转义规矩：标题里的 % 与 _ 是 ILIKE 通配符
+      const pattern = q === undefined || q === '' ? null : `%${q.replace(/[\\%_]/g, '\\$&')}%`;
+      const filter = pattern === null ? '' : `WHERE r.title ILIKE $1 ESCAPE '\\'`;
+
+      const countResult = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM refs r ${filter}`,
+        pattern === null ? [] : [pattern],
+      );
+      const result = await pool.query<RefRow & { work_count: number; vector_chunks: number }>(
+        `SELECT r.id, r.title, r.format, r.file_path, r.size_bytes, r.word_count, r.chapter_count,
+                r.status, r.error_code, r.created_at,
+                (SELECT count(*)::int FROM work_refs w2 WHERE w2.ref_id = r.id) AS work_count,
+                (SELECT count(*)::int FROM chunk_vec cv
+                  WHERE cv.scope = 'ref' AND cv.scope_id = r.id) AS vector_chunks,
+                (SELECT count(*)::int FROM ref_chapters rc
+                  WHERE rc.ref_id = r.id AND rc.role <> 'content') AS excluded_chapters
+           FROM refs r
+           ${filter}
+          ORDER BY r.created_at DESC, r.id DESC
+          LIMIT ${String(limit)} OFFSET ${String(offset)}`,
+        pattern === null ? [] : [pattern],
+      );
+      // 挂载关系单独一次查询取回，避免每本一个子查询（一页最多 100 本）
+      const ids = result.rows.map((row) => row.id);
+      const mountResult = ids.length === 0
+        ? { rows: [] as { ref_id: string; work_ids: string[] }[] }
+        : await pool.query<{ ref_id: string; work_ids: string[] }>(
+            `SELECT ref_id, array_agg(work_id::text)::text[] AS work_ids
+               FROM work_refs
+              WHERE ref_id = ANY($1::uuid[])
+              GROUP BY ref_id`,
+            [ids],
+          );
+      const mounts = new Map(mountResult.rows.map((row) => [row.ref_id, row.work_ids]));
+      return {
+        items: result.rows.map((row) => ({
+          ...toRef(row),
+          workCount: Number(row.work_count),
+          vectorChunks: Number(row.vector_chunks),
+          workIds: mounts.get(row.id) ?? [],
+        })),
+        total: countResult.rows[0]?.n ?? 0,
+      };
+    },
+
+    async listRefFiles() {
+      const result = await pool.query<{
+        id: string;
+        title: string;
+        format: string;
+        file_path: string;
+        file_hash: string;
+        size_bytes: number;
+      }>(
+        `SELECT id, title, format, file_path, file_hash, size_bytes
+           FROM refs
+          ORDER BY created_at, id`,
+      );
+      return result.rows.map((row) => ({
+        id: row.id,
+        title: row.title,
+        format: row.format,
+        filePath: row.file_path,
+        fileHash: row.file_hash,
+        sizeBytes: Number(row.size_bytes),
+      }));
+    },
+
+    async setRefFilePath(id, filePath) {
+      const result = await pool.query<{ id: string }>(
+        `UPDATE refs SET file_path = $2, updated_at = now() WHERE id = $1 RETURNING id`,
+        [id, filePath],
+      );
+      return result.rows[0] !== undefined;
     },
 
     async setRefParticipate(workId, refId, participate) {
@@ -1903,49 +2128,7 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
     },
 
     async createOutline(input: CreateOutlineInput) {
-      return inTransaction(pool, async (client) => {
-        let parentId = input.parentId ?? null;
-        if (input.level !== 'L0' && parentId === null) {
-          const parentLevel = input.level === 'L1' ? 'L0' : 'L1';
-          const parent = await client.query<{ id: string }>(
-            `SELECT id FROM outlines
-              WHERE work_id = $1 AND level = $2 AND status = 'confirmed'
-              ORDER BY version DESC LIMIT 1`,
-            [input.workId, parentLevel],
-          );
-          parentId = parent.rows[0]?.id ?? null;
-        }
-        await client.query(
-          `UPDATE outlines SET status = 'superseded', updated_at = now()
-            WHERE work_id = $1 AND level = $2 AND status = 'draft'`,
-          [input.workId, input.level],
-        );
-        const versionResult = await client.query<{ version: number }>(
-          'SELECT COALESCE(MAX(version), 0) + 1 AS version FROM outlines WHERE work_id = $1 AND level = $2',
-          [input.workId, input.level],
-        );
-        const version = versionResult.rows[0]?.version ?? 1;
-        const inserted = await client.query<OutlineRow>(
-          `INSERT INTO outlines (work_id, level, version, status, parent_id, payload_json, outline_version_tag)
-           VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
-           RETURNING *`,
-          [
-            input.workId,
-            input.level,
-            version,
-            input.status ?? 'draft',
-            parentId,
-            input.payload === undefined || input.payload === null
-              ? null
-              : JSON.stringify(input.payload),
-            `${input.level}-v${String(version)}`,
-          ],
-        );
-        const row = inserted.rows[0];
-        if (row === undefined) throw new StateConflictError('outlines', '大纲插入失败');
-        await insertOutlineChapters(client, row.id, input.chapters ?? [], input.status ?? 'draft');
-        return toOutline(row);
-      });
+      return inTransaction(pool, (client) => insertOutline(client, input));
     },
 
     async updateOutline(id, input: UpdateOutlineInput) {
@@ -1991,21 +2174,7 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
           `UPDATE outlines SET status = 'superseded', updated_at = now() WHERE id = $1`,
           [id],
         );
-        const descendantLevels =
-          old.level === 'L0' ? (['L1', 'L2'] as const) : old.level === 'L1' ? (['L2'] as const) : [];
-        for (const level of descendantLevels) {
-          await client.query(
-            `UPDATE outlines SET status = 'invalidated', invalidated_reason = '上级大纲已更新', updated_at = now()
-              WHERE work_id = $1 AND level = $2 AND status IN ('draft', 'confirmed')`,
-            [old.work_id, level],
-          );
-          await client.query(
-            `UPDATE outline_chapters oc SET status = 'invalidated', updated_at = now()
-               FROM outlines o
-              WHERE oc.outline_id = o.id AND o.work_id = $1 AND o.level = $2 AND o.status = 'invalidated'`,
-            [old.work_id, level],
-          );
-        }
+        await invalidateDescendantOutlines(client, old.work_id, old.level);
         return toOutline(row);
       });
     },
@@ -2110,6 +2279,181 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
       );
       const row = result.rows[0];
       return row === undefined ? null : toOutline(row);
+    },
+
+    async createOutlineCandidateBatch(input: CreateOutlineCandidateBatchInput) {
+      const result = await pool.query<OutlineCandidateBatchRow>(
+        `INSERT INTO outline_candidate_batches
+           (work_id, level, kind, parent_outline_id, base_outline_id, prompt_text, source_json)
+         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)
+         RETURNING *`,
+        [
+          input.workId,
+          input.level,
+          input.kind ?? 'generate',
+          input.parentOutlineId ?? null,
+          input.baseOutlineId ?? null,
+          input.prompt,
+          JSON.stringify(input.source ?? {}),
+        ],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('outline_candidate_batches', '候选批次插入失败');
+      return toOutlineCandidateBatch(row);
+    },
+
+    async getOutlineCandidateBatch(id) {
+      const result = await pool.query<OutlineCandidateBatchRow>(
+        'SELECT * FROM outline_candidate_batches WHERE id = $1',
+        [id],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toOutlineCandidateBatch(row);
+    },
+
+    async getLatestOutlineCandidateBatch(workId, level, kind = 'generate') {
+      const result = await pool.query<OutlineCandidateBatchRow>(
+        `SELECT * FROM outline_candidate_batches
+          WHERE work_id = $1 AND level = $2 AND kind = $3
+          ORDER BY created_at DESC, id DESC LIMIT 1`,
+        [workId, level, kind],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toOutlineCandidateBatch(row);
+    },
+
+    async getLatestOutlineRefinement(baseOutlineId) {
+      const result = await pool.query<OutlineCandidateBatchRow>(
+        `SELECT * FROM outline_candidate_batches
+          WHERE base_outline_id = $1 AND kind = 'refine'
+          ORDER BY created_at DESC, id DESC LIMIT 1`,
+        [baseOutlineId],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toOutlineCandidateBatch(row);
+    },
+
+    async getLatestOutlineExpansion(baseOutlineId) {
+      const result = await pool.query<OutlineCandidateBatchRow>(
+        `SELECT * FROM outline_candidate_batches
+          WHERE base_outline_id = $1 AND kind = 'expand'
+          ORDER BY created_at DESC, id DESC LIMIT 1`,
+        [baseOutlineId],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toOutlineCandidateBatch(row);
+    },
+
+    async updateOutlineCandidateBatch(id, input: UpdateOutlineCandidateBatchInput) {
+      const hasCandidates = Object.prototype.hasOwnProperty.call(input, 'candidates');
+      const hasSource = Object.prototype.hasOwnProperty.call(input, 'source');
+      const hasTask = Object.prototype.hasOwnProperty.call(input, 'taskId');
+      const result = await pool.query<OutlineCandidateBatchRow>(
+        `UPDATE outline_candidate_batches
+            SET candidates_json = CASE WHEN $2::boolean THEN $3::jsonb ELSE candidates_json END,
+                source_json = CASE WHEN $4::boolean THEN $5::jsonb ELSE source_json END,
+                task_id = CASE WHEN $6::boolean THEN $7::uuid ELSE task_id END,
+                updated_at = now()
+          WHERE id = $1
+          RETURNING *`,
+        [
+          id,
+          hasCandidates,
+          JSON.stringify(input.candidates ?? []),
+          hasSource,
+          JSON.stringify(input.source ?? {}),
+          hasTask,
+          input.taskId ?? null,
+        ],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('outline_candidate_batches', `候选批次 ${id} 不存在`);
+      return toOutlineCandidateBatch(row);
+    },
+
+    async expireOutlineCandidateBatches(workId, level, exceptId) {
+      await pool.query(
+        `UPDATE outline_candidate_batches
+            SET status = 'expired', updated_at = now()
+          WHERE work_id = $1 AND level = $2 AND status = 'proposed' AND id <> $3`,
+        [workId, level, exceptId],
+      );
+    },
+
+    async selectOutlineCandidate(batchId, ordinal) {
+      return inTransaction(pool, async (client) => {
+        const found = await client.query<OutlineCandidateBatchRow>(
+          'SELECT * FROM outline_candidate_batches WHERE id = $1 FOR UPDATE',
+          [batchId],
+        );
+        const row = found.rows[0];
+        if (row === undefined) {
+          throw new StateConflictError('outline_candidate_batches', `候选批次 ${batchId} 不存在`);
+        }
+        if (row.status !== 'proposed') {
+          throw new StateConflictError('outline_candidate_batches', `候选批次已${row.status === 'selected' ? '采用' : '失效'}，不能重复采用`);
+        }
+        const batch = toOutlineCandidateBatch(row);
+        const candidate = batch.candidates.find((item) => item.ordinal === ordinal);
+        if (candidate === undefined) {
+          throw new StateConflictError('outline_candidate_batches', `候选 ${String(ordinal)} 不存在`);
+        }
+        const outline = await insertOutline(client, {
+          workId: batch.workId,
+          level: batch.level,
+          ...(batch.parentOutlineId === null ? {} : { parentId: batch.parentOutlineId }),
+          payload: candidate.payload,
+          chapters: candidate.chapters,
+          status: 'draft',
+        });
+        await invalidateDescendantOutlines(client, batch.workId, batch.level);
+        await client.query(
+          `UPDATE outline_candidate_batches
+              SET status = 'selected', selected_ordinal = $2, outline_id = $3, updated_at = now()
+            WHERE id = $1`,
+          [batchId, ordinal, outline.id],
+        );
+        await client.query(
+          `UPDATE outline_candidate_batches
+              SET status = 'expired', updated_at = now()
+            WHERE work_id = $1 AND level = $2 AND status = 'proposed' AND id <> $3`,
+          [batch.workId, batch.level, batchId],
+        );
+        const updated = await client.query<OutlineCandidateBatchRow>(
+          'SELECT * FROM outline_candidate_batches WHERE id = $1',
+          [batchId],
+        );
+        return {
+          batch: toOutlineCandidateBatch(updated.rows[0] as OutlineCandidateBatchRow),
+          outline,
+        };
+      });
+    },
+
+    async discardOutlineCandidateBatch(id) {
+      const result = await pool.query<OutlineCandidateBatchRow>(
+        `UPDATE outline_candidate_batches
+            SET status = 'expired', updated_at = now()
+          WHERE id = $1 AND status = 'proposed'
+          RETURNING *`,
+        [id],
+      );
+      const row = result.rows[0];
+      if (row === undefined) {
+        const current = await pool.query<OutlineCandidateBatchRow>(
+          'SELECT * FROM outline_candidate_batches WHERE id = $1',
+          [id],
+        );
+        const existing = current.rows[0];
+        if (existing === undefined) {
+          throw new StateConflictError('outline_candidate_batches', `候选批次 ${id} 不存在`);
+        }
+        throw new StateConflictError(
+          'outline_candidate_batches',
+          `候选批次已${existing.status === 'selected' ? '采用' : '失效'}，不能放弃`,
+        );
+      }
+      return toOutlineCandidateBatch(row);
     },
 
     async createOutlineChange(input: CreateOutlineChangeInput) {

@@ -102,6 +102,26 @@ export interface LibraryRefRecord extends RefListRecord {
   readonly workCount: number;
 }
 
+/** 素材池的一本（不带作品上下文）：总览页在「一部作品都还没有」时也要能列全。 */
+export interface PoolRefRecord extends RefListRecord {
+  /** 全库共有几部作品挂着这本书。 */
+  readonly workCount: number;
+  /** 已生成的向量块数；`status='ready'` 的书这里应当 >0。 */
+  readonly vectorChunks: number;
+  /** 挂载着这本书的作品 id（用于总览页说明「挂在哪几部」）。 */
+  readonly workIds: readonly string[];
+}
+
+/** 改名/搬家用的一条文件事实。 */
+export interface RefFileRecord {
+  readonly id: string;
+  readonly title: string;
+  readonly format: string;
+  readonly filePath: string;
+  readonly fileHash: string;
+  readonly sizeBytes: number;
+}
+
 export interface RefChapterRecord {  readonly id: string;
   readonly idx: number;
   readonly title: string | null;
@@ -368,6 +388,55 @@ export interface UpdateOutlineInput {
   readonly chapters?: readonly OutlineChapterInput[];
 }
 
+/** 一份候选大纲：ordinal 只在批次内唯一，angle 是生成策略标签。 */
+export interface OutlineCandidate {
+  readonly ordinal: number;
+  readonly angle: string;
+  readonly angleDirective: string;
+  readonly payload: Record<string, unknown> | null;
+  readonly chapters: readonly OutlineChapterInput[];
+}
+
+export interface OutlineCandidateBatchRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly level: 'L0' | 'L1' | 'L2';
+  readonly kind: 'generate' | 'refine' | 'expand';
+  readonly parentOutlineId: string | null;
+  /** 修订稿所基于的大纲版本；generate 批次为 NULL。 */
+  readonly baseOutlineId: string | null;
+  readonly prompt: string;
+  readonly source: Record<string, unknown>;
+  readonly candidates: readonly OutlineCandidate[];
+  readonly status: 'proposed' | 'selected' | 'expired';
+  readonly selectedOrdinal: number | null;
+  readonly outlineId: string | null;
+  /**
+   * 生成本批的任务号（0038）。前端切页或刷新后靠它接回进度：
+   * 没有它，「候选还是空」既可能是正在生成，也可能是从没点过。
+   */
+  readonly taskId: string | null;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+export interface CreateOutlineCandidateBatchInput {
+  readonly workId: string;
+  readonly level: 'L0' | 'L1' | 'L2';
+  readonly kind?: 'generate' | 'refine' | 'expand';
+  readonly parentOutlineId?: string | null;
+  readonly baseOutlineId?: string | null;
+  readonly prompt: string;
+  readonly source?: Record<string, unknown>;
+}
+
+export interface UpdateOutlineCandidateBatchInput {
+  readonly candidates?: readonly OutlineCandidate[];
+  readonly source?: Record<string, unknown>;
+  /** 任务号在 `tasks.create` 之后回填（批次先建、任务后建，见 0038）。 */
+  readonly taskId?: string | null;
+}
+
 /** 提案里的一份章纲快照；字段与 `outline_chapters` 对齐，不另造一套形状。 */
 export type OutlineChangeChapter = OutlineChapterInput;
 
@@ -486,6 +555,17 @@ export interface AuthoringStore {
     workId: string,
     input?: { readonly q?: string; readonly limit?: number; readonly offset?: number },
   ): Promise<{ readonly items: readonly LibraryRefRecord[]; readonly total: number }>;
+  /** 全库素材池清单（不需要作品上下文），形状同上但给 `workIds`/`vectorChunks`。 */
+  listPoolRefs(
+    input?: { readonly q?: string; readonly limit?: number; readonly offset?: number },
+  ): Promise<{ readonly items: readonly PoolRefRecord[]; readonly total: number }>;
+  /**
+   * 改名/搬家用：库中每本书的文件事实（路径、内容哈希、字节数）。
+   * 只给 `ops:refs-tidy` 这一类维护动作，不进任何对外接口——哈希与绝对路径不是给界面读的东西。
+   */
+  listRefFiles(): Promise<readonly RefFileRecord[]>;
+  /** 写回 `refs.file_path`（磁盘上的文件必须先挪到位）。 */
+  setRefFilePath(id: string, filePath: string): Promise<boolean>;
   /** 开关某本书是否参与融合（返回 false = 书不存在）。 */
   setRefParticipate(workId: string, refId: string, participate: boolean): Promise<boolean>;
   /** 参与融合且已解析成功的书 id；生成期召回与档案抽取都以此为准。 */
@@ -563,6 +643,40 @@ export interface AuthoringStore {
   confirmOutline(id: string): Promise<OutlineRecord>;
   regenerateOutline(id: string): Promise<OutlineRecord>;
   getLatestConfirmedOutline(workId: string, level: 'L0' | 'L1' | 'L2'): Promise<OutlineRecord | null>;
+
+  createOutlineCandidateBatch(
+    input: CreateOutlineCandidateBatchInput,
+  ): Promise<OutlineCandidateBatchRecord>;
+  getOutlineCandidateBatch(id: string): Promise<OutlineCandidateBatchRecord | null>;
+  getLatestOutlineCandidateBatch(
+    workId: string,
+    level: 'L0' | 'L1' | 'L2',
+    kind?: 'generate' | 'refine',
+  ): Promise<OutlineCandidateBatchRecord | null>;
+  /** 某份大纲最近一次修订候选（kind='refine'）。 */
+  getLatestOutlineRefinement(baseOutlineId: string): Promise<OutlineCandidateBatchRecord | null>;
+  /** 某份大纲最近一次「展开到下一级」候选（kind='expand'）。 */
+  getLatestOutlineExpansion(baseOutlineId: string): Promise<OutlineCandidateBatchRecord | null>;
+  updateOutlineCandidateBatch(
+    id: string,
+    input: UpdateOutlineCandidateBatchInput,
+  ): Promise<OutlineCandidateBatchRecord>;
+  /** 把同作品同层的其它待选批次标记 expired；用于新批次成功后收口。 */
+  expireOutlineCandidateBatches(
+    workId: string,
+    level: 'L0' | 'L1' | 'L2',
+    exceptId: string,
+  ): Promise<void>;
+  /**
+   * 采用候选：在同一个事务里创建 outlines 草稿、标记批次 selected、并把其它待选批次
+   * 置 expired。重复采用同一批/已被采用/ordinal 不存在均抛 StateConflictError。
+   */
+  selectOutlineCandidate(
+    batchId: string,
+    ordinal: number,
+  ): Promise<{ batch: OutlineCandidateBatchRecord; outline: OutlineRecord }>;
+  /** 放弃候选/修订稿：proposed → expired；已采用/已过期抛 StateConflictError。 */
+  discardOutlineCandidateBatch(id: string): Promise<OutlineCandidateBatchRecord>;
 
   /**
    * 改纲提案（契约 #44 / FR-06.4）：智能体提议 → 用户确认 → 更新后续章纲 → 继续。

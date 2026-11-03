@@ -127,6 +127,38 @@ export async function reconcileOnBoot(
     repaired: resetTasks.rows.length,
   });
 
+  // ── 第 1b 步：档案抽取运行的落账 ──
+  // 运行行只由抽取循环自己收尾。进程被结束时它还停在 `running`，而续跑看到 `running` 就报
+  // 「该抽取正在进行中」409——作者既看不到这批到底抽到哪，也没法接着跑，等于把已完成的部分锁死。
+  // 启动时不存在任何活着的执行器，所以所有 `running` 运行都是上次进程的遗物：按收据重算计数并落 failed。
+  const orphanRuns = await executor.query<{ id: string }>(
+    `UPDATE archive_extraction_runs r
+        SET status = 'failed',
+            error_code = 'E_QUEUE_LOST',
+            finished_at = now(),
+            done_chapters = (SELECT count(*) FROM archive_extraction_steps x
+                              WHERE x.run_id = r.id AND x.status = 'done'),
+            skipped_chapters = (SELECT count(*) FROM archive_extraction_steps x
+                                 WHERE x.run_id = r.id AND x.status = 'skipped'
+                                   AND x.error_code = 'E_ARCHIVE_EMPTY')
+      WHERE r.status = 'running'
+        AND NOT EXISTS (
+          SELECT 1 FROM tasks t WHERE t.id = r.task_id AND t.status = 'running'
+        )
+      RETURNING r.id`,
+  );
+  for (const row of orphanRuns.rows) {
+    await audit(executor, 'task_reconciled', row.id, { reason: 'orphan_extraction_run', mode: 'boot' });
+  }
+  if (orphanRuns.rows.length > 0) {
+    details.push({
+      step: '1b/reset_extraction_runs',
+      action: 'archive_extraction_runs running → failed（E_QUEUE_LOST，计数按收据重算）',
+      drifted: orphanRuns.rows.length,
+      repaired: orphanRuns.rows.length,
+    });
+  }
+
   // ── 第 2 步：按 PG 的 queued 集合重建唤醒队列（Redis 可能全丢） ──
   const queued = await executor.query<{ id: string }>(
     "SELECT id FROM tasks WHERE status = 'queued' ORDER BY created_at",

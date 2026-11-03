@@ -27,10 +27,16 @@
 | `0027_entity_proposals_per_ref.sql` | 实体提案按书区分：`entity_proposals.ref_id`（自有稿件 NULL，`ON DELETE CASCADE`）+ 唯一键 `(work_id, ref_id, kind, name) NULLS NOT DISTINCT`（**表数不变**） | 是 |
 | `0028_extraction_run_source.sql` | 抽取运行来源：`archive_extraction_runs.source`（reference/own）。书删除后收据 `ref_id` 会变 NULL，不能再用它判断来源（**表数不变**） | 是 |
 | `0029_usage_role_embedding.sql` | 嵌入计费：`usage_ledger.role` 增加 `embedding`（token 可观测，价目表暂无 embedding 价目 → cost=0；**表数不变**） | 是 |
+| `0032_outline_candidate_batches.sql` | 大纲候选批次：`outline_candidate_batches`（一批 N 份候选；采用后才进入 `outlines` 版本链，**表数 +1 = 58**） | 是 |
+| `0033_outline_candidate_prompt.sql` | 大纲候选模板 `L4.outline_candidates` v1（只新增版本并切指针；**表数不变**） | 是 |
+| `0034_outline_candidate_refine.sql` | 大纲修订：`outline_candidate_batches.kind`（generate/refine；0036 再扩 expand）与 `base_outline_id`（修订基线；**表数不变**，58） | 是 |
+| `0035_outline_refine_prompt.sql` | 大纲修订模板 `L4.outline_refine` v1（只新增版本并切指针；**表数不变**） | 是 |
+| `0036_outline_candidate_expand.sql` | 大纲展开：`kind` 增加 `expand`（L0→L1 / L1→L2；基线与来源同为已确认大纲；**表数不变**，58） | 是 |
+| `0037_outline_expand_prompt.sql` | 大纲展开模板 `L4.outline_expand` v1（只新增版本并切指针；**表数不变**） | 是 |
 
 - 由 `src/migrator.ts` 按文件名排序逐条执行，每条一个事务（PG 的 DDL 可回滚），并把
   `id / checksum / app_version / duration_ms` 写入 `schema_migrations` 账本。
-- 表数口径：**57 = 56 张业务表 + `schema_migrations`**（v1 基线 47 + `exports` + `review_snapshots` + `recovery_candidates` + 0009 三张 + 0011 一张 + 0016 `style_findings`）。`schema_migrations` 由迁移器建，
+- 表数口径：**58 = 57 张业务表 + `schema_migrations`**（v1 基线 47 + `exports` + `review_snapshots` + `recovery_candidates` + 0009 三张 + 0011 一张 + 0016 `style_findings` + 0024 `work_refs` + 0032 `outline_candidate_batches`）。`schema_migrations` 由迁移器建，
   不写进迁移文件——账本只有一处定义，避免与迁移文件里的 DDL 漂移。
 - 断言表数时排除工具表：`WHERE table_schema = current_schema() AND table_name NOT IN ('__drizzle_migrations')`。
 

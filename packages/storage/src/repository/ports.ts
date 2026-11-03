@@ -142,6 +142,12 @@ export interface MemoryFileState {
   readonly status: 'active' | 'stale';
   readonly lastError?: string | null;
   readonly orphanFileIds?: readonly string[];
+  /**
+   * 这个 file-id 属于哪个端点（登记上传它的模型配置）。
+   * file-id 是厂商账号内的标识：检察官换到另一家时它无效，所以必须留痕才能做跨厂商守卫。
+   */
+  readonly provider?: string;
+  readonly baseUrl?: string;
 }
 
 export interface WorksRepository {
@@ -320,6 +326,8 @@ export interface RefsRepository {
     sizeBytes: number;
   }): Promise<RefRecord>;
   getById(id: string): Promise<RefRecord | null>;
+  /** 按内容哈希找库中书（`file_hash` 全库唯一）：重复导入时用来复用原文件、不产生第二份副本。 */
+  findByHash(fileHash: string): Promise<RefRecord | null>;
   /** 把库中书挂到作品上（幂等）；`participate` 默认 true。 */
   attach(workId: string, refId: string, participate?: boolean): Promise<void>;
   /** 从作品上摘书，不删库中书；返回还剩几个作品在挂。 */
@@ -350,6 +358,11 @@ export interface RefsRepository {
     patch: { wordCount: number; chapterCount: number },
   ): Promise<RefRecord>;
   markFailed(id: string, errorCode: string, message?: string): Promise<RefRecord>;
+  /**
+   * 只改 `refs.file_path`（改名/搬家用）；文件名按内容哈希排重，所以不动内容。
+   * 调用方必须先把磁盘上的文件挪到位再写库，否则路径指向空文件。
+   */
+  setFilePath(id: string, filePath: string): Promise<RefRecord>;
 }
 
 /** 仓储集合（业务层只拿到这个对象，不关心 PG 细节）。 */

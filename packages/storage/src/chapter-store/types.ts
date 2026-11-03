@@ -747,12 +747,19 @@ export interface ChapterStore {
   /** 回写生成结果版本与 stale 原因（PRD FR-09）。 */
   setGenerationResult(id: string, input: { resultVersionId?: string | null; staleReason?: string | null }): Promise<void>;
   /**
-   * 全书正文（S2-AI-06 记忆官上传用）：按章号升序拼接「已采纳或当前版本」正文，
-   * 上限 `uptoChapterNo`（含）；返回文本与参与拼接的章号。
+   * 全书正文（S2-AI-06 记忆官上传 / 巡检窗口）：按章号升序拼接「已采纳或当前版本」正文，
+   * 区间 `[fromChapterNo, uptoChapterNo]`（都含），上限 `maxChars`；返回文本与参与拼接的章号。
+   *
+   * `fromChapterNo` 是给巡检窗口用的：只给 `maxChars` 而不给下界时，截断永远落在**最前面的章**，
+   * 超过约 40 章的书就取不到「最近 N 章」，调用方拿到的是一本开头。
    */
   getBookText(
     workId: string,
-    input?: { readonly uptoChapterNo?: number; readonly maxChars?: number },
+    input?: {
+      readonly fromChapterNo?: number;
+      readonly uptoChapterNo?: number;
+      readonly maxChars?: number;
+    },
   ): Promise<{ readonly text: string; readonly chapterNos: readonly number[]; readonly chars: number }>;
   /** 最近一次成功产出约束包的章号（S2-AI-06 频率判定；无则 null）。 */
   getLastMemoryChapterNo(workId: string): Promise<number | null>;
