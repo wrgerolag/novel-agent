@@ -65,6 +65,12 @@ export interface DatabasePlanInput {
   readonly saved: DatabaseConfig | undefined;
   /** `NOVEL_DATABASE_URL`：开发与冒烟脚本用它绕开向导。 */
   readonly envUrl?: string | null;
+  /**
+   * `NOVEL_DESKTOP_DB_SOURCE`：目前只认 `bundled`。
+   * 无人值守冒烟用它把自己关进随包集群——`desktop-config.json` 是全局的，
+   * 光换数据目录照样会附着到用户真库上跑迁移和整库备份。
+   */
+  readonly envSource?: string | null;
   /** 数据目录下已有随包集群。 */
   readonly bundledClusterExists: boolean;
   /** 默认端口（5432）上有东西在听。 */
@@ -102,6 +108,9 @@ export function withAttachedPassword(
 }
 
 export function planDatabaseSource(input: DatabasePlanInput): DatabasePlan {
+  // 排在 envUrl 前：冒烟要的是「一定不碰真库」，一条残留的 NOVEL_DATABASE_URL 不该把它带出去。
+  if (input.envSource?.trim() === 'bundled') return { kind: 'bundled' };
+
   const envUrl = input.envUrl ?? '';
   if (envUrl !== '') {
     const parsed = parseDatabaseUrl(envUrl);

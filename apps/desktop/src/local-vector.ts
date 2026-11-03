@@ -18,6 +18,8 @@ import {
   LOCAL_EMBEDDING_DEFAULTS,
   LOCAL_RERANK_DEFAULTS,
   LOCAL_WRITER_DEFAULTS,
+  localWriterBaseUrl,
+  type LocalChatModel,
   type LocalRerankStatus,
   type LocalVectorStatus,
   type LocalWriterStatus,
@@ -39,7 +41,11 @@ export type ModelSeedPayload =
       readonly kind: 'embedding';
       readonly modelName: string;
       readonly baseUrl: string;
-      readonly capabilities: { readonly embedding_dim: number; readonly timeout_ms: number };
+      readonly capabilities: {
+        readonly embedding_dim: number;
+        readonly timeout_ms: number;
+        readonly local: Record<string, unknown>;
+      };
     }
   | {
       readonly mode: 'byok';
@@ -47,7 +53,11 @@ export type ModelSeedPayload =
       readonly kind: 'rerank';
       readonly modelName: string;
       readonly baseUrl: string;
-      readonly capabilities: { readonly candidateLimit: number; readonly timeout_ms: number };
+      readonly capabilities: {
+        readonly candidateLimit: number;
+        readonly timeout_ms: number;
+        readonly local: Record<string, unknown>;
+      };
     }
   | {
       readonly mode: 'byok';
@@ -60,6 +70,9 @@ export type ModelSeedPayload =
         readonly stream: true;
         readonly context_window: number;
         readonly timeout_ms: number;
+        readonly json_schema: boolean;
+        readonly estimated_ram_mb: number;
+        readonly local: Record<string, unknown>;
       };
     };
 
@@ -102,6 +115,12 @@ export function planVectorSeed(
         embedding_dim: LOCAL_EMBEDDING_DEFAULTS.dim,
         // 本机一批 32 块实测 60–120s；写死 60s 会让整本书停在「解析完成但向量生成失败」
         timeout_ms: LOCAL_EMBEDDING_DEFAULTS.timeoutMs,
+        local: {
+          runtime: 'ollama',
+          model: status.model,
+          baseUrl: status.baseUrl,
+          estimated_ram_mb: 2500,
+        },
       },
     },
   };
@@ -140,6 +159,12 @@ export function planRerankSeed(
         candidateLimit: LOCAL_RERANK_DEFAULTS.candidateLimit,
         // CPU 实测 50 块 ≈49s：超时按候选数留足，写死 15s 会把每次都判成超时并静默回落 RRF
         timeout_ms: LOCAL_RERANK_DEFAULTS.timeoutMs,
+        local: {
+          runtime: 'python-tei',
+          model: rerank.model,
+          baseUrl: rerank.baseUrl,
+          estimated_ram_mb: 2200,
+        },
       },
     },
   };
@@ -174,6 +199,16 @@ export function planWriterSeed(
         stream: true,
         context_window: LOCAL_WRITER_DEFAULTS.ctx,
         timeout_ms: LOCAL_WRITER_DEFAULTS.timeoutMs,
+        json_schema: false,
+        estimated_ram_mb: 20_000,
+        local: {
+          runtime: 'llamacpp',
+          artifactId: writer.model,
+          displayName: writer.model,
+          estimatedRamMb: 20_000,
+          contextWindow: LOCAL_WRITER_DEFAULTS.ctx,
+          cpuMoe: false,
+        },
       },
     },
   };
@@ -285,6 +320,104 @@ async function seedOne(
     log(note);
     return { action: 'seed', modelId, latencyMs: null, note, state: 'failed' };
   }
+}
+
+export interface LocalChatConfigReport {
+  readonly artifactId: string;
+  readonly modelId: string | null;
+  readonly note: string;
+}
+
+/**
+ * 把本机模型目录登记成 `model_configs` 行（幂等 upsert）。
+ *
+ * 不探活：llama-server 只在槽位选中后才启动，启动前探活必然失败；
+ * 能力位（stream / json_schema）来自目录描述，未声明 JSON Schema 的模型不会出现在检察官可选项里。
+ */
+export async function ensureLocalChatConfigs(deps: {
+  readonly apiBase: string;
+  readonly catalog: readonly LocalChatModel[];
+  readonly fetchImpl?: FetchLike;
+  readonly log?: (line: string) => void;
+}): Promise<LocalChatConfigReport[]> {
+  const fetchImpl = deps.fetchImpl ?? ((url, init) => fetch(url, init));
+  const log = deps.log ?? ((line) => console.log(`[desktop] ${line}`));
+  const base = `${deps.apiBase.replace(/\/+$/u, '')}/api/v1`;
+  const out: LocalChatConfigReport[] = [];
+  // 已有行里可能带有用户点过「允许用于检察官」的 json_schema=true；
+  // 重新扫描目录不能把这个声明覆盖回目录默认值。
+  let existing: Record<string, unknown>[] = [];
+  try {
+    const payload = await jsonAt(fetchImpl, `${base}/models`);
+    const items = (payload['data'] as { items?: unknown } | undefined)?.items;
+    existing = Array.isArray(items) ? (items as Record<string, unknown>[]) : [];
+  } catch {
+    existing = [];
+  }
+  for (const model of deps.catalog) {
+    try {
+      const previous = existing.find(
+        (item) =>
+          item['provider'] === LOCAL_WRITER_DEFAULTS.provider &&
+          item['kind'] === 'chat' &&
+          item['modelName'] === model.artifactId,
+      );
+      const previousCapabilities =
+        typeof previous?.['capabilities'] === 'object' && previous['capabilities'] !== null
+          ? (previous['capabilities'] as Record<string, unknown>)
+          : {};
+      const previousLocal =
+        typeof previousCapabilities['local'] === 'object' && previousCapabilities['local'] !== null
+          ? (previousCapabilities['local'] as Record<string, unknown>)
+          : {};
+      const created = await jsonAt(fetchImpl, `${base}/models`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'byok',
+          provider: LOCAL_WRITER_DEFAULTS.provider,
+          kind: 'chat',
+          modelName: model.artifactId,
+          baseUrl: localWriterBaseUrl(),
+          capabilities: {
+            ...previousCapabilities,
+            stream: true,
+            json_schema: model.jsonSchema || previousCapabilities['json_schema'] === true,
+            context_window: model.contextWindow,
+            timeout_ms: LOCAL_WRITER_DEFAULTS.timeoutMs,
+            estimated_ram_mb: model.estimatedRamMb,
+            local: {
+              ...previousLocal,
+              runtime: 'llamacpp',
+              artifactId: model.artifactId,
+              displayName: model.displayName,
+              estimatedRamMb: model.estimatedRamMb,
+              contextWindow: model.contextWindow,
+              cpuMoe: model.cpuMoe,
+              jsonSchema: model.jsonSchema || previousLocal['jsonSchema'] === true,
+              qualityScore: model.qualityScore,
+              qualityLabel: model.qualityLabel,
+              qualityNote: model.qualityNote,
+              censorship: model.censorship,
+              compatible: model.compatible,
+              compatibilityNote: model.compatibilityNote,
+            },
+          },
+        }),
+      });
+      const modelId = String((created['data'] as { id?: string } | undefined)?.id ?? '');
+      out.push({
+        artifactId: model.artifactId,
+        modelId: modelId === '' ? null : modelId,
+        note: modelId === '' ? '登记本机模型失败：响应没有 id' : `已登记本机模型 ${model.displayName}`,
+      });
+    } catch (error) {
+      const note = `登记本机模型 ${model.displayName} 失败：${(error as Error).message}`;
+      log(note);
+      out.push({ artifactId: model.artifactId, modelId: null, note });
+    }
+  }
+  return out;
 }
 
 /**

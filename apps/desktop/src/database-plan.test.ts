@@ -39,6 +39,32 @@ describe('planDatabaseSource', () => {
     ).toEqual({ kind: 'bundled' });
   });
 
+  it('NOVEL_DESKTOP_DB_SOURCE=bundled 压过一切：全局配置写着外部、连接串也在，也不许碰真库', () => {
+    const forced = {
+      ...NO_CONFIG,
+      defaultPortReachable: true,
+      saved: {
+        source: 'external' as const,
+        host: '127.0.0.1',
+        port: 5432,
+        user: 'postgres',
+        database: 'novel_agent',
+      },
+      envUrl: 'postgres://postgres:pw@127.0.0.1:5432/novel_agent',
+      envSource: 'bundled',
+    };
+    expect(planDatabaseSource(forced)).toEqual({ kind: 'bundled' });
+    expect(planDatabaseSource({ ...forced, envSource: ' bundled ' })).toEqual({ kind: 'bundled' });
+  });
+
+  it('NOVEL_DESKTOP_DB_SOURCE 只认 bundled，别的值当没写（不静默改变库来源）', () => {
+    expect(planDatabaseSource({ ...NO_CONFIG, defaultPortReachable: true, envSource: 'external' })).toEqual({
+      kind: 'ask',
+      suggested: 'external',
+      prefill: DEFAULT_TARGET,
+    });
+  });
+
   it('external 缺端口/用户/库名时用默认值补齐', () => {
     const plan = planDatabaseSource({
       ...NO_CONFIG,

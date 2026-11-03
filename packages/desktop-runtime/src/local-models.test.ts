@@ -22,6 +22,7 @@ import {
   ollamaHasModel,
   parseOllamaModelNames,
   pythonCandidatePaths,
+  rerankChildEnv,
 } from './local-models';
 
 const LIST_OUTPUT = `NAME  ID  SIZE  MODIFIED
@@ -431,5 +432,52 @@ describe('本机主笔（llama.cpp）自动拉起', () => {
     expect(status.state).toBe('failed');
     expect(status.startedByUs).toBe(true);
     expect(status.pid).toBe(999);
+  });
+
+  it('槽位显式给的 exePath/modelPath 优先于环境变量，并按目录配置追加 --cpu-moe', async () => {
+    let args: readonly string[] = [];
+    let opened = 0;
+    const status = await ensureLocalWriterService({
+      tcpOpen: async () => {
+        opened += 1;
+        return opened > 1;
+      },
+      health: okHealth,
+      spawnService: (_exe, spawnArgs) => {
+        args = spawnArgs;
+        return 5150;
+      },
+      env: writerEnv,
+      exists: () => true,
+      exePath: 'E:/llama/llama-server.exe',
+      modelPath: 'E:/models/qwen35.gguf',
+      ctx: 32_768,
+      cpuMoe: true,
+      readyTimeoutMs: 1_000,
+      sleep: async () => undefined,
+    });
+    expect(status.state).toBe('ready');
+    expect(args[args.indexOf('-m') + 1]).toBe('E:/models/qwen35.gguf');
+    expect(args[args.indexOf('-c') + 1]).toBe('32768');
+    expect(args).toContain('--cpu-moe');
+  });
+});
+
+describe('rerankChildEnv（本机重排子进程默认离线）', () => {
+  it('干净环境 → 注入离线开关，其它变量原样带过去', () => {
+    const env = rerankChildEnv({ PATH: 'C:/x', USERPROFILE: 'C:/Users/ASUS' });
+    expect(env.HF_HUB_OFFLINE).toBe('1');
+    expect(env.TRANSFORMERS_OFFLINE).toBe('1');
+    expect(env.PATH).toBe('C:/x');
+    expect(env.USERPROFILE).toBe('C:/Users/ASUS');
+  });
+
+  it('用户显式要联网首次下载（NOVEL_HF_ONLINE=1）→ 不注入', () => {
+    expect(rerankChildEnv({ NOVEL_HF_ONLINE: '1' }).HF_HUB_OFFLINE).toBeUndefined();
+  });
+
+  it('用户自己设过 HF_HUB_OFFLINE → 尊重现值；空串视为没设过', () => {
+    expect(rerankChildEnv({ HF_HUB_OFFLINE: '0' }).HF_HUB_OFFLINE).toBe('0');
+    expect(rerankChildEnv({ HF_HUB_OFFLINE: '' }).HF_HUB_OFFLINE).toBe('1');
   });
 });

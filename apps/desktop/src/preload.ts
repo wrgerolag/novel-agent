@@ -29,11 +29,17 @@ contextBridge.exposeInMainWorld('novelDesktop', {
    */
   saveDatabase: (payload: Record<string, unknown>): Promise<string | null> =>
     ipcRenderer.invoke('novel:save-database', payload),
+  /** 在资源管理器里选中这本参考书的文件；返回给用户看的错误文字，null 表示已打开。 */
+  revealRefFile: (path: string): Promise<string | null> =>
+    ipcRenderer.invoke('novel:reveal-ref-file', path),
   /** 当前库来源 / 数据目录 / 关闭行为等只读状态（设置页「桌面」分栏）。永不包含密码。 */
   getInfo: (): Promise<unknown> => ipcRenderer.invoke('novel:get-desktop-info'),
   /** 改偏好（关闭行为）；返回错误文字，null 表示已生效。 */
   setPreferences: (patch: Record<string, unknown>): Promise<string | null> =>
     ipcRenderer.invoke('novel:set-preferences', patch),
+  /** 应用五槽模型编制：桌面主进程负责本机启停、探活、失败回滚，最后才写库。 */
+  applyModelSelection: (selection: Record<string, unknown>): Promise<unknown> =>
+    ipcRenderer.invoke('novel:apply-model-selection', selection),
   /** 「关闭」按钮：按设置里的偏好，收回托盘并停本地服务，或直接退出（外部 PostgreSQL 都不受影响）。 */
   closeWindow: (): void => {
     ipcRenderer.send('novel:close-window');

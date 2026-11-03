@@ -10,29 +10,53 @@
  */
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { freemem, tmpdir, totalmem } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
 import {
   LOCAL_EMBEDDING_DEFAULTS,
   LOCAL_RERANK_DEFAULTS,
+  LOCAL_WRITER_DEFAULTS,
   classifyStartupError,
+  discoverLocalChatModels,
   ensureDatabase,
   ensureLocalRerankService,
   ensureLocalVectorService,
   ensureLocalWriterService,
+  findLlamaServerExecutable,
+  findOllamaExecutable,
   localEmbeddingBaseUrl,
   localRerankBaseUrl,
-  type LocalWriterStatus,
+  localWriterBaseUrl,
+  planModelRuntimes,
   probeTcpOpen,
+  releaseOllamaEmbeddingOnQuit,
+  rerankChildEnv,
   startRuntime,
+  unloadOllamaModel,
+  warmOllamaModel,
+  type LocalChatModel,
   type LocalVectorStatus,
+  type LocalWriterStatus,
+  type ModelRuntimePlan,
   type RuntimeHandles,
+  type RuntimeModelRow,
+  type CurrentChatRuntime,
 } from '@novel/desktop-runtime';
-import { ensureLocalVectorConfigs } from './local-vector';
+import { ensureLocalChatConfigs, ensureLocalVectorConfigs } from './local-vector';
+import {
+  deleteModelConfig,
+  loadModelRows,
+  loadModelSlotState,
+  loadModelSlots,
+  saveModelSlots,
+  type ModelSlotState,
+  type ServerModelRow,
+} from './model-slots';
 import { startService, type ServiceHandles } from './service-host';
-import { BrowserWindow, Menu, Tray, app, dialog, globalShortcut, ipcMain, nativeImage, safeStorage } from 'electron';
+import { isRefLibraryFile } from './ref-files';
+import { BrowserWindow, Menu, Tray, app, dialog, globalShortcut, ipcMain, nativeImage, safeStorage, shell } from 'electron';
 import { readDesktopState, shouldBackupBeforeUpgrade, writeDesktopState } from './desktop-state';
 import {
   isUsableDataRoot,
@@ -47,6 +71,13 @@ import { loadDatabasePassword, saveDatabasePassword, type StorageCipher } from '
 import { prunePreUpgradeBackups } from './desktop-backups';
 import { attachDesktopConsole, desktopLogPath } from './desktop-log';
 import { shouldAskForDataRoot as shouldAskForDataRootMode, shouldStartBackend } from './startup-mode';
+import {
+  MODEL_SLOT_TYPES,
+  type DesktopLocalModel,
+  type DesktopModelApplyResult,
+  type DesktopModelRuntimeStatus,
+  type ModelSlotSelection,
+} from '@shared';
 import type {
   DesktopCloseAction,
   DesktopDatabaseSource,
@@ -310,6 +341,18 @@ let rerankChild: ChildProcess | null = null;
 let writerChild: ChildProcess | null = null;
 /** 本机主笔的结论（设置页「桌面」分栏读它；未跑过时为 null）。 */
 let writerSnapshot: DesktopWriterStatus | null = null;
+/** 当前后端 HTTP origin；模型编制应用与状态刷新都经它走服务自己的契约。 */
+let apiOrigin: string | null = null;
+/** 本机 GGUF 目录（槽位选本机对话模型时用 artifactId 映射回路径）。 */
+let localChatCatalog: LocalChatModel[] = [];
+/** 本机运行时状态（设置页与桥接层读；云端槽位不在这里出现）。 */
+let modelRuntimes: DesktopModelRuntimeStatus[] = [];
+/** 应用模型编制期间禁止重复提交。 */
+let modelApplyBusy = false;
+/** 当前已加载的本机对话模型 artifactId；用于判断“同模型复用/换模型先停”。 */
+let currentChatArtifactId: string | null = null;
+/** 本应用预热过的 Ollama 模型；切走时只卸载自己加载过的那个。 */
+let currentEmbeddingModel: string | null = null;
 
 /** 随包重排脚本：打包态在 `resources/models/`，开发态直接用仓库里的 `ops/`。 */
 function rerankScriptPath(): string {
@@ -327,6 +370,639 @@ async function probeHealth(url: string): Promise<{ ok: boolean; body?: string }>
   }
 }
 
+function localModelDirs(): string[] {
+  const dirs = [join(dataRoot(), 'models'), join(app.getPath('userData'), 'models')];
+  // 常见本机目录：项目 bench 一直使用 D:\models；不存在时扫描会直接跳过，不影响其它机器。
+  if (process.platform === 'win32') dirs.push(join('D:', 'models'));
+  const home = process.env.USERPROFILE ?? '';
+  if (home.trim() !== '') dirs.push(join(home, 'models'));
+  for (const dir of (process.env.NOVEL_MODEL_DIRS ?? '').split(';')) {
+    if (dir.trim() !== '') dirs.push(dir.trim());
+  }
+  const legacyModel = (process.env.NOVEL_LLAMA_MODEL ?? '').trim();
+  if (legacyModel !== '') dirs.push(dirname(legacyModel));
+  return [...new Set(dirs)];
+}
+
+/** 清掉已知不可用本机模型残留的配置行；只删应用元数据，不动磁盘 GGUF。 */
+async function removeIncompatibleLocalConfigs(
+  apiBase: string,
+  blockedArtifacts: ReadonlySet<string>,
+): Promise<void> {
+  const rows = await loadModelRows(apiBase).catch(() => [] as ServerModelRow[]);
+  for (const row of rows) {
+    const local = row.capabilities?.['local'];
+    if (typeof local !== 'object' || local === null) continue;
+    const record = local as Record<string, unknown>;
+    const artifactId = typeof record['artifactId'] === 'string' ? record['artifactId'] : '';
+    if (record['compatible'] !== false && !blockedArtifacts.has(artifactId)) continue;
+    await deleteModelConfig(apiBase, row.id).catch((error: unknown) => {
+      console.warn(
+        `[desktop] 清理不可用本机模型 ${row.modelName} 失败：${(error as Error).message}`,
+      );
+    });
+  }
+}
+
+/** 扫描 GGUF 并登记成服务端模型行；不启动任何模型。 */
+async function refreshLocalChatCatalog(apiBase: string): Promise<void> {
+  let discovered: LocalChatModel[] = [];
+  try {
+    discovered = await discoverLocalChatModels({ dirs: localModelDirs() });
+  } catch (error) {
+    console.warn(`[desktop] 扫描本机模型目录失败：${(error as Error).message}`);
+  }
+  const blocked = discovered.filter((model) => !model.compatible);
+  localChatCatalog = discovered.filter((model) => model.compatible);
+  if (blocked.length > 0) {
+    await removeIncompatibleLocalConfigs(
+      apiBase,
+      new Set(blocked.map((model) => model.artifactId)),
+    );
+    console.log(
+      `[desktop] 已从模型编制移除不可用本机模型：${blocked
+        .map((model) => model.displayName)
+        .join('、')}（磁盘权重保留）`,
+    );
+  }
+  if (localChatCatalog.length > 0) {
+    const reports = await ensureLocalChatConfigs({ apiBase, catalog: localChatCatalog }).catch(
+      () => [],
+    );
+    for (const report of reports) {
+      if (report.modelId === null) console.warn(`[desktop] ${report.note}`);
+    }
+  }
+}
+
+function llamaServerPath(): string | null {
+  return findLlamaServerExecutable(
+    {
+      explicitExe: process.env.NOVEL_LLAMA_SERVER ?? null,
+      localAppData: process.env.LOCALAPPDATA ?? null,
+      programFiles: process.env['ProgramFiles'] ?? null,
+      pathEntries: (process.env.PATH ?? '').split(';'),
+      extraPaths: [
+        join(app.getPath('userData'), 'llama', 'llama-server.exe'),
+        // 项目 bench 的本机运行时位置；没有该目录时 exists 检查会自然跳过。
+        join('D:', 'models', 'llama-vulkan', 'llama-server.exe'),
+        join('D:', 'models', 'llama.cpp', 'llama-server.exe'),
+      ],
+    },
+    existsSync,
+  );
+}
+
+function ollamaExePath(): string | null {
+  return findOllamaExecutable(
+    {
+      explicitExe: process.env.NOVEL_OLLAMA_EXE ?? null,
+      localAppData: process.env.LOCALAPPDATA ?? null,
+      programFiles: process.env['ProgramFiles'] ?? null,
+      pathEntries: (process.env.PATH ?? '').split(';'),
+    },
+    existsSync,
+  );
+}
+
+function currentChatState(): CurrentChatRuntime {
+  return {
+    artifactId: currentChatArtifactId,
+    ready: writerSnapshot?.state === 'ready',
+    owned: writerChild !== null,
+  };
+}
+
+function isLocalModelRow(row: ServerModelRow): boolean {
+  return (
+    (typeof row.capabilities?.['local'] === 'object' && row.capabilities.local !== null) ||
+    row.provider === 'llamacpp' ||
+    row.provider === 'ollama' ||
+    row.provider === 'tei'
+  );
+}
+
+function runtimeRows(rows: readonly ServerModelRow[]): RuntimeModelRow[] {
+  return rows.map((row) => ({
+    id: row.id,
+    kind: row.kind,
+    provider: row.provider,
+    modelName: row.modelName,
+    baseUrl: row.baseUrl,
+    capabilities: row.capabilities,
+  }));
+}
+
+function planForSelection(
+  selection: ModelSlotSelection,
+  rows: readonly ServerModelRow[],
+): ModelRuntimePlan {
+  return planModelRuntimes({
+    slots: {
+      writer: selection.writer ?? null,
+      auditor: selection.auditor ?? null,
+      memory: selection.memory ?? null,
+      embedding: selection.embedding ?? null,
+      rerank: selection.rerank ?? null,
+    },
+    models: runtimeRows(rows),
+    catalog: localChatCatalog,
+    llamaServerExe: llamaServerPath(),
+    port: LOCAL_WRITER_DEFAULTS.port,
+    currentChat: currentChatState(),
+    freeMemMb: Math.floor(freemem() / (1024 * 1024)),
+    totalMemMb: Math.floor(totalmem() / (1024 * 1024)),
+  });
+}
+
+function runtimeStateOfChat(): DesktopModelRuntimeStatus['state'] {
+  const state = writerSnapshot?.state;
+  if (state === 'ready') return writerChild === null ? 'external' : 'ready';
+  if (state === 'starting') return 'starting';
+  return 'failed';
+}
+
+function buildRuntimeStatuses(): DesktopModelRuntimeStatus[] {
+  const out: DesktopModelRuntimeStatus[] = [];
+  if (writerSnapshot !== null && writerSnapshot.state !== 'cloud' && writerSnapshot.state !== 'stopped') {
+    out.push({
+      key: `llamacpp:${currentChatArtifactId ?? writerSnapshot.model}`,
+      kind: 'local-chat',
+      model: writerSnapshot.model,
+      baseUrl: writerSnapshot.baseUrl,
+      state: runtimeStateOfChat(),
+      owned: writerChild !== null,
+      pid: writerSnapshot.pid,
+      note: writerSnapshot.note,
+      startedAt: null,
+    });
+  }
+  if (vectorSnapshot !== null && vectorSnapshot.state !== 'cloud' && vectorSnapshot.state !== 'stopped') {
+    out.push({
+      key: `ollama:${vectorSnapshot.model}`,
+      kind: 'local-embedding',
+      model: vectorSnapshot.model,
+      baseUrl: vectorSnapshot.baseUrl,
+      state:
+        vectorSnapshot.state === 'ready'
+          ? 'ready'
+          : vectorSnapshot.state === 'probing' || vectorSnapshot.state === 'starting'
+            ? 'starting'
+            : 'failed',
+      owned: false,
+      pid: null,
+      note: vectorSnapshot.note,
+      startedAt: null,
+    });
+  }
+  if (rerankSnapshot !== null && rerankSnapshot.state !== 'cloud' && rerankSnapshot.state !== 'stopped') {
+    out.push({
+      key: `python-tei:${rerankSnapshot.model}`,
+      kind: 'local-rerank',
+      model: rerankSnapshot.model,
+      baseUrl: rerankSnapshot.baseUrl,
+      state:
+        rerankSnapshot.state === 'ready'
+          ? rerankChild === null
+            ? 'external'
+            : 'ready'
+          : rerankSnapshot.state === 'starting'
+            ? 'starting'
+            : 'failed',
+      owned: rerankChild !== null,
+      pid: null,
+      note: rerankSnapshot.note,
+      startedAt: null,
+    });
+  }
+  return out;
+}
+
+function parseModelSelection(payload: unknown): ModelSlotSelection | null {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return null;
+  const raw = payload as Record<string, unknown>;
+  const selection: Record<string, string | null> = {};
+  for (const slot of MODEL_SLOT_TYPES) {
+    if (!(slot in raw)) continue;
+    const value = raw[slot];
+    if (value === null || value === undefined) {
+      selection[slot] = null;
+      continue;
+    }
+    if (typeof value !== 'string') return null;
+    selection[slot] = value.trim() === '' ? null : value.trim();
+  }
+  return Object.keys(selection).length === 0 ? null : (selection as ModelSlotSelection);
+}
+
+function localModelViews(): DesktopLocalModel[] {
+  return localChatCatalog.map((model) => ({
+    artifactId: model.artifactId,
+    displayName: model.displayName,
+    path: model.path,
+    sizeBytes: model.sizeBytes,
+    contextWindow: model.contextWindow,
+    estimatedRamMb: model.estimatedRamMb,
+    jsonSchema: model.jsonSchema,
+    qualityScore: model.qualityScore,
+    qualityLabel: model.qualityLabel,
+    qualityNote: model.qualityNote,
+    censorship: model.censorship,
+    compatible: model.compatible,
+    compatibilityNote: model.compatibilityNote,
+    note: model.note,
+  }));
+}
+
+function spawnWriterChild(exePath: string, args: readonly string[]): number | null {
+  const child = spawn(exePath, [...args], {
+    detached: false,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  writerChild = child;
+  const pipe = (level: 'log' | 'warn') => (chunk: Buffer) => {
+    let pending = '';
+    pending += chunk.toString('utf8');
+    for (const line of pending.split(/\r?\n/u)) {
+      const text = line.trim();
+      if (text !== '') console[level](`[llama] ${text}`);
+    }
+  };
+  child.stdout?.on('data', pipe('log'));
+  child.stderr?.on('data', pipe('warn'));
+  return child.pid ?? null;
+}
+
+function spawnRerankChild(
+  pythonExe: string,
+  scriptPath: string,
+  port: number,
+  model: string,
+): number | null {
+  const child = spawn(pythonExe, [scriptPath, '--model', model, '--port', String(port)], {
+    cwd: dirname(scriptPath),
+    detached: false,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    // 权重已确认在 HF 缓存里才会走到这里；让子进程离线加载，免得 Hub 探测把 180 秒就绪窗口耗光
+    env: { ...rerankChildEnv(process.env), PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' },
+  });
+  rerankChild = child;
+  const pipeRerank = (level: 'log' | 'warn'): ((chunk: Buffer) => void) => {
+    let pending = '';
+    return (chunk: Buffer): void => {
+      pending += chunk.toString('utf8');
+      const lines = pending.split(/\r?\n/u);
+      pending = lines.pop() ?? '';
+      for (const line of lines) {
+        const text = line.trim();
+        if (text !== '') console[level](`[rerank] ${text}`);
+      }
+    };
+  };
+  child.stdout?.on('data', pipeRerank('log'));
+  child.stderr?.on('data', pipeRerank('warn'));
+  return child.pid ?? null;
+}
+
+function ensureRerankFromScript(model?: string): ReturnType<typeof ensureLocalRerankService> {
+  return ensureLocalRerankService({
+    scriptPath: rerankScriptPath(),
+    ...(model === undefined ? {} : { model }),
+    tcpOpen: probeTcpOpen,
+    health: probeHealth,
+    runChecked: (exe, args) =>
+      execFileAsync(exe, [...args], { encoding: 'utf8', timeout: 60_000, windowsHide: true }).then(
+        () => undefined,
+      ),
+    spawnService: spawnRerankChild,
+  });
+}
+
+function ensureWriterFromPlan(input: {
+  readonly exePath: string;
+  readonly modelPath: string;
+  readonly contextWindow: number;
+  readonly cpuMoe: boolean;
+  readonly model: string;
+}): Promise<LocalWriterStatus> {
+  return ensureLocalWriterService({
+    tcpOpen: probeTcpOpen,
+    health: probeHealth,
+    exists: (path) => existsSync(path),
+    spawnService: spawnWriterChild,
+    exePath: input.exePath,
+    modelPath: input.modelPath,
+    ctx: input.contextWindow,
+    cpuMoe: input.cpuMoe,
+    model: input.model,
+  });
+}
+
+async function executeRuntimePlan(plan: ModelRuntimePlan): Promise<string[]> {
+  const errors: string[] = [];
+
+  if (plan.stopCurrentChat && writerChild !== null) {
+    const stopping = writerChild;
+    writerChild = null;
+    currentChatArtifactId = null;
+    await stopOwnedChild(stopping, '本机主笔');
+  }
+
+  if (plan.localChat === null) {
+    writerSnapshot = {
+      state: plan.chatMode === 'cloud' ? 'cloud' : 'stopped',
+      model: plan.chatModel ?? writerSnapshot?.model ?? LOCAL_WRITER_DEFAULTS.model,
+      baseUrl: localWriterBaseUrl(),
+      note:
+        plan.chatMode === 'cloud'
+          ? '主笔/检察官使用云端模型，本机对话模型未启动。'
+          : '模型编制未选择本机对话模型。',
+      startedByUs: false,
+      pid: null,
+    };
+    currentChatArtifactId = null;
+  } else if (plan.startChat) {
+    if (writerChild !== null) {
+      const stopping = writerChild;
+      writerChild = null;
+      await stopOwnedChild(stopping, '旧的本机主笔');
+    }
+    writerSnapshot = {
+      state: 'starting',
+      model: plan.localChat.displayName,
+      baseUrl: localWriterBaseUrl(plan.localChat.port),
+      note: `正在启动本机主笔 ${plan.localChat.displayName}（约 1–5 分钟）…`,
+      startedByUs: false,
+      pid: null,
+    };
+    const started = await ensureWriterFromPlan({
+      exePath: plan.localChat.exePath,
+      modelPath: plan.localChat.modelPath,
+      contextWindow: plan.localChat.contextWindow,
+      cpuMoe: plan.localChat.cpuMoe,
+      model: plan.localChat.displayName,
+    });
+    writerSnapshot = {
+      state: started.state,
+      model: started.model,
+      baseUrl: started.baseUrl,
+      note: started.note,
+      startedByUs: started.startedByUs,
+      pid: started.pid,
+    };
+    if (started.state === 'ready') {
+      currentChatArtifactId = plan.localChat.artifactId;
+      if (!started.startedByUs) {
+        writerSnapshot = {
+          state: writerSnapshot.state,
+          model: writerSnapshot.model,
+          baseUrl: writerSnapshot.baseUrl,
+          note: `${started.note}（外部服务，本应用不会停止它）`,
+          startedByUs: writerSnapshot.startedByUs,
+          pid: writerSnapshot.pid,
+        };
+      }
+    } else {
+      errors.push(started.note);
+      if (writerChild !== null) {
+        const stopping = writerChild;
+        writerChild = null;
+        await stopOwnedChild(stopping, '启动失败的本机主笔');
+      }
+      currentChatArtifactId = null;
+    }
+  } else {
+    currentChatArtifactId = plan.localChat.artifactId;
+    if (writerSnapshot === null || writerSnapshot.state !== 'ready') {
+      writerSnapshot = {
+        state: 'ready',
+        model: plan.localChat.displayName,
+        baseUrl: localWriterBaseUrl(plan.localChat.port),
+        note: `本机主笔已就绪：${plan.localChat.displayName}。`,
+        startedByUs: writerChild !== null,
+        pid: writerChild?.pid ?? null,
+      };
+    }
+  }
+
+  if (plan.embedding.mode === 'local') {
+    if (currentEmbeddingModel !== null && currentEmbeddingModel !== plan.embedding.model) {
+      const previous = currentEmbeddingModel;
+      const unloaded = await unloadOllamaModel({ exe: ollamaExePath(), model: previous });
+      currentEmbeddingModel = null;
+      if (!unloaded.ok) {
+        errors.push(unloaded.note);
+      }
+    }
+    vectorSnapshot = {
+      state: 'starting',
+      model: plan.embedding.model,
+      baseUrl: localEmbeddingBaseUrl(),
+      note: `正在确认并预热本机向量模型 ${plan.embedding.model}…`,
+      seeded: false,
+    };
+    const status = await ensureLocalVectorService({ model: plan.embedding.model });
+    if (status.state !== 'ready') {
+      vectorSnapshot = {
+        state: status.state,
+        model: status.model,
+        baseUrl: status.baseUrl,
+        note: status.note,
+        seeded: false,
+      };
+      errors.push(status.note);
+    } else {
+      const warmed = await warmOllamaModel({ model: plan.embedding.model });
+      vectorSnapshot = {
+        state: warmed.ok ? 'ready' : 'failed',
+        model: status.model,
+        baseUrl: status.baseUrl,
+        note: warmed.ok ? `${status.note} ${warmed.note}` : warmed.note,
+        seeded: false,
+      };
+      if (warmed.ok) currentEmbeddingModel = plan.embedding.model;
+      else errors.push(warmed.note);
+    }
+  } else {
+    const mode = plan.embedding.mode;
+    const previous = currentEmbeddingModel;
+    let unloadNote = '';
+    if (previous !== null) {
+      const unloaded = await unloadOllamaModel({ exe: ollamaExePath(), model: previous });
+      currentEmbeddingModel = null;
+      unloadNote = unloaded.note;
+      if (!unloaded.ok) errors.push(unloaded.note);
+    }
+    vectorSnapshot = {
+      state: mode === 'cloud' ? 'cloud' : 'stopped',
+      model: plan.embedding.mode === 'off' ? (previous ?? LOCAL_EMBEDDING_DEFAULTS.model) : plan.embedding.model,
+      baseUrl: plan.embedding.mode === 'off' ? localEmbeddingBaseUrl() : plan.embedding.baseUrl,
+      note:
+        mode === 'cloud'
+          ? `向量使用云端模型 ${plan.embedding.mode === 'cloud' ? plan.embedding.model : ''}，本机嵌入未参与。${unloadNote}`
+          : `模型编制未选择本机向量模型。${unloadNote}`,
+      seeded: false,
+    };
+  }
+
+  if (plan.rerank.mode === 'local') {
+    const reuse =
+      rerankChild !== null
+      && rerankSnapshot?.state === 'ready'
+      && rerankSnapshot.model === plan.rerank.model;
+    if (!reuse) {
+      if (rerankChild !== null) {
+        const stopping = rerankChild;
+        rerankChild = null;
+        await stopOwnedChild(stopping, '旧的本机重排');
+      }
+      rerankSnapshot = {
+        state: 'starting',
+        model: plan.rerank.model,
+        baseUrl: plan.rerank.baseUrl,
+        note: `正在确认本机重排服务 ${plan.rerank.model}…`,
+        startedByUs: false,
+      };
+      const status = await ensureRerankFromScript(plan.rerank.model);
+      rerankSnapshot = {
+        state: status.state,
+        model: status.model,
+        baseUrl: status.baseUrl,
+        note: status.note,
+        startedByUs: status.startedByUs,
+      };
+      if (status.state !== 'ready') errors.push(status.note);
+    }
+  } else {
+    const mode = plan.rerank.mode;
+    const previous = rerankSnapshot;
+    if (rerankChild !== null) {
+      const stopping = rerankChild;
+      rerankChild = null;
+      await stopOwnedChild(stopping, '本机重排');
+    }
+    const externalNote =
+      previous?.state === 'ready' && previous.startedByUs === false
+        ? ' 端口上的外部重排服务仍在运行；它不归本应用管理，本应用不会停止它。'
+        : '';
+    rerankSnapshot = {
+      state: mode === 'cloud' ? 'cloud' : 'stopped',
+      model: plan.rerank.mode === 'off' ? (previous?.model ?? LOCAL_RERANK_DEFAULTS.model) : plan.rerank.model,
+      baseUrl: plan.rerank.mode === 'off' ? localRerankBaseUrl() : plan.rerank.baseUrl,
+      note:
+        mode === 'cloud'
+          ? `重排使用云端模型 ${plan.rerank.mode === 'cloud' ? plan.rerank.model : ''}，本机重排未参与。${externalNote}`
+          : `模型编制未选择本机重排服务。${externalNote}`,
+      startedByUs: false,
+    };
+  }
+
+  modelRuntimes = buildRuntimeStatuses();
+  return errors;
+}
+
+async function applySelectionRuntime(
+  apiBase: string,
+  selection: ModelSlotSelection,
+  options: { readonly persist: boolean; readonly rollback: boolean },
+): Promise<DesktopModelApplyResult> {
+  const rows = await loadModelRows(apiBase);
+  const plan = planForSelection(selection, rows);
+  if (plan.conflicts.length > 0) {
+    return {
+      ok: false,
+      message: plan.conflicts.join('；'),
+      runtimes: buildRuntimeStatuses(),
+      conflicts: plan.conflicts,
+    };
+  }
+  const errors = await executeRuntimePlan(plan);
+  if (errors.length > 0) {
+    if (options.rollback) {
+      const old = await loadModelSlots(apiBase).catch(() => selection);
+      const oldRows = await loadModelRows(apiBase).catch(() => rows);
+      await executeRuntimePlan(planForSelection(old, oldRows)).catch(() => undefined);
+    }
+    return {
+      ok: false,
+      message: errors.join('；'),
+      runtimes: buildRuntimeStatuses(),
+      conflicts: [],
+    };
+  }
+  if (options.persist) {
+    try {
+      await saveModelSlots(apiBase, selection);
+    } catch (error) {
+      if (options.rollback) {
+        const old = await loadModelSlots(apiBase).catch(() => selection);
+        const oldRows = await loadModelRows(apiBase).catch(() => rows);
+        await executeRuntimePlan(planForSelection(old, oldRows)).catch(() => undefined);
+      }
+      return {
+        ok: false,
+        message: `运行时已切换，但保存模型编制失败：${(error as Error).message}`,
+        runtimes: buildRuntimeStatuses(),
+        conflicts: [],
+      };
+    }
+  }
+  return {
+    ok: true,
+    message:
+      plan.warnings.length === 0
+        ? '模型编制已生效。'
+        : `模型编制已生效。${plan.warnings.join('；')}`,
+    runtimes: buildRuntimeStatuses(),
+    conflicts: [],
+  };
+}
+
+async function bootstrapModelSelection(
+  apiBase: string,
+  state: ModelSlotState,
+): Promise<ModelSlotSelection> {
+  const rows = (await loadModelRows(apiBase)).filter((row) => row.status !== 'disabled');
+  const chatRows = rows.filter((row) => row.kind === 'chat');
+  const cloudChat = chatRows.find((row) => !isLocalModelRow(row));
+  const embedding = rows.find((row) => row.kind === 'embedding');
+  const rerank = rows.find((row) => row.kind === 'rerank');
+  const next = {
+    writer: state.selection.writer ?? null,
+    auditor: state.selection.auditor ?? null,
+    memory: state.selection.memory ?? null,
+    embedding: state.selection.embedding ?? null,
+    rerank: state.selection.rerank ?? null,
+  } satisfies ModelSlotSelection;
+  // configured=false 才是“从未配置过”；configured=true 且 id=null 是用户主动解绑，不能覆盖。
+  // 本机对话模型不自动选：它可能重达 17GB，且不同模型的 Vulkan/架构兼容性不同；
+  // 首次启动只继承已有云端 chat，其余交给“模型编制”明确选择。
+  if (state.configured['writer'] !== true && (next.writer ?? null) === null) {
+    next.writer = cloudChat?.id ?? null;
+  }
+  if (state.configured['embedding'] !== true && (next.embedding ?? null) === null) {
+    next.embedding = embedding?.id ?? null;
+  }
+  if (state.configured['rerank'] !== true && (next.rerank ?? null) === null) {
+    next.rerank = rerank?.id ?? null;
+  }
+  const payload: Record<string, string | null> = {};
+  for (const slot of MODEL_SLOT_TYPES) {
+    // 从未配置且当前也没有候选的槽位不写 null：保持“未配置”，下次启动还能自动重试。
+    if (next[slot] !== null || state.configured[slot] === true) {
+      payload[slot] = next[slot] ?? null;
+    }
+  }
+  if (Object.keys(payload).length > 0) {
+    await saveModelSlots(apiBase, payload as ModelSlotSelection).catch((error: unknown) => {
+      console.warn(`[desktop] 初始化模型编制失败：${(error as Error).message}`);
+    });
+  }
+  return next;
+}
+
 /**
  * 启动即接上本机向量模型：确认 Ollama 在跑且模型已装，就绪且库里一条嵌入配置都没有时
  * 经服务自己的接口补一条**无 Key** 的配置；再看本机重排服务（`rerank-server.py`）——
@@ -337,6 +1013,7 @@ async function probeHealth(url: string): Promise<{ ok: boolean; body?: string }>
  * 失败只记状态——向量缺席时检索按既有口径降级到词法，写作不受影响。
  */
 async function attachLocalModelServices(apiBase: string): Promise<void> {
+  apiOrigin = apiBase;
   vectorSnapshot = {
     state: 'probing',
     model: LOCAL_EMBEDDING_DEFAULTS.model,
@@ -345,117 +1022,105 @@ async function attachLocalModelServices(apiBase: string): Promise<void> {
     seeded: false,
   };
   rerankSnapshot = {
-    state: 'failed',
+    state: 'starting',
     model: LOCAL_RERANK_DEFAULTS.model,
     baseUrl: localRerankBaseUrl(),
     note: '正在确认本机重排服务…',
     startedByUs: false,
   };
-  const status: LocalVectorStatus = await ensureLocalVectorService();
-  vectorSnapshot = {
-    state: status.state,
-    model: status.model,
-    baseUrl: status.baseUrl,
-    note: status.note,
-    seeded: false,
-  };
-  console.log(`[desktop] 本机向量服务：${status.note}`);
-  // 两条状态都拿到之后才对齐库：重排要先知道服务在不在，才能决定「补写 rerank 行」还是什么都不写。
-  // 8090 上已经有东西就复用（可能是用户自己起的，绝不接管、更不停它）；没有就用自己的 python
-  // 把随包的 `rerank-server.py` 起起来——只有本应用起的那个才记在 rerankChild 里，退出时才允许停。
-  const rerank = await ensureLocalRerankService({
-    scriptPath: rerankScriptPath(),
-    tcpOpen: probeTcpOpen,
-    health: probeHealth,
-    // 先探依赖再起服务：少了包的话服务永远起不来，与其等 180 秒不如当场说清装什么。
-    runChecked: (exe, args) =>
-      execFileAsync(exe, [...args], { encoding: 'utf8', timeout: 60_000, windowsHide: true }).then(
-        () => undefined,
-      ),
-    spawnService: (pythonExe, scriptPath, port) => {
-      const child = spawn(pythonExe, [scriptPath, '--port', String(port)], {
-        cwd: dirname(scriptPath),
-        detached: false,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        // 中文 Windows 上 python 默认按 GBK 写管道，而我们按 UTF-8 解码 ⇒ 日志里全是乱码。
-        // 显式要 UTF-8，设置页与 desktop.log 才读得懂重排服务在说什么。
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' },
-      });
-      rerankChild = child;
-      // 子进程输出按行落日志：uvicorn/tqdm 会连发空行与进度刷新，整块原样写会把 desktop.log
-      // 冲成一屏空行；python 在中文 Windows 上写的是 GBK，解码后是乱码，也只能保留原文不做猜测。
-      const pipeRerank = (level: 'log' | 'warn'): (chunk: Buffer) => void => {
-        let pending = '';
-        return (chunk: Buffer): void => {
-          pending += chunk.toString('utf8');
-          const lines = pending.split(/\r?\n/u);
-          pending = lines.pop() ?? '';
-          for (const line of lines) {
-            const text = line.trim();
-            if (text !== '') console[level](`[rerank] ${text}`);
-          }
-        };
-      };
-      child.stdout?.on('data', pipeRerank('log'));
-      child.stderr?.on('data', pipeRerank('warn'));
-      return child.pid ?? null;
-    },
-  });
-  rerankSnapshot = {
-    state: rerank.state,
-    model: rerank.model,
-    baseUrl: rerank.baseUrl,
-    note: rerank.note,
-    startedByUs: rerank.startedByUs,
-  };
-  console.log(`[desktop] 本机重排服务：${rerank.note}`);
-
-  // 本机主笔：与嵌入/重排同一条纪律（复用/不接管/只停自己的），
-  // 额外两条前提——没有 NOVEL_LLAMA_SERVER + NOVEL_LLAMA_MODEL 就什么都不做（不猜路径、不下权重），
-  // 拉起时必须带 --reasoning off，否则思考型模型正文全进 reasoning_content，章节会拿到空正文。
-  const writer: LocalWriterStatus = await ensureLocalWriterService({
-    tcpOpen: probeTcpOpen,
-    health: probeHealth,
-    exists: (path) => existsSync(path),
-    spawnService: (exePath, args) => {
-      const child = spawn(exePath, [...args], {
-        detached: false,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      writerChild = child;
-      // llama.cpp 的日志是 UTF-8；按行落盘，避免一次大刷屏把 desktop.log 冲成空行。
-      const pipe = (level: 'log' | 'warn') => (chunk: Buffer) => {
-        let pending = '';
-        pending += chunk.toString('utf8');
-        for (const line of pending.split(/\r?\n/u)) {
-          const text = line.trim();
-          if (text !== '') console[level](`[llama] ${text}`);
-        }
-      };
-      child.stdout?.on('data', pipe('log'));
-      child.stderr?.on('data', pipe('warn'));
-      return child.pid ?? null;
-    },
-  });
   writerSnapshot = {
-    state: writer.state,
-    model: writer.model,
-    baseUrl: writer.baseUrl,
-    note: writer.note,
-    startedByUs: writer.startedByUs,
+    state: 'stopped',
+    model: LOCAL_WRITER_DEFAULTS.model,
+    baseUrl: localWriterBaseUrl(),
+    note: '等待读取模型编制…',
+    startedByUs: false,
+    pid: null,
   };
-  console.log(`[desktop] 本机主笔：${writer.note}`);
+  modelRuntimes = buildRuntimeStatuses();
 
-  const report = await ensureLocalVectorConfigs({ apiBase, status, rerank, writer });
-  vectorSnapshot = { ...vectorSnapshot, seeded: report.action === 'seed' && report.modelId !== null };
-  if (report.rerankNote !== undefined && report.rerankModelId != null) {
-    rerankSnapshot = { ...rerankSnapshot, note: report.rerankNote };
+  // 先扫目录并登记本机模型行；不启动任何权重。
+  await refreshLocalChatCatalog(apiBase);
+
+  const slotState: ModelSlotState = await loadModelSlotState(apiBase).catch(() => ({
+    selection: { writer: null, auditor: null, memory: null, embedding: null, rerank: null },
+    configured: {},
+    activeTasks: 0,
+  }));
+
+  // 升级迁移只补“从未配置过”的槽位：已配置但主模型为 null = 用户主动解绑，不能覆盖。
+  const rows = await loadModelRows(apiBase).catch(() => [] as ServerModelRow[]);
+  const hasEmbedding = rows.some((row) => row.kind === 'embedding');
+  const hasRerank = rows.some((row) => row.kind === 'rerank');
+  const needEmbedding =
+    slotState.configured['embedding'] !== true
+    && (slotState.selection.embedding ?? null) === null
+    && !hasEmbedding;
+  const needRerank =
+    slotState.configured['rerank'] !== true
+    && (slotState.selection.rerank ?? null) === null
+    && !hasRerank;
+  let vectorStatus: LocalVectorStatus | null = null;
+  let rerankStatus: Awaited<ReturnType<typeof ensureRerankFromScript>> | null = null;
+
+  if (needEmbedding) {
+    vectorStatus = await ensureLocalVectorService();
+    vectorSnapshot = {
+      state: vectorStatus.state,
+      model: vectorStatus.model,
+      baseUrl: vectorStatus.baseUrl,
+      note: vectorStatus.note,
+      seeded: false,
+    };
+    console.log(`[desktop] 本机向量服务：${vectorStatus.note}`);
   }
-  if (report.writerNote !== undefined) {
-    console.log(`[desktop] 本机主笔落库：${report.writerNote}`);
+  if (needRerank) {
+    rerankStatus = await ensureRerankFromScript();
+    rerankSnapshot = {
+      state: rerankStatus.state,
+      model: rerankStatus.model,
+      baseUrl: rerankStatus.baseUrl,
+      note: rerankStatus.note,
+      startedByUs: rerankStatus.startedByUs,
+    };
+    console.log(`[desktop] 本机重排服务：${rerankStatus.note}`);
   }
+  if (vectorStatus !== null || rerankStatus !== null) {
+    const seedStatus: LocalVectorStatus =
+      vectorStatus ?? {
+        state: 'failed',
+        provider: 'ollama',
+        model: LOCAL_EMBEDDING_DEFAULTS.model,
+        baseUrl: localEmbeddingBaseUrl(),
+        exe: null,
+        models: [],
+        note: '已有嵌入配置，跳过本机补配。',
+      };
+    const report = await ensureLocalVectorConfigs({
+      apiBase,
+      status: seedStatus,
+      ...(rerankStatus === null ? {} : { rerank: rerankStatus }),
+    });
+    if (vectorStatus !== null) {
+      vectorSnapshot = {
+        ...vectorSnapshot!,
+        seeded: report.action === 'seed' && report.modelId !== null,
+      };
+    }
+    if (report.rerankNote !== undefined && report.rerankModelId != null) {
+      rerankSnapshot = { ...rerankSnapshot!, note: report.rerankNote };
+    }
+  }
+
+  const selection = await bootstrapModelSelection(apiBase, slotState);
+  const result = await applySelectionRuntime(apiBase, selection, {
+    persist: false,
+    rollback: false,
+  });
+  console.log(
+    result.ok
+      ? `[desktop] 模型编制已应用：${result.message}`
+      : `[desktop] 模型编制未完全就绪：${result.message}`,
+  );
 }
 
 /** DPAPI 密文与 config 同目录（`%APPDATA%\NovelAgent`）：数据目录是用户自己挑的，凭证不该落那儿。 */
@@ -549,6 +1214,7 @@ async function resolveDatabasePlan(): Promise<{ plan: DatabasePlan; password?: s
   const plan = planDatabaseSource({
     saved: readDesktopConfig(desktopConfigPath()).database,
     envUrl: process.env.NOVEL_DATABASE_URL ?? null,
+    envSource: process.env.NOVEL_DESKTOP_DB_SOURCE ?? null,
     bundledClusterExists: existsSync(join(dataRoot(), 'pgdata', 'PG_VERSION')),
     defaultPortReachable: await probeTcpOpen(DEFAULT_TARGET.host, DEFAULT_TARGET.port, 1_200),
   });
@@ -614,23 +1280,37 @@ async function stopBackend(): Promise<void> {
   const stoppingRuntime = runtime;
   const stoppingRerank = rerankChild;
   const stoppingWriter = writerChild;
+  const stoppingEmbedding = currentEmbeddingModel;
   service = null;
   runtime = null;
   rerankChild = null;
   writerChild = null;
+  currentChatArtifactId = null;
+  currentEmbeddingModel = null;
+  apiOrigin = null;
   backendRunning = false;
+  modelRuntimes = [];
   await Promise.allSettled([
     stoppingService?.stop() ?? Promise.resolve(),
     stoppingRuntime?.stop() ?? Promise.resolve(),
     // 只停自己起的那一个：8090 上若是用户自己起的重排服务，收进托盘时不能替他把服务关了。
-    stoppingRerank !== null ? stopOwnedRerank(stoppingRerank) : Promise.resolve(),
+    stoppingRerank !== null ? stopOwnedChild(stoppingRerank, '本机重排') : Promise.resolve(),
     // 主笔同理：8137 上若是用户自己起的 llama-server，绝不替他把服务关掉。
-    stoppingWriter !== null ? stopOwnedWriter(stoppingWriter) : Promise.resolve(),
+    stoppingWriter !== null ? stopOwnedChild(stoppingWriter, '本机主笔') : Promise.resolve(),
+    // Ollama 是机器级服务：不杀 daemon，只把**本应用会用到的那个嵌入模型**从显存里放掉。
+    // 不能只看 `stoppingEmbedding`（那是设置页预热才赋的值）：服务端的任何一次嵌入都会让
+    // Ollama 把模型再载回来，桌面端不知道 → 作者关了程序 4.37GB 还占着（2026-11-03 实测）。
+    releaseOllamaEmbeddingOnQuit({
+      exe: ollamaExePath(),
+      candidates: [stoppingEmbedding, vectorSnapshot?.model ?? null, LOCAL_EMBEDDING_DEFAULTS.model],
+    }).then((released) => {
+      for (const note of released.notes) console.log(`[desktop] ${note}`);
+    }),
   ]);
 }
 
-/** python 子进程收尾：先好声好气 kill，5 秒没走再强杀（与 PG 的分步容错同一思路）。 */
-async function stopOwnedWriter(child: ChildProcess): Promise<void> {
+/** 子进程收尾：先好声好气 kill，5 秒没走再强杀（与 PG 的分步容错同一思路）。 */
+async function stopOwnedChild(child: ChildProcess, label: string): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return;
   const exited = new Promise<void>((resolve) => {
     child.once('exit', () => resolve());
@@ -641,21 +1321,7 @@ async function stopOwnedWriter(child: ChildProcess): Promise<void> {
   });
   child.kill();
   await exited;
-  console.log('[desktop] 已停掉本应用起的本机主笔服务');
-}
-
-async function stopOwnedRerank(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const exited = new Promise<void>((resolve) => {
-    child.once('exit', () => resolve());
-    setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-      resolve();
-    }, 5_000);
-  });
-  child.kill();
-  await exited;
-  console.log('[desktop] 已停掉本应用起的重排服务');
+  console.log(`[desktop] 已停掉本应用起的${label}服务`);
 }
 
 /** 升级前备份：版本变化且已有库时先 pg_dump，失败则中止本次升级（不写新版本状态）。 */
@@ -831,6 +1497,7 @@ async function startBundledRuntime(): Promise<void> {
       );
     }
     service = started;
+    apiOrigin = started.origin;
     backendRunning = true;
     if (quitting) {
       // 退出和启动撞车：刚拉起来的服务与运行时立刻就地拆掉，别留一个没人管的子进程。
@@ -868,6 +1535,13 @@ async function startBundledRuntime(): Promise<void> {
           note,
           seeded: false,
         };
+        if (rerankSnapshot?.state === 'starting') {
+          rerankSnapshot = { ...rerankSnapshot, state: 'failed', note };
+        }
+        if (writerSnapshot?.state === 'starting') {
+          writerSnapshot = { ...writerSnapshot, state: 'failed', note };
+        }
+        modelRuntimes = buildRuntimeStatuses();
       });
     }
   } catch (error) {
@@ -1027,6 +1701,9 @@ function desktopInfo(): DesktopInfo {
     vector: vectorSnapshot,
     rerank: rerankSnapshot,
     writer: writerSnapshot,
+    localModels: localModelViews(),
+    modelRuntimes,
+    modelRuntimeBusy: modelApplyBusy,
   };
 }
 
@@ -1073,6 +1750,41 @@ void app.whenReady().then(() => {
     app.quit();
   });
   ipcMain.handle('novel:get-desktop-info', () => desktopInfo());
+  ipcMain.handle(
+    'novel:apply-model-selection',
+    async (_event, payload: unknown): Promise<DesktopModelApplyResult> => {
+      const selection = parseModelSelection(payload);
+      const empty = (message: string, conflicts: readonly string[] = []): DesktopModelApplyResult => ({
+        ok: false,
+        message,
+        runtimes: buildRuntimeStatuses(),
+        conflicts,
+      });
+      if (selection === null) return empty('模型编制提交格式不正确（需要五个槽位的模型 id 或 null）');
+      const apiBase = apiOrigin;
+      if (!backendRunning || apiBase === null) return empty('本地服务尚未就绪，暂时无法切换模型');
+      if (modelApplyBusy) return empty('正在应用上一组模型，请稍候');
+      modelApplyBusy = true;
+      try {
+        // 桥接层允许提交局部字段；未提交的槽位保持当前值，避免一次半截请求把别的槽位解绑。
+        const current = await loadModelSlotState(apiBase).catch(() => null);
+        if (current !== null && current.activeTasks > 0) {
+          return empty(`当前有 ${String(current.activeTasks)} 个生成/巡检任务在跑，完成或取消后再切换模型`);
+        }
+        const full: ModelSlotSelection = current === null
+          ? selection
+          : { ...current.selection, ...selection };
+        return await applySelectionRuntime(apiBase, full, {
+          persist: true,
+          rollback: true,
+        });
+      } catch (error) {
+        return empty(`应用模型编制失败：${(error as Error).message}`);
+      } finally {
+        modelApplyBusy = false;
+      }
+    },
+  );
   ipcMain.handle('novel:set-preferences', (_event, payload: unknown): string | null => {
     const raw = (payload ?? {}) as Record<string, unknown>;
     if (raw.closeAction !== 'tray' && raw.closeAction !== 'quit') {
@@ -1092,6 +1804,17 @@ void app.whenReady().then(() => {
   } catch {
     // 写 marker 失败不影响启动；卸载时无法定位数据目录，默认按 %LOCALAPPDATA% 处理。
   }
+
+  ipcMain.handle('novel:reveal-ref-file', (_event, raw: unknown): string | null => {
+    // 渲染层能给任意字符串，所以先收口成「参考书库里的一本书」，再交给资源管理器。
+    if (typeof raw !== 'string' || raw.trim() === '') return '要打开的是哪个文件？路径是空的';
+    if (!isRefLibraryFile(raw)) {
+      return '只能打开参考书库里的书：路径要落在 …/refs/library/ 下，文件名是「书名-8 位哈希」';
+    }
+    if (!existsSync(raw)) return `文件不在磁盘上：${basename(raw)}（可能被手工移走或删掉了）`;
+    shell.showItemInFolder(raw);
+    return null;
+  });
 
   ipcMain.handle('novel:choose-data-root', async () => {
     const options = {

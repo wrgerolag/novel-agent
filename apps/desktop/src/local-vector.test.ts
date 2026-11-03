@@ -5,8 +5,15 @@
  * 写出去的那条不带 key 字段；真连线的事实在 desktop-runtime 与集成测试那边验。
  */
 import { describe, expect, it } from 'vitest';
-import type { LocalRerankStatus, LocalVectorStatus, LocalWriterStatus } from '@novel/desktop-runtime';
-import { ensureLocalVectorConfigs, planRerankSeed, planVectorSeed, planWriterSeed, type ExistingModelRow } from './local-vector';
+import type { LocalChatModel, LocalRerankStatus, LocalVectorStatus, LocalWriterStatus } from '@novel/desktop-runtime';
+import {
+  ensureLocalChatConfigs,
+  ensureLocalVectorConfigs,
+  planRerankSeed,
+  planVectorSeed,
+  planWriterSeed,
+  type ExistingModelRow,
+} from './local-vector';
 
 function status(overrides: Partial<LocalVectorStatus> = {}): LocalVectorStatus {
   return {
@@ -330,6 +337,16 @@ describe('本机主笔这条：已有 chat 配置绝不被覆盖', () => {
       stream: true,
       context_window: 24_576,
       timeout_ms: 1_800_000,
+      json_schema: false,
+      estimated_ram_mb: 20_000,
+      local: {
+        runtime: 'llamacpp',
+        artifactId: writerStatus().model,
+        displayName: writerStatus().model,
+        estimatedRamMb: 20_000,
+        contextWindow: 24_576,
+        cpuMoe: false,
+      },
     });
   });
 
@@ -355,5 +372,66 @@ describe('本机主笔这条：已有 chat 配置绝不被覆盖', () => {
     expect(report.writerAction).toBe('seed');
     expect(report.writerModelId).toBe('w-1');
     expect(report.writerNote).toContain('主笔');
+  });
+});
+
+describe('ensureLocalChatConfigs', () => {
+  const model: LocalChatModel = {
+    artifactId: 'writer-a',
+    displayName: 'Qwen3.6 35B A3B',
+    path: 'D:/models/writer-a.gguf',
+    fileName: 'writer-a.gguf',
+    sizeBytes: 16 * 1024 * 1024 * 1024,
+    contextWindow: 24_576,
+    estimatedRamMb: 20_000,
+    jsonSchema: false,
+    cpuMoe: true,
+    qualityScore: 95,
+    qualityLabel: '旗舰',
+    qualityNote: '本机实测',
+    censorship: 'uncensored',
+    compatible: true,
+    compatibilityNote: '',
+    note: 'Q3_K_XL',
+  };
+
+  it('登记本机模型时保留用户已声明的 json_schema=true，并写 local 描述', async () => {
+    let posted: Record<string, unknown> | null = null;
+    const reports = await ensureLocalChatConfigs({
+      apiBase: 'http://127.0.0.1:3000',
+      catalog: [model],
+      fetchImpl: async (url, init) => {
+        if (url.endsWith('/models') && init?.method !== 'POST') {
+          return new Response(
+            JSON.stringify({
+              data: {
+                items: [
+                  {
+                    id: 'old-chat',
+                    provider: 'llamacpp',
+                    kind: 'chat',
+                    modelName: 'writer-a',
+                    capabilities: { json_schema: true, local: { jsonSchema: true } },
+                  },
+                ],
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        posted = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return new Response(JSON.stringify({ data: { id: 'chat-1' } }), { status: 201 });
+      },
+      log: () => undefined,
+    });
+    expect(reports[0]?.modelId).toBe('chat-1');
+    const capabilities = (posted?.['capabilities'] ?? {}) as Record<string, unknown>;
+    expect(capabilities['json_schema']).toBe(true);
+    expect(capabilities['stream']).toBe(true);
+    expect(capabilities['context_window']).toBe(24_576);
+    const local = capabilities['local'] as Record<string, unknown>;
+    expect(local['artifactId']).toBe('writer-a');
+    expect(local['cpuMoe']).toBe(true);
+    expect(local['jsonSchema']).toBe(true);
   });
 });

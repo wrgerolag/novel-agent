@@ -35,6 +35,158 @@ export function localEmbeddingBaseUrl(port: number = LOCAL_EMBEDDING_DEFAULTS.po
   return `http://${LOCAL_EMBEDDING_DEFAULTS.host}:${String(port)}${LOCAL_EMBEDDING_DEFAULTS.basePath}`;
 }
 
+export function localEmbeddingNativeBaseUrl(port: number = LOCAL_EMBEDDING_DEFAULTS.port): string {
+  return `http://${LOCAL_EMBEDDING_DEFAULTS.host}:${String(port)}`;
+}
+
+type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
+
+export interface OllamaModelControlDeps {
+  readonly model: string;
+  readonly exe: string | null;
+  readonly port?: number;
+  readonly runStop?: (exe: string, args: readonly string[]) => Promise<void>;
+  readonly fetchImpl?: FetchLike;
+}
+
+/**
+ * 把本机嵌入模型从 Ollama 内存里卸掉。
+ *
+ * **不杀 Ollama 服务**：它是机器级 daemon，可能正被其它程序使用。
+ * 有 CLI 时优先 `ollama stop`；没有 CLI 时退回 native API 的 `keep_alive: 0`。
+ */
+export async function unloadOllamaModel(
+  deps: OllamaModelControlDeps,
+): Promise<{ readonly ok: boolean; readonly note: string }> {
+  if (deps.exe !== null && deps.exe.trim() !== '') {
+    try {
+      const run =
+        deps.runStop ??
+        ((exe, args) =>
+          execFileAsync(exe, [...args], {
+            encoding: 'utf8',
+            timeout: 30_000,
+            windowsHide: true,
+          }).then(() => undefined));
+      await run(deps.exe, ['stop', deps.model]);
+      return { ok: true, note: `已让 Ollama 卸载模型 ${deps.model}（Ollama 服务未停）。` };
+    } catch (error) {
+      return {
+        ok: false,
+        note: `Ollama 卸载 ${deps.model} 失败：${(error as Error).message.slice(0, 160)}`,
+      };
+    }
+  }
+  const fetchImpl = deps.fetchImpl ?? ((url, init) => fetch(url, init));
+  try {
+    const response = await fetchImpl(
+      `${localEmbeddingNativeBaseUrl(deps.port ?? LOCAL_EMBEDDING_DEFAULTS.port)}/api/embed`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: deps.model, input: ['unload'], keep_alive: 0 }),
+        signal: AbortSignal.timeout(30_000),
+      },
+    );
+    return response.ok
+      ? { ok: true, note: `已让 Ollama 卸载模型 ${deps.model}（Ollama 服务未停）。` }
+      : { ok: false, note: `Ollama 卸载 ${deps.model} 返回 HTTP ${String(response.status)}。` };
+  } catch (error) {
+    return { ok: false, note: `Ollama 卸载 ${deps.model} 失败：${(error as Error).message.slice(0, 160)}` };
+  }
+}
+
+/**
+ * Ollama 此刻真正载着的模型名（`/api/ps`）。拿不到就返回空列表——宁可不卸，也不猜。
+ */
+export async function listLoadedOllamaModels(deps: {
+  readonly port?: number;
+  readonly fetchImpl?: FetchLike;
+}): Promise<readonly string[]> {
+  const fetchImpl = deps.fetchImpl ?? ((url, init) => fetch(url, init));
+  try {
+    const response = await fetchImpl(
+      `${localEmbeddingNativeBaseUrl(deps.port ?? LOCAL_EMBEDDING_DEFAULTS.port)}/api/ps`,
+      { method: 'GET', signal: AbortSignal.timeout(5_000) },
+    );
+    if (!response.ok) return [];
+    const body = (await response.json()) as { models?: { name?: unknown }[] };
+    return (body.models ?? [])
+      .map((item) => (typeof item.name === 'string' ? item.name : ''))
+      .filter((name) => name !== '');
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 退出程序时把本机嵌入模型从显存/内存里放掉。
+ *
+ * 为什么不能只依赖「预热过」这个标记：`currentEmbeddingModel` 只在设置页预热时赋值，
+ * 而服务端的任何一次嵌入（档案重新向量化、检索的查询向量）都会让 Ollama 把模型再载回来，
+ * 桌面端对此一无所知 —— 作者关了程序，4.37GB 还占着（2026-11-03 实测：退出后显存空闲
+ * 仍只有 3003 MiB，手动 `ollama stop` 后回到 7359 MiB）。
+ *
+ * 只卸**本应用会用到的那些名字**（候选含配置里的模型与默认值），别的程序载着的模型不碰。
+ */
+export async function releaseOllamaEmbeddingOnQuit(deps: {
+  readonly exe: string | null;
+  readonly candidates: readonly (string | null | undefined)[];
+  readonly port?: number;
+  readonly fetchImpl?: FetchLike;
+  readonly runStop?: (exe: string, args: readonly string[]) => Promise<void>;
+}): Promise<{ readonly unloaded: readonly string[]; readonly notes: readonly string[] }> {
+  const wanted = new Set(
+    deps.candidates.filter((item): item is string => typeof item === 'string' && item.trim() !== ''),
+  );
+  if (wanted.size === 0) return { unloaded: [], notes: [] };
+  const loaded = await listLoadedOllamaModels({ ...(deps.port === undefined ? {} : { port: deps.port }), ...(deps.fetchImpl === undefined ? {} : { fetchImpl: deps.fetchImpl }) });
+  // 名字带不带 tag 都算同一个模型：`qwen3-embedding:4b` 与 `qwen3-embedding` 视作一致。
+  const bare = (name: string): string => name.split(':')[0] ?? name;
+  const wantedBare = new Set([...wanted].map(bare));
+  const targets = loaded.filter((name) => wantedBare.has(bare(name)));
+  const unloaded: string[] = [];
+  const notes: string[] = [];
+  for (const model of targets) {
+    const result = await unloadOllamaModel({
+      model,
+      exe: deps.exe,
+      ...(deps.port === undefined ? {} : { port: deps.port }),
+      ...(deps.runStop === undefined ? {} : { runStop: deps.runStop }),
+      ...(deps.fetchImpl === undefined ? {} : { fetchImpl: deps.fetchImpl }),
+    });
+    if (result.ok) unloaded.push(model);
+    notes.push(result.note);
+  }
+  return { unloaded, notes };
+}
+
+/** 选中本机嵌入后先做一次真实嵌入，把模型载入内存；失败只报状态，不阻断其余槽位。 */
+export async function warmOllamaModel(deps: {
+  readonly model: string;
+  readonly port?: number;
+  readonly fetchImpl?: FetchLike;
+}): Promise<{ readonly ok: boolean; readonly note: string }> {
+  const fetchImpl = deps.fetchImpl ?? ((url, init) => fetch(url, init));
+  try {
+    const response = await fetchImpl(
+      `${localEmbeddingNativeBaseUrl(deps.port ?? LOCAL_EMBEDDING_DEFAULTS.port)}/api/embed`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: deps.model, input: ['ping'], keep_alive: -1 }),
+        signal: AbortSignal.timeout(120_000),
+      },
+    );
+    if (!response.ok) {
+      return { ok: false, note: `本机嵌入预热失败：HTTP ${String(response.status)}` };
+    }
+    return { ok: true, note: `本机嵌入已预热：${deps.model}` };
+  } catch (error) {
+    return { ok: false, note: `本机嵌入预热失败：${(error as Error).message.slice(0, 160)}` };
+  }
+}
+
 export type VectorServiceState =
   /** 服务在跑且模型已装：设置页什么都不用填 */
   | 'ready'
@@ -43,7 +195,11 @@ export type VectorServiceState =
   /** 机器上找不到 ollama.exe */
   | 'not_installed'
   /** 找到了但跑不动/连不上（报错原文进 note） */
-  | 'failed';
+  | 'failed'
+  /** 槽位没选本机向量：本应用主动卸载模型 */
+  | 'stopped'
+  /** 槽位选的是云端向量 */
+  | 'cloud';
 
 export interface LocalVectorStatus {
   readonly state: VectorServiceState;
@@ -254,6 +410,22 @@ export function localRerankBaseUrl(port: number = LOCAL_RERANK_DEFAULTS.port): s
   return `http://${LOCAL_RERANK_DEFAULTS.host}:${String(port)}`;
 }
 
+/**
+ * 本机重排子进程的环境变量：**默认离线**。
+ *
+ * 走到 spawn 这一步之前，调用方已经确认权重在 HF 缓存里（不在就报 `weights_missing`），
+ * 此时再让 `huggingface_hub` 去探测 `huggingface.co`，国内网络下每次约 21 秒超时 ×5 次重试，
+ * 服务在 180 秒就绪窗口内绑不上端口，界面表现是「选了向量/重排 → 一直未启动」，
+ * 槽位还会因 apply 回滚被写回 null（2026-10-29 真机就是这样）。
+ *
+ * 两种情况不注入：`NOVEL_HF_ONLINE=1`（用户要联网首次下载）、或用户自己设过
+ * `HF_HUB_OFFLINE`（尊重现值，不覆盖）。
+ */
+export function rerankChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if ((env.NOVEL_HF_ONLINE ?? '') === '1' || (env.HF_HUB_OFFLINE ?? '') !== '') return { ...env };
+  return { ...env, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1' };
+}
+
 /** HF 权重缓存目录名（`BAAI/x` → `models--BAAI--x`）。 */
 export function huggingFaceWeightsPath(userProfile: string, model: string): string {
   return join(userProfile, '.cache', 'huggingface', 'hub', `models--${model.split('/').join('--')}`);
@@ -271,7 +443,11 @@ export type RerankServiceState =
   | 'deps_missing'
   /** 依赖齐了，但 2.2 GB 权重不在缓存里（不静默下载） */
   | 'weights_missing'
-  | 'failed';
+  | 'failed'
+  /** 槽位没选本机重排：本应用主动停掉自己起的进程 */
+  | 'stopped'
+  /** 槽位选的是云端重排 */
+  | 'cloud';
 
 export interface LocalRerankStatus {
   readonly state: RerankServiceState;
@@ -338,7 +514,12 @@ export interface EnsureRerankDeps {
   readonly tcpOpen: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
   readonly health: (url: string) => Promise<{ ok: boolean; body?: string }>;
   /** 起服务子进程，返回 pid（拿不到就返回 null，状态按 failed 报）。 */
-  readonly spawnService: (pythonExe: string, scriptPath: string, port: number) => number | null;
+  readonly spawnService: (
+    pythonExe: string,
+    scriptPath: string,
+    port: number,
+    model: string,
+  ) => number | null;
   /** 依赖检查（真机跑 `python -c "import …"`；测试里给假实现）。 */
   readonly runChecked?: (exe: string, args: readonly string[]) => Promise<void>;
   readonly findPython?: (input: PythonPathInput) => string | null;
@@ -453,7 +634,7 @@ export async function ensureLocalRerankService(deps: EnsureRerankDeps): Promise<
     }
   }
 
-  const pid = deps.spawnService(pythonExe, deps.scriptPath, port);
+  const pid = deps.spawnService(pythonExe, deps.scriptPath, port, model);
   const deadline = Date.now() + readyTimeoutMs;
   for (;;) {
     if (await deps.tcpOpen('127.0.0.1', port, 1_000)) {
@@ -518,7 +699,17 @@ export function localWriterHealthUrl(port: number = LOCAL_WRITER_DEFAULTS.port):
   return `http://${LOCAL_WRITER_DEFAULTS.host}:${String(port)}/health`;
 }
 
-export type LocalWriterState = 'ready' | 'not_configured' | 'exe_missing' | 'model_missing' | 'failed';
+export type LocalWriterState =
+  | 'ready'
+  | 'starting'
+  | 'not_configured'
+  | 'exe_missing'
+  | 'model_missing'
+  | 'failed'
+  /** 槽位选了云端或没有选本机：本应用主动停掉/从未启动。 */
+  | 'stopped'
+  /** 槽位选的是云端模型，本机主笔不参与。 */
+  | 'cloud';
 
 export interface LocalWriterStatus {
   readonly provider: string;
@@ -540,6 +731,11 @@ export interface EnsureWriterDeps {
   readonly port?: number;
   readonly model?: string;
   readonly ctx?: number;
+  /** 槽位选中的 GGUF 与 llama-server；由本机模型目录给出，优先于环境变量。 */
+  readonly exePath?: string;
+  readonly modelPath?: string;
+  /** 35B-A3B 等 MoE 模型需要把专家留在内存；由目录 sidecar 配置。 */
+  readonly cpuMoe?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly exists: (path: string) => boolean;
   readonly readyTimeoutMs?: number;
@@ -551,6 +747,7 @@ export function localWriterServerArgs(input: {
   readonly modelPath: string;
   readonly port: number;
   readonly ctx: number;
+  readonly cpuMoe?: boolean;
 }): readonly string[] {
   return [
     '-m',
@@ -574,6 +771,7 @@ export function localWriterServerArgs(input: {
     // 保底关思考：少了它，正文会全进 reasoning_content，章节拿到空正文（E_EMPTY_BODY）。
     '--reasoning',
     'off',
+    ...(input.cpuMoe === true ? ['--cpu-moe'] : []),
   ];
 }
 
@@ -617,8 +815,8 @@ export async function ensureLocalWriterService(deps: EnsureWriterDeps): Promise<
     };
   }
 
-  const exePath = (env.NOVEL_LLAMA_SERVER ?? '').trim();
-  const modelPath = (env.NOVEL_LLAMA_MODEL ?? '').trim();
+  const exePath = (deps.exePath ?? env.NOVEL_LLAMA_SERVER ?? '').trim();
+  const modelPath = (deps.modelPath ?? env.NOVEL_LLAMA_MODEL ?? '').trim();
   if (exePath === '' || modelPath === '') {
     return {
       ...base,
@@ -628,8 +826,9 @@ export async function ensureLocalWriterService(deps: EnsureWriterDeps): Promise<
       startedByUs: false,
       pid: null,
       note:
-        '本机主笔未配置：需要同时设 NOVEL_LLAMA_SERVER（llama-server 可执行文件）与 ' +
-        'NOVEL_LLAMA_MODEL（本地 GGUF 路径）。本应用不猜路径，也不会替你下载几十 GB 权重。',
+        '本机主笔未配置：需要在模型编制里选择一个本机 GGUF，或同时设 ' +
+        'NOVEL_LLAMA_SERVER（llama-server 可执行文件）与 NOVEL_LLAMA_MODEL（本地 GGUF 路径）。' +
+        '本应用不猜路径，也不会替你下载几十 GB 权重。',
     };
   }
   if (!deps.exists(exePath)) {
@@ -640,7 +839,7 @@ export async function ensureLocalWriterService(deps: EnsureWriterDeps): Promise<
       modelPath,
       startedByUs: false,
       pid: null,
-      note: `NOVEL_LLAMA_SERVER 指向的文件不存在：${exePath}`,
+      note: `llama-server 可执行文件不存在：${exePath}`,
     };
   }
   if (!deps.exists(modelPath)) {
@@ -651,11 +850,14 @@ export async function ensureLocalWriterService(deps: EnsureWriterDeps): Promise<
       modelPath,
       startedByUs: false,
       pid: null,
-      note: `NOVEL_LLAMA_MODEL 指向的权重不存在：${modelPath}`,
+      note: `本机主笔权重不存在：${modelPath}`,
     };
   }
 
-  const pid = deps.spawnService(exePath, localWriterServerArgs({ modelPath, port, ctx }));
+  const pid = deps.spawnService(
+    exePath,
+    localWriterServerArgs({ modelPath, port, ctx, ...(deps.cpuMoe === true ? { cpuMoe: true } : {}) }),
+  );
   if (pid === null) {
     return {
       ...base,
@@ -679,7 +881,9 @@ export async function ensureLocalWriterService(deps: EnsureWriterDeps): Promise<
           modelPath,
           startedByUs: true,
           pid,
-          note: `本机主笔已由本应用起好（${baseUrl}，24K 上下文，关思考，PID ${String(pid)}）。`,
+          note: `本机主笔已由本应用起好（${baseUrl}，${String(
+            Math.round(ctx / 1024),
+          )}K 上下文，关思考，PID ${String(pid)}）。`,
         };
       }
     }
