@@ -43,13 +43,14 @@ describe('desktopShell', () => {
     expect(desktopShell()).toBeNull();
   });
 
-  it('只暴露约定的五个方法，桥上的其他能力不可达', () => {
+  it('只暴露约定的方法，桥上的其他能力不可达', () => {
     (globalThis as Holder).novelDesktop = {
       closeWindow: vi.fn(),
       quitApp: vi.fn(),
       getInfo: vi.fn(),
       saveDatabase: vi.fn(),
       setPreferences: vi.fn(),
+      applyModelSelection: vi.fn(),
       chooseDataRoot: vi.fn(),
     };
     expect(Object.keys(desktopShell() ?? {})).toEqual([
@@ -58,6 +59,7 @@ describe('desktopShell', () => {
       'getInfo',
       'saveDatabase',
       'setPreferences',
+      'applyModelSelection',
     ]);
   });
 

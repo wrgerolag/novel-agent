@@ -82,6 +82,22 @@ export function LibraryPage(): ReactElement {
     }
   };
 
+  const removeWork = async (work: WorkItem): Promise<void> => {
+    if (!window.confirm(`确定删除《${work.title}》？删除前会自动备份整库，删除后作品库不再显示。`)) return;
+    setBusyId(work.id);
+    try {
+      await api.deleteWork(work.id, work.rowVersion);
+      // 其他页面按 lastWorkId 解析当前作品，留着已删 id 会让它们报「作品不存在」。
+      if (localStorage.getItem('novel:lastWorkId') === work.id) localStorage.removeItem('novel:lastWorkId');
+      notify('作品已删除', `《${work.title}》已从作品库移除；删除前备份已保留`);
+      await load();
+    } catch (catchError) {
+      notify('删除失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
+    } finally {
+      setBusyId('');
+    }
+  };
+
   return (
     <div className="page" data-testid="page-library">
       <header className="page-header">
@@ -172,13 +188,17 @@ export function LibraryPage(): ReactElement {
                     <span className="book-meta">{percent}% · 更新于 {new Date(work.updatedAt).toLocaleDateString('zh-CN')}</span>
                     <div className="row">
                       {work.status === 'archived' ? (
-                        <Button size="sm" onClick={() => void setArchived(work, false)} disabled={busyId === work.id}>恢复</Button>
+                        <>
+                          <Button size="sm" onClick={() => void setArchived(work, false)} disabled={busyId === work.id}>恢复</Button>
+                          <Button size="sm" variant="danger" onClick={() => void removeWork(work)} disabled={busyId === work.id}>删除</Button>
+                        </>
                       ) : (
                         <>
                           <Button size="sm" variant="ghost" onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/archive`; }}>档案</Button>
                           <Button size="sm" variant="ghost" onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/outline`; }}>大纲</Button>
                           <Button size="sm" variant="ghost" onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/workspace`; }}>打开</Button>
                           <Button size="sm" variant="ghost" onClick={() => void setArchived(work, true)} disabled={busyId === work.id}>归档</Button>
+                          <Button size="sm" variant="danger" onClick={() => void removeWork(work)} disabled={busyId === work.id}>删除</Button>
                         </>
                       )}
                     </div>

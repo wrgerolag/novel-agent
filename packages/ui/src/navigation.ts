@@ -1,8 +1,8 @@
 /**
  * UI 的页内路由（hash 路由，不引第三方 router）。
  *
- * 8 个演示页 + `works/new`（4 步向导）+ `works/:id/import` + `import`（旧稿导入）
- * + `components/<slug>`（12 个组件示例）。
+ * 8 个演示页 + `works/new`（5 步向导）+ `works/:id/import` + `import`（旧稿导入）
+ * + `refs`（参考书总览）+ `components/<slug>`（12 个组件示例）。
  */
 'use strict';
 
@@ -19,6 +19,7 @@ export const NAV_PAGES: readonly NavPage[] = [
   { id: 'archive', label: '档案', icon: '档' },
   { id: 'bible', label: '设定', icon: '典' },
   { id: 'outline', label: '大纲', icon: '纲' },
+  { id: 'refs', label: '参考书', icon: '参' },
   { id: 'workspace', label: '工作台', icon: '写' },
   { id: 'materials', label: '素材库', icon: '素' },
   { id: 'stats', label: '统计', icon: '计' },

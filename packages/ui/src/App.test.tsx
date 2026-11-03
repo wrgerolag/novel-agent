@@ -86,8 +86,10 @@ beforeEach(async () => {
         }
       : url.includes('/process-metrics')
         ? { daily: [], hours: [], chapters: [], editRatio: [], targetLength: null, writtenWords: 0 }
-        : url.includes('/refs')
-        ? { items: [], count: 0, limit: 10 }
+        : url.includes('/ref-library')
+          ? { items: [], total: 0, attached: 0, limit: 10, refCount: 3, participating: 0 }
+          : url.includes('/refs')
+        ? { items: [], total: 0, count: 0, limit: 10 }
         : url.includes('/outlines')
           ? { items: [] }
           : { items: [], nextCursor: null };
@@ -108,7 +110,7 @@ afterEach(async () => {
 });
 
 describe('S1-UI-01 无障碍与键盘流程', () => {
-  it('导航 10 页 + 12 组件页 + 向导/导入/档案/大纲 axe 0 critical', async () => {
+  it('导航 11 页 + 12 组件页 + 向导/导入/档案/大纲 axe 0 critical', async () => {
     await renderApp();
     const routes = [
       ...NAV_PAGES.map((page) => `#/${page.id}`),
@@ -133,8 +135,9 @@ describe('S1-UI-01 无障碍与键盘流程', () => {
     expect(failures).toEqual([]);
     // 写死条数是刻意的：它是「导航/组件页增删必须被看见」的变更探测器，
     // 改成 routes.length 就永远成立、失去意义。v1.7 起 9 导航页（含素材库）+ 12 组件 + 4 特例 = 25；
-    // 2026-10-24 批次 1 新增「设定」页（10 导航页）→ 26。
-    expect(routes).toHaveLength(26);
+    // 2026-10-24 批次 1 新增「设定」页（10 导航页）→ 26；
+    // 2026-10-29 批次 6 新增「参考书」总览页（11 导航页）→ 27。
+    expect(routes).toHaveLength(27);
   });
 
   it('12 个组件各有独立示例页并逐一枚举', async () => {

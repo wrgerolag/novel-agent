@@ -119,7 +119,7 @@ export function ComponentDemoPage({ slug }: { readonly slug: string }): ReactEle
       />
     ),
     Skeleton: <Skeleton lines={4} height={18} />,
-    Toast: <Button onClick={() => notify('这是 Toast', '右下角非阻塞提示；错误使用 role=alert')}>显示 Toast</Button>,
+    Toast: <Button onClick={() => notify('这是 Toast', '右下角非阻塞提示，15 秒后自动收起；错误使用 role=alert')}>显示 Toast</Button>,
     Dialog: (
       <>
         <Button onClick={() => setDialogOpen(true)}>打开 Dialog</Button>

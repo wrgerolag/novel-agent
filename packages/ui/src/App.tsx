@@ -22,6 +22,7 @@ import { LibraryPage } from './pages/LibraryPage';
 import { ReadingPage } from './pages/ReadingPage';
 import { MaterialsPage } from './pages/MaterialsPage';
 import { NewWorkWizardPage } from './pages/NewWorkWizardPage';
+import { ReferenceLibraryPage } from './pages/ReferenceLibraryPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { TransferPage } from './pages/SettingsTransferPages';
 import { StatsPage } from './pages/WorkspaceStatsPages';
@@ -32,6 +33,9 @@ function currentRoute(): AppRoute {
   return parseRoute(window.location.hash);
 }
 
+/** 通知停留时长：够读完两行字，又不至于攒成一摞要人手点掉。 */
+const TOAST_TTL_MS = 15_000;
+
 export default function App(): ReactElement {
   const [route, setRoute] = useState(currentRoute);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -40,6 +44,16 @@ export default function App(): ReactElement {
   const [toasts, setToasts] = useState<readonly ToastMessage[]>([]);
   const pageProvider = useRef<() => readonly PageCommand[]>(() => []);
   const toastSeq = useRef(1);
+  const toastTimers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+
+  const dismissToast = useCallback((id: number): void => {
+    const timer = toastTimers.current.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      toastTimers.current.delete(id);
+    }
+    setToasts((current) => current.filter((toast) => toast.id !== id));
+  }, []);
 
   const notify = useCallback((title: string, message?: string, variant?: 'success' | 'error'): void => {
     const id = toastSeq.current;
@@ -50,6 +64,16 @@ export default function App(): ReactElement {
       ...(message === undefined ? {} : { message }),
       ...(variant === undefined ? {} : { variant }),
     }]);
+    // 通知不自己退场就得人手一条条点 ×，写一章能积出七八条；到点统一收掉。
+    toastTimers.current.set(id, setTimeout(() => dismissToast(id), TOAST_TTL_MS));
+  }, [dismissToast]);
+
+  useEffect(() => {
+    const timers = toastTimers.current;
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    };
   }, []);
 
   const setPageCommandProvider = useCallback((provider: () => readonly PageCommand[]): void => {
@@ -155,6 +179,8 @@ export default function App(): ReactElement {
         return <BiblePage />;
       case 'outline':
         return <OutlinePage />;
+      case 'refs':
+        return <ReferenceLibraryPage />;
       case 'workspace':
         return <WorkspacePage />;
       case 'stats':
@@ -177,7 +203,7 @@ export default function App(): ReactElement {
       setPageCommandProvider={setPageCommandProvider}
       notify={notify}
       toasts={toasts}
-      dismissToast={(id) => setToasts((current) => current.filter((toast) => toast.id !== id))}
+      dismissToast={dismissToast}
     >
       <a className="skip-link" href="#main-content">跳到主内容</a>
       <div className="app-shell">

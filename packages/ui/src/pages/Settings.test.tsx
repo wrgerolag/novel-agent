@@ -344,6 +344,31 @@ describe('S1-UI-05 设置页', () => {
     expect(modelPosts.filter((post) => post.kind === 'rerank')).toHaveLength(savedCount);
   });
 
+  it('对话超时写入 capabilities.timeout_ms：越界拦截、留空清除（主笔网关与巡检共用这一处）', async () => {
+    await renderSettings();
+    await fill(document.querySelector<HTMLInputElement>('#chat-base') as HTMLInputElement, 'https://api.example.com/v1');
+    await fill(document.querySelector<HTMLInputElement>('#chat-model') as HTMLInputElement, 'chat-model');
+    await fill(document.querySelector<HTMLInputElement>('#chat-timeout') as HTMLInputElement, '300');
+    await click(buttonByText('保存模型设置'));
+    await waitFor(() => modelPosts.some((post) => post.kind === 'chat'));
+    const chatPosts = (): { capabilities: Record<string, unknown> }[] =>
+      modelPosts.filter((post) => post.kind === 'chat') as { capabilities: Record<string, unknown> }[];
+    expect(chatPosts()[0]?.capabilities.timeout_ms).toBe(300_000);
+
+    // 5 秒低于下限 → 拦住，且一条都不发（不能半保存）
+    const savedCount = chatPosts().length;
+    await fill(document.querySelector<HTMLInputElement>('#chat-timeout') as HTMLInputElement, '5');
+    await click(buttonByText('保存模型设置'));
+    await waitFor(() => (document.body.textContent ?? '').includes('对话超时必须是 10–3600 秒的整数') === true);
+    expect(chatPosts()).toHaveLength(savedCount);
+
+    // 留空 = 清除，落回网关默认 60 秒：留着旧值就是「界面说没配、实际还在等 300 秒」
+    await fill(document.querySelector<HTMLInputElement>('#chat-timeout') as HTMLInputElement, '');
+    await click(buttonByText('保存模型设置'));
+    await waitFor(() => chatPosts().length > savedCount);
+    expect('timeout_ms' in (chatPosts().at(-1)?.capabilities ?? {})).toBe(false);
+  });
+
   it('嵌入用本机预设：不填 Key 也能测通并保存（本机向量服务没有鉴权）', async () => {
     await renderSettings();
     const section = document.querySelector<HTMLElement>('section[aria-label="嵌入模型"]') as HTMLElement;
@@ -371,6 +396,19 @@ describe('S1-UI-05 设置页', () => {
     expect(post.key).toBeUndefined();
     // 本机地址 → 300s 超时随预设一起落库，免得又在生成期被 60s 掐断
     expect(post.capabilities?.timeout_ms).toBe(300_000);
+  });
+
+  it('新建对话模型有可见反馈：清空表单 + 状态文案 + 聚焦 Base URL（此前点了什么都没变）', async () => {
+    await renderSettings();
+    const section = document.querySelector<HTMLElement>('section[aria-label="对话模型"]') as HTMLElement;
+    const base = document.querySelector<HTMLInputElement>('#chat-base') as HTMLInputElement;
+    await fill(base, 'https://old.example.com/v1');
+
+    await click(buttonByText('新建对话模型'));
+
+    await waitFor(() => (section.textContent ?? '').includes('新建：填完点「保存模型设置」') === true);
+    expect(base.value).toBe('');
+    expect(document.activeElement?.id).toBe('chat-base');
   });
 
   it('11 本被拦、6 本质量提示；参数保存走工作设置', async () => {

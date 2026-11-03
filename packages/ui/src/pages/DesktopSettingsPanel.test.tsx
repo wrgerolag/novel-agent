@@ -264,7 +264,7 @@ describe('DesktopSettingsPanel', () => {
     await renderPanel();
     const text = container.textContent ?? '';
     expect(text).toContain('本机主笔服务');
-    expect(text).toContain('未配置（需两个环境变量）');
+    expect(text).toContain('未配置（模型编制未选本机）');
     expect(text).toContain('NOVEL_LLAMA_SERVER');
   });
 

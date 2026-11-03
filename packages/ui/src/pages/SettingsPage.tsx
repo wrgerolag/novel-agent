@@ -12,6 +12,8 @@
 
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
 import {
+  CHAT_TIMEOUT_MAX_MS,
+  CHAT_TIMEOUT_MIN_MS,
   CONTEXT_SEGMENT_KINDS,
   EMBEDDING_TIMEOUT_MAX_MS,
   EMBEDDING_TIMEOUT_MIN_MS,
@@ -38,6 +40,7 @@ import {
 import { Button, Chip, Panel, Skeleton, Tabs } from '../components';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
+import { ModelSlotsPanel } from './ModelSlotsPanel';
 import { desktopShell } from '../lib/desktop-shell';
 import { DesktopSettingsPanel } from './DesktopSettingsPanel';
 import {
@@ -55,6 +58,30 @@ const BACKUP_KIND_LABEL: Record<string, string> = {
   pre_upgrade: '升级前',
   pre_delete: '删除前',
 };
+
+function modelDisplayName(item: ModelConfigView): string {
+  const local = item.capabilities?.['local'];
+  if (typeof local === 'object' && local !== null) {
+    const name = (local as Record<string, unknown>)['displayName'];
+    if (typeof name === 'string' && name.trim() !== '') return name;
+  }
+  return item.modelName;
+}
+
+function isLocalModelConfig(item: ModelConfigView): boolean {
+  return (
+    (typeof item.capabilities?.['local'] === 'object' && item.capabilities['local'] !== null) ||
+    item.provider === 'llamacpp' ||
+    item.provider === 'ollama' ||
+    item.provider === 'tei' ||
+    isLocalBaseUrl(item.baseUrl ?? '')
+  );
+}
+
+/** 本机对话模型只允许在「模型编制」里选；作品级流水线覆盖只用于云端模型。 */
+function isLocalChatModel(item: ModelConfigView): boolean {
+  return item.kind === 'chat' && isLocalModelConfig(item);
+}
 
 const SEGMENT_LABELS: Record<string, string> = {
   bible: '设定圣经（人物/世界观/时间线/伏笔）',
@@ -139,8 +166,30 @@ interface ModelDraft {
   latencyMs: number | null;
   /** 仅重排模型使用：送给 cross-encoder 的候选块数（12–100）。 */
   candidateLimit: string;
-  /** 仅嵌入模型使用：单次嵌入请求超时（秒）。本地 CPU 一批 32 块实测 >60s。 */
+  /** 嵌入/对话模型共用：单次调用超时（秒），落 `capabilities.timeout_ms`。
+   *  嵌入本地 CPU 一批 32 块实测 >60s；对话侧这个值是主笔网关超时与巡检超时的唯一来源。 */
   embedTimeoutSec: string;
+  /** 仅对话模型使用：能力位，决定能否绑定记忆官 / 检察官。 */
+  fileReference: boolean;
+  jsonSchema: boolean;
+}
+
+function draftFromModelRow(row: ModelConfigView): ModelDraft {
+  const timeoutMs = row.capabilities?.['timeout_ms'];
+  return {
+    ...defaultModel(),
+    id: row.id,
+    provider: row.provider,
+    baseUrl: row.baseUrl ?? '',
+    model: row.modelName,
+    keyLast4: row.keyLast4 ?? '',
+    status: row.status === 'verified' ? '已验证' : row.status === 'disabled' ? '已停用' : '未验证',
+    candidateLimit: String(row.capabilities?.['candidateLimit'] ?? RERANK_CANDIDATE_LIMIT_DEFAULT),
+    embedTimeoutSec:
+      typeof timeoutMs === 'number' && timeoutMs > 0 ? String(Math.round(timeoutMs / 1000)) : '',
+    fileReference: row.capabilities?.['file_reference'] === true,
+    jsonSchema: row.capabilities?.['json_schema'] === true,
+  };
 }
 
 function defaultModel(): ModelDraft {
@@ -155,6 +204,8 @@ function defaultModel(): ModelDraft {
     latencyMs: null,
     candidateLimit: String(RERANK_CANDIDATE_LIMIT_DEFAULT),
     embedTimeoutSec: '',
+    fileReference: false,
+    jsonSchema: false,
   };
 }
 
@@ -186,6 +237,12 @@ function modelFromSettings(value: unknown, fallback: ModelDraft): ModelDraft {
       typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 1000
         ? String(Math.round(timeoutMs / 1000))
         : fallback.embedTimeoutSec,
+    fileReference:
+      typeof capabilities.file_reference === 'boolean'
+        ? capabilities.file_reference
+        : fallback.fileReference,
+    jsonSchema:
+      typeof capabilities.json_schema === 'boolean' ? capabilities.json_schema : fallback.jsonSchema,
   };
 }
 
@@ -264,6 +321,7 @@ export function SettingsPage(): ReactElement {
   const [pipeline, setPipeline] = useState<PipelineView | null>(null);
   const [pipelineError, setPipelineError] = useState('');
   const [chatModels, setChatModels] = useState<readonly ModelConfigView[]>([]);
+  const [allModels, setAllModels] = useState<readonly ModelConfigView[]>([]);
 
   const loadPrompts = useCallback(async (workId: string): Promise<void> => {
     try {
@@ -325,19 +383,14 @@ export function SettingsPage(): ReactElement {
         .listModels()
         .catch(() => ({ items: [] as readonly ModelConfigView[] }));
       setChatModels(savedModels.items.filter((item) => item.kind === 'chat'));
+      setAllModels(savedModels.items);
       const pick = (kind: ModelKindUi): ModelConfigView | undefined =>
-        savedModels.items.find((item) => item.mode === 'byok' && item.kind === kind);
+        savedModels.items.find(
+          (item) => item.mode === 'byok' && item.kind === kind && !isLocalModelConfig(item),
+        );
       const chatSaved = pick('chat');
       if (chatSaved !== undefined) {
-        setChat({
-          ...defaultModel(),
-          id: chatSaved.id,
-          provider: chatSaved.provider,
-          baseUrl: chatSaved.baseUrl ?? '',
-          model: chatSaved.modelName,
-          keyLast4: chatSaved.keyLast4 ?? '',
-          status: chatSaved.status === 'verified' ? '已验证' : '未验证',
-        });
+        setChat(draftFromModelRow(chatSaved));
       }
       const embeddingSaved = pick('embedding');
       if (embeddingSaved !== undefined) {
@@ -469,6 +522,7 @@ export function SettingsPage(): ReactElement {
             );
           }
         }
+        const existingCapabilities = allModels.find((item) => item.id === draft.id)?.capabilities ?? {};
         let embedTimeoutMs: number | null = null;
         if (kind === 'embedding') {
           const raw = draft.embedTimeoutSec.trim();
@@ -485,6 +539,34 @@ export function SettingsPage(): ReactElement {
             embedTimeoutMs = Math.min(seconds * 1000, EMBEDDING_TIMEOUT_MAX_MS);
           }
         }
+        // 对话超时：主笔网关与巡检的唯一来源。此前只有嵌入能写 timeout_ms，
+        // 于是「慢模型/本机模型把超时调大」在界面上根本做不到——只能改库。
+        let chatTimeoutMs: number | null = null;
+        if (kind === 'chat') {
+          const raw = draft.embedTimeoutSec.trim();
+          if (raw !== '') {
+            const seconds = Number(raw);
+            if (
+              !Number.isInteger(seconds) ||
+              seconds * 1000 < CHAT_TIMEOUT_MIN_MS ||
+              seconds * 1000 > CHAT_TIMEOUT_MAX_MS
+            ) {
+              throw new Error(
+                `对话超时必须是 ${String(CHAT_TIMEOUT_MIN_MS / 1000)}–${String(CHAT_TIMEOUT_MAX_MS / 1000)} 秒的整数`,
+              );
+            }
+            chatTimeoutMs = seconds * 1000;
+          }
+        }
+        const chatCapabilities: Record<string, unknown> = {
+          ...existingCapabilities,
+          context_len: existingCapabilities['context_len'] ?? 128000,
+          file_reference: draft.fileReference,
+          json_schema: draft.jsonSchema,
+          stream: true,
+        };
+        if (chatTimeoutMs === null) delete chatCapabilities['timeout_ms'];
+        else chatCapabilities['timeout_ms'] = chatTimeoutMs;
         saved[kind] = await api.saveModel({
           mode: 'byok',
           provider: draft.provider.trim() === '' ? 'openai-compatible' : draft.provider.trim(),
@@ -497,17 +579,25 @@ export function SettingsPage(): ReactElement {
           // 对话模型必须声明 stream 能力位：主笔（writer）绑定与生成期都按能力位取模型，
           // 缺它就一直报「主笔缺少 stream 能力」。OpenAI 兼容网关本就实现了 streamChat，所以随卡片写死。
           ...(kind === 'chat'
-            ? { capabilities: { context_len: 128000, file_reference: false, stream: true } }
+            ? {
+                capabilities: chatCapabilities,
+              }
             : {}),
           // 嵌入超时必须落库：本地模型一批 32 块 >60s，写死 60s 会让整本书卡在「解析完成但向量生成失败」
           ...(kind === 'embedding' && embedTimeoutMs !== null
-            ? { capabilities: { timeout_ms: embedTimeoutMs } }
+            ? {
+                capabilities: {
+                  ...existingCapabilities,
+                  timeout_ms: embedTimeoutMs,
+                },
+              }
             : {}),
           // 重排超时随候选数给（0.6s/条，至少 15s）：CPU 实测 0.38s/条，
           // 固定 15s 会让默认 50 条（约 20s）必然超时并静默回退 RRF。
           ...(kind === 'rerank'
             ? {
                 capabilities: {
+                  ...existingCapabilities,
                   timeout_ms: Math.min(
                     RERANK_TIMEOUT_MAX_MS,
                     Math.max(RERANK_TIMEOUT_MIN_MS, rerankCandidates * RERANK_TIMEOUT_PER_CANDIDATE_MS),
@@ -537,9 +627,49 @@ export function SettingsPage(): ReactElement {
           rerank: { provider: rerankRecord?.provider ?? rerank.provider, baseUrl: rerank.baseUrl, model: rerank.model, keyLast4: rerankRecord?.keyLast4 ?? rerank.keyLast4 },
         },
       });
+      const refreshed = await api.listModels().catch(() => null);
+      if (refreshed !== null) {
+        setAllModels(refreshed.items);
+        setChatModels(refreshed.items.filter((item) => item.kind === 'chat'));
+      }
       notify('模型设置已保存', 'Key 已加密存入本机 KeyVault，界面只显示后 4 位');
     } catch (catchError) {
       notify('保存失败', catchError instanceof ApiError ? catchError.message : catchError instanceof Error ? catchError.message : '请稍后重试', 'error');
+    }
+  };
+
+  const editSavedModel = (kind: ModelKindUi, row: ModelConfigView): void => {
+    setterOf(kind)(draftFromModelRow(row));
+  };
+
+  const newModel = (kind: ModelKindUi): void => {
+    // 以前这里只把表单重置成空值：表单本来就空（还没保存过任何模型）时零可见变化，
+    // 用户读到的就是「点了没反应」。三处反馈：状态文案 + 聚焦 Base URL + toast。
+    setterOf(kind)({ ...defaultModel(), status: '新建：填完点「保存模型设置」' });
+    const input = document.getElementById(`${kind}-base`);
+    if (input instanceof HTMLInputElement) {
+      // jsdom 不实现 scrollIntoView；缺它也不能挡住聚焦
+      if (typeof input.scrollIntoView === 'function') input.scrollIntoView({ block: 'center' });
+      input.focus();
+    }
+    notify(
+      `新建${MODEL_META[kind].short}模型`,
+      '填 Base URL、模型名与 Key，然后点页面顶部的「保存模型设置」',
+    );
+  };
+
+  const deleteSavedModel = async (row: ModelConfigView): Promise<void> => {
+    if (!window.confirm(`删除模型「${row.modelName}」？Key 会一并从 KeyVault 删除。`)) return;
+    try {
+      await api.deleteModel(row.id);
+      const refreshed = await api.listModels().catch(() => null);
+      if (refreshed !== null) {
+        setAllModels(refreshed.items);
+        setChatModels(refreshed.items.filter((item) => item.kind === 'chat'));
+      }
+      notify('已删除模型', row.modelName);
+    } catch (catchError) {
+      notify('删除失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
     }
   };
 
@@ -550,6 +680,11 @@ export function SettingsPage(): ReactElement {
     try {
       await api.deleteModel(draft.id);
       setDraft({ ...defaultModel(), provider: draft.provider, baseUrl: draft.baseUrl, model: draft.model });
+      const refreshed = await api.listModels().catch(() => null);
+      if (refreshed !== null) {
+        setAllModels(refreshed.items);
+        setChatModels(refreshed.items.filter((item) => item.kind === 'chat'));
+      }
       notify('已删除模型', 'Key 已从 KeyVault 删除');
     } catch (catchError) {
       notify('删除失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
@@ -782,7 +917,9 @@ export function SettingsPage(): ReactElement {
         id: 'settings.save',
         label: '保存当前设置',
         hint:
-          tab === 'models'
+          tab === 'slots'
+            ? '模型编制（主笔/检察官/向量/重排）'
+            : tab === 'models'
             ? '模型（Key 只留后 4 位）'
             : tab === 'pipeline'
               ? '多模型流水线（记忆官/主笔/巡检官）'
@@ -813,7 +950,7 @@ export function SettingsPage(): ReactElement {
         <div>
           <div className="kicker">SETTINGS</div>
           <h1>设置</h1>
-          <p>模型 / 创作参数 / 提示词 / 数据；Key 仅显示后 4 位。</p>
+          <p>模型编制 / 模型 / 创作参数 / 提示词 / 数据；Key 仅显示后 4 位。</p>
         </div>
         <div className="row">
           {tab === 'models' ? <Button variant="primary" onClick={() => void saveModels()}>保存模型设置</Button> : null}
@@ -833,6 +970,11 @@ export function SettingsPage(): ReactElement {
             activeId={tab}
             onChange={setTab}
             items={[
+              {
+                id: 'slots',
+                label: '模型编制',
+                content: <ModelSlotsPanel onChanged={() => void load()} />,
+              },
               {
                 id: 'models',
                 label: '模型',
@@ -869,6 +1011,26 @@ export function SettingsPage(): ReactElement {
                             <label htmlFor={`${kind}-model`}>模型名</label>
                             <input id={`${kind}-model`} value={draft.model} onChange={(event) => setDraft({ ...draft, model: event.target.value })} />
                           </div>
+                          {kind === 'chat' ? (
+                            <div className="row" aria-label="对话模型能力位">
+                              <label className="muted">
+                                <input
+                                  type="checkbox"
+                                  checked={draft.fileReference}
+                                  onChange={(event) => setDraft({ ...draft, fileReference: event.target.checked })}
+                                />{' '}
+                                支持 file-id（记忆官）
+                              </label>
+                              <label className="muted">
+                                <input
+                                  type="checkbox"
+                                  checked={draft.jsonSchema}
+                                  onChange={(event) => setDraft({ ...draft, jsonSchema: event.target.checked })}
+                                />{' '}
+                                支持 JSON Schema（检察官）
+                              </label>
+                            </div>
+                          ) : null}
                           {kind === 'rerank' ? (
                             <div className="field">
                               <label htmlFor="rerank-candidates">召回候选数</label>
@@ -887,24 +1049,39 @@ export function SettingsPage(): ReactElement {
                               </span>
                             </div>
                           ) : null}
-                          {kind === 'embedding' ? (
+                          {kind === 'embedding' || kind === 'chat' ? (
                             <div className="field">
-                              <label htmlFor="embedding-timeout">嵌入超时（秒）</label>
+                              <label htmlFor={`${kind}-timeout`}>
+                                {kind === 'chat' ? '对话超时（秒）' : '嵌入超时（秒）'}
+                              </label>
                               <input
-                                id="embedding-timeout"
+                                id={`${kind}-timeout`}
                                 type="number"
-                                min={EMBEDDING_TIMEOUT_MIN_MS / 1000}
-                                max={EMBEDDING_TIMEOUT_MAX_MS / 1000}
+                                min={
+                                  kind === 'chat'
+                                    ? CHAT_TIMEOUT_MIN_MS / 1000
+                                    : EMBEDDING_TIMEOUT_MIN_MS / 1000
+                                }
+                                max={
+                                  kind === 'chat'
+                                    ? CHAT_TIMEOUT_MAX_MS / 1000
+                                    : EMBEDDING_TIMEOUT_MAX_MS / 1000
+                                }
                                 step={1}
                                 value={draft.embedTimeoutSec}
-                                placeholder={String(
-                                  Math.round(defaultEmbeddingTimeoutMs(draft.baseUrl) / 1000),
-                                )}
+                                placeholder={
+                                  kind === 'chat'
+                                    ? '60'
+                                    : String(Math.round(defaultEmbeddingTimeoutMs(draft.baseUrl) / 1000))
+                                }
                                 onChange={(event) => setDraft({ ...draft, embedTimeoutSec: event.target.value })}
                               />
                               <span className="muted">
-                                留空按地址自动：本机 300 秒、远端 60 秒。本地 CPU 模型一批 32 块实测
-                                60–120 秒，写死 60 秒会让整本书停在「解析完成但向量生成失败」。
+                                {kind === 'chat'
+                                  ? '留空 = 60 秒。这是该模型单次调用的上限：本机/慢模型写一章要几分钟，' +
+                                    '不填大就会被网关掐断；检察官（巡检）的超时也读这一处（夹在 10 秒–10 分钟）。'
+                                  : '留空按地址自动：本机 300 秒、远端 60 秒。本地 CPU 模型一批 32 块实测' +
+                                    ' 60–120 秒，写死 60 秒会让整本书停在「解析完成但向量生成失败」。'}
                               </span>
                             </div>
                           ) : null}
@@ -949,6 +1126,37 @@ export function SettingsPage(): ReactElement {
                             )}
                             {draft.status === '' ? null : <span className="muted" role="status">{draft.status}</span>}
                           </div>
+                          <div className="stack">
+                            <div className="spread">
+                              <h4 style={{ margin: 0 }}>已保存的{meta.short}模型</h4>
+                              <Button size="sm" onClick={() => newModel(kind)}>
+                                新建{meta.short}模型
+                              </Button>
+                            </div>
+                            {allModels.filter((item) => item.kind === kind).length === 0 ? (
+                              <span className="muted">还没有保存的模型。</span>
+                            ) : (
+                              <ul className="list-plain">
+                                {allModels.filter((item) => item.kind === kind).map((item) => (
+                                  <li key={item.id}>
+                                    <span>
+                                      {modelDisplayName(item)}（{item.provider}）
+                                      {isLocalModelConfig(item) ? ' · 本机' : ' · 云端'}
+                                    </span>
+                                    <span className="muted mono">{item.status}</span>
+                                    {isLocalModelConfig(item) ? (
+                                      <span className="muted">本机模型由「模型编制」统一启停</span>
+                                    ) : (
+                                      <span className="row">
+                                        <Button size="sm" onClick={() => editSavedModel(kind, item)}>编辑</Button>
+                                        <Button size="sm" variant="ghost" onClick={() => void deleteSavedModel(item)}>删除</Button>
+                                      </span>
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
                           <p className="muted">{meta.hint}</p>
                         </section>
                       );
@@ -972,6 +1180,7 @@ export function SettingsPage(): ReactElement {
                         const view = pipeline.roles[role];
                         const selected = chatModels.find((item) => item.id === view.modelId);
                         const selectedMissing = selected === undefined ? [] : missingCapabilities(role, selected.capabilities);
+                        const selectedLocal = selected !== undefined && isLocalChatModel(selected);
                         return (
                           <div className="panel" key={role} data-testid={`role-card-${role}`}>
                             <h3>
@@ -996,10 +1205,19 @@ export function SettingsPage(): ReactElement {
                                 <option value="">未绑定（只用主笔）</option>
                                 {chatModels.map((item) => {
                                   const missing = missingCapabilities(role, item.capabilities);
+                                  const local = isLocalChatModel(item);
                                   return (
-                                    <option key={item.id} value={item.id} disabled={missing.length > 0}>
+                                    <option
+                                      key={item.id}
+                                      value={item.id}
+                                      disabled={missing.length > 0 || local}
+                                    >
                                       {item.modelName}（{item.provider}）
-                                      {missing.length === 0 ? '' : ` — 缺 ${missing.map(capabilityLabel).join(' / ')}`}
+                                      {missing.length > 0
+                                        ? ` — 缺 ${missing.map(capabilityLabel).join(' / ')}`
+                                        : local
+                                          ? ' — 本机模型请在「模型编制」中选'
+                                          : ''}
                                     </option>
                                   );
                                 })}
@@ -1026,6 +1244,10 @@ export function SettingsPage(): ReactElement {
                                   : role === 'auditor'
                                     ? '未绑定：不自动巡检'
                                     : '未绑定：没有主笔无法生成'}
+                              </span>
+                            ) : selectedLocal ? (
+                              <span style={{ color: 'var(--amber)' }}>
+                                本机模型只按「模型编制」的全局选择启停；作品级绑定不会单独拉起本机进程。
                               </span>
                             ) : selectedMissing.length > 0 ? (
                               <span style={{ color: 'var(--amber)' }}>

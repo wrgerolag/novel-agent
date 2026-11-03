@@ -25,28 +25,37 @@ const CLOSE_LABEL: Record<DesktopCloseAction, string> = {
 /** 本机向量服务的五种结论，逐条给「接下来怎么办」，不停在「失败」两个字上。 */
 const VECTOR_LABEL: Record<NonNullable<DesktopInfo['vector']>['state'], string> = {
   probing: '正在确认…',
+  starting: '正在预热…',
   ready: '已就绪（不收钱）',
   model_missing: '服务在跑，缺模型',
   not_installed: '未安装 Ollama',
   failed: '检查失败',
+  stopped: '未启用（模型编制未选本机）',
+  cloud: '使用云端向量',
 };
 
 /** 重排这条单独一套说法：它缺席只是精排不生效，嵌入缺席才是没有语义召回。 */
 const RERANK_LABEL: Record<NonNullable<DesktopInfo['rerank']>['state'], string> = {
+  starting: '正在启动…',
   ready: '已就绪（不收钱）',
   not_installed: '未找到 Python',
   deps_missing: 'Python 缺依赖包',
   weights_missing: '缺模型权重',
   failed: '未能就绪',
+  stopped: '未启用（模型编制未选本机）',
+  cloud: '使用云端重排',
 };
 
 /** 本机主笔这条：缺席只影响「本机写作」，不影响远端模型与其它功能。 */
 const WRITER_LABEL: Record<NonNullable<DesktopInfo['writer']>['state'], string> = {
   ready: '已就绪（本机，不收钱）',
-  not_configured: '未配置（需两个环境变量）',
+  starting: '正在启动…',
+  not_configured: '未配置（模型编制未选本机）',
   exe_missing: '找不到 llama-server',
   model_missing: '找不到 GGUF 权重',
   failed: '未能就绪',
+  stopped: '未启用（模型编制未选本机）',
+  cloud: '使用云端主笔',
 };
 
 interface DatabaseDraft {

@@ -22,7 +22,9 @@ import {
   type RefItem,
 } from '../api/client';
 import { Button, Chip, Panel, Skeleton, StatStrip, Tabs } from '../components';
+import { OutlineCandidatesPanel } from '../features/OutlineCandidatesPanel';
 import { OutlineChangePanel } from '../features/OutlineChangePanel';
+import { OutlineRefinePanel } from '../features/OutlineRefinePanel';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
 
@@ -821,6 +823,22 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
     }
   };
 
+  const confirmLevel = async (outline: OutlineView | null, label: 'L0' | 'L1'): Promise<void> => {
+    if (outline === null) return;
+    setSaving(true);
+    setError('');
+    try {
+      await api.confirmOutline(outline.id);
+      await load();
+      setNotice('');
+      notify(`${label} 已确认`, label === 'L0' ? '可以继续生成 L1 卷纲' : '可以继续生成 L2 章纲');
+    } catch (catchError) {
+      setError(errorText(catchError, `${label} 确认失败`));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const commands = useMemo(
     () => [
       { id: 'outline.save-l0', label: '保存 L0 总纲', hint: '十字段必填', run: () => void saveL0() },
@@ -850,9 +868,25 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
       {notice !== '' ? <p role="status" style={{ color: 'var(--amber)' }}>{notice}</p> : null}
       {loading ? <Panel title="大纲"><Skeleton lines={4} height={22} label="正在加载大纲" /></Panel> : null}
 
+      {!loading ? (
+        <OutlineCandidatesPanel
+          workId={resolved.id}
+          outlines={outlines}
+          onAdopted={() => void load()}
+        />
+      ) : null}
+
+      {!loading ? (
+        <OutlineRefinePanel
+          workId={resolved.id}
+          outlines={outlines}
+          onAdopted={() => void load()}
+        />
+      ) : null}
+
       {!loading && l0 === null ? (
         <div className="empty-state">
-          <p>当前作品还没有 L0 总纲。可先在向导中生成大纲，或稍后通过智能体生成。</p>
+          <p>当前作品还没有 L0 总纲。可在上方生成候选大纲；先生成并确认 L0，再逐级生成 L1/L2。</p>
           <Button onClick={() => { window.location.hash = '#/works'; }}>返回作品库</Button>
         </div>
       ) : null}
@@ -868,7 +902,21 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
             ]}
           />
 
-          <Panel title="L0 总纲 · 十字段">
+          <Panel
+            title="L0 总纲 · 十字段"
+            actions={
+              <div className="row">
+                <Chip selected tone={l0.status === 'confirmed' ? 'green' : 'amber'}>
+                  {l0.status === 'confirmed' ? '已确认' : '草稿'}
+                </Chip>
+                {l0.status !== 'confirmed' ? (
+                  <Button size="sm" onClick={() => void confirmLevel(l0, 'L0')} disabled={saving}>
+                    确认 L0
+                  </Button>
+                ) : null}
+              </div>
+            }
+          >
             <div className="form-grid">
               {L0_FIELDS.map(([key, label]) => (
                 <div className="field" key={key}>
@@ -890,7 +938,23 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
           ) : null}
 
           <div className="grid grid--2">
-            <Panel title="L1 卷纲" actions={<Chip selected tone={l1?.status === 'confirmed' ? 'green' : 'amber'}>{l1?.status ?? '未生成'}</Chip>}>
+            <Panel
+              title="L1 卷纲"
+              actions={
+                <div className="row">
+                  <Chip selected tone={l1?.status === 'confirmed' ? 'green' : 'amber'}>{l1?.status ?? '未生成'}</Chip>
+                  {l1 !== null && l1.status !== 'confirmed' ? (
+                    <Button
+                      size="sm"
+                      onClick={() => void confirmLevel(l1, 'L1')}
+                      disabled={saving || l0.status !== 'confirmed'}
+                    >
+                      确认 L1
+                    </Button>
+                  ) : null}
+                </div>
+              }
+            >
               <p>版本 {l1?.version ?? '—'}；L1 由 AI 生成或后续任务补全。</p>
             </Panel>
             <Panel

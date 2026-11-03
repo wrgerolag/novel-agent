@@ -291,3 +291,9 @@ p{color:var(--ink-2)}
 .ui-badge{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--rule);border-radius:999px;padding:1px 8px;font-size:12px;color:var(--muted)}
 .ui-badge--on{border-color:var(--green);color:var(--green)}
 .ui-badge--off{opacity:.55;text-decoration:line-through}
+
+/* 大纲候选：L0 十字段的只读键值布局 */
+.candidate-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;margin:0}
+.candidate-fields > div{border-bottom:1px solid var(--rule);padding-bottom:6px}
+.candidate-fields dt{font-size:11px;color:var(--ink-3)}
+.candidate-fields dd{margin:2px 0 0;font-size:14px}

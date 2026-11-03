@@ -6,6 +6,9 @@
  */
 'use strict';
 
+import type { ModelSlotSelection } from '@novel/shared-types';
+import { isWorkMissingResponse, reportWorkMissing } from '../lib/work-lifetime';
+
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? '/api/v1';
 
 export class ApiError extends Error {
@@ -44,9 +47,19 @@ async function request<T>(
   });
   const envelope = (await response.json().catch(() => ({}))) as Partial<Envelope<T>>;
   if (!response.ok || envelope.code !== 0) {
+    const message =
+      typeof envelope.message === 'string' && envelope.message !== ''
+        ? envelope.message
+        : `HTTP ${String(response.status)}`;
+    // 界面上报「作品不存在」的唯一来源是服务端这条 404；顺手把死 id 交出去，
+    // 让当前作品换成库里真实存在的那本，而不是每次刷新都撞同一句报错。
+    const deadWorkId = /^\/works\/([^/?#]+)/u.exec(path)?.[1];
+    if (deadWorkId !== undefined && isWorkMissingResponse(response.status, message, deadWorkId)) {
+      reportWorkMissing(deadWorkId);
+    }
     throw new ApiError(
       typeof envelope.code === 'string' ? envelope.code : 'E_INTERNAL',
-      typeof envelope.message === 'string' && envelope.message !== '' ? envelope.message : `HTTP ${String(response.status)}`,
+      message,
       response.status,
       envelope.detail,
     );
@@ -98,11 +111,35 @@ export interface RefItem {
 }
 
 /** 素材池里的一本：书本身 + 相对当前作品的挂载状态。 */
+/** 素材池里的一本：书本身 + 是否已挂在本作品上。 */
 export interface LibraryRefItem extends RefItem {
   /** 是否已挂在当前作品上。 */
   readonly attached: boolean;
   /** 全库有几部作品挂着这本书。 */
   readonly workCount: number;
+}
+
+/** 全库素材池的一本（不带作品上下文，`GET /refs`）。 */
+export interface PoolRefItem {
+  readonly id: string;
+  readonly title: string;
+  readonly format: string;
+  readonly sizeBytes: number;
+  readonly wordCount: number;
+  readonly chapterCount: number;
+  readonly excludedChapters: number;
+  readonly status: 'pending' | 'parsing' | 'ready' | 'failed';
+  readonly errorCode: string | null;
+  readonly createdAt: string;
+  /** 全库有几部作品挂着这本书。 */
+  readonly workCount: number;
+  /** 已生成的向量块数；status=ready 的书应当 >0。 */
+  readonly vectorChunks: number;
+  /** 挂着这本书的作品 id。 */
+  readonly workIds: readonly string[];
+  /** 库目录里的文件名（书名-哈希前8位）与完整路径：书就在本项目数据目录里，界面要能指出来。 */
+  readonly fileName: string;
+  readonly filePath: string;
 }
 
 export interface ArchiveStyle {
@@ -560,6 +597,47 @@ export interface OutlineDetailView extends OutlineView {
   readonly chapters: readonly OutlineChapterView[];
 }
 
+export interface OutlineCandidateChapterView {
+  readonly chapterNo: number;
+  readonly title?: string | null;
+  readonly events?: unknown;
+  readonly characters?: unknown;
+  readonly infoGain?: string | null;
+  readonly hook?: string | null;
+  readonly function?: string | null;
+  readonly wordTarget?: number | null;
+}
+
+export interface OutlineCandidateView {
+  readonly ordinal: number;
+  readonly angle: string;
+  readonly angleDirective: string;
+  readonly payload: Record<string, unknown> | null;
+  readonly chapters: readonly OutlineCandidateChapterView[];
+}
+
+export interface OutlineCandidateBatchView {
+  readonly id: string;
+  readonly workId: string;
+  readonly level: 'L0' | 'L1' | 'L2';
+  readonly kind: 'generate' | 'refine' | 'expand';
+  readonly parentOutlineId: string | null;
+  readonly baseOutlineId: string | null;
+  readonly prompt: string;
+  readonly source: Record<string, unknown>;
+  readonly candidates: readonly OutlineCandidateView[];
+  readonly status: 'proposed' | 'selected' | 'expired';
+  readonly selectedOrdinal: number | null;
+  readonly outlineId: string | null;
+  /**
+   * 生成本批的任务号（迁移 0038 起服务端回填）。
+   * 面板靠它在切页/整页刷新后接回「生成中」，并在失败时把原因显示出来。
+   */
+  readonly taskId: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 export interface TaskView {
   readonly id: string;
   readonly type: string;
@@ -786,7 +864,7 @@ export interface BackupView {
   readonly createdAt: string;
 }
 
-/** 9 类任务路由（S2-API-02）。 */
+/** 任务路由（S2-API-02）。 */
 export interface ModelRouteView {
   readonly taskType: string;
   readonly label: string;
@@ -839,6 +917,29 @@ export interface ModelConfigView {
   readonly capabilities: Record<string, unknown> | null;
   readonly status: 'unverified' | 'verified' | 'disabled';
   readonly priority: number;
+}
+
+/** 五槽“模型编制”中的一个槽位（GET/PUT /model-slots）。 */
+export interface ModelSlotModelView {
+  readonly id: string;
+  readonly mode: string;
+  readonly provider: string;
+  readonly kind: string;
+  readonly modelName: string;
+  readonly baseUrl: string | null;
+  readonly capabilities: Record<string, unknown> | null;
+  readonly status: string;
+  /** capabilities.local 存在 = 由桌面端托管的本地模型。 */
+  readonly local: boolean;
+  readonly requiredCapabilities: readonly string[];
+  readonly missingCapabilities: readonly string[];
+  readonly ready: boolean;
+}
+
+export interface ModelSlotsView {
+  readonly slots: Readonly<Record<'writer' | 'auditor' | 'memory' | 'embedding' | 'rerank', ModelSlotModelView | null>>;
+  /** 槽位是否已经显式保存过（用于区分“从未配置”和“主动解绑”）。 */
+  readonly configured?: Readonly<Record<string, boolean>>;
 }
 
 export interface RecoveryCandidateView {
@@ -1171,6 +1272,12 @@ export const api = {
   }): Promise<ModelRouteView> {
     return request('PUT', '/models/routes', input);
   },
+  getModelSlots(): Promise<ModelSlotsView> {
+    return request('GET', '/model-slots');
+  },
+  saveModelSlots(input: ModelSlotSelection): Promise<ModelSlotsView> {
+    return request('PUT', '/model-slots', input);
+  },
   getPipeline(workId: string): Promise<PipelineView> {
     return request('GET', `/works/${workId}/pipeline`);
   },
@@ -1244,6 +1351,10 @@ export const api = {
     return request('POST', `/works/${id}/${archived ? 'archive' : 'restore'}`);
   },
 
+  deleteWork(id: string, rowVersion: number): Promise<{ deleted: true }> {
+    return request('DELETE', `/works/${id}`, { confirm: '删除', row_version: rowVersion });
+  },
+
   listRefs(workId: string): Promise<{
     items: readonly RefItem[];
     count: number;
@@ -1288,6 +1399,17 @@ export const api = {
     if (input.offset !== undefined) query.set('offset', String(input.offset));
     const suffix = query.toString() === '' ? '' : `?${query.toString()}`;
     return request('GET', `/works/${workId}/ref-library${suffix}`);
+  },
+  /** 全库素材池清单（不需要作品上下文；参考书总览页用）。 */
+  listRefPool(
+    input: { q?: string; limit?: number; offset?: number } = {},
+  ): Promise<{ items: readonly PoolRefItem[]; total: number; limit: number }> {
+    const query = new URLSearchParams();
+    if (input.q !== undefined && input.q !== '') query.set('q', input.q);
+    if (input.limit !== undefined) query.set('limit', String(input.limit));
+    if (input.offset !== undefined) query.set('offset', String(input.offset));
+    const suffix = query.toString() === '' ? '' : `?${query.toString()}`;
+    return request('GET', `/refs${suffix}`);
   },
   /** 把库里已有的书挂到本作品（幂等；已 ready 的书不重解析、不重嵌入）。 */
   attachRef(
@@ -1441,6 +1563,72 @@ export const api = {
   },
   confirmOutline(id: string): Promise<OutlineView> {
     return request('POST', `/outlines/${id}/confirm`);
+  },
+  startOutlineCandidates(
+    workId: string,
+    input: {
+      level: 'L0' | 'L1' | 'L2';
+      count: number;
+      prompt: string;
+      refIds?: readonly string[];
+      baseOn?: string | null;
+    },
+  ): Promise<{ batchId: string; taskId: string }> {
+    return request('POST', `/works/${workId}/outline-candidates`, {
+      level: input.level,
+      count: input.count,
+      prompt: input.prompt,
+      ...(input.refIds === undefined ? {} : { refIds: input.refIds }),
+      ...(input.baseOn === undefined ? {} : { baseOn: input.baseOn }),
+    });
+  },
+  getLatestOutlineCandidateBatch(
+    workId: string,
+    level: 'L0' | 'L1' | 'L2',
+  ): Promise<{ batch: OutlineCandidateBatchView | null }> {
+    return request('GET', `/works/${workId}/outline-candidates?level=${level}`);
+  },
+  selectOutlineCandidate(
+    batchId: string,
+    ordinal: number,
+  ): Promise<{ batch: OutlineCandidateBatchView; outline: OutlineView }> {
+    return request('POST', `/outline-candidate-batches/${batchId}/select`, { ordinal });
+  },
+  startOutlineRefinement(
+    outlineId: string,
+    input: {
+      feedback: string;
+      mode: 'complete' | 'revise' | 'elaborate';
+      refIds?: readonly string[];
+    },
+  ): Promise<{ batchId: string; taskId: string }> {
+    return request('POST', `/outlines/${outlineId}/refine`, {
+      feedback: input.feedback,
+      mode: input.mode,
+      ...(input.refIds === undefined ? {} : { refIds: input.refIds }),
+    });
+  },
+  getLatestOutlineRefinement(
+    outlineId: string,
+  ): Promise<{ batch: OutlineCandidateBatchView | null }> {
+    return request('GET', `/outlines/${outlineId}/refinements`);
+  },
+  startOutlineExpansion(
+    outlineId: string,
+    input: { feedback?: string; refIds?: readonly string[] },
+  ): Promise<{ batchId: string; taskId: string }> {
+    return request('POST', `/outlines/${outlineId}/expand`, {
+      ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
+      ...(input.refIds === undefined ? {} : { refIds: input.refIds }),
+    });
+  },
+  getLatestOutlineExpansion(
+    outlineId: string,
+  ): Promise<{ batch: OutlineCandidateBatchView | null }> {
+    return request('GET', `/outlines/${outlineId}/expansions`);
+  },
+  discardOutlineCandidate(batchId: string): Promise<OutlineCandidateBatchView> {
+    return request('POST', `/outline-candidate-batches/${batchId}/discard`, {});
   },
   getTask(id: string): Promise<TaskDetailView> {
     return request('GET', `/tasks/${id}`);

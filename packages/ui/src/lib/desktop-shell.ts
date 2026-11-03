@@ -10,7 +10,13 @@
  * 与页面不同步时（历史上出过「启动页按钮无桥」）宁可显示「读不到」，
  * 也不要拿半截对象去渲染设置页。
  */
-import type { DesktopCloseAction, DesktopDatabaseDraft, DesktopInfo } from '@novel/shared-types';
+import type {
+  DesktopCloseAction,
+  DesktopDatabaseDraft,
+  DesktopInfo,
+  DesktopModelApplyResult,
+  ModelSlotSelection,
+} from '@novel/shared-types';
 
 export interface DesktopShell {
   /** 「关闭」按钮：收回托盘并停本地服务，或直接退出——按用户在设置里选的偏好走。 */
@@ -23,6 +29,8 @@ export interface DesktopShell {
   saveDatabase(draft: DesktopDatabaseDraft): Promise<string | null>;
   /** 改偏好；返回错误文字，null 表示已生效。 */
   setPreferences(patch: { closeAction: DesktopCloseAction }): Promise<string | null>;
+  /** 应用五槽模型编制；桌面端负责本机启停与失败回滚。 */
+  applyModelSelection(selection: ModelSlotSelection): Promise<DesktopModelApplyResult>;
 }
 
 interface InjectedBridge {
@@ -31,6 +39,7 @@ interface InjectedBridge {
   getInfo?: unknown;
   saveDatabase?: unknown;
   setPreferences?: unknown;
+  applyModelSelection?: unknown;
 }
 
 function asInfo(raw: unknown): DesktopInfo | null {
@@ -47,7 +56,7 @@ function asInfo(raw: unknown): DesktopInfo | null {
 export function desktopShell(): DesktopShell | null {
   const injected = (globalThis as { novelDesktop?: InjectedBridge }).novelDesktop;
   if (injected === undefined || injected === null) return null;
-  const { closeWindow, quitApp, getInfo, saveDatabase, setPreferences } = injected;
+  const { closeWindow, quitApp, getInfo, saveDatabase, setPreferences, applyModelSelection } = injected;
   if (typeof closeWindow !== 'function' || typeof quitApp !== 'function') return null;
   const call = (fn: unknown, ...args: unknown[]): Promise<unknown> =>
     typeof fn === 'function' ? Promise.resolve((fn as (...a: unknown[]) => unknown)(...args)) : Promise.resolve(null);
@@ -62,6 +71,18 @@ export function desktopShell(): DesktopShell | null {
     setPreferences: async (patch) => {
       const message = await call(setPreferences, patch);
       return typeof message === 'string' ? message : null;
+    },
+    applyModelSelection: async (selection) => {
+      const raw = await call(applyModelSelection, selection);
+      if (typeof raw !== 'object' || raw === null) {
+        return {
+          ok: false,
+          message: '桌面桥版本不匹配：无法应用模型编制。重启应用可恢复。',
+          runtimes: [],
+          conflicts: [],
+        };
+      }
+      return raw as DesktopModelApplyResult;
     },
   };
 }
