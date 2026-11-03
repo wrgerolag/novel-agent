@@ -1,10 +1,10 @@
-# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.15
+# S3-INF-01 · 随包 PostgreSQL/Redis 打包可行性验证 v1.16
 
 | 项目 | 内容 |
 |---|---|
 | 文档名称 | S3-INF-01-随包可行性验证-v1.md（文件名固定，文内版本递增） |
-| 版本 | v1.15 |
-| 日期 | 2026-10-26 |
+| 版本 | v1.16 |
+| 日期 | 2026-10-29 |
 | 上游 | 《任务分解与分工》**v1.12** 的 `S3-INF-01`（验收 ①~⑥）；《架构设计》**v1.12** 的 ADR-15（壳）、ADR-20（Redis 角色边界）、ADR-21 路径 A（随包捆绑）、§11 部署前提；《PRD》v1.4 FR-21 |
 | 复现 | 存储侧：`pnpm desktop:preflight`（全项）；壳与安装包：`apps/desktop` 的 `pnpm --filter @novel/desktop spike` / `pnpm bundle:runtime --out=…` / `pnpm --filter @novel/desktop pack:full` / `dist:full`；机器可读结果落 `bench/reports/` |
 | 测量环境 | **开发机**（Windows 10+ x64、SSD、PG 16.10 官方安装版、Redis 8.6.3 cygwin 构建、Node 22、pnpm workspace）。**不是干净机器**，因此凡「首次安装/无运行库/杀软」相关结论一律标 `observe` |
@@ -302,9 +302,45 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 **升级前自动备份（2026-10-26 补齐）**：`dataRoot/desktop-state.json` 记录上次运行的 `appVersion`；版本变化且存在既有库（且不是本次 initdb）时，服务启动前用随包 `pg_dump -Fc` 写 `backups/pre_upgrade-<时间戳>.dump`。备份失败则中止本次升级、不写新版本状态（下次启动重试）。实测把状态改成 `0.0.0` 后重启 0.1.0：生成 173 KB dump，状态写回 0.1.0。**自动回滚未做**：升级失败时数据目录保留，回滚 = 重装旧版或手动用 dump 恢复。
 
-**打包态自动冒烟（2026-10-26）**：`pnpm desktop:smoke --exe="apps/desktop/release-final/win-unpacked/NovelAgent.exe"`。实测 `ok: true`、首帧 199 ms、UI 8.559 s、常驻 354.9 MB、退出后 5434/6379 无监听、`failures: []`。该脚本用独立临时数据目录，不碰真实作品库；5 天试用日志见 `docs/S3-DLV-01-日常使用日志-v1.md`。
+**打包态自动冒烟（2026-10-26）**：`pnpm desktop:smoke --exe="apps/desktop/release-final/win-unpacked/NovelAgent.exe"`。实测 `ok: true`、首帧 199 ms、UI 8.559 s、常驻 354.9 MB、退出后 5434/6379 无监听、`failures: []`。该脚本用独立临时数据目录，不碰真实作品库；5 天试用日志见 `docs/S3-DLV-01-日常使用日志-v1.md`。**〔v1.16 更正：「不碰真实作品库」自 ADR-21 起失效——库来源落在全局 `desktop-config.json`，只换数据目录照样连真库跑迁移并 dump 531 MB；且两条「随包集群」断言在附着轮次必报假红灯。已由 `NOVEL_DESKTOP_DB_SOURCE=bundled` + 按 `pgSource` 分支断言修复，见 §2.15。本段的 354.9 MB 读数口径为 spike 的 4 个 Electron 进程，不含服务子进程。〕**
 
 **仍未做**：自动回滚、代码签名、自动更新、干净机器与 macOS。本机从 GitHub 拉 electron-builder 构建依赖会超时，验证时用缓存 Electron 的离线分发目录作为 `electronDist`；正常网络下 `dist:full` 不需要该绕行。
+
+### 2.15 冒烟「不碰真实作品库」曾自 ADR-21 起失效，与一次内存口径误读（本机实测，2026-10-29）
+
+**一句话**：§2.14 那句「该脚本用独立临时数据目录，不碰真实作品库」在附着形态下是假的，现已修真；同轮把「新包比 10-26 涨 93 MB」的怀疑证伪——那是两个口径互相减出来的。
+
+**失效的机制**：库来源持久化在**全局** `%APPDATA%\@novel\desktop\desktop-config.json`（`{"database":{"source":"external",...}}`），与数据目录无关。`desktop:smoke` 只换 `NOVEL_DATA_ROOT`，于是它照样连着 `127.0.0.1:5432/novel_agent` 跑迁移、并写出 **531 MB** 的 `pre_upgrade` dump。断言还按「随包集群」写，附着轮次必报两条**假红灯**（要求 `pgdata/PG_VERSION`、要求退出后 5432 释放——后者恰恰是 ADR-21 明令禁止我们去做的动作）。
+
+**修复**（`apps/desktop/src/database-plan.ts` + `main.ts` + `ops/desktop-packaged-smoke.ts`）：
+- 新增 `NOVEL_DESKTOP_DB_SOURCE=bundled`，优先级排在 `NOVEL_DATABASE_URL` **之前**（冒烟要的是「一定不碰真库」，一条残留连接串不该把它带出去）；只认 `bundled`，别的值当没写，不静默改变库来源。
+- 冒烟默认注入该变量并把 `--db-source=external` 留作显式选项；断言按 spike 报告的 `runtime.pgSource` 分支：随包要求「有 pgdata + 退出后 PG/Redis 都释放」，附着要求「无 pgdata + 随包 Redis 释放 + **外部 PG 收尾后必须还活着**」，并要求「实际库来源 = 要求库来源」（旧包不认该变量时直接报「库来源不受控」而不是给假绿）。
+- 默认超时 180 s → 300 s，因为附着首启的同步备份实测就要 134 s。
+- **同轮查出的第三条缺陷（已修）**：冒烟传临时 `NOVEL_DATA_ROOT`，但 exe 照旧把**给卸载器读的** `%APPDATA%\NovelAgent\data-root.txt` 改写成这个临时根——本机实测两次，跑完 marker 指向已删除的目录。它不影响应用自己取数据根（应用读 `desktop-config.json` 的 `dataRoot`），但会让卸载时找不到真实数据。脚本现在启动前记下 marker、`finally` 里还原并打印 `data-root.txt 已还原 → …`；复跑一次实测 marker 仍为 `D:\write_book`。
+
+**内存口径**：spike 的 `residentMb` 是 `app.getAppMetrics()` 求和，`processCount` 恒为 **4**（主/GPU/渲染/utility），**不含 `service-host` fork 出的 Node 服务子进程**。任务管理器口径实测 5 进程合计 **457.7 MB**（主 104.3 + 服务 106.3 + GPU 104.3 + 渲染 95.1 + utility 47.7）。用 457.7 去比 ADR-15 的 400 线，结论必然是错的。
+
+| 轮次 | 库来源 | 常驻（spike 4 进程口径） | UI 就绪 | 判定 |
+|---|---|---|---|---|
+| 10-26 基线包（`release-final`） | 随包 5434 | **354.7 MB** | 16.930 s | `ok:true` |
+| 本轮新包·随包（临时摘掉全局 external 后） | 随包 5434 | **356.3 MB** | 9.164 s | `ok:true`，initdb 6.476 s |
+| 本轮新包·附着 | 附着 5432 | **350.9 MB** | 135.242 s | 两条假红灯（修复前脚本） |
+| 本轮新包·附着（再测） | 附着 5432 | **345.9 MB** | 83.024 s | 同上 |
+| 重出包（含全部修复）·随包 | 随包 5434 | **353.8 MB** | 9.196 s | `ok:true`，端口释放、有 pgdata |
+| 重出包·附着（`--db-source=external`） | 附着 5432 | **350.7 MB** | 91.259 s | `ok:true`，收尾后 5432 仍在监听 |
+
+⇒ 代码变更的净成本 **+1.6 MB**（354.7 → 356.3，同口径同机），**ADR-15 的 400 MB 线未破，阈值不放宽**。唯一一次 464.8 MB 读数出自「机上同时还留着上一实例的 4 个进程」那一轮，属一次性噪声。
+
+**顺带量到的一条真实代价**（只记读数，未改设计）：附着首启的「升级前备份」位于 `apps/desktop/src/main.ts` 的 `startService` **之前**、被 `await`，即 `const upgradeBackup = await backupBeforeUpgrade(handles)`。本机 `desktop.log` 时间戳：dump 文件名起 `10:28:21.738` → `[desktop] 升级前备份 →` 打印于 `10:30:35.322`（**134 秒**）→ `服务就绪…（807ms）` 于 `10:30:36.155`。这就是附着轮次 `tUiLoadedMs` 83–135 s 的全部来源；随包空集群同轮 9.16 s。要缩这段，得把它挪出启动链或给出进度，属后续议题。
+
+**复现**：
+```
+pnpm desktop:smoke --exe="D:/write/NovelAgent-app/win-unpacked/NovelAgent.exe"                 # 随包隔离，默认
+pnpm desktop:smoke --exe=... --db-source=external --keep-data                                  # 附着分支，读 spike.json 的 runtime.pgSource/startupPhases
+node -e '/* app.getAppMetrics 口径之外，另看任务管理器口径 */'
+powershell -NoProfile -Command 'Get-Process NovelAgent | Measure-Object WorkingSet64 -Sum'
+```
+
 
 ## 3. 随包启动必须处理的 cygwin Redis 路径口径
 
@@ -356,6 +392,7 @@ Windows 下 PG 随包启动方式已由实测确定为 **`pg_ctl` 子进程**（
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v1.16 | 2026-10-29 | **新增 §2.15：冒烟「不碰真实作品库」这句承诺自 ADR-21 起失效，已修真；并证伪「新包涨 93 MB」**。机制：库来源落在全局 `%APPDATA%\@novel\desktop\desktop-config.json`，`desktop:smoke` 只换 `NOVEL_DATA_ROOT`，于是照样连 `127.0.0.1:5432/novel_agent` 跑迁移 + 写 531 MB `pre_upgrade` dump；同时两条按「随包集群」写的断言（要 `pgdata/PG_VERSION`、要退出后 5432 释放）在附着轮次必报假红灯，后者还与 ADR-21「绝不 stop 外部实例」的硬保证相反。修复：新增 `NOVEL_DESKTOP_DB_SOURCE=bundled`（优先级在 `NOVEL_DATABASE_URL` 之前，只认 `bundled`），冒烟默认注入、`--db-source=external` 才测附着；断言按 spike 的 `runtime.pgSource` 分支，附着改为要求「收尾后外部 PG 仍在监听」，并校验「实际库来源 = 要求库来源」（旧包不认该变量时报「不受控」而非假绿）；默认超时 180 s→300 s。内存同口径六组读数：基线包随包 354.7 / 新包随包 356.3 / 新包附着 350.9、345.9 / 重出包随包 353.8、附着 350.7（MB）⇒ 代码净成本 +1.6 MB，**400 MB 线未破、阈值不放宽**；口径写明为 `app.getAppMetrics()` 的 4 个 Electron 进程，**不含服务子进程**（实测那份 106.3 MB，任务管理器 5 进程合计 457.7 MB 不可与之互比）；唯一 464.8 MB 出自机上仍留上一实例 4 进程的那一轮。另登记一条真实代价：附着首启的 `await backupBeforeUpgrade(...)` 在 `startService` 之前同步 dump 整个真库，实测 **134 秒**（`desktop.log` 10:28:21.738→10:30:35.322，服务就绪 10:30:36.155/807ms），即附着轮 `tUiLoadedMs` 83–135 s 的来源；随包空集群同轮 9.16 s。§2.14 的旧冒烟段已就地标注更正。 |
 | v1.15 | 2026-10-26 | **打包态自动冒烟**：新增 `pnpm desktop:smoke`（spawn `NovelAgent.exe --spike --with-runtime`、独立临时数据目录、校验报告与退出端口）；实测 199 ms / UI 8.559 s / 354.9 MB / 无残留。新增 `docs/S3-DLV-01-日常使用日志-v1.md` 供 5 天试用填写 |
 | v1.14 | 2026-10-26 | **数据目录 UI / 卸载显式删数据 / 升级前备份补齐**：首启可选目录并持久化（含 `data-root.txt` 给 NSIS）；修 preload 未构建导致启动页按钮无桥；卸载默认保留、交互确认或 `NOVEL_UNINSTALL_DELETE_DATA=1` 删除；版本变化时 `pre_upgrade-*.dump`（实测 173 KB）。仍缺自动回滚、签名、自动更新、干净机器/macOS |
 | v1.13 | 2026-10-26 | **NSIS 安装/卸载实测**：安装包 128.4 MiB、NotSigned；静默安装到 `%LOCALAPPDATA%\Programs\NovelAgent`，安装态首启 447 ms / UI 9.302 s / 353.7 MB；静默卸载清安装目录/快捷方式/卸载登记，数据目录与 marker 保留。记录 Git Bash 的 `/S` 路径转换坑 |

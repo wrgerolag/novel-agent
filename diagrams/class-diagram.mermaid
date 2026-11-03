@@ -146,7 +146,6 @@ classDiagram
         +int versionNo
         +string content
         +string contentHash
-        +json purityResult
     }
     class ModelConfig {
         +string id
@@ -184,9 +183,6 @@ classDiagram
     class PromptAssembler {
         +assemble(input) PromptBundle
         +computeBundleHash(layers) string
-    }
-    class PurityGuard {
-        +check(content, layer) PurityResult
     }
     class ModelGateway {
         +streamChat(req) AsyncIterable~Chunk~
@@ -291,7 +287,6 @@ classDiagram
     ModelConfig "1" o-- "0..*" ModelRoute
     ContextAssembler ..> VectorStore
     ContextAssembler ..> PromptAssembler
-    PromptAssembler ..> PurityGuard
     TaskRunner ..> QueueStore
     TaskRunner ..> UnitOfWork
     QueueStore ..> TaskLease

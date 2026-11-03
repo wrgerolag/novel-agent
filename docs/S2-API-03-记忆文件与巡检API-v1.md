@@ -42,8 +42,18 @@
 - 真实实现：`createOpenAiCompatibleFileAdapter({baseUrl, apiKey})`
   - 上传 `POST {baseUrl}/files`（multipart：`file` + `purpose=file-extract`）
   - 删除 `DELETE {baseUrl}/files/{id}`（404 视为已删除）
-- 仅在**未注入** `fileAdapter` 时按记忆官模型配置自动装配；测试一律注入 Fake，**真实网络请求 0 次**。
+- 装配口径（2026-10-29 改）：**测试注入优先，生产一律按记忆官模型配置自动装配**——包括自动记忆阶段（`runMemory`）。
+  此前自动记忆阶段只在注入了 `fileAdapter` 时才拿得到适配器，而生产从不注入，于是
+  「写完新章 fileId 仍是旧的」：记忆官与检察官带的都是最后一次手动刷新时的全书。
+  现在每次记忆调用都会比对 `contentHash`，正文没变不重传（幂等），变了才删旧传新。
+  **连带成本后果**：file 一旦真的挂上，记忆官每次调用都按全书 token 计费（Qwen 官方：上传/存储免费，但每次调用把引用文件全文计入输入），
+  这条正是 `memoryCostCapMicro`（默认 0.30 元/次）要拦的场景；此前账面偏低是因为根本没带 file。
+- **跨厂商守卫**：`memory_file_json` 新增登记 `provider` / `baseUrl`，巡检前用 `resolveAuditFileId`（`chapter/audit-file.ts`）
+  比对检察官端点原点（协议+主机+端口）：不同源就**不带 file-id** 并留一条 warn，检察官退回"只看窗口"。
+  理由：file-id 只在上传方账号内有意义，记忆官在阿里、检察官在智谱时带上它 = 每次巡检必然失败并记 `E_AUDIT_SKIPPED`。
+  老数据没登记 baseUrl、或测试注入网关没有 baseUrl → 判同源，保留原行为，不因信息缺失削弱功能。
 - 已知限制：厂商字段差异（purpose 取值、file 读取方式）尚未按 POC-07 真机核对。
+- 已知限制：清理远端文件时用的是**当前**记忆官配置的适配器；若上传后换了记忆官厂商，旧 file-id 只能进 `orphanFileIds` 等人工处理。
 
 ## 6. 验收实证（`packages/server/src/chapter/api-03.integration.test.ts`，真库 PG 5433 + FakeProvider）
 
@@ -63,6 +73,7 @@
 ## 7. 已知限制
 
 1. 记忆刷新上传的是「最新章之前」的全书正文（与记忆官输入一致，避免双重上传）；超长书受 `maxChars=1,000,000` 截断（超出部分不参与记忆）。第 1 章没有前文时刷新返回 409（记忆官只用本地摘要）。
-2. 巡检窗口上限 12 万字（沿用 S2-AI-06），全书超长时分段送检尚未实现。
+2. 巡检窗口上限 12 万字（沿用 S2-AI-06），全书超长时**分段送检仍未实现**。**2026-10-29 修掉一个真缺陷**：原先 `getBookText(uptoChapterNo, maxChars=120_000)` 从第 1 章往后截断，超过约 40 章的书，默认窗口（最近 `auditEvery` 章）整段落空，`sliceBook` 兜底于是把**开头 4 万字**当成"当前稿"送给巡检官（长书的自动巡检一直在检开头，账面还显得便宜）。现在按 `[fromChapterNo, uptoChapterNo]` 区间取文（`storage/chapter-store` 的 `getBookText` 新增 `fromChapterNo`），回归用例见 `packages/server/src/chapter/pipeline.integration.test.ts` 的「长书巡检」。**仍未做**：单次请求超过 12 万字符的长范围（如手动巡检 1–1000 章）依旧只送得进前 12 万字符，需要分段送检 + 结果合并。
+3. 巡检超时已不再是 45 秒写死：`resolveAuditTimeoutMs` 读该模型 `capabilities.timeout_ms`（夹 10 秒–10 分钟，未配置仍为 45 秒）。注意**超时分支把 usage 记 0**，云端可能仍按输入计费，成本看板对超时那次会少记。
 3. `audit_runs` 只记录**手动 API 巡检**；自动巡检（采纳后触发）仍写 `events(fullbook_audit)`，未建运行记录（S2-UI-04 若需统一列表，可在后续补 auto run）。
 4. file-id 协议与厂商差异待 POC-07 真机核对。
