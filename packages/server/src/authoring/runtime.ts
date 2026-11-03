@@ -26,6 +26,8 @@ import {
   hybridSearch,
   importReferenceBook,
   extractArchive,
+  parkOllamaEmbedding,
+  shouldParkEmbeddingForLocalWriter,
   mergeExtraction,
   computeStyleMetrics,
   VECTOR_COLUMN_DIM,
@@ -79,6 +81,7 @@ import {
   type OutlineChapterInput,
   type OutlineDetailRecord,
   type OutlineRecord,
+  type ModelConfigRecord,
   type Page,
   type PgPool,
   type RefChapterRecord,
@@ -89,7 +92,7 @@ import {
 } from '@novel/storage';
 import type { AppConfig } from '../config';
 import type { Logger } from '../logger';
-import { resolveChatModel } from '../models/resolver';
+import { resolveChatModel, resolveEmbeddingModel } from '../models/resolver';
 import { resolveEmbeddingProvider, embeddingTimeoutMs } from '../models/embedding-factory';
 import { ApiError, limitError, notFoundError, validationError } from '../api/errors';
 import { recallReferencePassages } from '../chapter/ref-recall';
@@ -270,6 +273,11 @@ export interface AuthoringRuntime {
     id: string,
     decision: 'approve' | 'reject',
     patch?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>>;
+  /** 批量批准只产一个圣经版本（见存储层同名方法）。 */
+  decideEntityProposals(
+    ids: readonly string[],
+    decision: 'approve' | 'reject',
   ): Promise<Record<string, unknown>>;
   getLatestArchive(workId: string, refId?: string | null): Promise<ArchiveRecord>;
   /** 自有稿件档案的最新版本（不依赖 ref_id=null 的全局最新）。 */
@@ -527,6 +535,18 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
     return provider;
   };
 
+  /**
+   * 嵌入配置本体（`baseUrl` / `modelName`）：档案抽取要靠它判断「主笔和嵌入是不是挤同一张本机显存」。
+   * provider 只有 model，没有 baseUrl，所以这里单独取配置——不做第二套选择规则，走同一个 resolver。
+   */
+  const resolveEmbeddingConfig = async (): Promise<ModelConfigRecord | null> => {
+    if (repos === null || options.embedding !== undefined) return null;
+    const resolved = await resolveEmbeddingModel(repos, options.vault ?? null, {
+      platformKeys: config.platformKeys,
+    }).catch(() => null);
+    return resolved?.config ?? null;
+  };
+
   /** 生成/修订共用的参考书范围：显式 refIds > 参与融合；只允许本作品已挂载的书。 */
   const resolveRequestedRefIds = async (
     workId: string,
@@ -755,7 +775,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
    */
   async function gatewayFor(
     kind: GatewayKind,
-  ): Promise<{ readonly gateway: ChatGateway; readonly sampling: ChatSampling } | null> {
+  ): Promise<{ readonly gateway: ChatGateway; readonly sampling: ChatSampling; readonly baseUrl: string | null } | null> {
     const taskType = kind === 'archive' ? 'summary' : 'outline';
     const samplingFor = async (): Promise<ChatSampling> => {
       if (repos === null) return resolveChatSampling(null);
@@ -767,12 +787,15 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
     };
     if (options.gatewayFactory !== undefined) {
       const injected = await options.gatewayFactory(kind);
-      return injected === null ? null : { gateway: injected, sampling: await samplingFor() };
+      return injected === null
+        ? null
+        : { gateway: injected, sampling: await samplingFor(), baseUrl: null };
     }
     if (config.fakeModel) {
       return {
         gateway: createFakeGateway([{ text: fakeTurnsByKind[kind], tokensIn: 40, tokensOut: 80 }]),
         sampling: await samplingFor(),
+        baseUrl: null,
       };
     }
     if (repos === null) return null;
@@ -782,7 +805,12 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       platformKeys: config.platformKeys,
     });
     if (resolved === undefined || resolved === null) return null;
-    return { gateway: resolved.gateway, sampling: await samplingFor() };
+    // `baseUrl` 只用来判「主笔跑在本机」——档案抽取要靠它决定要不要让嵌入让位。
+    return {
+      gateway: resolved.gateway,
+      sampling: await samplingFor(),
+      baseUrl: resolved.config.baseUrl ?? null,
+    };
   }
 
   function requireVault(): KeyVault {
@@ -1738,6 +1766,28 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
             const current = await repos.tasks.getById(task.id).catch(() => null);
             return current?.status === 'cancelled';
           };
+          /**
+           * 显存让位：档案抽取整批一次都不需要嵌入（这条路径零 `embed` 调用，实测把嵌入停
+           * 十分钟也没东西把它载回来），而主笔与嵌入模型挤同一张显存卡——实测共存 225 s/章、
+           * 独占 41–48 s/章。写正文那条链路要查询向量（own-recall / ref-recall），所以只在这里让。
+           * 不主动预热：Ollama 在下次真实嵌入请求时自己把模型载回来，那就是「该运行时再自动启动」。
+           * 卸不掉（服务没起、版本不认）只记一行日志，绝不拦批次——让位是加速，不是前置条件。
+           */
+          const embeddingConfig = await resolveEmbeddingConfig();
+          if (
+            embeddingConfig !== null &&
+            shouldParkEmbeddingForLocalWriter({
+              chatBaseUrl: resolvedArchive.baseUrl,
+              embeddingBaseUrl: embeddingConfig.baseUrl,
+              embeddingModel: embeddingConfig.modelName,
+            })
+          ) {
+            const parked = await parkOllamaEmbedding({
+              embeddingBaseUrl: embeddingConfig.baseUrl,
+              model: embeddingConfig.modelName ?? '',
+            });
+            logger.info(`档案抽取开始前让嵌入让位：${parked.note}`, { workId, taskId: task.id });
+          }
           try {
             const onStep = async (receipt: ExtractionStepReceipt): Promise<void> => {
               await store.recordExtractionStep({
@@ -2012,6 +2062,11 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
 
     async decideEntityProposal(id, decision, patch = {}) {
       const result = await requireStore().decideEntityProposal(id, decision, patch);
+      return result as unknown as Record<string, unknown>;
+    },
+
+    async decideEntityProposals(ids, decision) {
+      const result = await requireStore().decideEntityProposals(ids, decision);
       return result as unknown as Record<string, unknown>;
     },
 

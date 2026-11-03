@@ -80,6 +80,12 @@ export type { EmbeddingProvider, EmbeddingResult } from './embedding/types';
 export { embedQuery, embedRefChunks } from './embedding/embed-refs';
 export type { EmbedRefsOptions, EmbedRefsResult } from './embedding/embed-refs';
 export {
+  isLocalChatBaseUrl,
+  ollamaNativeBaseUrl,
+  parkOllamaEmbedding,
+  shouldParkEmbeddingForLocalWriter,
+} from './embedding/ollama-residency';
+export {
   embedCurrentVersions,
   listVersionsMissingVectors,
   EMBED_VERSIONS_PER_RUN,
@@ -372,6 +378,7 @@ export type {
   ExtractionChapter,
   ExtractionStepReceipt,
   ExtractionStepStatus,
+  ExtractionOutage,
   ExtractedCharacter,
   ExtractedRelation,
   ExtractedStyle,
