@@ -17,12 +17,21 @@ import {
   RESEARCH_DERIVED_QUERIES_MAX,
   RESEARCH_QUERY_MAX,
   RESEARCH_QUERY_MAX_CHARS,
+  VERIFICATION_ASSERTIONS_MAX,
+  VERIFICATION_ASSERTION_MAX_CHARS,
+  VERIFY_VERDICTS,
   type ResearchBrief,
   type ResearchFact,
   type ResearchProvider,
   type ResearchTopic,
+  type VerificationAssertion,
+  type VerificationFinding,
+  type VerifyVerdict,
 } from '@novel/shared-types';
 import type { ResearchSearchHit } from '@novel/ai-engine';
+
+/** 解析产出的一条发现：decision 恒为 null（裁决由作者后续写回）。 */
+export type ParsedVerificationFinding = VerificationFinding & { readonly decision: null };
 
 /** 关键词化：折叠空白、去控制字符、截断到上限。非字符串/空 → 空串。 */
 export function sanitizeQuery(raw: unknown): string {
@@ -311,4 +320,133 @@ export function buildDistillUser(items: readonly ResearchDistillItem[]): string 
     (item) => `[${String(item.idx)}] 《${item.title}》 ${item.url}\n${item.snippet.slice(0, 400)}`,
   );
   return `以下是编号搜索摘要（共 ${String(items.length)} 条）：\n\n${lines.join('\n\n')}\n\n请蒸馏成简报。只输出 JSON。`;
+}
+
+// ── 大纲核实模式（FR-24.1 二期）────────────────────────────────────────
+
+/** 断言抽取 system：只抽「可对照现实核实」的单一陈述，架空设定不抽。无内容审查措辞。 */
+export const VERIFY_EXTRACT_SYSTEM = [
+  '你是创作资料核实助手。从章纲内容里抽取可以对照现实核实的「事实断言」。',
+  `只输出一个 JSON 对象：{"assertions":["断言1",...]}，最多 ${String(VERIFICATION_ASSERTIONS_MAX)} 条。`,
+  `每条断言是单一、具体、可核实的陈述句（写实题材的历史/地理/制度/职业流程/器物等），不超过 ${String(VERIFICATION_ASSERTION_MAX_CHARS)} 个字符。`,
+  '纯属虚构的设定（架空制度、超自然体系、虚构地名）不要抽——它们没有「现实正确性」可言。',
+  '断言按章纲出现顺序排列。不要解释，不要 Markdown 围栏。',
+].join('\n');
+
+export function buildVerifyExtractUser(outlineText: string): string {
+  return `以下是已确认的章纲：\n\n${outlineText.slice(0, 8_000)}\n\n请抽取可核实的现实断言。只输出 JSON。`;
+}
+
+/**
+ * 解析断言抽取输出：sanitize（≤60 字）、重编号 a0..aN（模型不给 id，服务端编），
+ * 限 VERIFICATION_ASSERTIONS_MAX 条；取不到 / 全非法 → 空数组。
+ */
+export function parseVerificationAssertions(text: string): VerificationAssertion[] {
+  const obj = extractJsonObject(text);
+  const raw = obj?.['assertions'];
+  if (!Array.isArray(raw)) return [];
+  const out: VerificationAssertion[] = [];
+  for (const item of raw) {
+    const assertion = sanitizeQuery(item);
+    if (assertion === '') continue;
+    out.push({ id: `a${String(out.length)}`, text: assertion });
+    if (out.length >= VERIFICATION_ASSERTIONS_MAX) break;
+  }
+  return out;
+}
+
+/** 核实裁决 system：逐条断言对照编号摘要判三态；证据用自己的话、必须引用真实来源。 */
+export const VERIFY_JUDGE_SYSTEM = [
+  '你是创作资料核实助手。把每条断言与编号的搜索摘要对照，判断它与现实资料的关系。',
+  `只输出一个 JSON 对象：{"findings":[{"assertionId":"a0","verdict":"consistent|inconsistent|unclear","evidence":"一句话依据","sourceIdx":[0]}]}。`,
+  'verdict 三选一：consistent（摘要支持该断言）/ inconsistent（摘要与断言矛盾）/ unclear（摘要不足以判断）。',
+  '每条 finding 必须引用真实存在的 assertionId 和至少一个真实来源序号（sourceIdx，0 基）；不得引用不存在的序号。',
+  'evidence 用你自己的话概括，不得照抄摘要原文措辞；证据不足就给 unclear，不要硬判。',
+  '不要解释，不要 Markdown 围栏。',
+].join('\n');
+
+export interface VerificationJudgeItem {
+  readonly idx: number;
+  readonly title: string;
+  readonly url: string;
+  readonly snippet: string;
+}
+
+export function buildVerifyJudgeUser(
+  assertions: readonly VerificationAssertion[],
+  items: readonly VerificationJudgeItem[],
+): string {
+  const assertionLines = assertions.map((assertion) => `${assertion.id}: ${assertion.text}`);
+  const itemLines = items.map(
+    (item) => `[${String(item.idx)}] 《${item.title}》 ${item.url}\n${item.snippet.slice(0, 400)}`,
+  );
+  return [
+    `断言（共 ${String(assertions.length)} 条）：\n${assertionLines.join('\n')}`,
+    `编号搜索摘要（共 ${String(items.length)} 条）：\n\n${itemLines.join('\n\n')}`,
+    '请逐条断言给出核实发现。只输出 JSON。',
+  ].join('\n\n');
+}
+
+/**
+ * 解析核实裁决输出：assertionId 必须真实、verdict 必须合法、evidence 非空、
+ * sourceIdx 必须全部落在 [0, itemCount)。任何一条不合格 → 返回 null（上层重问一次）。
+ */
+export function parseVerificationFindings(
+  text: string,
+  assertions: readonly VerificationAssertion[],
+  itemCount: number,
+): ParsedVerificationFinding[] | null {
+  const obj = extractJsonObject(text);
+  const raw = obj?.['findings'];
+  if (!Array.isArray(raw)) return null;
+  const validIds = new Set(assertions.map((assertion) => assertion.id));
+  const seen = new Set<string>();
+  const out: ParsedVerificationFinding[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null) return null;
+    const row = item as Record<string, unknown>;
+    const assertionId = typeof row['assertionId'] === 'string' ? row['assertionId'] : '';
+    const verdict = row['verdict'];
+    const evidence = typeof row['evidence'] === 'string' ? row['evidence'].trim() : '';
+    const sourceIdx = Array.isArray(row['sourceIdx'])
+      ? row['sourceIdx'].map((value) => Number(value))
+      : [];
+    if (!validIds.has(assertionId) || seen.has(assertionId)) return null;
+    if (typeof verdict !== 'string' || !(VERIFY_VERDICTS as readonly string[]).includes(verdict)) return null;
+    if (evidence === '' || evidence.length > 400) return null;
+    if (sourceIdx.length === 0) return null;
+    for (const idx of sourceIdx) {
+      if (!Number.isInteger(idx) || idx < 0 || idx >= itemCount) return null;
+    }
+    seen.add(assertionId);
+    out.push({
+      assertionId,
+      verdict: verdict as VerifyVerdict,
+      evidence,
+      sourceIdx: [...new Set(sourceIdx)],
+      decision: null,
+    });
+  }
+  // 没覆盖到全部断言也算不合格——断言是作者关心的清单，缺一条就静默少核一条。
+  return out.length === assertions.length ? out : null;
+}
+
+/** bible 自动建议查询（二期）：实体名直作查询 + 题材词；各自 sanitize、去重。 */
+export function buildSuggestedQueries(entities: readonly string[], genre: string | null): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string): void => {
+    const query = sanitizeQuery(raw);
+    if (query === '') return;
+    const key = query.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(query);
+  };
+  if (genre !== null && genre.trim() !== '') push(genre);
+  for (const entity of entities) {
+    if (out.length >= 8) break;
+    push(entity);
+  }
+  return out;
 }

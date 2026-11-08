@@ -49,11 +49,12 @@
 | `0050_work_stats_live.sql` | 删 `works.word_count_cached` / `works.chapter_count_cached`：全仓只有 SELECT 与造数据脚本的一次性回填，**没有任何常规写入方**，而作品库的总字数/每本「N 字 M 章」/完成度百分比都在读它（本机实测一部 30 章 95459 字的书显示 0 字 0 章）。字数与章数改由存储层 `LEFT JOIN LATERAL` 现算 chapters（**表数不变**，59） | 是 |
 | `0051_stale_reason_codes.sql` | 「失效原因」从自由中文串改成码值字典：`chapters.stale_reason` 只允许 `chapter_rollback / task_rollback / outline_changed / setting_changed`（历史中文串先规范化），`outlines.invalidated_reason` 只允许 `parent_outline_changed`，`entity_proposals.status` 加 `expired`（重新抽取时作废上一轮未裁决提案）。界面文案单点在 `ui/lib/stale-reason.ts`（**表数不变**，59） | 是 |
 | `0052_ref_profiles.sql` | 参考书书籍画像：`ref_profiles`（每本书一条画像向量：书名+均匀抽样章节标题+5 段正文节选的嵌入，`halfvec(2560)`，`model_id` 隔离旧模型画像、`source_hash` 指纹跳过未变书）。新建向导推荐层的离线底座——分块全局聚合冷查询约 1.1s 且随书量线性变慢，书级画像精确扫描实测 1.5ms。第一版不建 HNSW（书量破 5000 再补）。新书解析自动建画像，存量书 `pnpm ops:ref-profiles` 补齐（**表数 +1 = 60**） | 是 |
+| `0054_research_verify.sql` | 大纲核实模式（FR-24.1 二期）：`research_verifications`（断言抽取+核实发现+逐条 apply/ignore/waive）/ `verification_items`（取证来源）。不自动改纲，裁决纯标记（**表数 +2 = 65**） |
 | `0053_research.sql` | 大纲查资料（FR-24 / ADR-25）：`research_batches`（一批查询+简报+采纳态）/ `research_items`（逐条来源，`kept` 裁决，批内 `idx` 唯一供 fact 引用）/ `research_providers`（KeyVault 加密 Key）三表 + `work_settings.research_enabled`（默认 false）+ `usage_ledger.role` 增 `research`。只取搜索摘要不抓页、结果不进参考书池；与 `outline_candidate_batches` 拆表同理（作品级持久简报 vs 待决策草稿）（**表数 +3 = 63**） | 是 |
 
 - 由 `src/migrator.ts` 按文件名排序逐条执行，每条一个事务（PG 的 DDL 可回滚），并把
   `id / checksum / app_version / duration_ms` 写入 `schema_migrations` 账本。
-- 表数口径：**63 = 62 张业务表 + `schema_migrations`**（v1 基线 47 + `exports` + `review_snapshots` + `recovery_candidates` + 0009 三张 + 0011 一张 + 0016 `style_findings` + 0024 `work_refs` + 0032 `outline_candidate_batches` + 0048 `fusion_plans` + 0052 `ref_profiles` + 0053 `research_batches`/`research_items`/`research_providers`）。`schema_migrations` 由迁移器建，
+- 表数口径：**65 = 64 张业务表 + `schema_migrations`**（v1 基线 47 + `exports` + `review_snapshots` + `recovery_candidates` + 0009 三张 + 0011 一张 + 0016 `style_findings` + 0024 `work_refs` + 0032 `outline_candidate_batches` + 0048 `fusion_plans` + 0052 `ref_profiles` + 0053 `research_batches`/`research_items`/`research_providers` + 0054 `research_verifications`/`verification_items`）。`schema_migrations` 由迁移器建，
   不写进迁移文件——账本只有一处定义，避免与迁移文件里的 DDL 漂移。
 - 断言表数时排除工具表：`WHERE table_schema = current_schema() AND table_name NOT IN ('__drizzle_migrations')`。
 

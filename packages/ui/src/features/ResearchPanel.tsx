@@ -1,8 +1,12 @@
 /**
- * 大纲查资料面板（FR-24）：模型提查询 → 搜索取摘要 → 蒸馏简报 → 作者逐条裁决 → 采纳注入。
+ * 大纲查资料面板（FR-24）+ 核实模式（FR-24.1 二期）。
+ *
+ * 查资料：模型提查询 → 搜索取摘要 → 蒸馏简报 → 作者逐条裁决 → 采纳注入。
+ * 核实：已确认章纲 → 抽现实断言 → 搜索取证 → 判一致/不一致/存疑 → 作者逐条
+ * apply（记为待改参考）/ ignore（不采信）/ waive（声明有意虚构）。**不自动改纲**。
  *
  * 三个硬边界落在交互上：
- * - 手动触发，不自动烧配额；「查资料」按钮只在开关打开时可见可点；
+ * - 手动触发，不自动烧配额；「查资料」「核实」按钮只在开关打开时可见可点；
  * - 未配置 Key 的提供商（tavily）触发入口禁用并说明，不假跑；
  * - 任何失败只给红字与重试入口，大纲候选生成永远不被它挡住（面板坏了大纲照常）。
  *
@@ -14,6 +18,8 @@ import {
   ApiError,
   type ResearchBatchView,
   type ResearchProvidersView,
+  type VerificationFindingView,
+  type VerificationView,
   type WorkSettingsView,
 } from '../api/client';
 import { Badge, Button, Panel } from '../components';
@@ -28,6 +34,17 @@ function parseHandwritten(raw: string): string[] {
     .map((item) => item.trim())
     .filter((item) => item !== '');
 }
+
+const VERDICT_LABELS: Readonly<Record<VerificationFindingView['verdict'], string>> = {
+  consistent: '一致',
+  inconsistent: '不一致',
+  unclear: '存疑',
+};
+const DECISION_LABELS: Readonly<Record<'apply' | 'ignore' | 'waive', string>> = {
+  apply: '采纳待改',
+  ignore: '不采信',
+  waive: '有意虚构',
+};
 
 function BriefPreview({ batch }: { readonly batch: ResearchBatchView }): ReactElement {
   if (batch.brief === null) {
@@ -70,17 +87,83 @@ function BriefPreview({ batch }: { readonly batch: ResearchBatchView }): ReactEl
   );
 }
 
+/** 核实发现清单：断言 + 三态判定 + 证据 + 来源 + 作者裁决。 */
+function FindingsList({
+  verification,
+  deciding,
+  onDecide,
+}: {
+  readonly verification: VerificationView;
+  readonly deciding: boolean;
+  readonly onDecide: (assertionId: string, decision: 'apply' | 'ignore' | 'waive') => void;
+}): ReactElement {
+  const findings = verification.findings ?? [];
+  const assertionById = new Map(verification.assertions.map((assertion) => [assertion.id, assertion]));
+  const itemByIdx = new Map(verification.items.map((item) => [item.idx, item]));
+  if (findings.length === 0) {
+    return <p className="muted">还没有核实发现：任务完成后这里会逐条列出断言的核对结果。</p>;
+  }
+  return (
+    <div className="stack" data-testid="verify-findings">
+      {findings.map((finding) => {
+        const assertion = assertionById.get(finding.assertionId);
+        const verdictTone =
+          finding.verdict === 'consistent' ? 'green' : finding.verdict === 'inconsistent' ? 'amber' : 'neutral';
+        return (
+          <div key={finding.assertionId} className="stack" style={{ borderBottom: '1px solid var(--border, #ddd)', paddingBottom: 8 }}>
+            <div className="row" style={{ alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <Badge tone={verdictTone}>{VERDICT_LABELS[finding.verdict]}</Badge>
+              <strong>{assertion?.text ?? finding.assertionId}</strong>
+            </div>
+            <span className="muted">{finding.evidence}</span>
+            <span className="muted" style={{ fontSize: 12 }}>
+              来源：
+              {finding.sourceIdx.map((idx) => {
+                const item = itemByIdx.get(idx);
+                return item === undefined ? null : (
+                  <a key={idx} href={item.url} target="_blank" rel="noopener noreferrer" style={{ marginRight: 10 }}>
+                    [{String(idx + 1)}] {item.title}
+                  </a>
+                );
+              })}
+            </span>
+            <div className="row" style={{ gap: 6 }}>
+              {(['apply', 'ignore', 'waive'] as const).map((decision) => (
+                <Button
+                  key={decision}
+                  size="sm"
+                  variant={finding.decision === decision ? 'primary' : 'ghost'}
+                  disabled={deciding}
+                  onClick={() => onDecide(finding.assertionId, decision)}
+                  data-testid={`verify-decide-${finding.assertionId}-${decision}`}
+                >
+                  {DECISION_LABELS[decision]}
+                  {finding.decision === decision ? '✓' : ''}
+                </Button>
+              ))}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function ResearchPanel({ workId }: { readonly workId: string }): ReactElement {
   const { notify } = useToast();
   const [settings, setSettings] = useState<WorkSettingsView | null>(null);
   const [providers, setProviders] = useState<ResearchProvidersView | null>(null);
   const [batch, setBatch] = useState<ResearchBatchView | null>(null);
   const [handwritten, setHandwritten] = useState('');
+  const [suggestions, setSuggestions] = useState<readonly string[]>([]);
   const [deciding, setDeciding] = useState(false);
   const [adopting, setAdopting] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [expanded, setExpanded] = useState(false);
+  // 核实模式（二期）
+  const [verification, setVerification] = useState<VerificationView | null>(null);
+  const [findingBusy, setFindingBusy] = useState(false);
 
   const enabled = settings?.researchEnabled === true;
   const provider = providers?.items.find((item) => item.provider === providers.selected) ?? null;
@@ -100,6 +183,12 @@ export function ResearchPanel({ workId }: { readonly workId: string }): ReactEle
     if (providersResult !== null) setProviders(providersResult);
   }, [workId]);
 
+  const loadVerification = useCallback(async (): Promise<void> => {
+    if (workId === '') return;
+    const result = await api.getVerification(workId).catch(() => null);
+    if (result !== null) setVerification(result.verification);
+  }, [workId]);
+
   const inflight = useInflightTask({
     key: inflightKey('outline-research', workId, 'batch'),
     batch: null,
@@ -107,6 +196,16 @@ export function ResearchPanel({ workId }: { readonly workId: string }): ReactEle
       await load();
       if (outcome === 'stopped') return;
       setNotice('查资料完成：逐条核对来源后点「采纳」，采纳后大纲生成会带这份简报。');
+    },
+  });
+
+  const verifyInflight = useInflightTask({
+    key: inflightKey('outline-verify', workId, 'batch'),
+    batch: null,
+    onSettled: async (outcome) => {
+      await loadVerification();
+      if (outcome === 'stopped') return;
+      setNotice('核实完成：逐条裁决（采纳待改 / 不采信 / 有意虚构）；不会自动改大纲。');
     },
   });
 
@@ -121,9 +220,28 @@ export function ResearchPanel({ workId }: { readonly workId: string }): ReactEle
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在批的任务 id 变化时接回一次
   }, [pendingTaskId]);
 
+  const pendingVerifyTaskId =
+    verification !== null && verification.status === 'running' && verification.findings === null && typeof verification.taskId === 'string'
+      ? verification.taskId
+      : null;
+  useEffect(() => {
+    if (pendingVerifyTaskId !== null && pendingVerifyTaskId !== '') verifyInflight.attach(pendingVerifyTaskId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在核实批的任务 id 变化时接回一次
+  }, [pendingVerifyTaskId]);
+
   useEffect(() => {
     void load();
-  }, [load]);
+    void loadVerification();
+  }, [load, loadVerification]);
+
+  // 建议查询：开关开着才拉（bible 实体 + 题材词，没有为空）
+  useEffect(() => {
+    if (!enabled || workId === '') return;
+    void api
+      .getResearchSuggestions(workId)
+      .then((result) => setSuggestions(result.queries))
+      .catch(() => setSuggestions([]));
+  }, [enabled, workId]);
 
   const toggleEnabled = async (): Promise<void> => {
     setError('');
@@ -145,6 +263,10 @@ export function ResearchPanel({ workId }: { readonly workId: string }): ReactEle
     } catch (catchError) {
       setError(catchError instanceof ApiError ? catchError.message : '触发查资料失败');
     }
+  };
+
+  const appendSuggestion = (query: string): void => {
+    setHandwritten((current) => (current.trim() === '' ? query : `${current}，${query}`));
   };
 
   const decide = async (idx: number, kept: boolean): Promise<void> => {
@@ -178,6 +300,43 @@ export function ResearchPanel({ workId }: { readonly workId: string }): ReactEle
       setError(catchError instanceof ApiError ? catchError.message : '采纳失败');
     } finally {
       setAdopting(false);
+    }
+  };
+
+  const startVerification = async (): Promise<void> => {
+    if (verifyInflight.busy || !enabled) return;
+    setError('');
+    setNotice('');
+    try {
+      const started = await api.startVerification(workId);
+      verifyInflight.attach(started.taskId);
+    } catch (catchError) {
+      setError(catchError instanceof ApiError ? catchError.message : '触发核实失败');
+    }
+  };
+
+  const decideFinding = async (
+    assertionId: string,
+    decision: 'apply' | 'ignore' | 'waive',
+  ): Promise<void> => {
+    if (verification === null || findingBusy) return;
+    setFindingBusy(true);
+    const previous = verification;
+    // 乐观更新 + 失败回滚（服务端全有或全无）。
+    setVerification({
+      ...verification,
+      findings:
+        verification.findings?.map((finding) =>
+          finding.assertionId === assertionId ? { ...finding, decision } : finding,
+        ) ?? null,
+    });
+    try {
+      await api.decideVerificationFindings(verification.verificationId, [{ assertionId, decision }]);
+    } catch (catchError) {
+      setVerification(previous);
+      setError(catchError instanceof ApiError ? catchError.message : '裁决保存失败');
+    } finally {
+      setFindingBusy(false);
     }
   };
 
@@ -226,6 +385,16 @@ export function ResearchPanel({ workId }: { readonly workId: string }): ReactEle
               {inflight.busy ? '查资料中…' : '查资料'}
             </Button>
           </div>
+          {suggestions.length > 0 ? (
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }} data-testid="research-suggestions">
+              <span className="muted">设定建议：</span>
+              {suggestions.map((query) => (
+                <Button key={query} size="sm" variant="ghost" onClick={() => appendSuggestion(query)} disabled={inflight.busy}>
+                  + {query}
+                </Button>
+              ))}
+            </div>
+          ) : null}
           {keyMissing ? (
             <p role="status" className="muted" data-testid="research-key-missing">
               当前提供商「{provider?.label}」需要 Key：去 设置 → 创作参数 的查资料卡片配置后即可使用；
@@ -297,6 +466,35 @@ export function ResearchPanel({ workId }: { readonly workId: string }): ReactEle
           ) : (
             <p className="muted">还没有查资料记录。打开开关后点「查资料」开始。</p>
           )}
+
+          {/* ── 核实模式（FR-24.1 二期）：不自动改纲，裁决纯标记 ── */}
+          <div className="stack" data-testid="verify-section" style={{ borderTop: '1px solid var(--border, #ddd)', paddingTop: 8 }}>
+            <div className="row" style={{ alignItems: 'center' }}>
+              <strong>核实现实设定</strong>
+              <span className="muted">从已确认章纲抽出现实断言，搜索取证并判定；不会自动改大纲。</span>
+              <Button
+                size="sm"
+                onClick={() => void startVerification()}
+                disabled={verifyInflight.busy || keyMissing}
+                data-testid="verify-start"
+              >
+                {verifyInflight.busy ? '核实中…' : '核实现实设定'}
+              </Button>
+            </div>
+            {verifyInflight.busy ? (
+              <p role="status" className="muted" data-testid="verify-progress">
+                {verifyInflight.progress === '' ? '核实中' : verifyInflight.progress}；切页或刷新不会中断。
+              </p>
+            ) : null}
+            {verifyInflight.failure !== '' ? (
+              <p role="alert" style={{ color: 'var(--accent-ink)' }} data-testid="verify-failure">
+                {`上次核实没有完成：${verifyInflight.failure}。可直接重试。`}
+              </p>
+            ) : null}
+            {verification !== null && verification.findings !== null ? (
+              <FindingsList verification={verification} deciding={findingBusy} onDecide={(id, decision) => void decideFinding(id, decision)} />
+            ) : null}
+          </div>
         </div>
       ) : (
         <p className="muted">

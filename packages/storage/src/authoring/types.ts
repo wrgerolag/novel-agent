@@ -9,7 +9,7 @@
  */
 'use strict';
 
-import type { ResearchBrief } from '@novel/shared-types';
+import type { ResearchBrief, VerificationAssertion, VerificationFinding, VerifyDecision } from '@novel/shared-types';
 
 export interface WorkDetailRecord {
   readonly id: string;
@@ -766,6 +766,67 @@ export interface ResearchProviderRecord {
   readonly updatedAt: Date;
 }
 
+// ── 大纲核实模式（FR-24.1 二期；迁移 0054）─────────────────────────────
+export type VerificationStatus = 'running' | 'done';
+
+/** 一条核实取证来源；idx 是批内 0 基序号，供 finding.sourceIdx 引用。 */
+export interface VerificationItemRecord {
+  readonly id: string;
+  readonly verificationId: string;
+  readonly idx: number;
+  readonly query: string;
+  readonly title: string;
+  readonly url: string;
+  readonly snippet: string;
+  readonly createdAt: Date;
+}
+
+/** 写入一条核实取证（批量插入时用）。 */
+export interface VerificationItemInput {
+  readonly idx: number;
+  readonly query: string;
+  readonly title: string;
+  readonly url: string;
+  readonly snippet: string;
+}
+
+/** 一条核实发现：模型判定 + 作者裁决（decision 纯标记，不自动改纲）。 */
+export interface VerificationFindingRecord extends VerificationFinding {
+  readonly decision: VerifyDecision | null;
+}export interface VerificationRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly taskId: string | null;
+  readonly outlineId: string | null;
+  readonly provider: string;
+  readonly assertions: readonly VerificationAssertion[];
+  /** 核实发现；模型未跑完为 null。 */
+  readonly findings: readonly VerificationFindingRecord[] | null;
+  readonly status: VerificationStatus;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+export interface CreateVerificationInput {
+  readonly workId: string;
+  readonly provider: string;
+  readonly outlineId?: string | null;
+  readonly taskId?: string | null;
+}
+
+export interface UpdateVerificationInput {
+  readonly assertions?: readonly VerificationAssertion[];
+  readonly findings?: readonly VerificationFindingRecord[] | null;
+  readonly status?: VerificationStatus;
+  readonly taskId?: string | null;
+}
+
+/** 逐条裁决输入：assertionId 必须存在于 findings，decision 必须合法。 */
+export interface VerificationDecisionInput {
+  readonly assertionId: string;
+  readonly decision: VerifyDecision;
+}
+
 /**
  * 改纲提案（契约 §6.3 #44 / FR-06.4）。
  *
@@ -1282,6 +1343,24 @@ export interface AuthoringStore {
     readonly keyLast4?: string | null;
     readonly config?: Record<string, unknown>;
   }): Promise<ResearchProviderRecord>;
+
+  // ── 大纲核实（FR-24.1；迁移 0054）─────────────────────────────────
+  createVerification(input: CreateVerificationInput): Promise<VerificationRecord>;
+  getVerification(id: string): Promise<VerificationRecord | null>;
+  /** 同作品最新一次核实（UI 面板展示用）；没有为 null。 */
+  getLatestVerification(workId: string): Promise<VerificationRecord | null>;
+  updateVerification(id: string, input: UpdateVerificationInput): Promise<VerificationRecord>;
+  /** 批量插入取证来源（事务里校验核实批存在，错则整批拒绝）。 */
+  addVerificationItems(verificationId: string, items: readonly VerificationItemInput[]): Promise<readonly VerificationItemRecord[]>;
+  listVerificationItems(verificationId: string): Promise<readonly VerificationItemRecord[]>;
+  /**
+   * 逐条裁决（apply/ignore/waive）：事务 + FOR UPDATE，任一 assertionId 不在
+   * findings 里 → 整批 409 零副作用（与 decideResearchItems 同口径）。
+   */
+  decideVerificationFindings(
+    verificationId: string,
+    decisions: readonly VerificationDecisionInput[],
+  ): Promise<readonly VerificationFindingRecord[]>;
 
   /**
    * 改纲提案（契约 #44 / FR-06.4）：智能体提议 → 用户确认 → 更新后续章纲 → 继续。

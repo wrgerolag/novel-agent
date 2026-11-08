@@ -83,6 +83,7 @@ import {
   RESEARCH_PROVIDER_REQUIRES_KEY,
   RESEARCH_RESULTS_PER_QUERY,
   RESEARCH_QUERY_TIMEOUT_MS,
+  VERIFY_DECISIONS,
   defaultEmbeddingTimeoutMs,
   isLocalBaseUrl,
   normalizeChapterWordTarget,
@@ -95,6 +96,7 @@ import {
   type RefFileFormat,
   type ResearchBrief,
   type ResearchProvider,
+  type VerifyDecision,
 } from '@novel/shared-types';
 import { hashFile, tidyRefFiles, type RefTidyReport } from './ref-files';
 import {
@@ -191,17 +193,26 @@ import {
 import {
   RESEARCH_DISTILL_SYSTEM,
   RESEARCH_QUERY_SYSTEM,
+  VERIFY_EXTRACT_SYSTEM,
+  VERIFY_JUDGE_SYSTEM,
   buildBrief,
   buildDistillUser,
   buildQueryDerivationUser,
+  buildSuggestedQueries,
+  buildVerifyExtractUser,
+  buildVerifyJudgeUser,
   capResearchBlock,
   dedupeByUrl,
   mergeResearchQueries,
   parseResearchBrief,
   parseResearchQueries,
+  parseVerificationAssertions,
+  parseVerificationFindings,
   renderResearchBrief,
   researchFingerprint,
+  sanitizeQuery,
   validateBrief,
+  type ParsedVerificationFinding,
 } from './research';
 import { extractKeyword } from '../chapter/rule-context';
 
@@ -593,6 +604,19 @@ export interface AuthoringRuntime {
   getResearchProviders(): Promise<Record<string, unknown>>;
   saveResearchProvider(input: Record<string, unknown>): Promise<Record<string, unknown>>;
   testResearchProvider(input: Record<string, unknown>): Promise<Record<string, unknown>>;
+
+  /**
+   * 大纲核实（FR-24.1 二期；接口 #81–#83）：已确认章纲 → 抽现实断言 → 搜索取证 →
+   * 判一致/不一致/存疑 → 作者逐条 apply/ignore/waive。不自动改纲（裁决纯标记）。
+   */
+  startVerification(workId: string): Promise<{ verificationId: string; taskId: string }>;
+  getVerification(workId: string): Promise<Record<string, unknown>>;
+  decideVerificationFindings(
+    verificationId: string,
+    decisions: readonly { readonly assertionId: string; readonly decision: string }[],
+  ): Promise<Record<string, unknown>>;
+  /** bible 自动建议查询（二期）：实体名 + 题材词，供手写查询一键带入。 */
+  getResearchSuggestions(workId: string): Promise<{ queries: readonly string[] }>;
 
   /**
    * 改纲提案（契约 §6.3 #44 / FR-06.4）：智能体提议 → 用户确认 → 更新后续章纲 → 继续。
@@ -1034,6 +1058,19 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
 
   /** 把参考书档案/片段与上级大纲压成候选模板变量；检索失败只降级为空片段。 */
   /**
+   * 作品开关的最终判定（二期）：有作品设置行用它的 researchEnabled；
+   * **没有设置行的作品回落全局默认** `app_settings.researchEnabledDefault`（默认 false）——
+   * 语义是「默认值」而不是「强制开」：作者对单个作品关掉后永远以作品为准。
+   */
+  async function researchEnabledOf(workId: string): Promise<boolean> {
+    const store = requireStore();
+    const settings = await store.getWorkSettings(workId).catch(() => null);
+    if (settings !== null) return settings.researchEnabled === true;
+    const global = await store.getAppSettings().catch(() => ({}) as Record<string, unknown>);
+    return global['researchEnabledDefault'] === true;
+  }
+
+  /**
    * 大纲链的查资料简报块（FR-24 / ADR-25）。
    *
    * 产出条件：作品开关 `research_enabled` 开 **且** 存在已采纳批——两者任一不满足都是空串，
@@ -1044,8 +1081,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
     workId: string,
   ): Promise<{ readonly text: string; readonly truncated: boolean }> {
     const store = requireStore();
-    const settings = await store.getWorkSettings(workId).catch(() => null);
-    if (settings?.researchEnabled !== true) return { text: '', truncated: false };
+    if (!(await researchEnabledOf(workId).catch(() => false))) return { text: '', truncated: false };
     const batch = await store.getAdoptedResearchBatch(workId).catch(() => null);
     if (batch === null || batch.brief === null) return { text: '', truncated: false };
     const items = await store.listResearchItems(batch.id).catch(() => []);
@@ -4693,8 +4729,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const repos = requireRepos();
       const work = await store.getWork(workId);
       if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
-      const settings = await store.getWorkSettings(workId);
-      if (settings?.researchEnabled !== true) {
+      if (!(await researchEnabledOf(workId))) {
         throw new ApiError(409, 'E_RESEARCH_DISABLED', '本作品未开启「查资料辅助」，请先在大纲页或作品设置打开开关');
       }
       // EX-28：未配置（tavily 无 Key）点名拒绝，不假跑；无 Key 两档开箱即用。
@@ -5065,6 +5100,286 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       }
     },
 
+    // ── 大纲核实（FR-24.1 二期；接口 #81–#83） ────────────────────────────
+    async startVerification(workId) {
+      const store = requireStore();
+      const repos = requireRepos();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      if (!(await researchEnabledOf(workId))) {
+        throw new ApiError(409, 'E_RESEARCH_DISABLED', '本作品未开启「查资料辅助」，核实模式随它一起开关');
+      }
+      const { provider, apiKey } = await resolveResearchConfig();
+      // 核实基线是**已确认的章纲**：草稿里的设定作者还没认，拿它核实等于核对自己的草稿。
+      const l2 = await store.getLatestConfirmedOutline(workId, 'L2');
+      if (l2 === null) {
+        throw new ApiError(409, 'E_STATE_CONFLICT', '核实基于已确认的章纲：请先确认 L2 章纲再核实', {
+          nextAction: '确认 L2 章纲',
+        });
+      }
+      const l2Detail = await store.getOutline(l2.id);
+      if (l2Detail === null) {
+        throw new ApiError(409, 'E_STATE_CONFLICT', '章纲详情读取失败，请稍后重试');
+      }
+      const running = await requireExecutor().query<{ id: string }>(
+        `SELECT id FROM tasks WHERE work_id = $1 AND type = 'outline_verify' AND status = 'running'`,
+        [workId],
+      );
+      if (running.rows[0] !== undefined) {
+        throw new ApiError(409, 'E_ACTIVE_TASK_EXISTS', '已有进行中的核实任务，请等待完成或先取消', {
+          taskId: running.rows[0].id,
+        });
+      }
+      const resolved = await gatewayFor('research');
+      if (resolved === null) {
+        throw new ApiError(409, 'E_KEY_MISSING', '未配置可用对话模型，无法抽取断言与判定', {
+          actionUrl: '/settings/models',
+        });
+      }
+      await requireExfiltrationAck();
+      // 章纲文本：标题 + 事件 JSON 摘要（events 形状多样，字符串化后截断最稳）。
+      const outlineText = l2Detail.chapters
+        .map(
+          (chapter) =>
+            `第${String(chapter.chapterNo)}章 ${chapter.title ?? ''} ${JSON.stringify(chapter.events ?? '').slice(0, 240)}`,
+        )
+        .join('\n');
+      await prepareTask(workId, 'outline_verify');
+      const verification = await store.createVerification({ workId, provider, outlineId: l2.id });
+      const task = await repos.tasks.create({
+        workId,
+        type: 'outline_verify',
+        totalUnits: 1,
+        payload: { verificationId: verification.id, provider },
+      });
+      await store.updateVerification(verification.id, { taskId: task.id });
+
+      track(
+        executeTask(task.id, null, async () => {
+          const stepGateway = async () => {
+            const step = await gatewayFor('research');
+            if (step === null) {
+              throw new ApiError(409, 'E_KEY_MISSING', '核实模型不可用（未配置对话模型）', {
+                actionUrl: '/settings/models',
+              });
+            }
+            return step;
+          };
+
+          // ① 抽断言（模型步）：章纲 → ≤12 条可核实现实断言；空结果重问一次。
+          const extract = await stepGateway();
+          const extractHooks = taskModelHooks({
+            scene: 'verify_extract',
+            workId,
+            taskId: task.id,
+            model: extract.gateway.model,
+            repos,
+            logger,
+            role: 'research',
+          });
+          const extractUser = buildVerifyExtractUser(outlineText);
+          let assertions = parseVerificationAssertions(
+            (
+              await callModel(
+                extract.gateway,
+                {
+                  messages: [
+                    { role: 'system', content: VERIFY_EXTRACT_SYSTEM },
+                    { role: 'user', content: extractUser },
+                  ],
+                  maxTokens: 1_024,
+                  temperature: 0.2,
+                  ...(extract.sampling === undefined ? {} : { sampling: extract.sampling }),
+                },
+                extractHooks,
+              )
+            ).text,
+          );
+          if (assertions.length === 0) {
+            assertions = parseVerificationAssertions(
+              (
+                await callModel(
+                  extract.gateway,
+                  {
+                    messages: [
+                      { role: 'system', content: VERIFY_EXTRACT_SYSTEM },
+                      {
+                        role: 'user',
+                        content: `${extractUser}\n\n上一次没有抽出任何断言。如果章纲确实含写实细节（历史、地理、制度、职业流程），请抽取；确实全是架空设定就输出空数组 {"assertions":[]}。只输出 JSON。`,
+                      },
+                    ],
+                    maxTokens: 1_024,
+                    temperature: 0.2,
+                    ...(extract.sampling === undefined ? {} : { sampling: extract.sampling }),
+                  },
+                  extractHooks,
+                )
+              ).text,
+            );
+          }
+          await store.updateVerification(verification.id, { assertions });
+          if (assertions.length === 0) {
+            throw new Error('章纲里没有抽到可核实的现实断言（可能全部是架空设定，无需核实）');
+          }
+
+          // ② 搜索取证（适配器步）：断言文本即查询；bing 失败 baidu 兜底；间隙协作式取消。
+          const searcher = makeResearchSearcher(provider, apiKey);
+          const fallback = provider === 'bing-html' ? makeResearchSearcher('baidu-html', '') : null;
+          const collected: { readonly hit: ResearchSearchHit; readonly query: string }[] = [];
+          const failures: string[] = [];
+          await setResearchProgress(task.id, assertions.length, 0, null);
+          for (const [index, assertion] of assertions.entries()) {
+            const current = await repos.tasks.getById(task.id).catch(() => null);
+            if (current?.status === 'cancelled') return;
+            const query = sanitizeQuery(assertion.text);
+            const attempt = async (
+              target: ResearchSearcher,
+            ): Promise<{ readonly hits: readonly ResearchSearchHit[]; readonly failure: string | null }> => {
+              try {
+                return { hits: await target.search(query, RESEARCH_RESULTS_PER_QUERY), failure: null };
+              } catch (error) {
+                return { hits: [], failure: errorMessageOf(error) };
+              }
+            };
+            let hits: readonly ResearchSearchHit[] = [];
+            let reason = '零命中';
+            const primary = await attempt(searcher);
+            hits = primary.hits;
+            if (primary.failure !== null) reason = primary.failure;
+            if (hits.length === 0 && fallback !== null) {
+              const backup = await attempt(fallback);
+              if (backup.hits.length > 0) hits = backup.hits;
+              else if (backup.failure !== null) reason = `${reason}；备用：${backup.failure}`;
+            }
+            if (hits.length === 0) failures.push(`「${query}」：${reason}`);
+            else for (const hit of hits) collected.push({ hit, query });
+            await setResearchProgress(task.id, assertions.length, index + 1, query);
+          }
+          if (collected.length === 0) {
+            throw new ApiError(
+              502,
+              'E_RESEARCH_UNAVAILABLE',
+              `搜索服务不可达或全部断言取证失败：${failures.join('；') || '无命中'}`,
+            );
+          }
+          const queryByUrl = new Map<string, string>();
+          for (const row of collected) {
+            if (!queryByUrl.has(row.hit.url)) queryByUrl.set(row.hit.url, row.query);
+          }
+          const items = dedupeByUrl(collected.map((row) => row.hit)).map((hit, idx) => ({
+            idx,
+            query: queryByUrl.get(hit.url) ?? '',
+            title: hit.title,
+            url: hit.url,
+            snippet: hit.snippet,
+          }));
+          await store.addVerificationItems(verification.id, items);
+
+          // ③ 判定（模型步）：三态 + 引用校验，不合格重问一次。
+          const judge = await stepGateway();
+          const judgeHooks = taskModelHooks({
+            scene: 'verify_judge',
+            workId,
+            taskId: task.id,
+            model: judge.gateway.model,
+            repos,
+            logger,
+            role: 'research',
+          });
+          const judgeUser = buildVerifyJudgeUser(assertions, items);
+          let findings: ParsedVerificationFinding[] | null = null;
+          let lastFailure = '';
+          for (let attemptNo = 0; attemptNo < 2 && findings === null; attemptNo += 1) {
+            const result = await callModel(
+              judge.gateway,
+              {
+                messages: [
+                  { role: 'system', content: VERIFY_JUDGE_SYSTEM },
+                  {
+                    role: 'user',
+                    content:
+                      attemptNo === 0
+                        ? judgeUser
+                        : `${judgeUser}\n\n上一次输出不合格（${lastFailure}）。请重新判定：assertionId 只能取上面列出的 id，每条都要覆盖，verdict 三选一，sourceIdx 只能引用 0–${String(items.length - 1)}。只输出 JSON。`,
+                  },
+                ],
+                maxTokens: 4_096,
+                temperature: 0.2,
+                ...(judge.sampling === undefined ? {} : { sampling: judge.sampling }),
+              },
+              judgeHooks,
+            );
+            const parsed = parseVerificationFindings(result.text, assertions, items.length);
+            if (parsed === null) {
+              lastFailure = '输出不是合格的发现清单（断言未全覆盖 / 引用了不存在的 id 或来源序号）';
+              continue;
+            }
+            findings = parsed;
+          }
+          if (findings === null) throw new Error(`核实判定失败：${lastFailure}`);
+          await store.updateVerification(verification.id, { findings, status: 'done' });
+        }),
+      );
+      return { verificationId: verification.id, taskId: task.id };
+    },
+
+    async getVerification(workId) {
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const verification = await store.getLatestVerification(workId);
+      if (verification === null) return { verification: null };
+      const items = await store.listVerificationItems(verification.id);
+      return {
+        verification: {
+          verificationId: verification.id,
+          taskId: verification.taskId,
+          outlineId: verification.outlineId,
+          provider: verification.provider,
+          assertions: verification.assertions,
+          findings: verification.findings,
+          status: verification.status,
+          createdAt: verification.createdAt,
+          items: items.map((item) => ({
+            idx: item.idx,
+            query: item.query,
+            title: item.title,
+            url: item.url,
+            snippet: item.snippet,
+          })),
+        },
+      };
+    },
+
+    async decideVerificationFindings(verificationId, decisions) {
+      const store = requireStore();
+      if (decisions.length === 0) throw validationError('decisions 不能为空');
+      for (const decision of decisions) {
+        if (typeof decision.assertionId !== 'string' || decision.assertionId === '') {
+          throw validationError('decisions 每项的 assertionId 必须是非空字符串');
+        }
+        if (!(VERIFY_DECISIONS as readonly string[]).includes(decision.decision)) {
+          throw validationError(`decision 必须是 ${VERIFY_DECISIONS.join('/')}`);
+        }
+      }
+      const findings = await store.decideVerificationFindings(
+        verificationId,
+        decisions.map((decision) => ({
+          assertionId: decision.assertionId,
+          decision: decision.decision as VerifyDecision,
+        })),
+      );
+      return { findings };
+    },
+
+    async getResearchSuggestions(workId) {
+      const store = requireStore();
+      const work = await store.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const entities = await researchEntityNames(workId).catch(() => []);
+      return { queries: buildSuggestedQueries(entities, work.genre ?? null) };
+    },
+
     async createOutlineChange(workId, input) {
       const store = requireStore();
       const work = await store.getWork(workId);
@@ -5313,6 +5628,9 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         !(RESEARCH_PROVIDERS as readonly string[]).includes(String(patch.researchProvider))
       ) {
         throw validationError(`researchProvider 必须是 ${RESEARCH_PROVIDERS.join('/')}`);
+      }
+      if (patch.researchEnabledDefault !== undefined && typeof patch.researchEnabledDefault !== 'boolean') {
+        throw validationError('researchEnabledDefault 必须是布尔值');
       }
       const store = requireStore();
       const stored = await store.putAppSettings(patch);

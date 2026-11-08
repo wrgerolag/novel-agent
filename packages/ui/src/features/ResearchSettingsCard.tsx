@@ -18,13 +18,19 @@ export function ResearchSettingsCard(): ReactElement {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [testResult, setTestResult] = useState('');
+  // 全局默认开关（二期 B）：只作为「没有单独设置过的作品」的默认值，不是强制开。
+  const [globalDefault, setGlobalDefault] = useState(false);
 
   const load = useCallback(async (): Promise<void> => {
-    const result = await api.getResearchProviders().catch(() => null);
-    if (result !== null) {
-      setProviders(result);
-      setSelected((current) => (current === '' ? result.selected : current));
+    const [providersResult, settingsResult] = await Promise.all([
+      api.getResearchProviders().catch(() => null),
+      api.getSettings().catch(() => null),
+    ]);
+    if (providersResult !== null) {
+      setProviders(providersResult);
+      setSelected((current) => (current === '' ? providersResult.selected : current));
     }
+    if (settingsResult !== null && settingsResult['researchEnabledDefault'] === true) setGlobalDefault(true);
   }, []);
 
   useEffect(() => {
@@ -63,6 +69,20 @@ export function ResearchSettingsCard(): ReactElement {
       setTestResult(`连通正常：${String(result.hits)} 条结果，${String(result.latencyMs)}ms`);
     } catch (catchError) {
       setError(catchError instanceof ApiError ? catchError.message : '连通测试失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleGlobalDefault = async (): Promise<void> => {
+    setBusy(true);
+    setError('');
+    try {
+      await api.updateSettings({ researchEnabledDefault: !globalDefault });
+      setGlobalDefault(!globalDefault);
+      notify('全局默认已保存', !globalDefault ? '未单独设置开关的作品将默认开启查资料辅助' : '未单独设置开关的作品将默认关闭');
+    } catch (catchError) {
+      setError(catchError instanceof ApiError ? catchError.message : '全局默认保存失败');
     } finally {
       setBusy(false);
     }
@@ -123,6 +143,18 @@ export function ResearchSettingsCard(): ReactElement {
               {testResult}
             </span>
           ) : null}
+        </div>
+        <div className="field" data-testid="research-global-default">
+          <label className="row" style={{ gap: 6, alignItems: 'center' }}>
+            <input
+              type="checkbox"
+              checked={globalDefault}
+              onChange={() => void toggleGlobalDefault()}
+              disabled={busy}
+              data-testid="research-global-default-input"
+            />
+            未单独设置开关的作品，默认开启查资料辅助（全局默认值；作品页关掉后以作品为准）
+          </label>
         </div>
         {error !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p> : null}
       </div>

@@ -10,6 +10,10 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ResearchPanel } from './ResearchPanel';
+import { clearSettled, forgetInflight, inflightKey } from '../lib/inflight-task';
+
+// act 环境声明：缺了它 React 会把 act 内的状态更新当副作用警告并可能不 flush
+(globalThis as Record<string, unknown>)['IS_REACT_ACT_ENVIRONMENT'] = true;
 
 vi.mock('../context', () => ({
   useToast: () => ({ notify: vi.fn() }),
@@ -20,9 +24,12 @@ let container: HTMLElement;
 
 let researchEnabled = false;
 let batch: Record<string, unknown> | null = null;
+let suggestionQueries: string[] = [];
+let verification: Record<string, unknown> | null = null;
 const decideCalls: unknown[] = [];
 const adoptCalls: string[] = [];
 const startCalls: unknown[] = [];
+const findingDecideCalls: unknown[] = [];
 
 const now = new Date().toISOString();
 
@@ -110,6 +117,27 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     batch = { ...adoptedBatch() };
     return json({ batch: { batchId: 'rb1', status: 'adopted', brief: null, adoptedAt: now } });
   }
+  // ── 二期：建议查询 + 核实模式 ──
+  if (method === 'GET' && path === '/works/w1/research/suggestions') {
+    return json({ queries: suggestionQueries });
+  }
+  if (method === 'GET' && path === '/works/w1/research-verification') {
+    return json({ verification });
+  }
+  if (method === 'POST' && path === '/research-verifications/rv1/findings-decide') {
+    findingDecideCalls.push(body);
+    const decisions = (body?.['decisions'] ?? []) as readonly { assertionId: string; decision: string }[];
+    verification = {
+      ...(verification as Record<string, unknown>),
+      findings: ((verification as Record<string, unknown>)['findings'] as Record<string, unknown>[]).map(
+        (finding) => {
+          const hit = decisions.find((decision) => decision.assertionId === finding['assertionId']);
+          return hit === undefined ? finding : { ...finding, decision: hit.decision };
+        },
+      ),
+    };
+    return json({ findings: (verification as Record<string, unknown>)['findings'] });
+  }
   return json({ code: 'E_NOT_FOUND', data: null, message: `未模拟：${method} ${path}` }, 404);
 });
 
@@ -129,9 +157,17 @@ beforeEach(() => {
   root = createRoot(container);
   researchEnabled = false;
   batch = null;
+  suggestionQueries = [];
+  verification = null;
   decideCalls.length = 0;
   adoptCalls.length = 0;
   startCalls.length = 0;
+  findingDecideCalls.length = 0;
+  // inflight 登记是模块级单例：跨用例泄漏会让下一个用例「凭空生成中」（按钮全 disabled）
+  for (const key of [inflightKey('outline-research', 'w1', 'batch'), inflightKey('outline-verify', 'w1', 'batch')]) {
+    forgetInflight(key);
+    clearSettled(key);
+  }
   vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
 });
 
@@ -225,5 +261,63 @@ describe('ResearchPanel（FR-24）', () => {
       await Promise.resolve();
     });
     expect(adoptCalls).toEqual(['rb1']);
+  });
+
+  it('设定建议（二期）：chips 点击并入手写查询词', async () => {
+    researchEnabled = true;
+    suggestionQueries = ['唐代坊市', '长安城'];
+    await render();
+    const chipAt = (index: number): HTMLButtonElement | null =>
+      container.querySelectorAll<HTMLButtonElement>('[data-testid="research-suggestions"] button')[index] ?? null;
+    expect(chipAt(0)).not.toBeNull();
+    await act(async () => {
+      chipAt(0)!.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      chipAt(1)!.click();
+      await Promise.resolve();
+    });
+    const input = container.querySelector<HTMLInputElement>('[data-testid="research-handwritten"]');
+    expect(input!.value).toBe('唐代坊市，长安城');
+  });
+
+  it('核实发现（二期）：逐条裁决 apply 并回显已选态', async () => {
+    researchEnabled = true;
+    verification = {
+      verificationId: 'rv1',
+      taskId: null,
+      outlineId: null,
+      provider: 'bing-html',
+      status: 'done',
+      createdAt: now,
+      assertions: [{ id: 'a0', text: '唐代长安城实行坊市分离' }],
+      findings: [
+        { assertionId: 'a0', verdict: 'inconsistent', evidence: '摘要称晚唐夜禁松动', sourceIdx: [0], decision: null },
+      ],
+      items: [{ idx: 0, query: '唐代坊市', title: '唐两京坊考', url: 'https://example.com/v', snippet: '坊市…' }],
+    };
+    await render();
+    expect(container.textContent).toContain('唐代长安城实行坊市分离');
+    expect(container.textContent).toContain('不一致');
+    const applyButton = container.querySelector<HTMLButtonElement>('[data-testid="verify-decide-a0-apply"]');
+    expect(applyButton).not.toBeNull();
+    await act(async () => {
+      applyButton!.click();
+      await Promise.resolve();
+    });
+    expect(findingDecideCalls).toHaveLength(1);
+    expect((findingDecideCalls[0] as { decisions: readonly { assertionId: string; decision: string }[] }).decisions).toEqual([
+      { assertionId: 'a0', decision: 'apply' },
+    ]);
+    // 乐观回显：apply 按钮变主色（已选）
+    const after = container.querySelector<HTMLButtonElement>('[data-testid="verify-decide-a0-apply"]');
+    expect(after?.className).toContain('primary');
+  });
+
+  it('核实入口文案：明示不会自动改大纲', async () => {
+    researchEnabled = true;
+    await render();
+    expect(container.querySelector('[data-testid="verify-section"]')?.textContent).toContain('不会自动改大纲');
   });
 });

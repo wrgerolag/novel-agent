@@ -1393,6 +1393,28 @@ export interface ResearchProvidersView {
   }[];
 }
 
+/** 核实发现视图（FR-24.1）：verdict 三态；decision 是作者裁决（null=未处理）。 */
+export interface VerificationFindingView {
+  readonly assertionId: string;
+  readonly verdict: 'consistent' | 'inconsistent' | 'unclear';
+  readonly evidence: string;
+  readonly sourceIdx: readonly number[];
+  readonly decision: 'apply' | 'ignore' | 'waive' | null;
+}
+
+/** 核实批视图：断言 + 发现 + 取证来源。 */
+export interface VerificationView {
+  readonly verificationId: string;
+  readonly taskId: string | null;
+  readonly outlineId: string | null;
+  readonly provider: string;
+  readonly status: 'running' | 'done';
+  readonly createdAt: string;
+  readonly assertions: readonly { readonly id: string; readonly text: string; readonly chapterNo?: number }[];
+  readonly findings: readonly VerificationFindingView[] | null;
+  readonly items: readonly { readonly idx: number; readonly query: string; readonly title: string; readonly url: string; readonly snippet: string }[];
+}
+
 function query(params: Record<string, string | number | boolean | undefined>): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -2305,6 +2327,26 @@ export const api = {
       provider: input.provider,
       ...(input.key === undefined || input.key === '' ? {} : { key: input.key }),
     });
+  },
+
+  // ── 大纲核实（FR-24.1 二期；#81–#83）+ 建议查询（#84） ─────────────────
+  /** 触发核实（202）：已确认章纲 → 抽断言 → 搜索取证 → 三态判定；裁决纯标记不自动改纲。 */
+  startVerification(workId: string): Promise<{ verificationId: string; taskId: string }> {
+    return request('POST', `/works/${workId}/research-verification`, {});
+  },
+  getVerification(workId: string): Promise<{ verification: VerificationView | null }> {
+    return request('GET', `/works/${workId}/research-verification`);
+  },
+  /** 逐条 apply/ignore/waive；assertionId 不属于本批时服务端整批 409 零副作用。 */
+  decideVerificationFindings(
+    verificationId: string,
+    decisions: readonly { assertionId: string; decision: 'apply' | 'ignore' | 'waive' }[],
+  ): Promise<{ findings: readonly VerificationFindingView[] }> {
+    return request('POST', `/research-verifications/${verificationId}/findings-decide`, { decisions });
+  },
+  /** bible 自动建议查询（实体名 + 题材词）；没有圣经时为空数组。 */
+  getResearchSuggestions(workId: string): Promise<{ queries: readonly string[] }> {
+    return request('GET', `/works/${workId}/research/suggestions`);
   },
 
   /** 备份账本列表（含 daily / manual / pre_upgrade / pre_delete）。 */

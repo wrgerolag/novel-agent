@@ -32,14 +32,14 @@ describe('withTestDb 隔离', () => {
     expect(proof.rows[0]?.port).toBe(5433);
   });
 
-  it('迁移 63 张表（62 业务 + 账本），新增表由 reset 自动纳入', async () => {
+  it('迁移 65 张表（64 业务 + 账本），新增表由 reset 自动纳入', async () => {
     const tables = await testDb.pool.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'",
     );
-    expect(tables.rows[0]?.n).toBe(63);
+    expect(tables.rows[0]?.n).toBe(65);
     // 只核总数会漏掉"少了一张表又多了别的表"；新增的那张点名一次
     const research = await testDb.pool.query<{ n: number }>(
-      "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'research_batches'",
+      "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'research_verifications'",
     );
     expect(research.rows[0]?.n).toBe(1);
   });

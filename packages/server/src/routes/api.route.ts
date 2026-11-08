@@ -924,6 +924,32 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     return send(reply, request, await runtime.adoptResearch(params(request).id ?? ''));
   });
 
+  // ── 大纲核实（FR-24.1 二期；#81–#83）+ 建议查询（#84） ─────────────────
+  app.post('/works/:id/research-verification', async (request, reply) => {
+    return send(reply, request, await runtime.startVerification(params(request).id ?? ''), 202);
+  });
+
+  app.get('/works/:id/research-verification', async (request, reply) => {
+    return send(reply, request, await runtime.getVerification(params(request).id ?? ''));
+  });
+
+  app.post('/research-verifications/:id/findings-decide', async (request, reply) => {
+    const body = bodyOf(request);
+    if (!Array.isArray(body.decisions) || body.decisions.length === 0) {
+      throw validationError('decisions 必须是非空数组');
+    }
+    const decisions = body.decisions.map((entry) => {
+      const row = (typeof entry === 'object' && entry !== null ? entry : {}) as Record<string, unknown>;
+      return { assertionId: String(row.assertionId ?? ''), decision: String(row.decision ?? '') };
+    });
+    return send(reply, request, await runtime.decideVerificationFindings(params(request).id ?? '', decisions));
+  });
+
+  // bible 自动建议查询（二期）：实体名 + 题材词，UI 点选并入手写查询
+  app.get('/works/:id/research/suggestions', async (request, reply) => {
+    return send(reply, request, await runtime.getResearchSuggestions(params(request).id ?? ''));
+  });
+
   // ── 大纲修订（同层级按建议修改并细化；结果仍是候选，采用后才落草稿） ──────
   app.post('/outlines/:id/refine', async (request, reply) => {
     const body = bodyOf(request);

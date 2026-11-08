@@ -334,6 +334,8 @@ export const TASK_CAPABILITIES: Readonly<Record<string, TaskCapability>> = {
   fusion_plan_generate: { pause: false, cancel: true, resume: false, unitLabel: '份' },
   // 大纲查资料（FR-24）：逐条查询串行跑，取消在查询之间生效；无检查点，不能续跑
   outline_research: { pause: false, cancel: true, resume: false, unitLabel: '条查询' },
+  // 大纲核实（FR-24.1 二期）：抽断言 → 搜索取证 → 判一致/不一致/存疑；单位按断言条数
+  outline_verify: { pause: false, cancel: true, resume: false, unitLabel: '条断言' },
   memory_refresh: { pause: false, cancel: false, resume: false, unitLabel: '次' },
   fullbook_audit: { pause: false, cancel: false, resume: false, unitLabel: '章' },
   consistency_check: { pause: false, cancel: false, resume: false, unitLabel: '章' },
@@ -819,6 +821,51 @@ export interface ResearchTopic {
 /** 蒸馏后的查资料简报（存 research_batches.brief_json）。 */
 export interface ResearchBrief {
   readonly topics: readonly ResearchTopic[];
+}
+
+// ── 大纲核实模式（FR-24.1 二期） ──────────────────────────────────────────
+
+/** 一次核实的断言上限：章纲里可核实的现实细节有限，多了蒸馏质量也会掉。 */
+export const VERIFICATION_ASSERTIONS_MAX = 12;
+
+/** 断言文本上限（字符），与单条查询同口径——断言文本直接用作搜索查询。 */
+export const VERIFICATION_ASSERTION_MAX_CHARS = 60;
+
+/** 模型对断言的核实判定。 */
+export const VERIFY_VERDICTS = ['consistent', 'inconsistent', 'unclear'] as const;
+export type VerifyVerdict = (typeof VERIFY_VERDICTS)[number];
+
+/** 作者对发现的三种裁决：apply=记为待改参考；ignore=不采信；waive=声明此处有意虚构。 */
+export const VERIFY_DECISIONS = ['apply', 'ignore', 'waive'] as const;
+export type VerifyDecision = (typeof VERIFY_DECISIONS)[number];
+
+/** 从章纲抽出的一条现实断言（id 由服务端按顺序编 a0..aN，模型不给 id）。 */
+export interface VerificationAssertion {
+  readonly id: string;
+  readonly text: string;
+  /** 断言出自哪一章（可空：章纲没有对应章号时）。 */
+  readonly chapterNo?: number;
+}
+
+/** 模型给出的一条核实发现；decision 由作者裁决后写回。 */
+export interface VerificationFinding {
+  readonly assertionId: string;
+  readonly verdict: VerifyVerdict;
+  /** 判定依据（蒸馏措辞，不得照抄摘要原文）。 */
+  readonly evidence: string;
+  /** 取证来源下标（0 基，指向 verification_items 顺序）。 */
+  readonly sourceIdx: readonly number[];
+  /** 作者裁决：null=未处理。 */
+  readonly decision?: VerifyDecision | null;
+}
+
+/** 一条核实取证来源（存 verification_items）。 */
+export interface VerificationItem {
+  readonly idx: number;
+  readonly query: string;
+  readonly title: string;
+  readonly url: string;
+  readonly snippet: string;
 }
 
 /**

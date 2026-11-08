@@ -6,11 +6,16 @@ import {
   buildBrief,
   buildDistillUser,
   buildQueryDerivationUser,
+  buildSuggestedQueries,
+  buildVerifyExtractUser,
+  buildVerifyJudgeUser,
   capResearchBlock,
   dedupeByUrl,
   mergeResearchQueries,
   parseResearchBrief,
   parseResearchQueries,
+  parseVerificationAssertions,
+  parseVerificationFindings,
   renderResearchBrief,
   researchFingerprint,
   sanitizeQuery,
@@ -178,5 +183,88 @@ describe('提示词构造', () => {
     const user = buildDistillUser([{ idx: 0, title: 'T', url: 'https://x', snippet: '摘要' }]);
     expect(user).toContain('[0] 《T》 https://x');
     expect(user).toContain('摘要');
+  });
+});
+
+describe('大纲核实（FR-24.1）', () => {
+  const assertions = [
+    { id: 'a0', text: '唐代长安城实行坊市分离' },
+    { id: 'a1', text: '宋代已有交子纸币' },
+  ];
+  const items = [
+    { idx: 0, title: 'T1', url: 'https://x/1', snippet: '坊市分离…' },
+    { idx: 1, title: 'T2', url: 'https://x/2', snippet: '交子出现于北宋…' },
+  ];
+
+  it('断言解析：sanitize、重编号 a0..aN、限 12 条', () => {
+    const parsed = parseVerificationAssertions(
+      '```json\n{"assertions":["唐代长安城实行坊市分离","","宋代已有交子纸币"]}\n```',
+    );
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toEqual({ id: 'a0', text: '唐代长安城实行坊市分离' });
+    expect(parsed[1]?.id).toBe('a1');
+    expect(parseVerificationAssertions('不是 JSON')).toEqual([]);
+  });
+
+  it('发现解析：id/verdict/来源序号全部合法才通过', () => {
+    const good = JSON.stringify({
+      findings: [
+        { assertionId: 'a0', verdict: 'consistent', evidence: '摘要支持坊市分离', sourceIdx: [0] },
+        { assertionId: 'a1', verdict: 'unclear', evidence: '摘要未覆盖', sourceIdx: [0, 1] },
+      ],
+    });
+    expect(parseVerificationFindings(good, assertions, items.length)).not.toBeNull();
+
+    // 引用不存在的断言 id → null
+    expect(
+      parseVerificationFindings(
+        JSON.stringify({ findings: [{ assertionId: 'a9', verdict: 'consistent', evidence: 'x', sourceIdx: [0] }] }),
+        assertions,
+        items.length,
+      ),
+    ).toBeNull();
+    // 引用越界来源序号 → null
+    expect(
+      parseVerificationFindings(
+        JSON.stringify({ findings: [{ assertionId: 'a0', verdict: 'consistent', evidence: 'x', sourceIdx: [5] }] }),
+        assertions,
+        items.length,
+      ),
+    ).toBeNull();
+    // verdict 非法 → null；缺 evidence → null
+    expect(
+      parseVerificationFindings(
+        JSON.stringify({ findings: [{ assertionId: 'a0', verdict: 'true', evidence: 'x', sourceIdx: [0] }] }),
+        assertions,
+        items.length,
+      ),
+    ).toBeNull();
+    expect(
+      parseVerificationFindings(
+        JSON.stringify({ findings: [{ assertionId: 'a0', verdict: 'consistent', evidence: '', sourceIdx: [0] }] }),
+        assertions,
+        items.length,
+      ),
+    ).toBeNull();
+    // 没覆盖全部断言 → null（缺一条就静默少核一条）
+    expect(
+      parseVerificationFindings(
+        JSON.stringify({ findings: [{ assertionId: 'a0', verdict: 'consistent', evidence: 'x', sourceIdx: [0] }] }),
+        assertions,
+        items.length,
+      ),
+    ).toBeNull();
+  });
+
+  it('buildVerifyJudgeUser 编号断言与摘要；buildVerifyExtractUser 带章纲', () => {
+    const judgeUser = buildVerifyJudgeUser(assertions, items);
+    expect(judgeUser).toContain('a0: 唐代长安城实行坊市分离');
+    expect(judgeUser).toContain('[1] 《T2》 https://x/2');
+    expect(buildVerifyExtractUser('第1章 汴京档案')).toContain('第1章 汴京档案');
+  });
+
+  it('bible 建议查询：题材优先、实体补足、去重、上限 8', () => {
+    expect(buildSuggestedQueries(['汴京', '档案员', '汴京'], '悬疑')).toEqual(['悬疑', '汴京', '档案员']);
+    expect(buildSuggestedQueries([], null)).toEqual([]);
   });
 });

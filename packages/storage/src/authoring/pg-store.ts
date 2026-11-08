@@ -71,6 +71,12 @@ import type {
   ResearchProviderRecord,
   CreateResearchBatchInput,
   UpdateResearchBatchInput,
+  CreateVerificationInput,
+  UpdateVerificationInput,
+  VerificationFindingRecord,
+  VerificationItemInput,
+  VerificationItemRecord,
+  VerificationRecord,
   SequelSourceRecord,
   UpdateMaterialInput,
   UpdateFusionPlanInput,
@@ -89,6 +95,13 @@ import {
   REF_PROFILE_TITLE_SLOTS,
 } from './types';
 import type { ResearchBrief } from '@novel/shared-types';
+import {
+  VERIFY_DECISIONS,
+  VERIFY_VERDICTS,
+  type VerificationAssertion,
+  type VerifyDecision,
+  type VerifyVerdict,
+} from '@novel/shared-types';
 
 interface Queryable {
   query<R extends Record<string, unknown> = Record<string, unknown>>(
@@ -1197,6 +1210,105 @@ const toResearchItem = (row: ResearchItemRow): ResearchItemRecord => ({
   kept: row.kept,
   createdAt: row.created_at,
 });
+
+// ── 大纲核实（FR-24.1；迁移 0054）─────────────────────────────────────
+
+interface VerificationRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  task_id: string | null;
+  outline_id: string | null;
+  provider: string;
+  assertions_json: unknown;
+  findings_json: unknown;
+  status: 'running' | 'done';
+  created_at: Date;
+  updated_at: Date;
+}
+
+interface VerificationItemRow extends Record<string, unknown> {
+  id: string;
+  verification_id: string;
+  idx: number;
+  query: string;
+  title: string;
+  url: string;
+  snippet: string;
+  created_at: Date;
+}
+
+/** jsonb → 断言数组；形状由写入前纯函数保证，这里只防脏行（缺 id/text 的条目剔除）。 */
+function toVerificationAssertions(value: unknown): VerificationAssertion[] {
+  if (!Array.isArray(value)) return [];
+  const out: VerificationAssertion[] = [];
+  for (const raw of value) {
+    if (typeof raw !== 'object' || raw === null) continue;
+    const row = raw as Record<string, unknown>;
+    const id = typeof row['id'] === 'string' ? row['id'] : '';
+    const text = typeof row['text'] === 'string' ? row['text'] : '';
+    if (id === '' || text === '') continue;
+    out.push({
+      id,
+      text,
+      ...(typeof row['chapterNo'] === 'number' ? { chapterNo: row['chapterNo'] } : {}),
+    });
+  }
+  return out;
+}
+
+/** jsonb → 发现数组；verdict/decision 非法值的条目剔除（不炸界面）。 */
+function toVerificationFindings(value: unknown): VerificationFindingRecord[] | null {
+  if (!Array.isArray(value)) return null;
+  const out: VerificationFindingRecord[] = [];
+  for (const raw of value) {
+    if (typeof raw !== 'object' || raw === null) continue;
+    const row = raw as Record<string, unknown>;
+    const assertionId = typeof row['assertionId'] === 'string' ? row['assertionId'] : '';
+    const verdict = row['verdict'];
+    const evidence = typeof row['evidence'] === 'string' ? row['evidence'] : '';
+    if (assertionId === '' || evidence === '') continue;
+    if (typeof verdict !== 'string' || !(VERIFY_VERDICTS as readonly string[]).includes(verdict)) continue;
+    const decision = row['decision'];
+    out.push({
+      assertionId,
+      verdict: verdict as VerifyVerdict,
+      evidence,
+      sourceIdx: Array.isArray(row['sourceIdx'])
+        ? row['sourceIdx'].filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0)
+        : [],
+      decision:
+        typeof decision === 'string' && (VERIFY_DECISIONS as readonly string[]).includes(decision)
+          ? (decision as VerifyDecision)
+          : null,
+    });
+  }
+  return out;
+}
+
+const toVerification = (row: VerificationRow): VerificationRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  taskId: row.task_id,
+  outlineId: row.outline_id,
+  provider: row.provider,
+  assertions: toVerificationAssertions(row.assertions_json),
+  findings: toVerificationFindings(row.findings_json),
+  status: row.status,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+const toVerificationItem = (row: VerificationItemRow): VerificationItemRecord => ({
+  id: row.id,
+  verificationId: row.verification_id,
+  idx: row.idx,
+  query: row.query,
+  title: row.title,
+  url: row.url,
+  snippet: row.snippet,
+  createdAt: row.created_at,
+});
+
 
 /**
  * 安全视图：**绝不回 key_cipher**。hasKey 由 key_last4 推出——与 model_configs 同纪律：
@@ -4092,6 +4204,145 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
         ],
       );
       return toResearchProvider(result.rows[0] as ResearchProviderRow);
+    },
+
+    // ── 大纲核实（FR-24.1；迁移 0054）─────────────────────────────────
+
+    async createVerification(input: CreateVerificationInput) {
+      const result = await pool.query<VerificationRow>(
+        `INSERT INTO research_verifications (work_id, provider, outline_id, task_id)
+         VALUES ($1, $2, $3::uuid, $4::uuid)
+         RETURNING *`,
+        [input.workId, input.provider, input.outlineId ?? null, input.taskId ?? null],
+      );
+      return toVerification(result.rows[0] as VerificationRow);
+    },
+
+    async getVerification(id) {
+      const result = await pool.query<VerificationRow>(
+        'SELECT * FROM research_verifications WHERE id = $1',
+        [id],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toVerification(row);
+    },
+
+    async getLatestVerification(workId) {
+      const result = await pool.query<VerificationRow>(
+        `SELECT * FROM research_verifications
+          WHERE work_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1`,
+        [workId],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toVerification(row);
+    },
+
+    async updateVerification(id, input: UpdateVerificationInput) {
+      const hasAssertions = Object.prototype.hasOwnProperty.call(input, 'assertions');
+      const hasFindings = Object.prototype.hasOwnProperty.call(input, 'findings');
+      const hasStatus = Object.prototype.hasOwnProperty.call(input, 'status');
+      const hasTask = Object.prototype.hasOwnProperty.call(input, 'taskId');
+      const result = await pool.query<VerificationRow>(
+        `UPDATE research_verifications
+            SET assertions_json = CASE WHEN $2::boolean THEN $3::jsonb ELSE assertions_json END,
+                findings_json = CASE WHEN $4::boolean THEN $5::jsonb ELSE findings_json END,
+                status = CASE WHEN $6::boolean THEN $7 ELSE status END,
+                task_id = CASE WHEN $8::boolean THEN $9::uuid ELSE task_id END,
+                updated_at = now()
+          WHERE id = $1
+          RETURNING *`,
+        [
+          id,
+          hasAssertions,
+          JSON.stringify(input.assertions ?? []),
+          hasFindings,
+          JSON.stringify(input.findings ?? null),
+          hasStatus,
+          input.status ?? 'running',
+          hasTask,
+          input.taskId ?? null,
+        ],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('research_verifications', `核实批 ${id} 不存在`);
+      return toVerification(row);
+    },
+
+    async addVerificationItems(verificationId, items: readonly VerificationItemInput[]) {
+      return inTransaction(pool, async (client) => {
+        const verification = await client.query<{ id: string }>(
+          'SELECT id FROM research_verifications WHERE id = $1 FOR UPDATE',
+          [verificationId],
+        );
+        if (verification.rows[0] === undefined) {
+          throw new StateConflictError('research_verifications', `核实批 ${verificationId} 不存在`);
+        }
+        for (const item of items) {
+          await client.query(
+            `INSERT INTO verification_items (verification_id, idx, query, title, url, snippet)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [verificationId, item.idx, item.query, item.title, item.url, item.snippet],
+          );
+        }
+        const result = await client.query<VerificationItemRow>(
+          'SELECT * FROM verification_items WHERE verification_id = $1 ORDER BY idx',
+          [verificationId],
+        );
+        return result.rows.map(toVerificationItem);
+      });
+    },
+
+    async listVerificationItems(verificationId) {
+      const result = await pool.query<VerificationItemRow>(
+        'SELECT * FROM verification_items WHERE verification_id = $1 ORDER BY idx',
+        [verificationId],
+      );
+      return result.rows.map(toVerificationItem);
+    },
+
+    async decideVerificationFindings(verificationId, decisions) {
+      return inTransaction(pool, async (client) => {
+        const verification = await client.query<VerificationRow>(
+          'SELECT * FROM research_verifications WHERE id = $1 FOR UPDATE',
+          [verificationId],
+        );
+        const row = verification.rows[0];
+        if (row === undefined) {
+          throw new StateConflictError('research_verifications', `核实批 ${verificationId} 不存在`);
+        }
+        const findings = toVerificationFindings(row.findings_json);
+        if (findings === null) {
+          throw new StateConflictError(
+            'research_verifications',
+            '核实还没完成（没有发现清单），不能裁决',
+          );
+        }
+        // 全有或全无：任一 assertionId 不在 findings 里 → 整批拒绝零副作用。
+        const byId = new Map(findings.map((finding) => [finding.assertionId, finding]));
+        for (const decision of decisions) {
+          if (!byId.has(decision.assertionId)) {
+            throw new StateConflictError(
+              'research_verifications',
+              `发现 ${decision.assertionId} 不属于本次核实，全部裁决未保存`,
+            );
+          }
+          if (!(VERIFY_DECISIONS as readonly string[]).includes(decision.decision)) {
+            throw new StateConflictError(
+              'research_verifications',
+              `裁决必须是 ${VERIFY_DECISIONS.join('/')}，全部裁决未保存`,
+            );
+          }
+        }
+        const updated = findings.map((finding) => {
+          const hit = decisions.find((decision) => decision.assertionId === finding.assertionId);
+          return hit === undefined ? finding : { ...finding, decision: hit.decision };
+        });
+        await client.query(
+          `UPDATE research_verifications SET findings_json = $2::jsonb, updated_at = now() WHERE id = $1`,
+          [verificationId, JSON.stringify(updated)],
+        );
+        return updated;
+      });
     },
 
     async createOutlineChange(input: CreateOutlineChangeInput) {

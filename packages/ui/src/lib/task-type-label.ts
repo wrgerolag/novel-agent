@@ -22,6 +22,7 @@ const TASK_TYPE_LABELS: Readonly<Record<string, string>> = {
   outline_fill_gaps: '章纲补缺',
   outline_refine_generate: '大纲修订',
   outline_research: '大纲查资料',
+  outline_verify: '大纲核实',
   prompt_ab: '提示词 A/B',
   ref_parse: '参考书解析',
   sequel_analyze: '续写分析',
