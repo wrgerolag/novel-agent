@@ -2,16 +2,18 @@
  * S1-UI-01 应用壳：hash 路由 + 左侧导航 + ⌘K 命令面板 + Toast 容器。
  *
  * 8 个演示页面（作品库/档案/大纲/工作台/统计/导入导出/设置/组件库）与
- * 12 个组件示例页；不 import 任何后端包（架构 §3.2 规则①）。
+ * 13 个组件示例页；不 import 任何后端包（架构 §3.2 规则①）。
  */
 'use strict';
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import './styles/global.css';
+import { api } from './api/client';
 import { Button, type ToastMessage } from './components';
 import { AppProviders, type PageCommand } from './context';
 import { CommandPalette, type PaletteCommand } from './features/CommandPalette';
 import { TaskCenterDrawer } from './features/TaskCenterDrawer';
+import { useTaskCompletionNotify } from './features/use-task-completion-notify';
 import { desktopShell } from './lib/desktop-shell';
 import { NAV_PAGES, parseRoute, routeFor, titleFor } from './navigation';
 import { ArchivePage, OutlinePage } from './pages/ArchiveOutlinePages';
@@ -20,6 +22,7 @@ import { ComponentsPage, ComponentDemoPage } from './pages/ComponentsPages';
 import { ImportPage } from './pages/ImportPage';
 import { LibraryPage } from './pages/LibraryPage';
 import { ReadingPage } from './pages/ReadingPage';
+import { ExtendPage } from './pages/ExtendPage';
 import { MaterialsPage } from './pages/MaterialsPage';
 import { NewWorkWizardPage } from './pages/NewWorkWizardPage';
 import { ReferenceLibraryPage } from './pages/ReferenceLibraryPage';
@@ -27,6 +30,7 @@ import { SettingsPage } from './pages/SettingsPage';
 import { TransferPage } from './pages/SettingsTransferPages';
 import { StatsPage } from './pages/WorkspaceStatsPages';
 import { WorkspacePage } from './pages/WorkspacePage';
+import { isLiveTaskStatus } from '@novel/shared-types';
 import type { AppRoute } from './navigation';
 
 function currentRoute(): AppRoute {
@@ -86,10 +90,49 @@ export default function App(): ReactElement {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
+  // 长任务在后台跑完要有全局告知，作者不该为此守着任务中心抽屉。
+  useTaskCompletionNotify(localStorage.getItem('novel:lastWorkId') ?? '', notify);
+
+  // 全局任务角标（B2）：离开工作台也能看到「有任务在跑」，点击直达任务中心。
+  // 只在有 lastWorkId 时轮询；静默失败（未启动服务时角标消失即可，不弹错）。
+  const [runningTasks, setRunningTasks] = useState<number | null>(null);
+  useEffect(() => {
+    const workId = localStorage.getItem('novel:lastWorkId') ?? '';
+    if (workId === '') {
+      setRunningTasks(null);
+      return;
+    }
+    let alive = true;
+    const tick = async (): Promise<void> => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const result = await api.listTasks(workId);
+        if (!alive) return;
+        const running = result.items.filter((task) => isLiveTaskStatus(task.status)).length;
+        setRunningTasks(running === 0 ? null : running);
+      } catch {
+        if (alive) setRunningTasks(null);
+      }
+    };
+    void tick();
+    const timer = window.setInterval(() => { void tick(); }, 6000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [route]);
+
   useEffect(() => {
     document.title = `${titleFor(route)} · 小说创作智能体`;
     document.documentElement.lang = 'zh-CN';
   }, [route]);
+
+  // 夜间纸（B2）：主题存 localStorage，设置页可切，刷新后保持。
+  useEffect(() => {
+    if (localStorage.getItem('novel:theme') === 'night') {
+      document.documentElement.dataset.theme = 'night';
+    }
+  }, []);
 
   const navigate = useCallback((page: string): void => {
     window.location.hash = routeFor(page);
@@ -162,6 +205,9 @@ export default function App(): ReactElement {
     if (route.page === 'works' && route.segments[1] === 'read') {
       return <ReadingPage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;
     }
+    if (route.page === 'works' && route.segments[1] === 'extend') {
+      return <ExtendPage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;
+    }
     if (route.page === 'materials') {
       return <MaterialsPage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;
     }
@@ -215,6 +261,8 @@ export default function App(): ReactElement {
                 key={page.id}
                 className="rail-btn"
                 href={routeFor(page.id)}
+                aria-label={page.label}
+                title={page.label}
                 aria-current={route.page === page.id ? 'page' : undefined}
               >
                 <span className="rail-icon" aria-hidden="true">{page.icon}</span>
@@ -229,19 +277,31 @@ export default function App(): ReactElement {
           <header className="topbar">
             <div className="topbar__title">{titleFor(route)}</div>
             <div className="topbar__hint">
+              {runningTasks === null ? null : (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setTaskCenterOpen(true)}
+                  aria-label={`${String(runningTasks)} 个任务进行中，打开任务中心`}
+                  data-testid="global-task-chip"
+                >
+                  <span className="task-chip" aria-hidden="true">●</span>
+                  <span className="topbar-btn-label">任务 {String(runningTasks)}</span>
+                </Button>
+              )}
               <Button size="sm" variant="ghost" onClick={() => setTaskCenterOpen(true)} aria-label="打开任务中心">
-                任务中心
+                <span className="topbar-btn-label">任务中心</span>
               </Button>
               <Button size="sm" variant="ghost" onClick={openPalette} aria-label="打开命令面板（Ctrl+K）">
-                命令面板 <span className="kbd" aria-hidden="true">Ctrl K</span>
+                <span className="topbar-btn-label">命令面板</span> <span className="kbd" aria-hidden="true">Ctrl K</span>
               </Button>
               {shell !== null && (
                 <>
-                  <Button size="sm" variant="ghost" onClick={shell.closeWindow} title="按设置里的关闭偏好执行（默认收回托盘并停止本地服务，数据库不受影响）">
-                    关闭
+                  <Button size="sm" variant="ghost" onClick={shell.closeWindow} aria-label="关闭" title="按设置里的关闭偏好执行（默认收回托盘并停止本地服务，数据库不受影响）">
+                    <span className="topbar-btn-label">关闭</span>
                   </Button>
-                  <Button size="sm" variant="ghost" onClick={shell.quitApp} title="完全退出应用">
-                    退出
+                  <Button size="sm" variant="ghost" onClick={shell.quitApp} aria-label="退出" title="完全退出应用">
+                    <span className="topbar-btn-label">退出</span>
                   </Button>
                 </>
               )}

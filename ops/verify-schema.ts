@@ -33,8 +33,13 @@ interface CheckResult {
   readonly detail: string;
 }
 
-/** 表数口径：57 张业务表 + `schema_migrations` 账本（0024 增 `work_refs`，0032 增 `outline_candidate_batches`）。 */
-const EXPECTED_TABLES = 58;
+/**
+ * 表数口径：62 张业务表 + `schema_migrations` 账本。
+ * 历史增量：0024 增 `work_refs`、0032 增 `outline_candidate_batches`、
+ * 0048 增 `fusion_plans`、0052 增 `ref_profiles`（书籍画像推荐层）、
+ * 0053 增 `research_batches` / `research_items` / `research_providers`（大纲查资料）。
+ */
+const EXPECTED_TABLES = 63;
 
 const results: CheckResult[] = [];
 function record(id: string, name: string, pass: boolean, detail: string): void {
@@ -145,9 +150,9 @@ async function main(): Promise<void> {
         `（口径：§5.4-3 一条文件一件事 → 账本行数 = 迁移文件数；变更边界最小、定位最快）`,
     );
 
-    // ── ② 表数（54 业务表 + schema_migrations 账本）──
+    // ── ② 表数（62 业务表 + schema_migrations 账本）──
     const tables = await countTables(pool);
-    record('②', `表数 = ${EXPECTED_TABLES}（57 业务表 + schema_migrations）`, tables === EXPECTED_TABLES, `information_schema 计数=${tables}（已排除 __drizzle_migrations）`);
+    record('②', `表数 = ${EXPECTED_TABLES}（62 业务表 + schema_migrations）`, tables === EXPECTED_TABLES, `information_schema 计数=${tables}（已排除 __drizzle_migrations）`);
 
     // ── ③ 索引逐条比对 ──
     const hnsw = await indexDef(pool, 'chunk_vec_hnsw');

@@ -9,6 +9,7 @@ import {
   DiffView,
   Drawer,
   Panel,
+  Progress,
   Rule,
   Skeleton,
   StatStrip,
@@ -32,6 +33,7 @@ const DESCRIPTIONS: Record<string, string> = {
   Tabs: '页签，方向键切换并维护 ARIA 关系。',
   VirtualList: '固定行高虚拟滚动，2000 章不卡。',
   DiffView: '并排差异，原文/修订双列。',
+  Progress: '唯一进度条：≤40 单位画章格，再多自动降级细条。',
 };
 
 export function ComponentsPage(): ReactElement {
@@ -41,7 +43,7 @@ export function ComponentsPage(): ReactElement {
         <div>
           <div className="kicker">COMPONENTS</div>
           <h1>组件库</h1>
-          <p>12 个基础组件各有独立示例页；所有颜色来自原型 token。</p>
+          <p>13 个基础组件各有独立示例页；所有颜色来自原型 token。</p>
         </div>
       </header>
       <div className="component-grid">
@@ -129,7 +131,7 @@ export function ComponentDemoPage({ slug }: { readonly slug: string }): ReactEle
           onClose={() => setDialogOpen(false)}
           footer={<><Button variant="ghost" onClick={() => setDialogOpen(false)}>取消</Button><Button variant="danger" onClick={() => { setDialogOpen(false); notify('已取消'); }}>确认</Button></>}
         >
-          <p>删除前会自动备份；这是 Dialog 的焦点圈定示例。</p>
+          <p>危险操作要二次确认；这是 Dialog 的焦点圈定示例。</p>
         </Dialog>
       </>
     ),
@@ -159,6 +161,26 @@ export function ComponentDemoPage({ slug }: { readonly slug: string }): ReactEle
         label="2000 章虚拟列表"
         renderItem={(item) => item}
       />
+    ),
+    Progress: (
+      <div className="stack">
+        <DemoSection label="章格（≤40 单位）：执行中 · 已暂停 · 已完成">
+          <div className="stack" style={{ gap: 12 }}>
+            <Progress value={14} max={20} active label="批量生成进度" valueText="14/20 章，执行中" />
+            <Progress value={68} max={200} tone="amber" label="档案抽取进度" valueText="68/200 章，已暂停" />
+            <Progress value={12} max={12} tone="green" label="巡检进度" valueText="12/12 章，已完成" />
+          </div>
+        </DemoSection>
+        <DemoSection label="细条（>40 单位自动降级）与未知总量">
+          <div className="stack" style={{ gap: 12 }}>
+            <Progress value={68} max={200} label="参考书重新解析进度" valueText="68/200 章" />
+            <Progress value={0} max={0} label="大纲生成进度" />
+          </div>
+        </DemoSection>
+        <DemoSection label="小号（顶栏/专注条）">
+          <Progress value={7} max={10} size="sm" variant="line" label="本章字数进度" valueText="7/10 千字" />
+        </DemoSection>
+      </div>
     ),
     DiffView: (
       <DiffView

@@ -1,7 +1,7 @@
 /**
  * 作品状态机（PRD §9.2 逐条落地）。
  *
- * | 草稿 | 新建 | 上传参考书/编辑/删除 | 规划中 / 已归档 |
+ * | 草稿 | 新建 | 上传参考书/编辑/删除 | 规划中（档案确认）/ 创作中（跳过档案直接确认章纲，FR-02 规则 9）/ 已归档 |
  * | 规划中 | 档案生成完成 | 提需求/大纲/回退 | 创作中 / 草稿 |
  * | 创作中 | 章纲确认 | 生成/暂停/改纲/回退/导出 | 已完成 / 规划中 / 已归档 |
  * | 已完成 | 用户标记完成 | 导出/修订/重新打开 | 创作中 / 已归档 |
@@ -34,7 +34,10 @@ export const WORK_MACHINE: MachineDef<WorkState, WorkEvent> = {
   states: WORK_STATES,
   events: WORK_EVENTS,
   transitions: {
-    draft: { archive_confirmed: 'planning', archive: 'archived' },
+    // `draft` 也能直接被 outline_confirmed 推到 writing：FR-02 规则 9 明确「抽取档案可跳过」，
+    // 作者跳过档案直接做大纲是合法主路径；只允许 planning→writing 的话，
+    // 状态机会把这条被文档批准过的路挡死。
+    draft: { archive_confirmed: 'planning', outline_confirmed: 'writing', archive: 'archived' },
     planning: { outline_confirmed: 'writing', revert: 'draft', archive: 'archived' },
     writing: { mark_completed: 'completed', revert: 'planning', archive: 'archived' },
     completed: { reopen: 'writing', archive: 'archived' },
@@ -61,7 +64,9 @@ export function checkWorkGuard(
   if (from === 'draft' && event === 'archive_confirmed' && ctx.archiveConfirmed !== true) {
     return '档案未确认（archives.status 必须为 confirmed）';
   }
-  if (from === 'planning' && event === 'outline_confirmed' && ctx.l2Confirmed !== true) {
+  // `outline_confirmed` 有两个来源（planning 与跳过档案的 draft），守卫必须都覆盖，
+  // 否则「没确认章纲也能进创作中」这条后门就从新加的那条边漏进去。
+  if (event === 'outline_confirmed' && (from === 'planning' || from === 'draft') && ctx.l2Confirmed !== true) {
     return 'L2 章纲未确认（outlines.level=L2 必须为 confirmed）';
   }
   if (event === 'archive' && (ctx.activeTaskCount ?? 0) > 0) {

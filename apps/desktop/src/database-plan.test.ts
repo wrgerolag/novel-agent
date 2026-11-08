@@ -9,12 +9,17 @@ import { parseDatabaseUrl, planDatabaseSource, withAttachedPassword, DEFAULT_TAR
 const NO_CONFIG = { saved: undefined, bundledClusterExists: false, defaultPortReachable: false };
 
 describe('planDatabaseSource', () => {
-  it('默认端口上有实例在听 → 问一次，默认选外部', () => {
+  it('没写过配置且本机 PG 在听 → 直接附着本机（不问、不沿用随包，2026-11-07 用户裁决）', () => {
     expect(planDatabaseSource({ ...NO_CONFIG, defaultPortReachable: true })).toEqual({
-      kind: 'ask',
-      suggested: 'external',
-      prefill: DEFAULT_TARGET,
+      kind: 'external',
+      target: DEFAULT_TARGET,
     });
+  });
+
+  it('已有随包集群但本机 PG 可达 → 仍附着本机（书留在随包集群里，选回 bundled 就能看到）', () => {
+    expect(
+      planDatabaseSource({ ...NO_CONFIG, bundledClusterExists: true, defaultPortReachable: true }),
+    ).toEqual({ kind: 'external', target: DEFAULT_TARGET });
   });
 
   it('没有可连的实例 → 问一次，默认选随包', () => {
@@ -25,7 +30,7 @@ describe('planDatabaseSource', () => {
     });
   });
 
-  it('已有随包集群时不再打扰（沿用装到陌生实例上太危险）', () => {
+  it('已有随包集群且本机不在听 → 沿用随包（不打扰）', () => {
     expect(planDatabaseSource({ ...NO_CONFIG, bundledClusterExists: true })).toEqual({ kind: 'bundled' });
   });
 
@@ -59,9 +64,8 @@ describe('planDatabaseSource', () => {
 
   it('NOVEL_DESKTOP_DB_SOURCE 只认 bundled，别的值当没写（不静默改变库来源）', () => {
     expect(planDatabaseSource({ ...NO_CONFIG, defaultPortReachable: true, envSource: 'external' })).toEqual({
-      kind: 'ask',
-      suggested: 'external',
-      prefill: DEFAULT_TARGET,
+      kind: 'external',
+      target: DEFAULT_TARGET,
     });
   });
 

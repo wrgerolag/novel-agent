@@ -84,6 +84,7 @@ export const CONTEXT_SECTION_LABELS: Readonly<Record<ContextSegmentKind, string>
   prompt: '提示词核心',
   sample: 'L3 样本',
   material: '灵感素材',
+  research: '查资料简报',
   output_reserve: '输出预留',
 };
 
@@ -92,7 +93,12 @@ function toItemToken(item: ContextItem, k: number): ItemToken {
     if (!Number.isFinite(item.tokens) || item.tokens < 0) {
       throw new Error(`条目 ${item.id} 的 tokens 非法：${String(item.tokens)}`);
     }
-    return { item, tokens: Math.ceil(item.tokens) };
+    // 显式 tokens 只能当「调用方的粗估」，不能信任到比正文估算还小。
+    // 历史上圣经写死 80/60/20、章纲写死 160、素材写死 80，而这几段多是
+    // REQUIRED_SEGMENT_KINDS（超限即失败、绝不静默裁剪）：真实占用被系统性低估后，
+    // 预算不裁剪、不触发 413，manifest 也少报一截，实际 prompt 却已经超窗。
+    // 取 max 让「写死的常数」最多是高估提示、永远不会成为低估的后门。
+    return { item, tokens: Math.max(Math.ceil(item.tokens), estimateTokens(item.content, k)) };
   }
   return { item, tokens: estimateTokens(item.content, k) };
 }
@@ -326,6 +332,8 @@ function buildSegments(
     segments.push({
       kind,
       sourceId,
+      // 有「人读名字」就一起写进清单：上下文页要显示《书名》，不是 8 位 uuid
+      sourceLabel: sources.sourceLabels?.[kind] ?? null,
       tokens,
       originalTokens,
       count: current.length,
@@ -541,7 +549,12 @@ export function buildContext(
   if (requestedReserve !== undefined && (!Number.isFinite(requestedReserve) || requestedReserve < 0)) {
     throw new Error(`输出预留非法：${String(requestedReserve)}`);
   }
-  const reserveTokens = Math.max(requestedReserve ?? outputLine.targetTokens, outputLine.minTokens);
+  // 调用方按「单章目标字数」算出的预留（runtime 传 estimateOutputTokensForChars）就是
+  // 网关请求里的 max_tokens，二者必须同值。以前这里再取一次 max(minTokens)，
+  // 128K 窗口下把 2824 抬到 5000：多出的 2176 token 既不发给模型、也不算输出，
+  // 只是白白压掉可用输入，还让清单里的「输出预留」比真实上限虚高一倍。
+  // 只有调用方没给预算时才回落到按比例缩放的目标值。
+  const reserveTokens = requestedReserve ?? outputLine.targetTokens;
   if (reserveTokens > usableTokens) {
     throw overflow(reserveTokens, usableTokens, 0, reserveTokens);
   }

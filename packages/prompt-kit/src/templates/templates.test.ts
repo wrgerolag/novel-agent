@@ -38,12 +38,21 @@ describe('L1–L5 内置模板', () => {
     expect(BUILT_IN_TEMPLATES.L4.cacheable).toBe(false);
   });
 
-  it('L4 任务模板集含 11 类，记忆/巡检/导入体检绑定 JSON Schema', () => {
-    expect(Object.keys(BUILT_IN_L4_TASK_TEMPLATES)).toHaveLength(11);
+  it('L4 任务模板集含 15 类，记忆/巡检/导入体检绑定 JSON Schema', () => {
+    expect(Object.keys(BUILT_IN_L4_TASK_TEMPLATES)).toHaveLength(15);
     expect(BUILT_IN_L4_TASK_TEMPLATES.chapter_draft.jsonSchemaBound).toBe(false);
     expect(BUILT_IN_L4_TASK_TEMPLATES.outline_candidates.jsonSchemaBound).toBe(false);
     expect(BUILT_IN_L4_TASK_TEMPLATES.outline_refine.jsonSchemaBound).toBe(false);
     expect(BUILT_IN_L4_TASK_TEMPLATES.outline_expand.jsonSchemaBound).toBe(false);
+    // 续写三条与仿写一条：输出形状由各自的解析器收敛，不绑 schema（记忆/巡检那三条才绑）
+    for (const key of ['sequel_summary', 'sequel_threads', 'sequel_recap', 'fusion_plan'] as const) {
+      expect(BUILT_IN_L4_TASK_TEMPLATES[key].jsonSchemaBound, `${key} 不绑 Schema`).toBe(false);
+      expect(Object.keys(BUILT_IN_L4_TASK_TEMPLATES[key]).sort()).toEqual(
+        ['cacheable', 'content', 'jsonSchemaBound', 'taskKind', 'versionId'].sort(),
+      );
+    }
+    expect(BUILT_IN_L4_TASK_TEMPLATES.sequel_threads.content).toContain('threads');
+    expect(BUILT_IN_L4_TASK_TEMPLATES.fusion_plan.content).toContain('roles');
     expect(BUILT_IN_L4_TASK_TEMPLATES.memory_extract.jsonSchemaBound).toBe(true);
     expect(BUILT_IN_L4_TASK_TEMPLATES.fullbook_audit.jsonSchemaBound).toBe(true);
     expect(BUILT_IN_L4_TASK_TEMPLATES.import_check.jsonSchemaBound).toBe(true);
@@ -287,7 +296,7 @@ describe('批次 3：L4 章纲 / 续写 v2', () => {
   it('章纲 v2 含 function 字段且可确定性渲染，渲染后不残留占位符', () => {
     const template = BUILT_IN_L4_TASK_TEMPLATES.outline.content;
     expect(template).toContain('function');
-    expect(template).toContain('本章在结构里的功能');
+    expect(template).toContain('本章对主线的实际作用');
     expect(BUILT_IN_L4_TASK_TEMPLATES.outline.versionId).toBe('builtin-l4-outline-v2');
     const rendered = renderTemplate(template, {
       workTitle: '灯塔守夜人',

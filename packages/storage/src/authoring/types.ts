@@ -9,6 +9,8 @@
  */
 'use strict';
 
+import type { ResearchBrief } from '@novel/shared-types';
+
 export interface WorkDetailRecord {
   readonly id: string;
   readonly title: string;
@@ -17,12 +19,59 @@ export interface WorkDetailRecord {
   readonly pov: string | null;
   readonly targetLength: number | null;
   readonly rowVersion: number;
-  readonly wordCountCached: number;
-  readonly chapterCountCached: number;
+  /** 现算自 chapters（存储层 LEFT JOIN LATERAL），不是缓存列——0050 已删列。 */
+  readonly wordCount: number;
+  readonly chapterCount: number;
   readonly cover: unknown;
+  /** `'new'` = 从零创作；`'sequel'` = 正文来自别处（导入或参考书桥接），大纲要从末章之后起。 */
+  readonly originKind: 'new' | 'sequel';
+  /** 续写来源事实；`origin_kind='new'` 时为 null。 */
+  readonly sequelSource: SequelSourceRecord | null;
+  /** 续写分析已扫到第几章（梗概与账本的游标；0 = 还没开始）。 */
+  readonly sequelAnalyzedChapterNo: number;
+  /** 合并后的前情账本快照（形状由 ai-engine 的 `recapFromJson` 校验后使用）。 */
+  readonly sequelRecap: Record<string, unknown> | null;
   readonly createdAt: Date;
   readonly updatedAt: Date;
   readonly deletedAt: Date | null;
+}
+
+/** 续写来源：源是库内参考书还是某次导入，落地了多少章、最后一章号是多少。 */
+export interface SequelSourceRecord {
+  /** 来源类型；两者互斥，各给一个 id。 */
+  readonly kind: 'ref' | 'import';
+  readonly refId: string | null;
+  readonly importId: string | null;
+  readonly sourceTitle: string;
+  /** 落进本作品的章数（不等于源书总章数：非正文章与重复章会被排除）。 */
+  readonly chapterCount: number;
+  /** 已占用的最大章号——续写大纲的起点就是它 + 1。 */
+  readonly maxChapterNo: number;
+  readonly totalWords: number;
+  /** ISO 字符串：JSONB 里存文本比存 Date 稳（跨驱动不再猜时区）。 */
+  readonly materializedAt: string;
+}
+
+/** 作品自有正文的章号事实（续写偏移与幂等落地的唯一依据）。 */
+export interface ManuscriptSummaryRecord {
+  readonly chapterCount: number;
+  /** 已占用的最大章号；无正文时为 0。 */
+  readonly maxChapterNo: number;
+  /** 有正文（当前版本非空）的最后一章号；全都没正文时 null。 */
+  readonly lastBodyChapterNo: number | null;
+  /** 已存在的章号集合（升序）：桥接与批量落地靠它跳过重复，不靠 DB 报错。 */
+  readonly chapterNos: readonly number[];
+  /** 其中来自外部稿件（`chapter_versions.origin='import'`）的章数。 */
+  readonly importedCount: number;
+}
+
+/** 参考书一章的字节区间（桥接成作品正文时按此切片取原文）。 */
+export interface RefChapterSpanRecord {
+  readonly idx: number;
+  readonly title: string | null;
+  readonly charStart: number;
+  readonly charEnd: number;
+  readonly wordCount: number;
 }
 
 export interface WorkSettingsRecord {
@@ -32,6 +81,10 @@ export interface WorkSettingsRecord {
   readonly autonomyMode: 'step' | 'auto_after_outline' | 'checkpoint';
   readonly autoRevise: boolean;
   readonly embeddingMode: 'local' | 'remote';
+  /** 当前生效的融合方案（仿写）；没选过为 null。 */
+  readonly fusionPlanId: string | null;
+  /** 大纲查资料辅助开关（FR-24）；默认 false，一期不做全局默认。 */
+  readonly researchEnabled: boolean;
   readonly updatedAt: Date;
 }
 
@@ -54,8 +107,8 @@ export interface WorkListRecord {
   readonly genre: string | null;
   readonly status: string;
   readonly targetLength: number | null;
-  readonly wordCountCached: number;
-  readonly chapterCountCached: number;
+  readonly wordCount: number;
+  readonly chapterCount: number;
   readonly rowVersion: number;
   readonly createdAt: Date;
   readonly updatedAt: Date;
@@ -75,6 +128,10 @@ export interface UpdateWorkSettingsPatch {
   readonly autonomyMode?: 'step' | 'auto_after_outline' | 'checkpoint';
   readonly autoRevise?: boolean;
   readonly embeddingMode?: 'local' | 'remote';
+  /** 传 `null` 是"清掉当前方案"，不传才是"不动"（与上面几列的 COALESCE 口径不同，见存储层 CASE）。 */
+  readonly fusionPlanId?: string | null;
+  /** 大纲查资料开关（FR-24）；不传不动。 */
+  readonly researchEnabled?: boolean;
 }
 
 export interface RefListRecord {
@@ -128,6 +185,77 @@ export interface RefChapterRecord {  readonly id: string;
   readonly wordCount: number;
   /** `content` 参与召回；`notice`/`front_matter` 只存不召回（见 0025 迁移）。 */
   readonly role: 'content' | 'notice' | 'front_matter';
+}
+
+/** 文风样本候选（`ref_chunks` 的一块原文 + 它属于哪本书）。 */
+export interface RefStyleChunkRecord {
+  readonly refId: string;
+  readonly chunkId: string;
+  readonly body: string;
+}
+
+// ── 参考书书籍画像（0052_ref_profiles.sql）────────────────────────────────
+// 画像 = 书名 + 章节标题抽样 + 正文节选 的嵌入，新建向导参考书推荐用。
+// 常量是「存储取样 SQL」与「画像文本拼装」的共享口径，两边各抄一份迟早漂移。
+
+/** 章节标题抽样槽位数（按位置均匀，不只取前几章）。 */
+export const REF_PROFILE_TITLE_SLOTS = 40;
+/** 正文节选段数（开头 / 1/4 / 中 / 3/4 / 结尾）。 */
+export const REF_PROFILE_EXCERPT_SLOTS = 5;
+/** 每段节选的最大字符数。 */
+export const REF_PROFILE_EXCERPT_CHARS = 400;
+/** 节选取样的最小块长（`char_len`，单位「字」；更短的块多是碎片，不进画像）。 */
+export const REF_PROFILE_MIN_CHUNK_CHARS = 120;
+/** 画像文本总长上限（约数；嵌入一条 3000 字文本是秒级，不需要更长）。 */
+export const REF_PROFILE_MAX_CHARS = 3000;
+
+/** 画像的取样材料（`getRefProfileSource` 的返回）。 */
+export interface RefProfileSourceRecord {
+  readonly refId: string;
+  readonly title: string;
+  /** 按位置均匀抽到的正文章节标题（≤REF_PROFILE_TITLE_SLOTS 条）。 */
+  readonly chapterTitles: readonly string[];
+  /** 按位置均匀抽到的正文节选（≤REF_PROFILE_EXCERPT_SLOTS 段）。 */
+  readonly excerpts: readonly string[];
+}
+
+/** 一条已建画像（不带向量本体：2560 维浮点数组只该在写入与检索两处出现）。 */
+export interface RefProfileRecord {
+  readonly refId: string;
+  readonly profileText: string;
+  readonly dim: number;
+  /** 生成画像的 model_configs.id；null = 哈希/未登记模型（与 chunk_vec.model_id 同口径）。 */
+  readonly modelId: string | null;
+  /** 画像文本的 sha256：重跑时文本没变就跳过重嵌。 */
+  readonly sourceHash: string;
+  readonly embeddedAt: Date;
+  readonly updatedAt: Date;
+}
+
+/** 画像推荐的一条命中（分数是余弦相似度，只用于排序与分档，不原样上屏）。 */
+export interface RefProfileHitRecord {
+  readonly refId: string;
+  readonly title: string;
+  readonly format: string;
+  readonly wordCount: number;
+  readonly chapterCount: number;
+  /** 全库共有几部作品挂着这本书。 */
+  readonly workCount: number;
+  readonly score: number;
+}
+
+/** 画像建设进度（`GET /refs/profile-status` 与推荐响应共用的口径）。 */
+export interface RefProfileCountsRecord {
+  /** 库中书总数（任何状态）。 */
+  readonly totalRefs: number;
+  /** status='ready' 的书数。 */
+  readonly readyRefs: number;
+  /** 已有当前模型画像的书数。 */
+  readonly profiledRefs: number;
+  /** ready 但还没有当前模型画像的书数（存量待补）。 */
+  readonly missingRefs: number;
+  /** 还在解析中（pending/parsing）的书数。 */
+  readonly parsingRefs: number;
 }
 
 export interface ArchiveCharacterRecord {
@@ -199,6 +327,26 @@ export interface ArchiveInput {
   readonly relations?: readonly Omit<ArchiveRelationRecord, 'id'>[];
   readonly world?: readonly Omit<ArchiveWorldRecord, 'id'>[];
   readonly style?: ArchiveStyleRecord | null;
+}
+
+/** 作品状态机守卫事实（server 侧 `authoring/work-state.ts` 消费，别在领域层加 IO）。 */
+export interface WorkStateFactsRecord {
+  /** 本作品是否已有被用户确认过的档案版本。 */
+  readonly archiveConfirmed: boolean;
+  /** 是否已有确认的 L2 章纲（`outlines.level='L2' AND status='confirmed'`）。 */
+  readonly l2Confirmed: boolean;
+  /** 活跃任务数：queued / running / paused。归档守卫用它挡「跑到一半就归档」。 */
+  readonly activeTaskCount: number;
+}
+
+/** 改纲级联的落账结果（三个计数就是「这次改纲到底影响了什么」的全部真相）。 */
+export interface OutlineCascadeResult {
+  /** 被标脏、需要重写或复核的已有正文章数（原因码 outline_changed）。 */
+  readonly markedStale: number;
+  /** 绑定被清空的章数（新章纲里已经没有这一章）。 */
+  readonly unbound: number;
+  /** 改绑到新 L2 章纲条目的章数（内容没变，只是换了版本指针）。 */
+  readonly rebound: number;
 }
 
 /** 抽取运行（S1-AI-04）：一次运行对应一个任务，多参考书多章共用。 */
@@ -314,6 +462,20 @@ export interface BibleForeshadowRecord {
   readonly plannedPayoffChapterNo: number | null;
   readonly status: 'open' | 'settled' | 'abandoned';
   readonly notes: string | null;
+  /** `'manual'` = 作者自己记的；`'sequel'` = 从原文推断出来的待确认草稿。 */
+  readonly origin: 'manual' | 'sequel';
+  /** 未确认的续写草稿不参与注入与提醒，避免把模型的猜测当既定事实。 */
+  readonly confirmed: boolean;
+}
+
+/** 一条待确认的线索草稿（续写分析产出）。 */
+export interface ForeshadowDraftInput {
+  readonly label: string;
+  readonly setChapterNo?: number | null;
+  readonly plannedPayoffChapterNo?: number | null;
+  readonly notes?: string | null;
+  /** 省略即 `'sequel'`：这个入口存在的意义就是落地机器抽出来的草稿。 */
+  readonly origin?: 'manual' | 'sequel';
 }
 
 export interface BibleRecord {
@@ -360,6 +522,32 @@ export interface OutlineRecord {
 export interface OutlineDetailRecord extends OutlineRecord {
   readonly chapters: readonly OutlineChapterRecord[];
   readonly nextChapterCursor: string | null;
+}
+
+/** L1 卷纲 `payload.volumes` 里的一条章节归属区间。 */
+export interface OutlineVolumeRange {
+  readonly no: number;
+  readonly chapterFrom: number;
+  readonly chapterTo: number;
+}
+
+export interface MaterializedChapterRecord {
+  readonly id: string;
+  readonly chapterNo: number;
+  readonly title: string | null;
+  readonly volumeNo: number;
+  readonly orderIndex: number;
+}
+
+export interface MaterializeChaptersResult {
+  readonly workId: string;
+  readonly outlineId: string;
+  /**
+   * 章纲总条数与新建数是两个数，作者要的是「30 条章纲里新补了 12 章」；
+   * 只给 created 就无法说明其余的章为什么没建（已存在）。
+   */
+  readonly outlineChapterCount: number;
+  readonly created: readonly MaterializedChapterRecord[];
 }
 
 export interface OutlineChapterInput {
@@ -439,6 +627,144 @@ export interface UpdateOutlineCandidateBatchInput {
 
 /** 提案里的一份章纲快照；字段与 `outline_chapters` 对齐，不另造一套形状。 */
 export type OutlineChangeChapter = OutlineChapterInput;
+
+// ── 仿写：融合方案（批次 D）────────────────────────────────────────────
+/** 一本书在一份方案里承担的角色。`avoid` = 明确要避开的标志物。 */
+export type FusionRole = 'style' | 'structure' | 'world' | 'character' | 'tone' | 'avoid';
+
+export interface FusionPlanRole {
+  readonly refId: string;
+  readonly refTitle: string;
+  readonly role: FusionRole;
+  /** 0–100 的整数权重；一份方案里只能有一本 style，且它应是最高的那本。 */
+  readonly weight: number;
+}
+
+export interface FusionPlanItem {
+  readonly ordinal: number;
+  readonly orientation: 'style' | 'structure' | 'world';
+  readonly name: string;
+  readonly oneLiner: string;
+  readonly roles: readonly FusionPlanRole[];
+  /** 借鉴的**维度**（如「三卷式递进揭露」），不是情节。 */
+  readonly keep: readonly string[];
+  /** 必须避开的原书标志（专名、标志性桥段、口头禅句式）。 */
+  readonly avoid: readonly string[];
+  readonly transplant: {
+    readonly genre: string | null;
+    readonly worldRules: readonly string[];
+    readonly characterFunctions: readonly string[];
+  };
+  readonly readerPromise: string;
+  readonly differentiators: readonly string[];
+  readonly recommendedStrength: 'light' | 'medium' | 'heavy';
+  readonly riskNotes: readonly string[];
+}
+
+export interface FusionPlanRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly prompt: string;
+  readonly source: Record<string, unknown>;
+  readonly plans: readonly FusionPlanItem[];
+  readonly status: 'proposed' | 'adopted' | 'expired';
+  readonly selectedOrdinal: number | null;
+  readonly taskId: string | null;
+  readonly adoptedAt: Date | null;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+export interface CreateFusionPlanInput {
+  readonly workId: string;
+  readonly prompt: string;
+  readonly source?: Record<string, unknown>;
+}
+
+export interface UpdateFusionPlanInput {
+  readonly plans?: readonly FusionPlanItem[];
+  readonly source?: Record<string, unknown>;
+  readonly taskId?: string | null;
+}
+
+/** 一份被截掉/未参与的书：仿写的"选了 5 本实际融合 3 本"必须让作者看得见。 */
+export interface FusionRefExclusion {
+  readonly refId: string;
+  readonly title: string;
+  readonly reason: 'not_ready' | 'not_participating' | 'over_ref_count';
+  readonly hint: string;
+}
+
+// ── 大纲查资料（FR-24 / ADR-25；迁移 0053）─────────────────────────────
+export type ResearchBatchStatus = 'pending' | 'adopted' | 'expired';
+
+/** 一条搜索结果（只取摘要，不抓正文页）；idx 是批内 0 基序号，供简报 fact 引用。 */
+export interface ResearchItemRecord {
+  readonly id: string;
+  readonly batchId: string;
+  readonly idx: number;
+  readonly query: string;
+  readonly title: string;
+  readonly url: string;
+  readonly snippet: string;
+  /** 作者裁决保留与否（默认 true）；采纳时只留仍有 kept 来源的 fact。 */
+  readonly kept: boolean;
+  readonly createdAt: Date;
+}
+
+/** 写入一条搜索结果（批量插入时用；id/createdAt 由库生成）。 */
+export interface ResearchItemInput {
+  readonly idx: number;
+  readonly query: string;
+  readonly title: string;
+  readonly url: string;
+  readonly snippet: string;
+}
+
+export interface ResearchBatchRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly taskId: string | null;
+  readonly provider: string;
+  /** 合并去重后的查询串（模型推导 + 作者手写）。 */
+  readonly queries: readonly string[];
+  /** 蒸馏后的简报；未蒸馏为 null。 */
+  readonly brief: ResearchBrief | null;
+  /** 复用指纹；未计算为 null。 */
+  readonly fingerprint: string | null;
+  readonly status: ResearchBatchStatus;
+  readonly adoptedAt: Date | null;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+export interface CreateResearchBatchInput {
+  readonly workId: string;
+  readonly provider: string;
+  readonly queries: readonly string[];
+  readonly fingerprint?: string | null;
+  readonly taskId?: string | null;
+}
+
+export interface UpdateResearchBatchInput {
+  readonly brief?: ResearchBrief | null;
+  readonly queries?: readonly string[];
+  readonly fingerprint?: string | null;
+  readonly taskId?: string | null;
+}
+
+/**
+ * 搜索提供方配置的安全视图：**永不回 key_cipher 明文**（ADR-13，与模型 Key 同纪律），
+ * 只回 hasKey + last4 供界面展示「已配置 ****1234」。
+ */
+export interface ResearchProviderRecord {
+  readonly provider: string;
+  readonly hasKey: boolean;
+  readonly keyLast4: string | null;
+  readonly config: Record<string, unknown>;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
 
 /**
  * 改纲提案（契约 §6.3 #44 / FR-06.4）。
@@ -535,12 +861,91 @@ export interface AuthoringStore {
   }): Promise<{ work: WorkDetailRecord; settings: WorkSettingsRecord }>;
   getWork(id: string): Promise<WorkDetailRecord | null>;
   updateWork(id: string, expectedRowVersion: number, patch: UpdateWorkPatch): Promise<WorkDetailRecord>;
+  /**
+   * 标记作品为续写并记下来源（`origin_kind='sequel'`）。
+   *
+   * 不看 row_version：这是「刚落地完正文」的后续动作，中间没有任何人工编辑窗口，
+   * 拿乐观锁卡自己没意义，反而会让桥接成功后因为版本号变化而丢掉来源标记。
+   */
+  setWorkSequelSource(workId: string, source: SequelSourceRecord): Promise<WorkDetailRecord | null>;
+  /** 作品自有正文的章号事实（续写章号偏移与幂等落地的依据）。 */
+  getManuscriptSummary(workId: string): Promise<ManuscriptSummaryRecord>;
+  /**
+   * 最后一章有正文的结尾片段（续写的文风基准）。
+   *
+   * 取 `current_version_id` 那一版而不是 `adopted_version_id`：作者刚改完的口吻
+   * 就是要接的那一句，定稿版可能已经落后一次回退。
+   */
+  getManuscriptTail(workId: string, maxChars: number): Promise<string | null>;
+  /**
+   * 写逐章梗概（`chapter_summaries`，level='chapter'）。
+   *
+   * 这张表在 v1 就有、生成期的 `summary` 段一直在读它（`getRecentSummaries`），
+   * 但**全仓此前没有任何写入方**——所以那一段对所有作品都是空的。
+   * 续写必须先有梗概（判坑与账本的输入），顺手把这个空段位的口子补上。
+   * 同一章重复写 = 覆盖（`chapter_id` 是主键），续跑因此安全。
+   */
+  saveChapterSummaries(
+    workId: string,
+    items: readonly {
+      readonly chapterNo: number;
+      readonly summary: string;
+      readonly wordCount?: number | null;
+      readonly keyEvents?: unknown;
+    }[],
+  ): Promise<{
+    readonly written: number;
+    /** 本作品没有这些章号（外键会炸，必须让调用方看见）。 */
+    readonly missingChapterNos: readonly number[];
+    /** 梗概为空/全空白的条数：模型给了一章空摘要不等于这章不存在。 */
+    readonly blankSkipped: number;
+  }>;
+  /**
+   * 续写分析的章级输入：还没有梗概、且有正文的章（按章号升序）。
+   *
+   * 只看「没有梗概」而不看「有没有分析过」：删掉一条梗概就该重抽那一章，
+   * 用游标判断会让作者的手工修正永远不被覆盖。
+   */
+  listChaptersWithoutSummaries(
+    workId: string,
+    limit: number,
+  ): Promise<readonly { chapterNo: number; title: string | null; body: string }[]>;
+  /** 记续写分析的游标与账本快照（游标只前进，不回退）。 */
+  setSequelProgress(
+    workId: string,
+    progress: { readonly analyzedChapterNo: number; readonly recap?: Record<string, unknown> | null },
+  ): Promise<WorkDetailRecord | null>;
+  /** 按章号区间取梗概（续写分析分批喂模型用）。 */
+  listChapterSummaries(
+    workId: string,
+    input: { readonly fromChapterNo?: number; readonly limit?: number },
+  ): Promise<readonly { chapterNo: number; summary: string }[]>;
+  /**
+   * 已有梗概的章数。
+   *
+   * 不能拿 `listChapterSummaries` 的长度代替：那条查询有 200 条上限，
+   * 400 章的书会永远显示「已扫 200/400」，与「待补」那一行自相矛盾。
+   */
+  countChapterSummaries(workId: string): Promise<number>;
+  /** 还差梗概的章数（>0 就还能再跑一轮）。同上，必须由 COUNT 给出。 */
+  countChaptersWithoutSummaries(workId: string): Promise<number>;
+  /**
+   * 批量写入时间线事实：只产**一个**圣经版本，按 (chapter_no, event) 去重。
+   *
+   * 续写的前情账本就是「不可推翻的既成事实 + 出处章号」，
+   * `bible_timeline` 的列形状（label / chapter_no / event / characters_json）与它一一对应，
+   * 不该为它再造一张表。
+   */
+  createBibleTimelineFacts(
+    workId: string,
+    facts: readonly { readonly chapterNo: number | null; readonly event: string }[],
+  ): Promise<{ bible: BibleRecord; created: number; skipped: number }>;
   setWorkArchived(id: string, archived: boolean): Promise<WorkDetailRecord>;
   /**
-   * 软删作品。参考书是共享素材池：只删「仅挂在本作品」的书（含文件），
-   * 被别的作品挂着的书保留。
+   * 软删作品：只清挂载关系（work_refs）并打 deleted_at。
+   * 参考书是库级共享资产，书/向量/文件一律保留——删书走 DELETE /refs/:id。
    */
-  softDeleteWork(id: string, expectedRowVersion: number): Promise<{ refFiles: readonly string[] }>;
+  softDeleteWork(id: string, expectedRowVersion: number): Promise<void>;
 
   getWorkSettings(workId: string): Promise<WorkSettingsRecord | null>;
   /** 流水线配置（S2-AI-06）：原样存取 JSON，结构校验在 ai-engine。 */
@@ -573,6 +978,64 @@ export interface AuthoringStore {
   getRef(id: string): Promise<RefListRecord | null>;
   setRefParsing(id: string): Promise<void>;
   listRefChapters(refId: string, input?: { cursor?: string; limit?: number }): Promise<Page<RefChapterRecord>>;
+  /**
+   * 参考书各章的字符区间（`role='content'`，按 idx 升序，一次取全）。
+   *
+   * 续写桥接要按区间切原文落进作品，而 `listRefChapters` 是分页的标题清单——
+   * 落地一本 500 章的书不能翻 500 次页。
+   */
+  listRefChapterSpans(refId: string): Promise<readonly RefChapterSpanRecord[]>;
+  /**
+   * 无档案时的 L3 文风样本候选：从参与的书里**按位置均匀**取原文块（只取 `role='content'` 的章）。
+   *
+   * 为什么不复用生成期召回：召回是按本章剧情挑的「情节材料」，而 L3 是声线锚点——
+   * 两段用同一批块只会让同一段正文在上下文里出现两次，白占预算。均匀取样还带来一个好处：
+   * 每章的样本稳定不变，前缀缓存不用每章重建。
+   */
+  listRefStyleChunks(
+    refIds: readonly string[],
+    input?: { readonly perRef?: number; readonly minChars?: number },
+  ): Promise<readonly RefStyleChunkRecord[]>;
+
+  // ── 参考书书籍画像（0052）─────────────────────────────────────────────
+  /**
+   * 画像取样材料：书名 + 均匀抽样的章节标题 + 位置均匀的 5 段正文节选。
+   * 书不存在返回 null；正文极少（没有 ≥120 字的块）时 excerpts 可为空数组。
+   */
+  getRefProfileSource(refId: string): Promise<RefProfileSourceRecord | null>;
+  /** 读取一条画像（不带向量本体）；没有画像返回 null。 */
+  getRefProfile(refId: string): Promise<RefProfileRecord | null>;
+  /** 写入/覆盖一条画像（upsert；`embedded_at` 一并刷新）。 */
+  upsertRefProfile(
+    refId: string,
+    input: {
+      readonly profileText: string;
+      readonly embedding: readonly number[];
+      readonly dim: number;
+      readonly modelId: string | null;
+      readonly sourceHash: string;
+    },
+  ): Promise<void>;
+  /** ready 但还没有当前模型画像的书（存量补齐的待办清单，按导入序）。 */
+  listRefsNeedingProfile(
+    modelId: string | null,
+    limit: number,
+  ): Promise<readonly { readonly id: string; readonly title: string }[]>;
+  /**
+   * 书籍画像推荐扫描：精确余弦（无索引，毫秒级），只取 ready、未挂载到
+   * `excludeWorkId`（传 null 不做挂载过滤）、且不在 `excludeRefIds`（续写源书等）里的书，
+   * 且画像必须属于当前嵌入模型（`modelId` 传 null = 只匹配哈希/未登记模型的画像）。
+   */
+  searchRefProfiles(input: {
+    readonly embedding: readonly number[];
+    readonly modelId: string | null;
+    readonly excludeWorkId: string | null;
+    readonly excludeRefIds: readonly string[];
+    readonly limit: number;
+  }): Promise<readonly RefProfileHitRecord[]>;
+  /** 画像建设进度计数（对当前模型口径）。 */
+  getRefProfileCounts(modelId: string | null): Promise<RefProfileCountsRecord>;
+
   deleteRef(id: string): Promise<string | null>;
 
   getLatestArchive(workId: string, refId?: string | null): Promise<ArchiveRecord | null>;
@@ -587,6 +1050,16 @@ export interface AuthoringStore {
     expectedRowVersion: number,
     input: ArchiveInput,
   ): Promise<ArchiveRecord>;
+
+  /**
+   * 确认/撤回某一版档案（PRD §9.2「档案生成完成 → 用户校正」里那个"校正完"的动作）。
+   * `confirmed` 这个值在表上存在很久了，但此前全仓没有写入方，
+   * 所以作品状态机的 draft→planning 永远进不去。
+   */
+  setArchiveStatus(archiveId: string, status: 'draft' | 'confirmed'): Promise<ArchiveRecord | null>;
+
+  /** 作品状态机守卫要的事实；一条查询取回，避免运行时逐张表试。 */
+  getWorkStateFacts(workId: string): Promise<WorkStateFactsRecord>;
 
   /** 抽取运行与逐章收据（S1-AI-04）。 */
   createExtractionRun(input: CreateExtractionRunInput): Promise<ExtractionRunRecord>;
@@ -640,6 +1113,27 @@ export interface AuthoringStore {
     entity: BibleEntity,
     input: Record<string, unknown>,
   ): Promise<{ bible: BibleRecord; entity: Record<string, unknown> }>;
+  /**
+   * 批量写入线索草稿：**只产一个圣经版本**（逐条 `createBibleEntity` 会一条克隆一版）。
+   *
+   * 按 label 去重是幂等的关键：续写分析可以重跑，同一句「灯笼上刻的字没解释」
+   * 第二次扫到不能再多出一条，否则线索板会被同一条刷屏。
+   */
+  createBibleForeshadowDrafts(
+    workId: string,
+    items: readonly ForeshadowDraftInput[],
+  ): Promise<{ bible: BibleRecord; created: number; skipped: number }>;
+  /**
+   * 批量确认线索草稿：**只产一个圣经版本**。
+   *
+   * 逐条走 `updateBibleEntity` 会每确认一条就克隆一整本圣经，而且克隆出来的行是新 id——
+   * 第二条确认拿到的 id 已经不在最新版本里，必然 409（与实体提案「批量批准只产一版」同一教训）。
+   * 不传 `ids` = 确认当前版本里全部未确认的草稿。
+   */
+  confirmBibleForeshadows(
+    workId: string,
+    input?: { readonly ids?: readonly string[] | null },
+  ): Promise<{ bible: BibleRecord; confirmed: number }>;
   /** 删除圣经条目：复制出新版本时跳过该行。 */
   deleteBibleEntity(
     workId: string,
@@ -655,6 +1149,39 @@ export interface AuthoringStore {
   createOutline(input: CreateOutlineInput): Promise<OutlineRecord>;
   updateOutline(id: string, input: UpdateOutlineInput): Promise<OutlineRecord>;
   confirmOutline(id: string): Promise<OutlineRecord>;
+  /**
+   * 把已确认 L2 章纲落成 planned 章节。
+   *
+   * 幂等：只补缺失章号，已有章节（含正文与软删）一律不动，所以重复点、改纲后重跑都安全。
+   * 卷号取已确认 L1 的 volumes 区间，落在所有区间之外时归第 1 卷。
+   */
+  materializeChaptersFromOutline(outlineId: string): Promise<MaterializeChaptersResult>;
+  /**
+   * 往已确认的 L2 章纲**补插缺失章号**（章纲补缺，2026-11-08）。
+   *
+   * 幂等：`ON CONFLICT (outline_id, chapter_no) DO NOTHING`——已存在的章纲一律不动，
+   * 所以并发补缺/重复执行都安全。只改 outline_chapters，不动 outlines 记录本身
+   * （不产生新版本、不影响已写章节的绑定）。
+   * @returns 实际插入的章数（0 = 全都有了，调用方据此判定无需物化）。
+   */
+  appendOutlineChapters(outlineId: string, chapters: readonly OutlineChapterInput[]): Promise<number>;
+  /**
+   * 确认 L2 之后的级联同步（改纲的真后果，PRD §9.1 第 7 步「更新后续章纲 → 继续」）。
+   *
+   * 做三件事，顺序不能换（先比内容再改绑，否则旧的对照物就没了）：
+   * ① 已有正文的章，若它当初绑的那条章纲在新 L2 里**内容不同或已不存在** → 标脏，
+   *    原因码 `outline_changed`；② 绑到失效章纲的章把绑定清空，界面据此显示「无生效章纲」；
+   *    ③ 其余章按章号改绑到新 L2 的章纲条目（不改状态、不重写正文）。
+   * 幂等：同一份已确认 L2 再跑一次，①②③ 都是 0 行。
+   */
+  syncChaptersWithConfirmedOutline(workId: string): Promise<OutlineCascadeResult>;
+  /**
+   * 新一轮档案抽取开始时，把上一轮还没裁决的实体提案作废（`expired`）。
+   * `entity_proposals` 有 UNIQUE (work_id, kind, name)，抽取是 UPSERT：
+   * 同名实体会被新一轮覆盖，但**这一轮没再抽出的旧实体**会永远挂在 pending，
+   * 作者照着已经不再成立的证据点「批准」，就把脏设定写进圣经了。
+   */
+  expirePendingEntityProposals(workId: string): Promise<{ expired: number }>;
   regenerateOutline(id: string): Promise<OutlineRecord>;
   getLatestConfirmedOutline(workId: string, level: 'L0' | 'L1' | 'L2'): Promise<OutlineRecord | null>;
 
@@ -691,6 +1218,70 @@ export interface AuthoringStore {
   ): Promise<{ batch: OutlineCandidateBatchRecord; outline: OutlineRecord }>;
   /** 放弃候选/修订稿：proposed → expired；已采用/已过期抛 StateConflictError。 */
   discardOutlineCandidateBatch(id: string): Promise<OutlineCandidateBatchRecord>;
+
+  /** 仿写：新建一批融合方案（三取向各一份，由上层逐份生成后整体写回）。 */
+  createFusionPlan(input: CreateFusionPlanInput): Promise<FusionPlanRecord>;
+  getFusionPlan(id: string): Promise<FusionPlanRecord | null>;
+  /** 本作品最近一批方案（无论状态），界面上「已经选过哪案」靠它。 */
+  getLatestFusionPlan(workId: string): Promise<FusionPlanRecord | null>;
+  /** 当前生效的方案（`work_settings.fusion_plan_id` 指向的那一批）；没选过为 null。 */
+  getAdoptedFusionPlan(workId: string): Promise<FusionPlanRecord | null>;
+  updateFusionPlan(id: string, input: UpdateFusionPlanInput): Promise<FusionPlanRecord>;
+  /** 把同作品其它待选方案置 expired（除 exceptId）。 */
+  expireFusionPlans(workId: string, exceptId: string): Promise<number>;
+  /**
+   * 采用一份方案：同一事务里 `fusion_plans.status='adopted'` +
+   * `work_settings.fusion_plan_id` 指过去 + 建议强度落 `imitation_strength`。
+   *
+   * 返回 `previousPlanId`：换方案是**作品级**变更，界面要能说清"原来生效的是哪一批已被替换"。
+   * 已采用/已过期/ordinal 不存在一律 `StateConflictError`（重复点按钮不该产出两次生效）。
+   */
+  adoptFusionPlan(
+    id: string,
+    ordinal: number,
+    patch: { readonly imitationStrength?: 'light' | 'medium' | 'heavy' | null },
+  ): Promise<{ plan: FusionPlanRecord; previousPlanId: string | null; settings: WorkSettingsRecord }>;
+  /** 放弃这批方案（待选 → expired）；已生效的不能放弃，只能换一批。 */
+  discardFusionPlan(id: string): Promise<FusionPlanRecord>;
+
+  /** 大纲查资料（FR-24）：新建一批（pending），同作品旧未采纳批由上层置 expired。 */
+  createResearchBatch(input: CreateResearchBatchInput): Promise<ResearchBatchRecord>;
+  getResearchBatch(id: string): Promise<ResearchBatchRecord | null>;
+  /** 本作品最近一批（无论状态），界面回显正在跑/刚跑完的那一批。 */
+  getLatestResearchBatch(workId: string): Promise<ResearchBatchRecord | null>;
+  /** 当前生效的简报批（最新 adopted）；注入大纲只认它，没采纳过为 null。 */
+  getAdoptedResearchBatch(workId: string): Promise<ResearchBatchRecord | null>;
+  /** 复用判定：同作品、同指纹、已采纳的那一批；没有为 null。 */
+  getAdoptedResearchBatchByFingerprint(
+    workId: string,
+    fingerprint: string,
+  ): Promise<ResearchBatchRecord | null>;
+  updateResearchBatch(id: string, input: UpdateResearchBatchInput): Promise<ResearchBatchRecord>;
+  /** 把同作品其它未采纳批置 expired（除 exceptId）；新批触发时收口。 */
+  expireResearchBatches(workId: string, exceptId: string): Promise<number>;
+  /** 批量插入搜索结果（idx 批内唯一）；返回落库后的完整 items。 */
+  addResearchItems(batchId: string, items: readonly ResearchItemInput[]): Promise<readonly ResearchItemRecord[]>;
+  listResearchItems(batchId: string): Promise<readonly ResearchItemRecord[]>;
+  /** 批量裁决 keep/discard（按 idx 定位）；全有或全无，任一 idx 不存在抛 StateConflictError。 */
+  decideResearchItems(
+    batchId: string,
+    decisions: readonly { readonly idx: number; readonly kept: boolean }[],
+  ): Promise<readonly ResearchItemRecord[]>;
+  /**
+   * 采纳：pending → adopted + adopted_at，同作品其它 pending 置 expired。
+   * 重复采纳/已过期抛 StateConflictError。简报内容由上层 buildBrief 重建后先 update 再 adopt。
+   */
+  adoptResearchBatch(id: string): Promise<ResearchBatchRecord>;
+
+  /** 搜索提供方配置（KeyVault 加密）；接口只回安全视图，不回明文。 */
+  getResearchProvider(provider: string): Promise<ResearchProviderRecord | null>;
+  listResearchProviders(): Promise<readonly ResearchProviderRecord[]>;
+  upsertResearchProvider(input: {
+    readonly provider: string;
+    readonly keyCipher?: string | null;
+    readonly keyLast4?: string | null;
+    readonly config?: Record<string, unknown>;
+  }): Promise<ResearchProviderRecord>;
 
   /**
    * 改纲提案（契约 #44 / FR-06.4）：智能体提议 → 用户确认 → 更新后续章纲 → 继续。

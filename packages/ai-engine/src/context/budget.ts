@@ -157,7 +157,29 @@ export const BUDGET_SPECS: Readonly<Record<ContextSegmentKind, BudgetSpec>> = {
     kind: 'output_reserve',
     priority: 13,
     ratio: 0.09,
-    minTokens: 5_000,
+    /**
+     * 不再设下限。输出预留由「单章目标字数 → estimateOutputTokensForChars」算，
+     * 且必须等于网关的 max_tokens；assembler 直接采用调用方给的值。
+     * 旧的 5000 会把 4000 字章节的 2824 抬到 5000：多出的部分既不发也不算输出，
+     * 只白压输入，还让清单出现「最小 5000 / 实际 2824」的自相矛盾。
+     * 此字段现在只用于清单展示；没传预算时回落 targetTokens（按窗口缩放）。
+     */
+    minTokens: 0,
+    cacheable: false,
+    maxCount: null,
+    trimCounts: [],
+  },
+  /**
+   * 查资料简报（FR-24 / ADR-25）：**只参与大纲链装配，不进章节 §8.1 冻结预算表**。
+   * 因此它不在 `SEGMENT_ORDER`/`TRIM_ORDER` 里，`scaleBudget` 与章节装配器都不会迭代到它，
+   * 占比总和 100% 不变式（L-18）不受影响。这里的条目只为满足 `Record<ContextSegmentKind,…>`
+   * 的穷尽性；大纲侧的 ≤1800 token 上限由 `RESEARCH_BRIEF_TOKEN_CAP` 在注入处单独强制。
+   */
+  research: {
+    kind: 'research',
+    priority: 14,
+    ratio: 0,
+    minTokens: 0,
     cacheable: false,
     maxCount: null,
     trimCounts: [],

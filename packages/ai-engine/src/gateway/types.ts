@@ -73,5 +73,14 @@ export type ChunkHandler = (delta: string, meta: { readonly index: number }) => 
 export interface ChatGateway {
   readonly provider: string;
   readonly model: string;
+  /**
+   * 本网关一次调用的超时（毫秒）。来源是 `model_configs.capabilities.timeout_ms`，
+   * 缺省时由调用方决定（server 侧 `callModel` 兜底 60s）。
+   *
+   * 为什么要暴露：`callModel` 自己也有计时器，此前固定 60s，把本机主笔配置的
+   * 30 分钟直接压掉了——大纲候选/修订每次都在 60s 被判超时。上游超时以本字段为准，
+   * `callModel` 不再用默认值覆盖它。
+   */
+  readonly timeoutMs?: number;
   streamChat(request: ChatRequest, onChunk?: ChunkHandler): Promise<ChatResult>;
 }

@@ -19,8 +19,11 @@ import {
   streamGeneration,
   type AiStyleReportView,
   type AiStyleResponse,
+  type ChapterContextView,
   type ChapterDetailView,
   type ChapterItem,
+  type ChapterVersionItem,
+  type ChapterVersionSummary,
   type ConsistencyIssueView,
   type ExportScopeView,
   type ExportView,
@@ -40,10 +43,17 @@ import {
   type WorkItem,
   type WritingDailyView,
 } from '../api/client';
-import { Button, Chip, Dialog, Drawer, Panel, Skeleton, Tabs, VirtualList } from '../components';
+import { BATCH_ADOPT_MAX, BATCH_CHAPTER_MAX, CHAPTER_WORD_TARGET_DEFAULT, isLiveTaskStatus } from '@novel/shared-types';
+import { useTaskWatch } from '../features/use-task-watch';
+import { taskFailureText } from '../lib/inflight-task';
+import { staleReasonText } from '../lib/stale-reason';
+import { Button, Chip, Dialog, Drawer, Panel, Progress, Skeleton, Tabs, VirtualList , Badge } from '../components';
 import { QuickSearchDrawer } from '../features/QuickSearchDrawer';
+import { ContextManifestPanel } from '../features/ContextManifestPanel';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
+import { buildContextView } from '../lib/context-manifest';
+import { yuan } from '../lib/money';
 import { ROLE_LABELS } from '../lib/pipeline-capabilities';
 import { alignParagraphs, anchorForRange, outlineEvents } from '../lib/outline-alignment';
 import {
@@ -56,6 +66,33 @@ import {
 
 type PhaseRole = 'memory' | 'writer' | 'auditor';
 type BundleStatus = 'empty' | 'ok' | 'stale' | 'degraded';
+
+/** 生成失败的结构化信息：服务端 409 前置门禁会把 actionUrl/nextAction 放在 detail 里。 */
+interface GenerationFailure {
+  readonly message: string;
+  readonly code?: string;
+  readonly actionUrl?: string;
+  readonly nextAction?: string;
+}
+
+function failureFrom(error: unknown, fallback: string): GenerationFailure {
+  if (!(error instanceof ApiError)) return { message: fallback };
+  const detail = typeof error.detail === 'object' && error.detail !== null ? (error.detail as Record<string, unknown>) : {};
+  return {
+    message: error.message,
+    code: error.code,
+    ...(typeof detail.actionUrl === 'string' && detail.actionUrl !== '' ? { actionUrl: detail.actionUrl } : {}),
+    ...(typeof detail.nextAction === 'string' && detail.nextAction !== '' ? { nextAction: detail.nextAction } : {}),
+  };
+}
+
+function failureActionLabel(failure: GenerationFailure): string {
+  if (failure.actionUrl !== undefined && failure.actionUrl.endsWith('/outline')) return '去大纲页确认章纲';
+  if (failure.actionUrl === '/settings/data') return '去设置确认出域';
+  if (failure.actionUrl === '/settings/params') return '去调整预算';
+  if (failure.actionUrl === '/settings/models') return '去配置修订模型';
+  return failure.nextAction ?? '去处理';
+}
 
 interface BundleSummary {
   readonly hash: string;
@@ -74,9 +111,29 @@ function phaseLabel(status: string): string {
   return '未运行';
 }
 
-function yuan(micro: string | undefined): string {
-  if (micro === undefined) return '¥ 0.0000';
-  return `¥ ${(Number(micro) / 1_000_000).toFixed(4)}`;
+/** 批量生成的幂等键：同一批意图重复提交要落回同一条任务（EX-15 重复点击拦截）。 */
+function idempotencyKey(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `batch-${String(Date.now())}`;
+}
+
+/**
+ * 断档检查：跳章时，中间每一章都必须已有正文（adopted/draft 都算）——
+ * 已有正文的章跳过是安全的（下一章拿它当「上一章全文」），没正文的断档会被服务端拒绝，
+ * 这里先把原因摆在按钮旁（与 batch-chapters.planBatchChapters 同一条规则）。
+ */
+function gapWithoutText(nos: readonly number[], textedNos: ReadonlySet<number>): readonly number[] {
+  const sorted = [...nos].sort((a, b) => a - b);
+  const missing: number[] = [];
+  for (let index = 1; index < sorted.length; index += 1) {
+    const previous = sorted[index - 1] as number;
+    const current = sorted[index] as number;
+    for (let no = previous + 1; no < current; no += 1) {
+      if (!textedNos.has(no)) missing.push(no);
+    }
+  }
+  return missing;
 }
 
 function statusLabel(status: string): string {
@@ -190,8 +247,45 @@ function planSummary(info: PlanInfo | undefined): string {
   return text.length > 20 ? `${text.slice(0, 20)}…` : text;
 }
 
-/** 章纲没给目标字数时的兜底（不做持久化，纯展示口径）。 */
-const DEFAULT_CHAPTER_TARGET = 3000;
+/** 章纲没给目标字数时的兜底（不做持久化，纯展示口径），与后端同一常量。 */
+const DEFAULT_CHAPTER_TARGET = CHAPTER_WORD_TARGET_DEFAULT;
+
+/**
+ * 章节树行高：虚拟滚动只能按固定行高定位，而这一行最多两行文字
+ * （章名 + 章纲摘要），按最高的算，否则摘要会被下一行的背景盖住。
+ */
+const CHAPTER_ROW_HEIGHT = 52;
+
+/** 服务端单次批量采纳上限的唯一口径（shared-types 的 BATCH_ADOPT_MAX），超过就分批。 */
+const ADOPT_CHUNK_SIZE = BATCH_ADOPT_MAX;
+
+/**
+ * 版本来源的中文说法（ai=模型产出、human=作者手改、revised=修订稿合并）。
+ * 库里的 origin 是英文枚举，界面直接摊给作者就是机器码当文案。
+ */
+const VERSION_ORIGIN_LABELS: Record<string, string> = {
+  ai: '模型生成',
+  human: '人工修改',
+  revised: '修订合并',
+  import: '导入落地',
+};
+
+function versionOriginLabel(origin: string): string {
+  return VERSION_ORIGIN_LABELS[origin] ?? origin;
+}
+
+/**
+ * 批量任务状态 → 一句人话。
+ * 失败/中断把原因直接摊在面板上（原因文案与任务抽屉同一函数），
+ * 作者不用再去开抽屉猜「它是停了还是在写」。
+ */
+function batchStageText(task: TaskView): string {
+  if (task.status === 'paused') return '已暂停（续跑就再选剩下的章，已写完的不会重写）';
+  if (task.status === 'completed') return '已全部完成';
+  if (task.status === 'cancelled') return '已取消';
+  if (task.status === 'failed') return `中断：${taskFailureText(task)}`;
+  return '在写';
+}
 
 /** 正文字数：与后端 word_count 同口径（去空白后的字符数），用于专注模式实时进度。 */
 function countWords(text: string): number {
@@ -225,10 +319,18 @@ export function WorkspacePage({
   editorValue.current = editor;
   const dirty = useRef(false);
   const saveTimer = useRef<number | null>(null);
+  /** 待落库的保存动作：切章/离开页面时用它把 1.5s 防抖里没写完的正文冲出去，不然编辑会静默丢。 */
+  const saveNowRef = useRef<() => Promise<void>>(async () => {});
 
   const [generating, setGenerating] = useState(false);
+  /** 生成中的那一章：流预览只占它，切到别的章照样能写/查/续。 */
+  const [generatingChapterId, setGeneratingChapterId] = useState('');
+  /** 流是否仍挂在当前章（切章后流回调被 epoch 守卫丢弃，只留后台任务）。 */
+  const [streamAttached, setStreamAttached] = useState(false);
   const [streamedText, setStreamedText] = useState('');
-  const [genError, setGenError] = useState('');
+  const [genError, setGenError] = useState<GenerationFailure | null>(null);
+  /** 档案页待确认实体数（抽取产物审批积压，工作台要有出口）。 */
+  const [pendingProposals, setPendingProposals] = useState(0);
   const [genDone, setGenDone] = useState<Record<string, unknown> | null>(null);
   const [genInfo, setGenInfo] = useState<{ generationId: string; taskId: string } | null>(null);
   const [issues, setIssues] = useState<readonly Record<string, unknown>[]>([]);
@@ -237,6 +339,25 @@ export function WorkspacePage({
   const [aiStyle, setAiStyle] = useState<AiStyleResponse | null>(null);
   const [aiStyleBusy, setAiStyleBusy] = useState(false);
   const [aiStyleError, setAiStyleError] = useState('');
+  /** #68 上下文页：本章最近一次生成的发送清单。作者打开过这个页才发请求，切章跟着换。 */
+  const [contextOpen, setContextOpen] = useState(false);
+  /**
+   * 历史版本与回退（FR-09）。后端三条路由一直齐全，界面此前连方法都没有，
+   * 作者改坏正文只能靠可读导出里的 JSON 翻旧稿。
+   */
+  const [versionsOpen, setVersionsOpen] = useState(false);
+  const [versions, setVersions] = useState<readonly ChapterVersionSummary[]>([]);
+  const [versionsBusy, setVersionsBusy] = useState(false);
+  const [versionsError, setVersionsError] = useState('');
+  const [versionNotice, setVersionNotice] = useState('');
+  const [previewVersion, setPreviewVersion] = useState<ChapterVersionItem | null>(null);
+  const [rollingBackId, setRollingBackId] = useState('');
+  const versionsSeq = useRef(0);
+  const [contextView, setContextView] = useState<ChapterContextView | null>(null);
+  const [contextBusy, setContextBusy] = useState(false);
+  const [contextError, setContextError] = useState('');
+  const [contextNonce, setContextNonce] = useState(0);
+  const contextSeq = useRef(0);
   const [quickSearchOpen, setQuickSearchOpen] = useState(false);
   const [quickSearchSeed, setQuickSearchSeed] = useState('');
   const [phases, setPhases] = useState<Record<PhaseRole, string>>({ memory: 'idle', writer: 'idle', auditor: 'idle' });
@@ -338,6 +459,45 @@ export function WorkspacePage({
   const [quietLatest, setQuietLatest] = useState('');
   /** 批次 2.3：章纲（信息增量 / 章末钩 / 目标字数）按章号索引，供章节树与目标条复用。 */
   const [plan, setPlan] = useState<ReadonlyMap<number, PlanInfo>>(new Map());
+  /** 章纲已确认但章节行还没建出来时，作者在工作台一键补齐。 */
+  const [materializing, setMaterializing] = useState(false);
+  /** 章纲补缺（LLM 按全书大纲补缺失章号）：任务发起后等它跑完再刷新。 */
+  const [fillingGaps, setFillingGaps] = useState(false);
+  /**
+   * 补缺时是否允许微调相邻章纲（默认开，本机偏好）：只动缺口前后各 1 章、
+   * 且必须还没有正文——有正文的章改章纲会让正文与章纲对不上。
+   */
+  const [adjustNeighbors, setAdjustNeighbors] = useState<boolean>(() => {
+    const raw = typeof localStorage === 'undefined' ? null : localStorage.getItem('novel:fill-gaps-adjust-neighbors');
+    return raw === null ? true : raw === '1';
+  });
+  const updateAdjustNeighbors = useCallback((value: boolean): void => {
+    setAdjustNeighbors(value);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('novel:fill-gaps-adjust-neighbors', value ? '1' : '0');
+    }
+  }, []);
+  /** 全书规划章数（L1 卷纲的最大 chapterTo；取不到时用章纲/章节的最大章号）。 */
+  const [outlineEndNo, setOutlineEndNo] = useState(0);
+  /** 批量模式：勾选连续若干章一次串行生成，写完留草稿；也可在这里一次性批量定稿。 */
+  const [picking, setPicking] = useState(false);
+  const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
+  const [draftOnly, setDraftOnly] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
+  /**
+   * 批量期间的质量闸（本机偏好）：开启时批量每 5 章自动巡检一次，
+   * 发现一致性问题自动出「待合并修订稿」（绝不自动覆盖正文，作者逐段确认）。
+   */
+  const [batchAutoAudit, setBatchAutoAudit] = useState<boolean>(() => {
+    const raw = typeof localStorage === 'undefined' ? null : localStorage.getItem('novel:batch-auto-audit');
+    return raw === null ? true : raw === '1';
+  });
+  const updateBatchAutoAudit = useCallback((value: boolean): void => {
+    setBatchAutoAudit(value);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('novel:batch-auto-audit', value ? '1' : '0');
+    }
+  }, []);
   /** 批次 2.4：今日目标条。今日字数由 writing-daily 聚合；每日目标是本地偏好（localStorage）。 */
   const [daily, setDaily] = useState<WritingDailyView | null>(null);
   const [dailyTarget, setDailyTarget] = useState<number>(() => {
@@ -374,8 +534,75 @@ export function WorkspacePage({
     }
   }, [quietCount, quietLatest, toast.notify]);
 
-  const loadChapters = useCallback(async (): Promise<void> => {
+  /**
+   * 章纲索引（章号 → 章纲字段）+ 全书规划章数，**可重入**。
+   *
+   * 以前只在挂载时读一次：补章纲任务跑完只刷新了章节列表，章纲索引还是旧的，树头就一直挂着
+   * 「补章纲 N 章」；作者再点一次，服务端只会回 409「章纲没有缺号」——现场表现就是
+   * 「补缺未开始 + 明明不缺」。补完/物化/改纲之后都必须重读这份索引。
+   */
+  const [planLoaded, setPlanLoaded] = useState(false);
+  const planSeqRef = useRef(0);
+  const reloadOutlinePlan = useCallback(async (): Promise<void> => {
     if (resolved.id === '') return;
+    planSeqRef.current += 1;
+    const seq = planSeqRef.current;
+    const alive = (): boolean => planSeqRef.current === seq;
+    try {
+      const list = await api.listOutlines(resolved.id, 'L2');
+      if (!alive()) return;
+      const outline = list.items.find((item) => item.status === 'confirmed') ?? list.items[0];
+      if (outline === undefined) {
+        setPlan(new Map());
+        setOutlineEndNo(0);
+        // 没有 L2 = 不是「缺号」：补缺入口不该出现（服务端也会拒）
+        setPlanLoaded(true);
+        return;
+      }
+      const detail = await api.getOutline(outline.id);
+      if (!alive()) return;
+      const next = new Map<number, PlanInfo>();
+      for (const chapter of detail.chapters) {
+        next.set(chapter.chapterNo, {
+          infoGain: chapter.infoGain ?? null,
+          hook: chapter.hook ?? null,
+          wordTarget: chapter.wordTarget ?? null,
+          events: Array.isArray(chapter.events)
+            ? chapter.events.filter((item): item is string => typeof item === 'string')
+            : [],
+          chapterFunction: chapter.function ?? null,
+        });
+      }
+      setPlan(next);
+      setPlanLoaded(true);
+      // 全书规划章数：L1 卷纲的最大 chapterTo。章纲补缺/一键生成要用它判断
+      // 「1..N 里哪些章号没有章纲」——只看 L2 的现有章号会把「规划到 200 但只写了 30」误判为完整。
+      try {
+        const l1List = await api.listOutlines(resolved.id, 'L1');
+        const l1 = l1List.items.find((item) => item.status === 'confirmed') ?? l1List.items[0];
+        if (l1 === undefined) return;
+        const l1Detail = await api.getOutline(l1.id);
+        if (!alive()) return;
+        const volumes = (l1Detail.payload as { volumes?: unknown } | null)?.volumes;
+        let maxTo = 0;
+        if (Array.isArray(volumes)) {
+          for (const item of volumes) {
+            const to = Number((item as { chapterTo?: unknown } | null)?.chapterTo);
+            if (Number.isInteger(to)) maxTo = Math.max(maxTo, to);
+          }
+        }
+        if (maxTo > 0) setOutlineEndNo(maxTo);
+      } catch {
+        // L1 读不到就退回「章纲/章节最大章号」口径（outlineEndNo 保持 0）
+      }
+    } catch {
+      // 读失败保持上一次的索引：**绝不能**把「没读到」当成「1..N 全缺」（会误报几百章待补）
+    }
+  }, [resolved.id]);
+
+  /** 重新拉章节列表；返回值给「补齐后重算待写章号」用（state 更新是异步的）。 */
+  const loadChapters = useCallback(async (): Promise<readonly ChapterItem[]> => {
+    if (resolved.id === '') return [];
     setLoading(true);
     setError('');
     try {
@@ -385,58 +612,435 @@ export function WorkspacePage({
       ]);
       setWork(workInfo);
       setChapters(list);
-      const preferred = chapterNo === undefined ? undefined : list.find((item) => String(item.chapterNo) === chapterNo);
+      // 选章优先级：地址里的章号（从设定/大纲跳转带过来）→ 上次写到本机的章号 → 第 1 章。
+      // 没有这层兜底，补一趟设定回来就会掉回第 1 章。
+      const preferredNo =
+        chapterNo ?? window.localStorage.getItem(`novel:lastChapter:${resolved.id}`);
+      const preferred = preferredNo === null || preferredNo === undefined ? undefined : list.find((item) => String(item.chapterNo) === preferredNo);
       setSelectedId((current) => current !== '' ? current : (preferred?.id ?? list[0]?.id ?? ''));
       void api.listTasks(resolved.id).then((value) => setTasks(value.items)).catch(() => setTasks([]));
       void api.listRecoveryCandidates(resolved.id).then((value) => setRecovery(value.items)).catch(() => setRecovery([]));
+      // 抽取出的实体在档案页等审批；工作台不提示就会无声积压。
+      void api.listEntityProposals(resolved.id).then((value) => setPendingProposals(value.items.length)).catch(() => setPendingProposals(0));
+      return list;
     } catch (catchError) {
       setError(catchError instanceof ApiError ? catchError.message : '工作台加载失败');
+      return [];
     } finally {
       setLoading(false);
     }
   }, [resolved.id, chapterNo]);
 
+  /** 把防抖里还没落库的正文立刻写回去；先清计时器，同一章不会存两次。 */
+  const flushPendingSave = useCallback((): void => {
+    if (saveTimer.current !== null) {
+      window.clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+    }
+    if (!dirty.current) return;
+    void saveNowRef.current();
+  }, []);
+
+  /** 选中即写进地址（静默，不触发重挂载）与 localStorage：跨页回来还落在这一章。 */
+  const selectChapter = useCallback((id: string): void => {
+    flushPendingSave();
+    if (generatingRef.current && generatingChapterId !== '' && id !== generatingChapterId) {
+      notify('本章仍在后台生成', '任务没停；跑完会有通知，切回该章即可查看结果');
+    }
+    setSelectedId(id);
+    if (resolved.id === '') return;
+    const chapter = chapters.find((item) => item.id === id);
+    if (chapter === undefined) return;
+    window.localStorage.setItem(`novel:lastChapter:${resolved.id}`, String(chapter.chapterNo));
+    window.history.replaceState(null, '', `#/works/${resolved.id}/workspace/${String(chapter.chapterNo)}`);
+  }, [chapters, resolved.id, generatingChapterId, notify, flushPendingSave]);
+
   useEffect(() => {
     void loadChapters();
   }, [loadChapters]);
 
+  /** 章纲确认过了但章节行还没建出来（历史作品）：让服务端按章纲补齐，只补缺失章号。 */
+  const materializeFromPlan = useCallback(async (): Promise<void> => {
+    if (resolved.id === '') return;
+    setMaterializing(true);
+    try {
+      const result = await api.materializeChapters(resolved.id);
+      await loadChapters();
+      notify(
+        result.created.length > 0 ? `已建出 ${String(result.created.length)} 章待写` : '没有需要补的章节',
+        `章纲共 ${String(result.outlineChapterCount)} 条，已有章节不会被改动`,
+      );
+    } catch (catchError) {
+      notify('补齐失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
+    } finally {
+      setMaterializing(false);
+    }
+  }, [resolved.id, loadChapters, notify]);
+
+  const pickedChapters = useMemo(() => chapters.filter((item) => picked.has(item.id)), [chapters, picked]);
+  const draftChapters = useMemo(
+    () => chapters.filter((item) => item.status === 'draft' || item.status === 'review'),
+    [chapters],
+  );
+  /** 同作品只允许一条活跃批量任务（`ux_active_task`），所以进度与停手入口都认准这一条。 */
+  const batchTask =
+    tasks.find(
+      (task) => task.type === 'chapter_write_batch' && isLiveTaskStatus(task.status),
+    ) ?? null;
+  /**
+   * 批量进度必须轮询那一条任务。
+   *
+   * 原来只有一次 `listTasks`（loadChapters 里顺手读一遍），于是服务端写到第 8 章时
+   * 界面还停在「3/30 章 · 在写」，切页回来也一样——审查里那条「批量进度冻结」。
+   * id 记在 watchedBatchId 上：任务落定后 listTasks 会把它从活跃集里滤掉，
+   * 若直接拿 batchTask?.id 当轮询入参，面板会连同最终结果一起消失，作者看不到「跑完了/失败了」。
+   */
+  const [watchedBatchId, setWatchedBatchId] = useState<string | null>(null);
+  useEffect(() => {
+    if (batchTask !== null) setWatchedBatchId(batchTask.id);
+  }, [batchTask]);
+  const onBatchSettled = useCallback(
+    (task: TaskView): void => {
+      if (task.status === 'failed') notify('批量生成中断', taskFailureText(task), 'error');
+      void loadChapters();
+    },
+    [loadChapters, notify],
+  );
+  const batchWatch = useTaskWatch(watchedBatchId, onBatchSettled);
+  const batchLive = batchWatch ?? batchTask;
+  const pickedNos = useMemo(
+    () => pickedChapters.map((item) => item.chapterNo).sort((a, b) => a - b),
+    [pickedChapters],
+  );
+  /**
+   * 已有正文的章号集合：断档放行的判据。**判据必须与服务端 inspectBatchChapters.hasBody 同口径**
+   * （current_version_id 非空），不能用 wordCount>0——历史数据里存在「已定稿但字数没回填」
+   * 的章，按字数判会误报成「没有正文」把整批挡住。
+   */
+  const textedNos = useMemo(
+    () => new Set(chapters.filter((item) => item.currentVersionId !== null).map((item) => item.chapterNo)),
+    [chapters],
+  );
+  /** 章节行实际存在的章号：断档里的章不存在 → 报「先按章纲补齐」而不是「没有正文」。 */
+  const existingNos = useMemo(
+    () => new Set(chapters.map((item) => item.chapterNo)),
+    [chapters],
+  );
+  /**
+   * 章纲里还没落成章节行的章号：树有内容时也要能补齐（入口以前只在「树全空」时出现，
+   * 中间缺章的书永远补不上，批量生成必然被断档检查挡住）。
+   */
+  const missingFromPlan = useMemo(() => {
+    const missing: number[] = [];
+    for (const no of plan.keys()) {
+      if (!existingNos.has(no)) missing.push(no);
+    }
+    return missing.sort((a, b) => a - b);
+  }, [plan, existingNos]);
+  /** 一键全书：还没定稿的章（生成产物是新草稿，绝不覆盖已定稿正文）。 */
+  const pendingChapters = useMemo(
+    () => chapters.filter((item) => item.status !== 'adopted' && item.status !== 'generating'),
+    [chapters],
+  );
+  const pendingNos = useMemo(
+    () => pendingChapters.map((item) => item.chapterNo).sort((a, b) => a - b),
+    [pendingChapters],
+  );
+  /**
+   * 批量受限原因（勾选路径与一键全书路径共用同一条规则链）：
+   * 空选 → 超上限 → 断档。断档分两种：章行还不存在（先按章纲补齐）、有章没正文
+   * （等它写完或先写它）。文案与服务端 planBatchChapters 的拒绝理由对齐。
+   * `ignoreGhost`：「一键生成全部」会先自动补齐缺失章，所以缺章不算它的阻塞。
+   */
+  const batchBlockReasonFor = (
+    nos: readonly number[],
+    emptyHint: string,
+    options?: { readonly ignoreGhost?: boolean },
+  ): string => {
+    if (nos.length === 0) return emptyHint;
+    if (nos.length > BATCH_CHAPTER_MAX) return `一次最多 ${String(BATCH_CHAPTER_MAX)} 章`;
+    const missing = gapWithoutText(nos, textedNos);
+    if (missing.length === 0) return '';
+    const ghost = missing.filter((no) => !existingNos.has(no));
+    if (ghost.length > 0 && options?.ignoreGhost !== true) {
+      return `第 ${ghost.map(String).join('、')} 章还没建立（先按章纲补齐章节）`;
+    }
+    const blank = missing.filter((no) => existingNos.has(no));
+    return blank.length === 0
+      ? ''
+      : `第 ${blank.map(String).join('、')} 章还没有正文，不能跳过它往下写`;
+  };
+  const batchBlockReason = batchBlockReasonFor(pickedNos, '先勾选要写的章');
+  const batchAllBlockReason = batchBlockReasonFor(pendingNos, '没有待写的章', { ignoreGhost: true });
+  /**
+   * 章纲缺号（1..全书规划章数 中 plan 没有的章号）：L2 分批生成漏写/中途取消会留下这种洞。
+   * 这类章号**既没有章纲也建不出章节行**——必须先补章纲（LLM 按全书大纲生成），
+   * 只做 materialize 是补不出来的。
+   */
+  const outlineGapNos = useMemo(() => {
+    // 索引没读到 / 这本书压根没有 L2：一律当「不缺号」。拿空索引去算 1..N 会把整本书
+    // 误报成缺章纲，点下去服务端只会回 409「章纲没有缺号」。
+    if (!planLoaded || plan.size === 0) return [] as readonly number[];
+    let maxNo = outlineEndNo;
+    for (const no of plan.keys()) maxNo = Math.max(maxNo, no);
+    for (const item of chapters) maxNo = Math.max(maxNo, item.chapterNo);
+    if (maxNo <= 0) return [] as readonly number[];
+    const missing: number[] = [];
+    for (let no = 1; no <= maxNo; no += 1) {
+      if (!plan.has(no)) missing.push(no);
+    }
+    return missing;
+  }, [plan, chapters, outlineEndNo, planLoaded]);
+  const pickedDraftIds = pickedChapters
+    .filter((item) => item.status === 'draft' || item.status === 'review')
+    .map((item) => item.id);
+
+  const togglePick = useCallback((id: string): void => {
+    setPicked((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  /**
+   * 章纲补缺任务的轮询：跑完自动刷新章节树（补缺会连带物化出新章）。
+   * 工作台的章节列表只在 loadChapters 时刷新，不盯任务的话作者会以为没生效。
+   * 定时器存 ref：切作品/卸载必须停，否则会在已卸载的组件上 setState。
+   */
+  const gapWatchRef = useRef<number | null>(null);
+  /**
+   * 「一键生成全部」先补章纲时置真：补完自动接着发这一批。
+   * 以前补完就结束，作者点了「一键生成全部」却什么都没开始——等于把请求吞了。
+   */
+  const gapResumeRef = useRef(false);
+  const startBatchRef = useRef<((nos: readonly number[]) => Promise<void>) | null>(null);
+  const watchOutlineGapFill = useCallback((taskId: string): void => {
+    if (gapWatchRef.current !== null) window.clearInterval(gapWatchRef.current);
+    let attempts = 0;
+    const timer = window.setInterval(() => {
+      attempts += 1;
+      void api.getTask(taskId).then(async (detail) => {
+        if (isLiveTaskStatus(detail.task.status)) {
+          if (attempts > 480) {
+            window.clearInterval(timer);
+            gapWatchRef.current = null;
+          }
+          return;
+        }
+        window.clearInterval(timer);
+        gapWatchRef.current = null;
+        const fresh = await loadChapters();
+        // 章纲变了（补进去的章号），索引必须重读——否则树头会一直挂着过期的「补章纲 N 章」。
+        void reloadOutlinePlan();
+        const resume = gapResumeRef.current;
+        gapResumeRef.current = false;
+        const succeeded = detail.task.status === 'completed';
+        notify(
+          succeeded ? '章纲补齐完成' : '章纲补缺中断',
+          succeeded
+            ? resume
+              ? '缺失章已落成章节，接着开始写正文'
+              : '缺失章已经落成章节，可以再点「一键生成全部」继续写正文'
+            : '任务没跑完（可在任务中心查看原因）；已补出来的章纲不会丢',
+          succeeded ? 'success' : 'error',
+        );
+        if (succeeded && resume) {
+          const nos = fresh
+            .filter((item) => item.status !== 'adopted' && item.status !== 'generating')
+            .map((item) => item.chapterNo)
+            .sort((a, b) => a - b);
+          if (nos.length > 0) void startBatchRef.current?.(nos);
+        }
+      }).catch(() => {
+        window.clearInterval(timer);
+        gapWatchRef.current = null;
+      });
+    }, 2500);
+    gapWatchRef.current = timer;
+  }, [loadChapters, notify, reloadOutlinePlan]);
+  useEffect(() => () => {
+    if (gapWatchRef.current !== null) {
+      window.clearInterval(gapWatchRef.current);
+      gapWatchRef.current = null;
+    }
+  }, []);
+
+  /** 发起章纲补缺任务；返回是否成功发起（供「一键生成全部」分流）。 */
+  const startOutlineGapFill = useCallback(async (): Promise<boolean> => {
+    if (resolved.id === '') return false;
+    setFillingGaps(true);
+    try {
+      const result = await api.fillOutlineGaps(resolved.id, adjustNeighbors);
+      watchOutlineGapFill(result.taskId);
+      const neighborNote =
+        adjustNeighbors && result.neighborCandidates.length > 0
+          ? `；同时会微调相邻第 ${result.neighborCandidates.join('、')} 章的章纲（只动还没正文的章）`
+          : '';
+      notify(
+        `正在补齐 ${String(result.totalGapChapters)} 章章纲`,
+        `按全书大纲分 ${String(result.ranges.length)} 段生成（衔接前后章、不偏离主题），完成后自动落成章节${neighborNote}`,
+      );
+      return true;
+    } catch (catchError) {
+      // 典型 409「章纲没有缺号，不需要补齐」= 界面索引过期（补完没重读）。
+      // 重读一次让入口自己消失，别让作者反复点同一个报错。
+      void reloadOutlinePlan();
+      notify('章纲补缺未开始', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
+      return false;
+    } finally {
+      setFillingGaps(false);
+    }
+  }, [resolved.id, adjustNeighbors, notify, watchOutlineGapFill, reloadOutlinePlan]);
+
+  /**
+   * 发起批量串行生成。`explicitNos` 给「一键生成全部」用——它绕过勾选集合，
+   * 直接把全部未定稿章号发给服务端；`backfill` 时**先补齐再生成**：
+   * 章纲有缺号就先发补章纲任务（补完由 watchOutlineGapFill 自动接着发这一批），
+   * 否则只按章纲补章节行。
+   */
+  const startBatch = useCallback(async (
+    explicitNos?: readonly number[],
+    options?: { readonly backfill?: boolean },
+  ): Promise<void> => {
+    if (resolved.id === '') return;
+    setBatchBusy(true);
+    try {
+      let chapterNos = [...(explicitNos ?? pickedNos)];
+      if (options?.backfill === true) {
+        // 章纲有缺号：只物化章节行是补不出来的（缺口章号在章纲里不存在），
+        // 必须先按全书大纲生成章纲；补完自动续跑（gapResumeRef）。
+        if (outlineGapNos.length > 0) {
+          gapResumeRef.current = true;
+          const started = await startOutlineGapFill();
+          if (started) return;
+          gapResumeRef.current = false;
+          // 发起失败（典型：服务端判定「没有缺号」= 界面索引过期）→ 刷新章纲后照常往下走。
+          // 绝不能在这里 return：作者点的是「生成」，请求不能因为一次补缺失败被吞掉。
+          await reloadOutlinePlan();
+        }
+        // 服务端只补缺失章号（幂等）；失败也继续——本来就不缺章的书不受影响。
+        await api.materializeChapters(resolved.id).catch(() => undefined);
+        const fresh = await loadChapters();
+        chapterNos = fresh
+          .filter((item) => item.status !== 'adopted' && item.status !== 'generating')
+          .map((item) => item.chapterNo)
+          .sort((a, b) => a - b);
+      }
+      if (chapterNos.length === 0) return;
+      const result = await api.startBatchGeneration(resolved.id, chapterNos, idempotencyKey(), {
+        autoAudit: batchAutoAudit,
+      });
+      setPicked(new Set());
+      await loadChapters();
+      notify(
+        `批量生成已开始（${String(result.queued.length)} 章）`,
+        result.deduped
+          ? '这一批还在跑，已带回原任务进度'
+          : batchAutoAudit
+            ? '写完的章留作草稿；每 5 章自动巡检一次，发现一致性问题会自动出「待合并修订稿」'
+            : '写完的章留作草稿，之后可逐章审查或一次性定稿',
+      );
+    } catch (catchError) {
+      notify('批量生成未开始', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
+    } finally {
+      setBatchBusy(false);
+    }
+  }, [resolved.id, pickedNos, batchAutoAudit, outlineGapNos, startOutlineGapFill, loadChapters, notify, reloadOutlinePlan]);
+
+  // 「一键生成全部」补完章纲后要能自己续跑；useCallback 里不能引用自身，用 ref 转一手。
+  useEffect(() => {
+    startBatchRef.current = (nos) => startBatch(nos);
+  }, [startBatch]);
+
+  const adoptBatch = useCallback(
+    async (ids: readonly string[]): Promise<void> => {
+      if (resolved.id === '' || ids.length === 0) return;
+      setBatchBusy(true);
+      let adoptedCount = 0;
+      let skippedCount = 0;
+      let stoppedAt = '';
+      // 全选上千章时一次送会被服务端拒（单次上限 200 章），分批跑完再一并交代。
+      for (let offset = 0; offset < ids.length; offset += ADOPT_CHUNK_SIZE) {
+        try {
+          const result = await api.adoptChapters(resolved.id, ids.slice(offset, offset + ADOPT_CHUNK_SIZE));
+          adoptedCount += result.adoptedCount;
+          skippedCount += result.skippedCount;
+        } catch (catchError) {
+          stoppedAt = catchError instanceof ApiError ? catchError.message : '请稍后重试';
+          break;
+        }
+      }
+      setPicked(new Set());
+      await loadChapters();
+      if (stoppedAt !== '') {
+        notify('批量定稿未跑完', `已定稿 ${String(adoptedCount)} 章后中断：${stoppedAt}`, 'error');
+      } else {
+        notify(
+          `${String(adoptedCount)} 章已定稿`,
+          skippedCount > 0 ? `另有 ${String(skippedCount)} 章本来就是定稿状态` : '记忆与摘要按章继续累计',
+        );
+      }
+      setBatchBusy(false);
+    },
+    [resolved.id, loadChapters, notify],
+  );
+
+  const stopBatch = useCallback(
+    async (action: 'pause' | 'cancel'): Promise<void> => {
+      if (batchTask === null) return;
+      try {
+        if (action === 'pause') await api.pauseTask(batchTask.id);
+        else await api.cancelTask(batchTask.id);
+        await loadChapters();
+        notify(
+          action === 'pause' ? '已请求暂停' : '已取消这一批',
+          action === 'pause'
+            ? '当前章写完后停下，已写完的章保留；续跑就再选剩下的章'
+            : '未开始的章已退回原状态',
+        );
+      } catch (catchError) {
+        notify('操作失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
+      }
+    },
+    [batchTask, loadChapters, notify],
+  );
+
   // 批次 2.3：取最近一次 L2 章纲，做成 章号 → {信息增量/章末钩/目标字数} 的索引。
   // 章纲缺失或未生成是常态，失败一律静默（不打断写作主流程）。
+  // 逻辑已抽到 reloadOutlinePlan：补章纲/物化之后要能再读一遍。
   useEffect(() => {
-    if (resolved.id === '') return;
-    let cancelled = false;
-    void (async () => {
-      try {
-        const list = await api.listOutlines(resolved.id, 'L2');
-        const outline = list.items.find((item) => item.status === 'confirmed') ?? list.items[0];
-        if (outline === undefined) return;
-        const detail = await api.getOutline(outline.id);
-        if (cancelled) return;
-        const next = new Map<number, PlanInfo>();
-        for (const chapter of detail.chapters) {
-          next.set(chapter.chapterNo, {
-            infoGain: chapter.infoGain ?? null,
-            hook: chapter.hook ?? null,
-            wordTarget: chapter.wordTarget ?? null,
-            events: Array.isArray(chapter.events)
-              ? chapter.events.filter((item): item is string => typeof item === 'string')
-              : [],
-            chapterFunction: chapter.function ?? null,
-          });
-        }
-        setPlan(next);
-      } catch {
-        // 静默：没有章纲也能写作
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [resolved.id]);
+    void reloadOutlinePlan();
+  }, [reloadOutlinePlan]);
 
   // 批次 2.1：⌘/Ctrl+Enter 进出专注，Esc 退出。IME 组合期间不响应。
   // 专注状态属于页面：切作品即退出，避免跨作品残留。
   useEffect(() => {
     setFocusMode(false);
   }, [resolved.id]);
+
+  // 章节树视口高度跟随容器（B0-2）：写死 560 会在矮窗口把正文挤出首屏。
+  // 之前用 useRef + useEffect([]) 绑 ResizeObserver：首次挂载时 loading=true、树还没渲染，
+  // effect 拿到 null 直接返回，之后树挂载也再没人观测——treeHeight 永远停在 560，
+  // 批量栏被挤进面板滚动区外，「生成所选」按钮看起来凭空消失。
+  // 改成 callback ref：元素真正挂上 DOM 的那一刻才建 observer，卸载时自动断开。
+  const [treeBox, setTreeBox] = useState<HTMLDivElement | null>(null);
+  const [treeHeight, setTreeHeight] = useState(560);
+  useEffect(() => {
+    if (treeBox === null || typeof ResizeObserver === 'undefined') return;
+    const update = (): void => setTreeHeight(Math.max(160, treeBox.clientHeight));
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(treeBox);
+    return () => observer.disconnect();
+  }, [treeBox]);
+
+  // 智能体面板折叠（B0-2）：窄窗（<1280）默认收成一条状态栏，Ctrl+3 展开；
+  // 内容始终在 DOM 里，测试与键盘路径不变。宽窗默认展开。
+  const [agentOpen, setAgentOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth >= 1280 : true,
+  );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -445,6 +1049,17 @@ export function WorkspacePage({
         event.preventDefault();
         if (focusMode) exitFocus();
         else setFocusMode(true);
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key === '3') {
+        event.preventDefault();
+        setAgentOpen(true);
+        return;
+      }
+      // 专注模式一等入口（B2）：任何位置 Ctrl/⌘+Shift+F 直接进稿纸。
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'f') {
+        event.preventDefault();
+        setFocusMode(true);
         return;
       }
       if (event.key === 'Escape') exitFocus();
@@ -501,6 +1116,26 @@ export function WorkspacePage({
     }
   }, [resolved.id]);
 
+  const refreshMemory = useCallback(async (): Promise<void> => {
+    if (resolved.id === '') return;
+    setMemoryBusy(true);
+    setMemoryMsg('正在提交刷新…');
+    try {
+      const result = await api.refreshMemoryFile(resolved.id);
+      setMemoryMsg(
+        result.deduped
+          ? `30 秒内已有相同内容的刷新任务（${result.taskId.slice(0, 8)}），已复用`
+          : `刷新任务 ${result.taskId.slice(0, 8)} 已提交`,
+      );
+      await api.waitForTask(result.taskId, { intervalMs: 500, timeoutMs: 90_000 }).catch(() => null);
+      await loadMemoryFile();
+    } catch (catchError) {
+      setMemoryMsg(catchError instanceof ApiError ? catchError.message : '刷新失败');
+    } finally {
+      setMemoryBusy(false);
+    }
+  }, [resolved.id, loadMemoryFile]);
+
   const loadUsage = useCallback(async (): Promise<void> => {
     if (resolved.id === '') return;
     try {
@@ -514,6 +1149,8 @@ export function WorkspacePage({
     if (chapterId === '') return;
     const epoch = epochRef.current + 1;
     epochRef.current = epoch;
+    // 切章即与旧流脱钩（epoch 守卫丢弃回调）；生成任务在服务端继续跑。
+    setStreamAttached(false);
     setDetailLoading(true);
     try {
       const [value, revisions, snapshotList, styleResponse] = await Promise.all([
@@ -567,10 +1204,11 @@ export function WorkspacePage({
   }, [selectedId, loadDetail]);
 
   useEffect(() => () => {
-    if (saveTimer.current !== null) window.clearTimeout(saveTimer.current);
+    // 离开工作台时防抖里的正文必须先落库，否则最后 1.5 秒的打字内容会静默丢失。
+    flushPendingSave();
     if (flushTimer.current !== null) window.clearTimeout(flushTimer.current);
     abortStream.current?.abort();
-  }, []);
+  }, [flushPendingSave]);
 
   const rerunAiStyle = useCallback(async (): Promise<void> => {
     if (selectedId === '') return;
@@ -589,6 +1227,110 @@ export function WorkspacePage({
       if (epoch === epochRef.current) setAiStyleBusy(false);
     }
   }, [selectedId]);
+
+  const loadContext = useCallback(async (chapterId: string): Promise<void> => {
+    if (chapterId === '') return;
+    const seq = contextSeq.current + 1;
+    contextSeq.current = seq;
+    setContextBusy(true);
+    setContextError('');
+    // 先清掉上一章的清单：切章时不能让作者看见两秒别的章的发送内容。
+    setContextView(null);
+    try {
+      const value = await api.getChapterContext(chapterId);
+      if (seq === contextSeq.current) setContextView(value);
+    } catch (catchError) {
+      if (seq === contextSeq.current) {
+        setContextView(null);
+        setContextError(catchError instanceof ApiError ? catchError.message : '发送清单读取失败');
+      }
+    } finally {
+      if (seq === contextSeq.current) setContextBusy(false);
+    }
+  }, []);
+
+  // 上下文页是「按需读」：没打开过就不多打一次请求；打开着再切章，清单必须跟着换成新章的。
+  useEffect(() => {
+    if (!contextOpen) {
+      setContextView(null);
+      return;
+    }
+    void loadContext(selectedId);
+  }, [contextOpen, contextNonce, selectedId, loadContext]);
+
+  const loadVersions = useCallback(async (chapterId: string): Promise<void> => {
+    if (chapterId === '') return;
+    const seq = versionsSeq.current + 1;
+    versionsSeq.current = seq;
+    setVersionsBusy(true);
+    setVersionsError('');
+    // 切章先清上一章的版本表与预览，否则「回退到 v3」会指到别的章上
+    setVersions([]);
+    setPreviewVersion(null);
+    try {
+      const value = await api.listChapterVersions(chapterId);
+      if (seq === versionsSeq.current) setVersions(value.items);
+    } catch (catchError) {
+      if (seq === versionsSeq.current) {
+        setVersionsError(catchError instanceof ApiError ? catchError.message : '历史版本读取失败');
+      }
+    } finally {
+      if (seq === versionsSeq.current) setVersionsBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!versionsOpen) return;
+    void loadVersions(selectedId);
+  }, [versionsOpen, selectedId, loadVersions]);
+
+  const previewChapterVersion = async (versionId: string): Promise<void> => {
+    setVersionsError('');
+    try {
+      setPreviewVersion(await api.getChapterVersion(versionId));
+    } catch (catchError) {
+      setVersionsError(catchError instanceof ApiError ? catchError.message : '版本正文读取失败');
+    }
+  };
+
+  /**
+   * 回退到指定版本。这里必须二次确认：回退不是「查看」，它会把这一章的当前正文换掉，
+   * 并按服务端规则把后续有正文的章标成待复核（`staleCount` 就是这次动作的真实代价）。
+   * 确认沿用本页与应用其余破坏性动作同一套 `window.confirm`，不另造一套弹层。
+   */
+  const rollbackToVersion = async (version: ChapterVersionSummary): Promise<void> => {
+    if (detail === null) return;
+    const label = `v${String(version.versionNo)}（${versionOriginLabel(version.origin)} · ${String(version.wordCount)} 字）`;
+    if (
+      !window.confirm(
+        `确定回退到 ${label}？\n\n这一章的当前正文会被换成该版本；后续写过正文的章节会标为待复核。\n版本本身不会被删除，随时可以再回退回来。`,
+      )
+    ) {
+      return;
+    }
+    setRollingBackId(version.id);
+    setVersionsError('');
+    setVersionNotice('');
+    try {
+      const result = await api.rollbackChapter(detail.chapter.id, version.id);
+      setDetail((current) =>
+        current === null || current.chapter.id !== result.chapter.id
+          ? current
+          : { ...current, chapter: result.chapter, currentVersion: result.version },
+      );
+      await Promise.all([loadDetail(result.chapter.id), loadVersions(result.chapter.id)]);
+      setVersionNotice(
+        result.staleCount === 0
+          ? `已回退到 ${label}；后续没有需要复核的章节`
+          : `已回退到 ${label}；后续 ${String(result.staleCount)} 章已标待复核`,
+      );
+      notify('已回退版本', `第 ${String(result.chapter.chapterNo)} 章回到 ${label}`);
+    } catch (catchError) {
+      setVersionsError(catchError instanceof ApiError ? catchError.message : '回退失败');
+    } finally {
+      setRollingBackId('');
+    }
+  };
 
   const loadDaily = useCallback(async (): Promise<void> => {
     if (resolved.id === '') return;
@@ -622,7 +1364,8 @@ export function WorkspacePage({
       const saved = await api.saveChapterVersion(detail.chapter.id, editorValue.current);
       dirty.current = false;
       setSaveState(`已保存 ${new Date().toLocaleTimeString('zh-CN')}`);
-      setDetail((current) => current === null ? current : {
+      // 落库回来时作者可能已经切到别的章：只认当初那一章，别把它的字数/状态盖到当前视图上。
+      setDetail((current) => current === null || current.chapter.id !== saved.chapter.id ? current : {
         ...current,
         chapter: { ...current.chapter, ...saved.chapter },
         currentVersion: { ...saved.version },
@@ -633,6 +1376,7 @@ export function WorkspacePage({
       setSaveState(`保存失败：${catchError instanceof ApiError ? catchError.message : '未知错误'}`);
     }
   }, [detail, loadDaily]);
+  saveNowRef.current = saveNow;
 
   const onEditorChange = (value: string): void => {
     setEditor(value);
@@ -775,6 +1519,27 @@ export function WorkspacePage({
     return materials.filter((item) => `${item.title ?? ''}${item.content}${item.tags.join('')}`.includes(keyword));
   }, [materials, materialQuery]);
 
+  // ── 建议 / 续写的取消与等待读数 ────────────────────────────────────────
+  // 本机模型一次续写可能要几分钟：等的时候必须有「取消」和已等待秒数，不能只给个骨架屏。
+  const suggestAbort = useRef<AbortController | null>(null);
+  const contAbort = useRef<AbortController | null>(null);
+  const [suggestElapsed, setSuggestElapsed] = useState(0);
+  const [contElapsed, setContElapsed] = useState(0);
+
+  useEffect(() => {
+    if (!suggestBusy) return undefined;
+    setSuggestElapsed(0);
+    const timer = setInterval(() => setSuggestElapsed((value) => value + 1), 1000);
+    return () => clearInterval(timer);
+  }, [suggestBusy]);
+
+  useEffect(() => {
+    if (!contBusy) return undefined;
+    setContElapsed(0);
+    const timer = setInterval(() => setContElapsed((value) => value + 1), 1000);
+    return () => clearInterval(timer);
+  }, [contBusy]);
+
   const runSuggest = useCallback(async (
     mode: SuggestView['mode'],
     range: { start: number; end: number },
@@ -788,20 +1553,37 @@ export function WorkspacePage({
     setSuggestBusy(true);
     setSuggestError('');
     setSuggestItems([]);
+    const controller = new AbortController();
+    suggestAbort.current?.abort();
+    suggestAbort.current = controller;
     try {
       const context = editorValue.current.slice(Math.max(0, range.start - 600), range.start).trim();
       const view = await api.suggestSegment(detail.chapter.id, {
         mode,
         selection,
         ...(context === '' ? {} : { context }),
-      });
+      }, { signal: controller.signal });
+      if (controller.signal.aborted) return;
       setSuggestItems(view.items);
     } catch (catchError) {
+      if ((catchError as { name?: string }).name === 'AbortError') return;
       setSuggestError(catchError instanceof ApiError ? catchError.message : '建议生成失败，请稍后重试');
     } finally {
-      setSuggestBusy(false);
+      // 只有「还在等这一次」的请求才收 loading：连点换一批时，被丢弃的旧请求不能把新请求的等待态清零。
+      if (suggestAbort.current === controller) {
+        suggestAbort.current = null;
+        setSuggestBusy(false);
+      }
     }
   }, [detail]);
+
+  const cancelSuggest = useCallback((): void => {
+    suggestAbort.current?.abort();
+    suggestAbort.current = null;
+    setSuggestBusy(false);
+    setSuggestError('');
+    notify('已取消建议', '不再等待本次生成；结果回来也不会再上屏');
+  }, [notify]);
 
   const openSuggest = useCallback((): void => {
     const { text, start, end } = captureSelection();
@@ -851,6 +1633,9 @@ export function WorkspacePage({
     setContBusy(true);
     setContError('');
     setContText('');
+    const controller = new AbortController();
+    contAbort.current?.abort();
+    contAbort.current = controller;
     try {
       const view = await api.continueScene(detail.chapter.id, {
         tail: contTail.trim(),
@@ -858,14 +1643,71 @@ export function WorkspacePage({
         ...(contChange.trim() === '' ? {} : { sceneChange: contChange.trim() }),
         ...(contBeat.trim() === '' ? {} : { nextBeat: contBeat.trim() }),
         wordTarget: Number(contWords) || 800,
-      });
+      }, { signal: controller.signal });
+      if (controller.signal.aborted) return;
       setContText(view.text);
     } catch (catchError) {
+      if ((catchError as { name?: string }).name === 'AbortError') return;
       setContError(catchError instanceof ApiError ? catchError.message : '续写失败，请稍后重试');
     } finally {
-      setContBusy(false);
+      if (contAbort.current === controller) {
+        contAbort.current = null;
+        setContBusy(false);
+      }
     }
   }, [detail, contTail, contSummary, contChange, contBeat, contWords]);
+
+  const cancelContinuation = useCallback((): void => {
+    contAbort.current?.abort();
+    contAbort.current = null;
+    setContBusy(false);
+    setContError('');
+    notify('已取消续写', '不再等待本次生成；结果回来也不会再上屏');
+  }, [notify]);
+
+  // ── 文风修订（FR-08 手动入口）────────────────────────────────────────────
+  // 修订模型缺席时服务端 503 带 actionUrl；产物始终是「待合并修订稿」，不逐段确认不会替换正文。
+  const styleReviseAbort = useRef<AbortController | null>(null);
+  const [styleReviseBusy, setStyleReviseBusy] = useState(false);
+  const [styleReviseElapsed, setStyleReviseElapsed] = useState(0);
+  const [styleReviseError, setStyleReviseError] = useState<GenerationFailure | null>(null);
+
+  useEffect(() => {
+    if (!styleReviseBusy) return undefined;
+    setStyleReviseElapsed(0);
+    const timer = setInterval(() => setStyleReviseElapsed((value) => value + 1), 1000);
+    return () => clearInterval(timer);
+  }, [styleReviseBusy]);
+
+  const runStyleRevise = useCallback(async (): Promise<void> => {
+    if (detail === null || styleReviseBusy) return;
+    setStyleReviseBusy(true);
+    setStyleReviseError(null);
+    const controller = new AbortController();
+    styleReviseAbort.current?.abort();
+    styleReviseAbort.current = controller;
+    try {
+      const view = await api.reviseChapterStyle(detail.chapter.id, { mode: 'auto' }, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      notify('修订稿已产出', `第 ${String(view.pendingVersionNo)} 版待逐段确认；不确认不会替换正文`);
+      await refreshPending(detail.chapter.id);
+    } catch (catchError) {
+      if ((catchError as { name?: string }).name === 'AbortError') return;
+      setStyleReviseError(failureFrom(catchError, '文风修订失败'));
+    } finally {
+      if (styleReviseAbort.current === controller) {
+        styleReviseAbort.current = null;
+        setStyleReviseBusy(false);
+      }
+    }
+  }, [detail, notify, refreshPending, styleReviseBusy]);
+
+  const cancelStyleRevise = useCallback((): void => {
+    styleReviseAbort.current?.abort();
+    styleReviseAbort.current = null;
+    setStyleReviseBusy(false);
+    notify('已取消文风修订', '未产出的话不会留下修订稿');
+  }, [notify]);
 
   const insertContinuation = (): void => {
     if (contText.trim() === '') return;
@@ -965,9 +1807,12 @@ export function WorkspacePage({
 
   const beginStream = useCallback(async (generationId: string, taskId: string): Promise<void> => {
     setGenInfo({ generationId, taskId });
+    setGeneratingChapterId(selectedId);
+    setStreamAttached(true);
     const controller = new AbortController();
     abortStream.current = controller;
     const epoch = epochRef.current;
+    const generatingChapterNo = chapters.find((item) => item.id === selectedId)?.chapterNo ?? null;
     const handlers: GenerationStreamHandlers = {
       onToken: (text) => {
         if (epoch !== epochRef.current) return;
@@ -1044,7 +1889,16 @@ export function WorkspacePage({
         }
       },
       onDone: (data) => {
-        if (epoch !== epochRef.current) return;
+        if (epoch !== epochRef.current) {
+          // 作者切去别的章写作了：任务照常完成，结果在服务端，切回该章可见。
+          notify(
+            '生成完成（后台）',
+            generatingChapterNo === null
+              ? '本章已生成完毕，切回该章即可查看'
+              : `第 ${String(generatingChapterNo)} 章已生成完毕，切回该章即可查看`,
+          );
+          return;
+        }
         flushTokens();
         setGenDone(data);
         setGenerating(false);
@@ -1083,7 +1937,7 @@ export function WorkspacePage({
         flushTokens();
         setGenerating(false);
         generatingRef.current = false;
-        setGenError(`${data.code}: ${data.message}`);
+        setGenError({ message: data.message, code: data.code });
         void refreshPending(selectedId);
       },
       onResync: () => {
@@ -1104,21 +1958,23 @@ export function WorkspacePage({
       await streamGeneration(generationId, handlers, { signal: controller.signal });
     } catch (catchError) {
       if ((catchError as { name?: string }).name !== 'AbortError') {
-        setGenError(catchError instanceof ApiError ? catchError.message : '生成流中断');
+        setGenError(failureFrom(catchError, '生成流中断'));
       }
     } finally {
       if (generatingRef.current) {
         setGenerating(false);
         generatingRef.current = false;
       }
+      setGeneratingChapterId('');
+      setStreamAttached(false);
     }
-  }, [selectedId, flushTokens, refreshPending]);
+  }, [selectedId, chapters, flushTokens, refreshPending, notify]);
 
   const generate = useCallback(async (): Promise<void> => {
     if (detail === null || generatingRef.current) return;
     generatingRef.current = true;
     setGenerating(true);
-    setGenError('');
+    setGenError(null);
     setGenDone(null);
     setStreamedText('');
     setIssues([]);
@@ -1135,7 +1991,7 @@ export function WorkspacePage({
       const started = await api.startGeneration(detail.chapter.id, `ui-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`);
       await beginStream(started.generationId, started.taskId);
     } catch (catchError) {
-      setGenError(catchError instanceof ApiError ? catchError.message : '生成失败');
+      setGenError(failureFrom(catchError, '生成失败'));
       setGenerating(false);
       generatingRef.current = false;
     }
@@ -1145,7 +2001,7 @@ export function WorkspacePage({
     if (detail === null || generatingRef.current) return;
     generatingRef.current = true;
     setGenerating(true);
-    setGenError('');
+    setGenError(null);
     setGenDone(null);
     setStreamedText('');
     setIssues([]);
@@ -1162,7 +2018,7 @@ export function WorkspacePage({
       const started = await api.regenerate(detail.chapter.id);
       await beginStream(started.generationId, started.taskId);
     } catch (catchError) {
-      setGenError(catchError instanceof ApiError ? catchError.message : '重生成失败');
+      setGenError(failureFrom(catchError, '重生成失败'));
       setGenerating(false);
       generatingRef.current = false;
     }
@@ -1175,13 +2031,16 @@ export function WorkspacePage({
       const chapter = await api.adopt(detail.chapter.id, versionId);
       setDetail((current) => current === null ? current : { ...current, chapter });
       setChapters((current) => current.map((item) => item.id === chapter.id ? chapter : item));
+      // 采纳完就是采纳完：留着 genDone 会让状态 Chip 卡在「待定稿」，最后一章还会让人再点一次。
+      setGenDone(null);
+      setGenInfo(null);
       const next = chapters.find((item) => item.chapterNo === chapter.chapterNo + 1);
-      if (next !== undefined) setSelectedId(next.id);
+      if (next !== undefined) selectChapter(next.id);
       notify('本章已采纳', next === undefined ? '已是最后一章' : `已切换到第 ${String(next.chapterNo)} 章`);
     } catch (catchError) {
       notify('采纳失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
     }
-  }, [detail, genDone, chapters, notify]);
+  }, [detail, genDone, chapters, notify, selectChapter]);
 
   const pause = useCallback(async (): Promise<void> => {
     abortStream.current?.abort();
@@ -1379,14 +2238,20 @@ export function WorkspacePage({
     | { readonly kind: 'volume'; readonly volumeNo: number; readonly done: number; readonly total: number }
     | { readonly kind: 'chapter'; readonly chapter: ChapterItem };
 
+  /** 「只看草稿」只影响树，不影响选章与编辑器：作者仍可跳去看任意一章。 */
+  const treeChapters = useMemo(
+    () => (draftOnly ? chapters.filter((item) => item.status === 'draft' || item.status === 'review') : chapters),
+    [chapters, draftOnly],
+  );
+
   const treeRows = useMemo<readonly TreeRow[]>(() => {
     const rows: TreeRow[] = [];
     let index = 0;
-    while (index < chapters.length) {
-      const volumeNo = chapters[index]?.volumeNo ?? 1;
+    while (index < treeChapters.length) {
+      const volumeNo = treeChapters[index]?.volumeNo ?? 1;
       const group: ChapterItem[] = [];
-      while (index < chapters.length && (chapters[index]?.volumeNo ?? 1) === volumeNo) {
-        const item = chapters[index];
+      while (index < treeChapters.length && (treeChapters[index]?.volumeNo ?? 1) === volumeNo) {
+        const item = treeChapters[index];
         if (item !== undefined) group.push(item);
         index += 1;
       }
@@ -1394,44 +2259,8 @@ export function WorkspacePage({
       for (const chapter of group) rows.push({ kind: 'chapter', chapter });
     }
     return rows;
-  }, [chapters]);
+  }, [treeChapters]);
 
-  if (resolved.id === '') {
-    return (
-      <div className="page" data-testid="page-workspace">
-        {resolved.loading ? <Panel title="工作台"><Skeleton lines={4} label="正在加载作品" /></Panel> : (
-          <div className="empty-state"><p>还没有作品。先新建作品或导入旧稿。</p><Button onClick={() => { window.location.hash = '#/works'; }}>返回作品库</Button></div>
-        )}
-      </div>
-    );
-  }
-
-  const refreshMemory = useCallback(async (): Promise<void> => {
-    if (resolved.id === '') return;
-    setMemoryBusy(true);
-    setMemoryMsg('正在提交刷新…');
-    try {
-      const result = await api.refreshMemoryFile(resolved.id);
-      setMemoryMsg(
-        result.deduped
-          ? `30 秒内已有相同内容的刷新任务（${result.taskId.slice(0, 8)}），已复用`
-          : `刷新任务 ${result.taskId.slice(0, 8)} 已提交`,
-      );
-      await api.waitForTask(result.taskId, { intervalMs: 500, timeoutMs: 90_000 }).catch(() => null);
-      await loadMemoryFile();
-    } catch (catchError) {
-      setMemoryMsg(catchError instanceof ApiError ? catchError.message : '刷新失败');
-    } finally {
-      setMemoryBusy(false);
-    }
-  }, [resolved.id, loadMemoryFile]);
-
-  const chapterRoles = (cost?.byRole ?? {}) as Record<string, { readonly costMicro?: string; readonly tokensIn?: number } | undefined>;
-  const chapterCache = (cost?.cache ?? {}) as { readonly hitTokens?: number; readonly missTokens?: number };
-
-  const phase = phaseChip(detail?.chapter ?? null, pendingRevisions.length, genDone !== null);
-  /** 专注模式红线：暂停/取消入口必须仍可达，所以从任务列表里挑一个在跑的直接给按钮。 */
-  const runningTask = tasks.find((task) => task.status === 'running' || task.status === 'queued') ?? null;
   /** 批次 6.3：当前章章纲（合并面板用它做「段落大概对应哪一条」的推断）。 */
   const mergePlan = detail === null ? undefined : plan.get(detail.chapter.chapterNo);
   const mergeOutline = useMemo(() => outlineEvents(mergePlan?.events ?? []), [mergePlan]);
@@ -1471,12 +2300,52 @@ export function WorkspacePage({
     }
     return map;
   }, [mergeOpen, detail, mergeOps, mergeOutline]);
+
+  /** 「全选」作用在当前可见行上：勾了「只看草稿」时不该把已定稿的章也卷进来。 */
+  const visibleIds = useMemo(() => treeChapters.map((item) => item.id), [treeChapters]);
+  const pickedVisibleCount = useMemo(
+    () => visibleIds.reduce((count, id) => (picked.has(id) ? count + 1 : count), 0),
+    [visibleIds, picked],
+  );
+  const allVisiblePicked = visibleIds.length > 0 && pickedVisibleCount === visibleIds.length;
+
+  const togglePickAll = useCallback((): void => {
+    setPicked((current) => {
+      const clear = visibleIds.length > 0 && visibleIds.every((id) => current.has(id));
+      // 取消全选就清空：留着被「只看草稿」滤掉的勾选，摘掉过滤后会出现没人勾却已选中的章。
+      if (clear) return new Set();
+      const next = new Set(current);
+      for (const id of visibleIds) next.add(id);
+      return next;
+    });
+  }, [visibleIds]);
+
+  if (resolved.id === '') {
+    return (
+      <div className="page" data-testid="page-workspace">
+        {resolved.loading ? <Panel title="工作台"><Skeleton lines={4} label="正在加载作品" /></Panel> : (
+          <div className="empty-state"><p>还没有作品。先新建作品或导入旧稿。</p><Button onClick={() => { window.location.hash = '#/works'; }}>返回作品库</Button></div>
+        )}
+      </div>
+    );
+  }
+
+  const chapterRoles = (cost?.byRole ?? {}) as Record<string, { readonly costMicro?: string; readonly tokensIn?: number } | undefined>;
+  const chapterCache = (cost?.cache ?? {}) as { readonly hitTokens?: number; readonly missTokens?: number };
+
+  const phase = phaseChip(detail?.chapter ?? null, pendingRevisions.length, genDone !== null);
+  /** 专注模式红线：暂停/取消入口必须仍可达，所以从任务列表里挑一个在跑的直接给按钮。 */
+  const runningTask = tasks.find((task) => task.status === 'running' || task.status === 'queued') ?? null;
   const styleReport = aiStyle?.status === 'completed' ? aiStyle.report ?? null : null;
+
+  /** 生成期间只锁「正在生成的那一章」；别的章照常可写、可查、可续。 */
+  const chapterLocked = generating && generatingChapterId === selectedId;
 
   // 批次 2.1：专注模式的实时字数与目标（目标优先取章纲 word_target，缺省 3000）。
   const focusWords = countWords(editor);
   const focusTarget = (detail === null ? null : plan.get(detail.chapter.chapterNo)?.wordTarget ?? null) ?? DEFAULT_CHAPTER_TARGET;
-  const focusPct = Math.min(100, Math.round((focusWords / Math.max(1, focusTarget)) * 100));
+  // roving tabindex 的初始停靠点：未选中任何章时落在第一章。
+  const firstChapterId = treeRows.find((row) => row.kind === 'chapter')?.chapter.id ?? '';
 
   return (
     <div className="page" data-testid="page-workspace">
@@ -1488,14 +2357,20 @@ export function WorkspacePage({
             <p>章节树 / 编辑器 / 智能体面板；生成在章边界暂停，成本常驻。</p>
           </div>
           <div className="row">
-            <Button variant="ghost" onClick={() => { window.location.hash = `#/works/${resolved.id}/read`; }}>通读</Button>
-            <Button variant="ghost" onClick={() => { window.location.hash = `#/works/${resolved.id}/outline`; }}>大纲</Button>
-            <Button variant="ghost" onClick={() => { window.location.hash = `#/works/${resolved.id}/archive`; }}>档案</Button>
             <Button onClick={openExport}>导出</Button>
             <Button variant="ghost" onClick={() => setFocusMode(true)}>专注</Button>
-            <Button variant="primary" onClick={() => void generate()} disabled={generating || detail === null}>
+            <Button variant="primary" onClick={() => void generate()} disabled={generating || detail === null} loading={generating}>
               {generating ? '生成中…' : '生成当前章'}
             </Button>
+            <details className="more-menu">
+              <summary className="ui-button ui-button--ghost" aria-label="更多页内入口">更多</summary>
+              <div className="more-menu__panel">
+                <Button variant="ghost" onClick={() => { window.location.hash = `#/works/${resolved.id}/read`; }}>通读</Button>
+                <Button variant="ghost" onClick={() => { window.location.hash = `#/works/${resolved.id}/outline`; }}>大纲</Button>
+                <Button variant="ghost" onClick={() => { window.location.hash = `#/bible/${resolved.id}`; }}>设定</Button>
+                <Button variant="ghost" onClick={() => { window.location.hash = `#/works/${resolved.id}/archive`; }}>档案</Button>
+              </div>
+            </details>
           </div>
         </header>
       )}
@@ -1506,9 +2381,13 @@ export function WorkspacePage({
           <span className="mono" data-testid="focus-progress">
             本章 {focusWords} / {focusTarget} 字
           </span>
-          <span className="focus-bar__track" aria-hidden="true">
-            <span className="focus-bar__fill" style={{ width: `${String(focusPct)}%` }} />
-          </span>
+          {/* 顶栏细条只是「这一章写得怎么样了」的暗示，真信息在左边的 N / M 字里：
+              包一层 aria-hidden，读屏不会把它当成第二个进度源。 */}
+          {focusTarget > 0 ? (
+            <span className="focus-bar__track" aria-hidden="true">
+              <Progress variant="line" size="sm" value={focusWords} max={focusTarget} label="本章字数进度" />
+            </span>
+          ) : null}
           <span className="muted mono" data-testid="focus-daily">
             今日 {daily?.todayWords ?? 0} 字 · 连续 {daily?.streakDays ?? 0} 天
           </span>
@@ -1559,16 +2438,124 @@ export function WorkspacePage({
       )}
 
       {error !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p> : null}
+      {pendingProposals > 0 ? (
+        <div className="row" data-testid="pending-proposals-hint" style={{ alignItems: 'center' }}>
+          <span className="muted">抽取出的 {String(pendingProposals)} 条实体还没确认，不会进设定圣经。</span>
+          <Button size="sm" variant="ghost" onClick={() => { window.location.hash = `#/works/${resolved.id}/archive`; }} data-testid="goto-proposals">
+            去档案页确认
+          </Button>
+        </div>
+      ) : null}
       {loading ? <Panel title="工作台"><Skeleton lines={5} label="正在加载章节" /></Panel> : null}
 
       {!loading ? (
         <div className={focusMode ? 'workspace-grid workspace-grid--focus' : 'workspace-grid'}>
           {focusMode ? null : (
-          <section className="workspace-col" aria-label="章节树">
-            <Panel title="章节" actions={<span className="muted mono">{chapters.length}</span>}>
+          <section className="workspace-col workspace-col--tree" aria-label="章节树">
+            <Panel
+              title="章节"
+              actions={
+                <span className="row" style={{ gap: 10, alignItems: 'center' }}>
+                  <label className="muted" style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                    <input
+                      type="checkbox"
+                      data-testid="pick-mode"
+                      checked={picking}
+                      onChange={(event) => {
+                        setPicking(event.target.checked);
+                        if (event.target.checked === false) setPicked(new Set());
+                      }}
+                    />
+                    选择
+                  </label>
+                  <label className="muted" style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                    <input
+                      type="checkbox"
+                      data-testid="draft-only"
+                      checked={draftOnly}
+                      onChange={(event) => setDraftOnly(event.target.checked)}
+                    />
+                    只看草稿
+                  </label>
+                  <span className="muted mono">{chapters.length}</span>
+                  {/* 章纲缺号（LLM 补章纲）优先于「只补章节行」：缺号章既没章纲也建不出章。
+                      以前只有「树全空」才给补齐入口，缺一段的书永远补不上。 */}
+                  {outlineGapNos.length > 0 ? (
+                  <>
+                  <label
+                    className="muted"
+                    style={{ display: 'flex', gap: 4, alignItems: 'center' }}
+                    data-testid="adjust-neighbors-label"
+                    title="补章纲时允许微调缺口前后各 1 章（只动还没有正文的章：hook/衔接事件的小幅调整，让前后文更咬合）"
+                  >
+                    <input
+                      type="checkbox"
+                      data-testid="adjust-neighbors"
+                      checked={adjustNeighbors}
+                      onChange={(event) => updateAdjustNeighbors(event.target.checked)}
+                    />
+                    微调邻章
+                  </label>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    data-testid="fill-outline-gaps"
+                    disabled={fillingGaps}
+                    onClick={() => void startOutlineGapFill()}
+                    title={`第 ${outlineGapNos.slice(0, 6).map(String).join('、')}${outlineGapNos.length > 6 ? '…' : ''} 章在章纲里缺失；按全书大纲补齐（衔接前后章、不偏离主题），完成后自动落成章节`}
+                  >
+                    {fillingGaps ? '补章纲中…' : `补章纲 ${String(outlineGapNos.length)} 章`}
+                  </Button>
+                  </>
+                  ) : missingFromPlan.length > 0 ? (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    data-testid="materialize-missing"
+                    disabled={materializing}
+                    onClick={() => void materializeFromPlan()}
+                    title={`章纲里有 ${String(missingFromPlan.length)} 章还没落成章节行；补齐后它们会进入「一键生成全部」的范围`}
+                  >
+                    {materializing ? '补齐中…' : `补齐 ${String(missingFromPlan.length)} 章`}
+                  </Button>
+                  ) : null}
+                </span>
+              }
+            >
+              {chapters.length === 0 && !loading ? (
+              <div className="stack" data-testid="chapter-tree-empty">
+                <p className="muted" style={{ margin: 0 }}>
+                  {plan.size > 0
+                    ? `有 ${String(plan.size)} 条章纲，但还没落成章节；补齐后才能逐章写。`
+                    : '还没有章节，也没有已确认的 L2 章纲。'}
+                </p>
+                {plan.size > 0 ? (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  data-testid="materialize-chapters"
+                  disabled={materializing}
+                  onClick={() => void materializeFromPlan()}
+                >
+                  {materializing ? '补齐中…' : `按章纲补齐 ${String(plan.size)} 章`}
+                </Button>
+                ) : (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => { window.location.hash = `#/works/${resolved.id}/outline`; }}
+                >
+                  去生成章纲
+                </Button>
+                )}
+              </div>
+              ) : (
+              <div ref={setTreeBox} className="tree-box">
               <VirtualList
                 items={treeRows}
-                height={560}
+                height={treeHeight}
+                itemHeight={CHAPTER_ROW_HEIGHT}
+                showIndex={false}
                 label="章节树"
                 renderItem={(row) => {
                   if (row.kind === 'volume') {
@@ -1582,17 +2569,57 @@ export function WorkspacePage({
                   const chapter = row.chapter;
                   const summary = planSummary(plan.get(chapter.chapterNo));
                   return (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, width: '100%' }}>
+                      {picking ? (
+                        <input
+                          type="checkbox"
+                          aria-label={`选择第 ${String(chapter.chapterNo)} 章`}
+                          data-testid={`pick-chapter-${String(chapter.chapterNo)}`}
+                          checked={picked.has(chapter.id)}
+                          onChange={() => togglePick(chapter.id)}
+                        />
+                      ) : null}
                     <button
                       type="button"
-                      onClick={() => setSelectedId(chapter.id)}
-                      disabled={generating}
+                      className="chapter-row__link"
+                      onClick={() => selectChapter(chapter.id)}
                       aria-current={selectedId === chapter.id ? 'true' : undefined}
-                      style={{ flex: 1, textAlign: 'left', color: 'inherit', font: 'inherit', padding: 0 }}
+                      data-chapter-id={chapter.id}
+                      /* roving tabindex（B1-7）：168 章只留 1 个 Tab 停靠点，↑↓ 在树内换章 */
+                      tabIndex={chapter.id === (selectedId === '' ? firstChapterId : selectedId) ? 0 : -1}
+                      onKeyDown={(event) => {
+                        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+                        event.preventDefault();
+                        const chapterIdxs = treeRows
+                          .map((row, index) => (row.kind === 'chapter' ? index : -1))
+                          .filter((index) => index >= 0);
+                        const current = chapterIdxs.findIndex((index) => treeRows[index]?.kind === 'chapter' && treeRows[index]?.chapter.id === chapter.id);
+                        if (current === -1) return;
+                        const nextIdx = event.key === 'ArrowDown' ? current + 1 : current - 1;
+                        const nextIndex = chapterIdxs[nextIdx];
+                        const nextRow = nextIndex === undefined ? undefined : treeRows[nextIndex];
+                        if (nextRow === undefined || nextRow.kind !== 'chapter') return;
+                        selectChapter(nextRow.chapter.id);
+                        requestAnimationFrame(() => {
+                          document.querySelector<HTMLButtonElement>(`[data-chapter-id="${nextRow.chapter.id}"]`)?.focus();
+                        });
+                      }}
                     >
                       <span className="spread" style={{ width: '100%' }}>
                         <span>
-                          {chapter.staleAt == null ? null : <span className="stale-dot" role="img" aria-label="改纲后待复核" />}
+                          {chapter.staleAt == null ? null : (
+                            <span
+                              className="stale-dot"
+                              role="img"
+                              data-testid={`stale-dot-${String(chapter.chapterNo)}`}
+                              title={staleReasonText(chapter.staleReason)}
+                              aria-label={staleReasonText(chapter.staleReason)}
+                            />
+                          )}
                           第 {chapter.chapterNo} 章 · {chapter.title ?? '未命名'}
+                          {generatingChapterId === chapter.id ? (
+                            <span className="muted" data-testid="generating-chapter-mark"> · 生成中</span>
+                          ) : null}
                         </span>
                         <span className="muted">{chapter.wordCount} 字 · {statusLabel(chapter.status)}</span>
                       </span>
@@ -1600,49 +2627,181 @@ export function WorkspacePage({
                         <span className="chapter-row__summary" data-testid="chapter-summary">{summary}</span>
                       )}
                     </button>
+                    </div>
                   );
                 }}
               />
+              </div>
+              )}
             </Panel>
           </section>
           )}
 
-          <section className="workspace-col" aria-label="编辑器">
+          {picking && chapters.length > 0 ? (
+          <div className="workspace-batch-row" style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap' }} data-testid="batch-bar">
+            <label
+              className="muted"
+              style={{ display: 'flex', gap: 4, alignItems: 'center' }}
+              data-testid="pick-all-label"
+            >
+              <input
+                type="checkbox"
+                data-testid="pick-all"
+                aria-label={allVisiblePicked ? '取消全选' : `全选可见 ${String(visibleIds.length)} 章`}
+                ref={(node) => {
+                  if (node !== null) node.indeterminate = pickedVisibleCount > 0 && !allVisiblePicked;
+                }}
+                checked={allVisiblePicked}
+                onChange={() => togglePickAll()}
+              />
+              {allVisiblePicked ? '取消全选' : `全选 ${String(visibleIds.length)} 章`}
+            </label>
+            <span className="muted mono" data-testid="batch-picked">
+              {pickedNos.length === 0
+                ? '未选章'
+                : `已选 ${String(pickedNos.length)} 章 · 第 ${String(pickedNos[0])}–第 ${String(pickedNos[pickedNos.length - 1])} 章`}
+            </span>
+            <Button
+              size="sm"
+              variant="primary"
+              data-testid="batch-generate"
+              disabled={batchBusy || batchBlockReason !== ''}
+              onClick={() => void startBatch()}
+            >
+              {batchBusy ? '发起中…' : `生成所选 ${String(pickedChapters.length)} 章`}
+            </Button>
+            {pendingNos.length > 0 ? (
+            <Button
+              size="sm"
+              variant="primary"
+              data-testid="batch-generate-all"
+              disabled={batchBusy || batchAllBlockReason !== ''}
+              title="把全部未定稿的章按章号一次串行生成（缺的章会先按章纲补齐）；已定稿的章不会被重写"
+              onClick={() => void startBatch(pendingNos, { backfill: true })}
+            >
+              {batchBusy ? '发起中…' : `一键生成全部 ${String(pendingNos.length)} 章`}
+            </Button>
+            ) : null}
+            <label
+              className="muted"
+              style={{ display: 'flex', gap: 4, alignItems: 'center' }}
+              data-testid="batch-auto-audit-label"
+              title="开启时批量每 5 章自动巡检一次，发现一致性问题自动出待合并修订稿（不覆盖正文，逐段确认后合并）"
+            >
+              <input
+                type="checkbox"
+                data-testid="batch-auto-audit"
+                checked={batchAutoAudit}
+                onChange={(event) => updateBatchAutoAudit(event.target.checked)}
+              />
+              巡检+修订
+            </label>
+            <Button
+              size="sm"
+              variant="ghost"
+              data-testid="batch-adopt-picked"
+              disabled={batchBusy || pickedDraftIds.length === 0}
+              onClick={() => void adoptBatch(pickedDraftIds)}
+            >
+              {`定稿所选 ${String(pickedDraftIds.length)} 章草稿`}
+            </Button>
+            {draftChapters.length > 0 ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              data-testid="batch-adopt-all"
+              disabled={batchBusy}
+              onClick={() => void adoptBatch(draftChapters.map((item) => item.id))}
+            >
+              {`一次定稿全部 ${String(draftChapters.length)} 章草稿`}
+            </Button>
+            ) : null}
+            <span className="muted" data-testid="batch-hint">
+              {batchBlockReason === ''
+                ? batchAutoAudit
+                  ? '写完留草稿；每 5 章自动巡检一次，发现一致性问题自动出「待合并修订稿」（逐段确认后才生效）'
+                  : '写完留草稿，可之后逐章审查；记忆官与巡检官按间隔自动跟上'
+                : `批量生成受限：${batchBlockReason}`}
+            </span>
+          </div>
+          ) : null}
+          {batchLive !== null ? (
+          <div className="workspace-batch-row" data-testid="batch-progress">
+            <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+              <span className="muted mono" data-testid="batch-progress-text">
+                {`批量 ${String(batchLive.doneUnits)}/${String(batchLive.totalUnits)} 章 · ${batchStageText(batchLive)}`}
+              </span>
+              {isLiveTaskStatus(batchLive.status) && batchLive.status !== 'paused' ? (
+                <>
+                  <Button size="sm" variant="ghost" data-testid="batch-pause" onClick={() => void stopBatch('pause')}>
+                    暂停
+                  </Button>
+                  <Button size="sm" variant="ghost" data-testid="batch-cancel" onClick={() => void stopBatch('cancel')}>
+                    取消
+                  </Button>
+                </>
+              ) : null}
+            </div>
+            {/* 现在横跨整行（~1000px 宽）：章格放得下，不再只放细条。 */}
+            <Progress
+              variant="auto"
+              size="md"
+              tone={batchLive.status === 'paused' ? 'amber' : 'accent'}
+              value={batchLive.doneUnits}
+              max={batchLive.totalUnits}
+              label="批量生成进度"
+              valueText={`${String(batchLive.doneUnits)}/${String(batchLive.totalUnits)} 章`}
+            />
+          </div>
+          ) : null}
+
+          <section className="workspace-col workspace-col--editor" aria-label="编辑器">
             <Panel
               title={detail === null ? '编辑器' : `第 ${String(detail.chapter.chapterNo)} 章 · ${detail.chapter.title ?? '未命名'}`}
               actions={focusMode ? (
                 <span className="muted mono">{saveState === '' ? `${String(focusWords)} 字` : saveState}</span>
               ) : (
                 <div className="row">
-                  <Button size="sm" variant="ghost" onClick={openContinuation} disabled={detail === null || generating}>
-                    续写
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={openContinuation}
+                    disabled={detail === null || chapterLocked}
+                    title="接着写本章正文（段落级）；整本书的续写在作品库的「续写/仿写」里做"
+                  >
+                    接着写
                   </Button>
-                  <Button size="sm" variant="ghost" onClick={openSuggest} disabled={detail === null || generating}>
+                  <Button size="sm" variant="ghost" onClick={openSuggest} disabled={detail === null || chapterLocked}>
                     建议
                   </Button>
-                  <Button size="sm" variant="ghost" onClick={() => void runProofread()} disabled={detail === null || generating}>
-                    校对
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={() => { setReplaceOpen(true); setReplaceError(''); }} disabled={detail === null || generating}>
-                    替换
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={openSaveMaterial} disabled={detail === null || generating}>
-                    存素材
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={() => void openMaterials()} disabled={detail === null || generating}>
-                    素材库
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={openQuickSearch} disabled={detail === null || generating}>
-                    检索选中词
-                  </Button>
-                  <label className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                    <input
-                      type="checkbox"
-                      checked={typewriter}
-                      onChange={(event) => toggleTypewriter(event.target.checked)}
-                    />
-                    打字机
-                  </label>
+                  <details className="more-menu more-menu--sm">
+                    <summary className="ui-button ui-button--ghost ui-button--sm" aria-label="更多编辑工具">更多</summary>
+                    <div className="more-menu__panel">
+                      <Button size="sm" variant="ghost" onClick={() => void runProofread()} disabled={detail === null || chapterLocked}>
+                        校对
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={() => { setReplaceOpen(true); setReplaceError(''); }} disabled={detail === null || chapterLocked}>
+                        替换
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={openSaveMaterial} disabled={detail === null || chapterLocked}>
+                        存素材
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={() => void openMaterials()} disabled={detail === null || chapterLocked}>
+                        素材库
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={openQuickSearch} disabled={detail === null || chapterLocked}>
+                        检索选中词
+                      </Button>
+                      <label className="muted more-menu__option" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <input
+                          type="checkbox"
+                          checked={typewriter}
+                          onChange={(event) => toggleTypewriter(event.target.checked)}
+                        />
+                        打字机
+                      </label>
+                    </div>
+                  </details>
                   <span className="muted mono">{saveState === '' ? `${String(detail?.chapter.wordCount ?? 0)} 字` : saveState}</span>
                 </div>
               )}
@@ -1656,37 +2815,78 @@ export function WorkspacePage({
               {pipelineNotice !== '' ? (
                 <p role="status" data-testid="pipeline-notice" className="muted">{pipelineNotice}</p>
               ) : null}
-              {generating ? (
+              {chapterLocked && streamAttached ? (
                 <div className="editor-sheet" aria-live="polite" data-testid="streaming-text">{streamedText}</div>
               ) : detailLoading ? <Skeleton lines={6} label="正在加载章节" /> : detail === null ? <p>请选择左侧章节。</p> : (
-                <textarea
-                  ref={editorRef}
-                  aria-label="章节正文"
-                  value={editor}
-                  onChange={(event) => onEditorInput(event.target, event.target.value)}
-                  onKeyDown={onEditorKeyDown}
-                  onSelect={(event) => {
-                    selectionRef.current = { start: event.currentTarget.selectionStart, end: event.currentTarget.selectionEnd };
-                  }}
-                  onDoubleClick={openQuickSearch}
-                  data-testid="editor"
-                  style={{ width: '100%', minHeight: 520, border: 0, background: 'transparent', fontFamily: 'var(--serif)', fontSize: 16, lineHeight: 2, resize: 'vertical' }}
-                />
+                <div className="stack">
+                  {chapterLocked ? (
+                    <p role="status" data-testid="background-generation-notice" className="muted">
+                      本章仍在后台生成：可以先改这里或去写别的章，跑完有通知；改动不会被覆盖（会存为待合并修订稿），任务中心可暂停/取消。
+                    </p>
+                  ) : null}
+                  <textarea
+                    ref={editorRef}
+                    aria-label="章节正文"
+                    value={editor}
+                    onChange={(event) => onEditorInput(event.target, event.target.value)}
+                    onKeyDown={onEditorKeyDown}
+                    onSelect={(event) => {
+                      selectionRef.current = { start: event.currentTarget.selectionStart, end: event.currentTarget.selectionEnd };
+                    }}
+                    onDoubleClick={openQuickSearch}
+                    data-testid="editor"
+                    className="editor-input"
+                  />
+                </div>
               )}
             </Panel>
           </section>
 
           {focusMode ? null : (
-          <section className="workspace-col" aria-label="智能体面板">
-            <Panel title="智能体" actions={<Chip selected tone={phase.tone}>{phase.label}</Chip>}>              <Tabs
+          <section className="workspace-col workspace-col--agent" aria-label="智能体面板">
+            <details
+              className="agent-fold"
+              open={agentOpen}
+              onToggle={(event) => setAgentOpen((event.target as HTMLDetailsElement).open)}
+            >
+              <summary className="agent-fold__bar" title="智能体面板（Ctrl+3 展开）">
+                <span className="agent-fold__title">智能体</span>
+                <Badge tone={phase.tone}>{phase.label}</Badge>
+                <span className="kbd agent-fold__hint" aria-hidden="true">Ctrl 3</span>
+              </summary>
+              <div className="agent-fold__body">              <Tabs
                 label="智能体面板"
+                onChange={(id) => {
+                  setContextOpen(id === 'context');
+                  setVersionsOpen(id === 'versions');
+                }}
                 items={[
                   {
                     id: 'checkpoint',
                     label: '检查点',
                     content: (
                       <div className="stack">
-                        {genError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{genError}</p> : null}
+                        {genError !== null ? (
+                          <div role="alert" className="stack" data-testid="generation-error">
+                            <p style={{ color: 'var(--accent-ink)', margin: 0 }}>{genError.message}</p>
+                            {genError.code !== undefined && genError.code !== '' ? (
+                              <span className="mono muted" style={{ fontSize: 'var(--fs-xs, 12px)' }}>{genError.code}</span>
+                            ) : null}
+                            {genError.actionUrl !== undefined ? (
+                              <div className="row">
+                                <Button
+                                  size="sm"
+                                  data-testid="generation-error-action"
+                                  onClick={() => {
+                                    window.location.hash = `#${genError.actionUrl}`;
+                                  }}
+                                >
+                                  {failureActionLabel(genError)}
+                                </Button>
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : null}
                         {genDone === null ? <p className="muted">生成完成后在这里采纳、重生成或暂停。</p> : (
                           <p className="muted" data-testid="generation-done">
                             第 {String(genDone.versionNo ?? '')} 版 · {String(genDone.words ?? '')} 字
@@ -1698,6 +2898,38 @@ export function WorkspacePage({
                           <Button onClick={() => void regenerate()} disabled={detail === null || generating}>重生成</Button>
                           <Button variant="ghost" onClick={() => void pause()} disabled={!generating}>暂停</Button>
                         </div>
+
+                        <div className="row" style={{ alignItems: 'center' }}>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => void runStyleRevise()}
+                            disabled={styleReviseBusy || detail === null || chapterLocked}
+                            data-testid="style-revise-run"
+                          >
+                            {styleReviseBusy ? `修订中…已等待 ${String(styleReviseElapsed)} 秒` : '文风修订（只改语言不改剧情）'}
+                          </Button>
+                          {styleReviseBusy ? (
+                            <Button size="sm" variant="ghost" onClick={cancelStyleRevise} data-testid="style-revise-cancel">取消</Button>
+                          ) : null}
+                        </div>
+                        {styleReviseError !== null ? (
+                          <div role="alert" className="stack" data-testid="style-revise-error">
+                            <p style={{ color: 'var(--accent-ink)', margin: 0 }}>{styleReviseError.message}</p>
+                            {styleReviseError.actionUrl !== undefined ? (
+                              <div className="row">
+                                <Button
+                                  size="sm"
+                                  onClick={() => { window.location.hash = `#${styleReviseError.actionUrl}`; }}
+                                  data-testid="style-revise-error-action"
+                                >
+                                  {failureActionLabel(styleReviseError)}
+                                </Button>
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : null}
+                        <p className="muted">文风修订产出一版「待合并修订稿」，逐段确认后才替换正文；剧情不变式不通过时该稿直接作废。</p>
 
                         <h3>待合并修订稿</h3>
                         {pendingRevisions.length === 0 ? <p className="muted">没有待合并的修订稿。</p> : (
@@ -1735,7 +2967,7 @@ export function WorkspacePage({
                             {tasks.slice(0, 5).map((task) => (
                               <li key={task.id}>
                                 <span className="mono">{task.type} · {task.status} · {task.doneUnits}/{task.totalUnits}</span>
-                                {['queued', 'running', 'paused'].includes(task.status) ? (
+                                {isLiveTaskStatus(task.status) ? (
                                   <Button size="sm" variant="ghost" onClick={() => void cancelTask(task)}>取消</Button>
                                 ) : null}
                               </li>
@@ -1848,7 +3080,7 @@ export function WorkspacePage({
                           <p className="muted" data-testid="style-risk-empty">本章还没有文风风险诊断，可点「重新检测」。</p>
                         ) : null}
                         {aiStyle?.status === 'skipped' ? (
-                          <p role="status" data-testid="style-risk-skipped" style={{ color: 'var(--amber)' }}>
+                          <p role="status" data-testid="style-risk-skipped" style={{ color: 'var(--amber-ink)' }}>
                             文风风险已跳过：{AI_STYLE_SKIP_REASONS[aiStyle.reason ?? ''] ?? aiStyle.reason ?? '未知原因'}；不影响本章采纳。
                           </p>
                         ) : null}
@@ -1928,7 +3160,7 @@ export function WorkspacePage({
                           </p>
                         ) : null}
                         {bundleStatus === 'degraded' ? (
-                          <p role="status" data-testid="bundle-degraded" style={{ color: 'var(--amber)' }}>
+                          <p role="status" data-testid="bundle-degraded" style={{ color: 'var(--amber-ink)' }}>
                             记忆官已降级：本章用本地上下文写作，没有生成约束包；不影响成稿与采纳。
                           </p>
                         ) : null}
@@ -1942,7 +3174,7 @@ export function WorkspacePage({
                               mustKeep {bundle.mustKeep} 条 · mustNot {bundle.mustNot} 条 · 来自第 {bundle.chapterNo} 章
                             </p>
                             {bundleStatus === 'stale' ? (
-                              <p style={{ color: 'var(--amber)' }} data-testid="bundle-stale">
+                              <p style={{ color: 'var(--amber-ink)' }} data-testid="bundle-stale">
                                 约束包来自第 {bundle.chapterNo} 章，当前是第 {String(detail?.chapter.chapterNo ?? '?')} 章 —— 已过期，建议在下方刷新记忆。
                               </p>
                             ) : null}
@@ -2048,11 +3280,118 @@ export function WorkspacePage({
                   {
                     id: 'context',
                     label: '上下文',
-                    content: <p className="muted">生成时显示 manifest、召回与预算；数据页清单与 manifest 同源。</p>,
+                    content: (
+                      <div className="stack" data-testid="context-panel">
+                        <p className="muted">
+                          这一章最近一次主笔生成实际发出去了什么：段清单、进入条数、预算占比与裁剪记录；
+                          段名白名单与设置页「会发送哪些内容」同源。
+                        </p>
+                        <div className="row" style={{ alignItems: 'center' }}>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            data-testid="context-reload"
+                            disabled={contextBusy}
+                            onClick={() => setContextNonce((value) => value + 1)}
+                          >
+                            {contextBusy ? '读取中…' : '重新读取'}
+                          </Button>
+                          {contextError === '' ? null : (
+                            <span role="alert" data-testid="context-error" style={{ color: 'var(--accent-ink)' }}>
+                              {contextError}
+                            </span>
+                          )}
+                        </div>
+                        {contextBusy ? <Skeleton lines={4} label="正在读取发送清单" /> : null}
+                        {!contextBusy && contextView === null && contextError === '' ? (
+                          <p className="muted" data-testid="context-idle">还没有读取这一章的发送清单，点「重新读取」。</p>
+                        ) : null}
+                        {!contextBusy && contextView !== null && contextView.generation === null ? (
+                          <p className="muted" data-testid="context-none">
+                            这一章还没有主笔生成记录：发送清单是生成时写进生成记录的，生成一次之后这里就有内容了。
+                          </p>
+                        ) : null}
+                        {!contextBusy && contextView?.generation != null ? (
+                          <ContextManifestPanel
+                            generation={contextView.generation}
+                            view={buildContextView(contextView.manifest)}
+                          />
+                        ) : null}
+                      </div>
+                    ),
+                  },
+                  {
+                    id: 'versions',
+                    label: '历史版本',
+                    content: (
+                      <div className="stack" data-testid="version-panel">
+                        <p className="muted">
+                          这一章的每一次落盘都在版本链上（模型生成、人工修改、修订合并）。
+                          回退只换「当前正文」的指针，不删任何版本；后续写过正文的章会被标待复核。
+                        </p>
+                        {versionsBusy ? <Skeleton lines={4} label="正在读取历史版本" /> : null}
+                        {!versionsBusy && versions.length === 0 && versionsError === '' ? (
+                          <p className="muted" data-testid="version-empty">还没有历史版本：本章生成或保存过一次正文之后就有内容了。</p>
+                        ) : null}
+                        {versionsError === '' ? null : (
+                          <p role="alert" data-testid="version-error" style={{ color: 'var(--accent-ink)' }}>{versionsError}</p>
+                        )}
+                        {versionNotice === '' ? null : (
+                          <p role="status" data-testid="version-notice" style={{ color: 'var(--accent-ink)' }}>{versionNotice}</p>
+                        )}
+                        {versions.length === 0 ? null : (
+                          <ul className="list-plain" aria-label="历史版本">
+                            {versions.map((version) => (
+                              <li key={version.id} data-testid={`version-row-${String(version.versionNo)}`}>
+                                <span>
+                                  v{String(version.versionNo)} · {versionOriginLabel(version.origin)} · {String(version.wordCount)} 字
+                                  {version.isCurrent ? <Badge tone="green">当前</Badge> : null}
+                                  {version.isAdopted ? <Badge tone="accent">已定稿</Badge> : null}
+                                </span>
+                                <span className="row">
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    data-testid={`version-preview-${String(version.versionNo)}`}
+                                    onClick={() => void previewChapterVersion(version.id)}
+                                  >
+                                    查看
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    data-testid={`version-rollback-${String(version.versionNo)}`}
+                                    disabled={version.isCurrent || rollingBackId !== ''}
+                                    title={version.isCurrent ? '这一版就是当前正文' : '把当前正文换成这一版'}
+                                    onClick={() => void rollbackToVersion(version)}
+                                  >
+                                    {rollingBackId === version.id ? '回退中…' : '回退到此版'}
+                                  </Button>
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                        {previewVersion === null ? null : (
+                          <div className="stack" data-testid="version-preview">
+                            <div className="row">
+                              <strong>{`v${String(previewVersion.versionNo)} 正文预览`}</strong>
+                              <Button size="sm" variant="ghost" data-testid="version-preview-close" onClick={() => setPreviewVersion(null)}>
+                                收起
+                              </Button>
+                            </div>
+                            <pre className="mono" style={{ whiteSpace: 'pre-wrap', maxHeight: '18rem', overflow: 'auto' }}>
+                              {previewVersion.body}
+                            </pre>
+                          </div>
+                        )}
+                      </div>
+                    ),
                   },
                 ]}
               />
-            </Panel>
+              </div>
+            </details>
           </section>
           )}
         </div>
@@ -2105,7 +3444,7 @@ export function WorkspacePage({
                       confidence: 'manual',
                     };
               return (
-                <li key={op.key} data-testid="merge-hunk" style={{ display: 'block', borderTop: '1px solid var(--line)', paddingTop: 8 }}>
+                <li key={op.key} data-testid="merge-hunk" style={{ display: 'block', borderTop: '1px solid var(--rule)', paddingTop: 8 }}>
                   <div className="row">
                     <span className="mono">改动 {index + 1}</span>
                     <select
@@ -2252,7 +3591,7 @@ export function WorkspacePage({
 
       <Dialog
         open={contOpen}
-        title="续写"
+        title="接着写本章（段落级续写）"
         onClose={() => setContOpen(false)}
         footer={
           <>
@@ -2264,6 +3603,9 @@ export function WorkspacePage({
             >
               {contBusy ? '生成中…' : contText === '' ? '生成续写' : '重新生成'}
             </Button>
+            {contBusy ? (
+              <Button variant="ghost" onClick={cancelContinuation} data-testid="continuation-cancel">取消</Button>
+            ) : null}
             <Button variant="primary" onClick={insertContinuation} disabled={contText.trim() === ''}>
               插入到末尾
             </Button>
@@ -2323,7 +3665,14 @@ export function WorkspacePage({
           </div>
           {contError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{contError}</p> : null}
           {contTail.trim().length < 20 ? <p className="muted">结尾片段至少 20 字才能续写。</p> : null}
-          {contBusy ? <Skeleton lines={4} label="正在续写" /> : null}
+          {contBusy ? (
+            <div className="stack">
+              <Skeleton lines={4} label="正在续写" />
+              <p role="status" data-testid="continuation-waiting">
+                {`已等待 ${String(contElapsed)} 秒；本机模型可能要几分钟，不想等就点「取消」。`}
+              </p>
+            </div>
+          ) : null}
           {!contBusy && contText !== '' ? (
             <div className="editor-sheet" data-testid="continuation-text" style={{ whiteSpace: 'pre-wrap' }}>{contText}</div>
           ) : null}
@@ -2446,6 +3795,9 @@ export function WorkspacePage({
             >
               {suggestBusy ? '生成中…' : '换一批'}
             </Button>
+            {suggestBusy ? (
+              <Button variant="ghost" onClick={cancelSuggest} data-testid="suggest-cancel">取消</Button>
+            ) : null}
           </>
         }
       >
@@ -2469,7 +3821,14 @@ export function WorkspacePage({
             选中范围：{editorValue.current.slice(suggestRange.start, suggestRange.end).slice(0, 40) || '（空）'}
           </p>
           {suggestError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{suggestError}</p> : null}
-          {suggestBusy ? <Skeleton lines={3} label="正在想建议" /> : null}
+          {suggestBusy ? (
+            <div className="stack">
+              <Skeleton lines={3} label="正在想建议" />
+              <p role="status" data-testid="suggest-waiting">
+                {`已等待 ${String(suggestElapsed)} 秒；本机模型可能要几分钟，可以先写别的，想放弃就点「取消」。`}
+              </p>
+            </div>
+          ) : null}
           {!suggestBusy && suggestItems.length === 0 && suggestError === '' ? (
             <p className="muted">还没有候选。</p>
           ) : null}
@@ -2565,7 +3924,7 @@ export function WorkspacePage({
             {materialLoading ? null : visibleMaterials.map((item) => (
               <li key={item.id} data-testid="material-pick" style={{ display: 'block' }}>
                 <div className="row">
-                  <Chip selected tone={item.kind === 'excerpt' ? 'amber' : 'green'}>{MATERIAL_KIND_LABEL[item.kind]}</Chip>
+                  <Badge tone={item.kind === 'excerpt' ? 'amber' : 'green'}>{MATERIAL_KIND_LABEL[item.kind]}</Badge>
                   <strong>{item.title ?? item.content.slice(0, 16)}</strong>
                 </div>
                 <p>{item.content}</p>

@@ -124,7 +124,7 @@ describe('S1-API-02 章节/生成/SSE（真库）', () => {
     path: string,
     body?: Record<string, unknown>,
     headers: Record<string, string> = {},
-  ): Promise<{ status: number; body: { code: number | string; data: unknown; message: string } }> => {
+  ): Promise<{ status: number; body: { code: number | string; data: unknown; message: string; detail?: Record<string, unknown> } }> => {
     const response = await fetch(`${baseUrl}${path}`, {
       method,
       headers: {
@@ -268,6 +268,7 @@ describe('S1-API-02 章节/生成/SSE（真库）', () => {
     const unacked = await api('POST', `/chapters/${chapter1}/generations`, {});
     expect(unacked.status).toBe(409);
     expect(unacked.body.code).toBe('E_EXFIL_UNACKED');
+    expect(unacked.body.detail).toMatchObject({ actionUrl: '/settings/data' });
 
     await authoring.putAppSettings({ exfiltrationAck: true });
 
@@ -279,6 +280,7 @@ describe('S1-API-02 章节/生成/SSE（真库）', () => {
     const noL2 = await api('POST', `/chapters/${noOutlineChapter.id}/generations`, {});
     expect(noL2.status).toBe(409);
     expect(noL2.body.code).toBe('E_STATE_CONFLICT');
+    expect(noL2.body.detail).toMatchObject({ actionUrl: `/works/${noOutlineWork.work.id}/outline` });
 
     const missing = await api('POST', `/chapters/${randomUUID()}/generations`, {});
     expect(missing.status).toBe(404);

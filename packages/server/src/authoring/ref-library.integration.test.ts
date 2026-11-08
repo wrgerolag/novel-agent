@@ -27,7 +27,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ApiError } from '../api/errors';
 import { loadConfig } from '../config';
 import { createLogger } from '../logger';
-import { createAuthoringRuntime, MAX_REFS_PER_WORK, type AuthoringRuntime } from './runtime';
+import { createAuthoringRuntime, type AuthoringRuntime } from './runtime';
+import { MAX_REFS_PER_WORK } from '@novel/shared-types';
 
 const logger = createLogger('ref-library-it', 'error');
 const POOL_SIZE = MAX_REFS_PER_WORK + 2;

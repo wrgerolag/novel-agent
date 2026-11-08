@@ -18,8 +18,14 @@ import type { ChapterRecord, RepositorySet } from '@novel/storage';
 import { WORD_COUNT_UNIT_VERSION, type ChatSampling } from '@novel/shared-types';
 import { assemblePrompt } from '@novel/prompt-kit';
 import type { PromptAssembleInput, PromptBundle } from '@novel/prompt-kit';
-import { buildContext, CONTEXT_SECTION_LABELS } from '../context/assembler';
-import type { ContextManifest, ContextPart, ContextSources, ContextWarning } from '../context/types';
+import { buildContext, CONTEXT_SECTION_LABELS, ContextAssemblerError } from '../context/assembler';
+import { estimateTokens } from '../context/token-estimator';
+import type {
+  ContextManifest,
+  ContextPart,
+  ContextSources,
+  ContextWarning,
+} from '../context/types';
 import { checkChapterRules } from '../check/rule-checker';
 import type { ChapterRuleContext, RuleReport } from '../check/types';
 import type { ChatGateway, ChatMessage, ChunkHandler } from '../gateway/types';
@@ -113,13 +119,14 @@ export interface ChapterGenerationResult {
 /**
  * 上下文段 → 发送正文。
  *
- * `output_reserve` 是预留位不是内容，跳过；其余按组装器给定的 priority 排序，
- * 保证高优先级（设定/章纲）在低优先级（参考/样本/素材）之前，与 manifest 顺序一致。
- * 段标题复用组装器的同一份映射，避免「清单说的」和「实际发的」两套命名。
+ * `output_reserve` 是预留位不是内容，跳过；`prompt` 段与 `output_reserve` 同类——
+ * 它只是为了让预算表看见「提示词占了窗口的多少」而登记的计量段，
+ * 正文由 `messagesFromBundle` 按 prompt-kit 的分层拼进 messages；
+ * 这里再拼一次就是整份提示词重复发送。
  */
 function contextBlock(parts: readonly ContextPart[]): string {
   return parts
-    .filter((part) => part.kind !== 'output_reserve' && part.content.trim() !== '')
+    .filter((part) => part.kind !== 'output_reserve' && part.kind !== 'prompt' && part.content.trim() !== '')
     .slice()
     .sort((a, b) => a.priority - b.priority)
     .map((part) => `【${CONTEXT_SECTION_LABELS[part.kind] ?? part.kind}】\n${part.content}`)
@@ -158,9 +165,47 @@ export async function generateChapter(
 
   let context: ReturnType<typeof buildContext>;
   let promptBundle: PromptBundle;
+  let displayManifest: ContextManifest;
   try {
-    context = buildContext(input.context);
+    /**
+     * 提示词必须先进预算表，再算上下文。
+     *
+     * 此前生产链路固定传 `promptCore: []`，提示词（L1/L2/L4/L5，实测量级 2–4K token）
+     * 完全在预算之外：组装器把可用额度几乎全分给上下文段，输出预留只剩 9%，
+     * 24K 窗口下「上下文 + 提示词 + 输出上限」还会直接超窗。
+     * 现在把装配好的提示词正文作为 prompt 段交给组装器——预算表本来就有这一档
+     * （`BUDGET_SPECS.prompt`，受保护、不参与裁剪），只是从来没人喂它。
+     * `messagesFromBundle` 会把 prompt 段从上下文里排除，提示词仍只经 bundle 发送一次。
+     */
     promptBundle = assemblePrompt(input.prompt);
+    context = buildContext({
+      ...input.context,
+      promptCore: [{ id: 'prompt-bundle', content: promptBundle.text }],
+    });
+    // 兜底硬上限（modelWindow，不是 80% 软目标）：预算表之外还有调用方的输出上限，
+    // 加上它仍超窗时宁可抛错也不让上游 400 或静默截断。
+    const realInputTokens = context.manifest.inputTokens;
+    const outputCap = input.maxTokens ?? 0;
+    const realTotalTokens = realInputTokens + outputCap;
+    const hardWindow = context.manifest.modelWindow;
+    if (realTotalTokens > hardWindow) {
+      throw new ContextAssemblerError(
+        `真实发送量超窗：提示词与上下文 ${String(realInputTokens)} + 输出上限 ${String(outputCap)} = ${String(realTotalTokens)} > 模型窗口 ${String(hardWindow)}`,
+        {
+          requiredTokens: realTotalTokens,
+          usableTokens: hardWindow,
+          inputBudget: realInputTokens,
+          protectedTokens: realInputTokens,
+          trimmableTokens: 0,
+          hints: [
+            '提示词层不进上下文预算：缩短 L1/L2/L4/L5 模板，或换更大窗口的模型',
+            '下调参考书/召回/摘要段条数，给提示词与输出腾出空间',
+          ],
+        },
+      );
+    }
+    // 提示词已作为 prompt 段进预算表，manifest 就是最终口径——不再需要「展示补丁」。
+    displayManifest = context.manifest;
   } catch (error) {
     // 新生成在装配失败时不建 generation（AI-07 验收）；调用方预建的 generation 必须收敛为 failed。
     if (input.generationId !== undefined) {
@@ -186,7 +231,7 @@ export async function generateChapter(
   try {
     await input.onGenerationReady?.({
       generationId,
-      contextManifest: context.manifest,
+      contextManifest: displayManifest,
       contextWarnings: context.warnings,
       promptBundle,
     });
@@ -208,7 +253,13 @@ export async function generateChapter(
     // 兜底估算必须含上下文段：上下文已进 messages，只算 promptBundle 会低估输入 token 与成本。
     const contextTokens = context.parts.reduce((sum, part) => sum + part.tokens, 0);
     const tokensIn = chat.usage.tokensIn > 0 ? chat.usage.tokensIn : promptBundle.tokens + contextTokens;
-    const tokensOut = chat.usage.tokensOut;
+    // 不少 OpenAI 兼容端点（本机 Ollama/llama.cpp、部分代理）流式响应不带 usage 帧，
+    // tokensOut 会是 0；直接写进 usage_ledger 就成了「这章免费」，成本看板与预算告警
+    // 系统性偏小。输入侧早有估算兜底，输出侧对齐同一口径。
+    const tokensOut =
+      chat.usage.tokensOut > 0
+        ? chat.usage.tokensOut
+        : estimateTokens(chat.text, context.manifest.calibratedK);
     const usedModelId = input.currentModelId?.() ?? input.modelId ?? null;
     const usedMode = input.currentMode?.() ?? input.mode ?? null;
     const rule =
@@ -267,7 +318,7 @@ export async function generateChapter(
       versionNo: commit.versionNo,
       chapter: commit.chapter,
       text: chat.text,
-      contextManifest: context.manifest,
+      contextManifest: displayManifest,
       contextWarnings: context.warnings,
       promptBundle,
       style,

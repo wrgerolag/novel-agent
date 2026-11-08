@@ -279,4 +279,19 @@ describe('大纲候选面板', () => {
     await waitFor(() => byTestId('outline-candidate-generate').textContent === '生成 3 份候选', 12_000);
     expect(document.body.textContent).toContain('上次生成没有完成');
   });
+
+  it('部分失败要摆出来：批次只留 1 份候选，另一个角度的原因写在 source.failures', async () => {
+    generated = true;
+    const base = batchOf();
+    batch = {
+      ...base,
+      source: { failures: ['冲突前置：L0 缺少字段：pacing'] },
+      candidates: [base.candidates[0]!],
+    };
+    await renderApp('#/works/w1/outline');
+    await waitFor(() => document.body.textContent?.includes('AI 生成候选大纲') === true);
+    await waitFor(() => document.body.textContent?.includes('另有 1 份失败') === true);
+    expect(document.body.textContent).toContain('缺少字段：pacing');
+    expect(document.body.textContent).toContain('候选 1 · 稳健商业向');
+  });
 });

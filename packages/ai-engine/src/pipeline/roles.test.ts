@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { checkRoleCapabilities, validatePipelineRoles } from './roles';
+import { checkRoleCapabilities, pickCapableRoleModel, validatePipelineRoles } from './roles';
 
 describe('checkRoleCapabilities', () => {
   it('记忆官需要 file_reference + json_schema', () => {
@@ -56,5 +56,32 @@ describe('validatePipelineRoles', () => {
     expect(result.missing.writer).toBeUndefined();
     expect(result.messages[0]).toContain('记忆官');
     expect(result.messages[0]).toContain('file_reference');
+  });
+});
+
+describe('pickCapableRoleModel', () => {
+  const long = { id: 'm-long', capabilities: { stream: true, file_reference: true, json_schema: true } };
+  const flash = { id: 'm-flash', capabilities: { stream: true } };
+  const schemaOnly = { id: 'm-schema', capabilities: { json_schema: true } };
+  const unknown = { id: 'm-unknown', capabilities: null };
+
+  it('角色未绑定时取路由里第一个能力齐全的候选（主在前就用主）', () => {
+    expect(pickCapableRoleModel([long, flash], 'memory')).toEqual(long);
+    expect(pickCapableRoleModel([flash, long], 'memory')).toEqual(long);
+  });
+
+  it('能力不齐的模型不被自动选中：宁可静默不跑，也不跑一次假的记忆官', () => {
+    // 记忆官缺 file_reference 就读不到全书，跑起来每次都在后台失败降级。
+    expect(pickCapableRoleModel([flash], 'memory')).toBeNull();
+    expect(pickCapableRoleModel([unknown, flash], 'memory')).toBeNull();
+  });
+
+  it('巡检官只要 json_schema，主笔只要 stream', () => {
+    expect(pickCapableRoleModel([flash, schemaOnly], 'auditor')).toEqual(schemaOnly);
+    expect(pickCapableRoleModel([schemaOnly, flash], 'writer')).toEqual(flash);
+  });
+
+  it('没有候选时返回 null（调用方按未配置跳过，不发降级警告）', () => {
+    expect(pickCapableRoleModel([], 'auditor')).toBeNull();
   });
 });

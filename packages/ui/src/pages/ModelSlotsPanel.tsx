@@ -11,6 +11,11 @@ import {
   MODEL_SLOT_LABELS,
   MODEL_SLOT_REQUIRED_CAPABILITIES,
   MODEL_SLOT_TYPES,
+  REPEAT_PENALTY_MAX,
+  REPEAT_PENALTY_MIN,
+  SEED_MAX,
+  TOP_P_MAX,
+  TOP_P_MIN_EXCLUSIVE,
   isLocalBaseUrl,
   type DesktopInfo,
   type DesktopModelRuntimeStatus,
@@ -22,10 +27,11 @@ import {
   api,
   ApiError,
   type ModelConfigView,
+  type ModelRouteView,
   type ModelSlotModelView,
   type ModelSlotsView,
 } from '../api/client';
-import { Button, Chip, Panel, Skeleton } from '../components';
+import { Button, Panel, Skeleton , Badge } from '../components';
 import { desktopShell, type DesktopShell } from '../lib/desktop-shell';
 
 const SLOT_HINT: Readonly<Record<ModelSlotType, string>> = {
@@ -389,9 +395,9 @@ export function ModelSlotsPanel({ onChanged }: ModelSlotsPanelProps): ReactEleme
           </p>
         </div>
         <div className="row">
-          <Chip tone={estimatedMb === 0 ? 'green' : estimatedMb > 24 * 1024 ? 'amber' : 'accent'}>
+          <Badge tone={estimatedMb === 0 ? 'green' : estimatedMb > 24 * 1024 ? 'amber' : 'accent'}>
             预计占用 {estimatedMb === 0 ? '—' : `${(estimatedMb / 1024).toFixed(1)} GB`}
-          </Chip>
+          </Badge>
           <label className="muted">
             <input
               type="checkbox"
@@ -422,13 +428,13 @@ export function ModelSlotsPanel({ onChanged }: ModelSlotsPanelProps): ReactEleme
               <div className="spread">
                 <h3 style={{ fontFamily: 'var(--serif)' }}>{MODEL_SLOT_LABELS[slot]}</h3>
                 {selected === null ? (
-                  <Chip tone="amber">未绑定</Chip>
+                  <Badge tone="amber">未绑定</Badge>
                 ) : selected.local ? (
-                  <Chip tone={runtime?.state === 'ready' ? 'green' : runtime?.state === 'failed' ? 'amber' : 'accent'}>
+                  <Badge tone={runtime?.state === 'ready' ? 'green' : runtime?.state === 'failed' ? 'amber' : 'accent'}>
                     {runtime === null ? '本机 · 未启动' : `本机 · ${RUNTIME_LABEL[runtime.state]}`}
-                  </Chip>
+                  </Badge>
                 ) : (
-                  <Chip tone="green">云端 API</Chip>
+                  <Badge tone="green">云端 API</Badge>
                 )}
               </div>
               <p className="muted">{SLOT_HINT[slot]}</p>
@@ -497,7 +503,7 @@ export function ModelSlotsPanel({ onChanged }: ModelSlotsPanelProps): ReactEleme
                     <span className="muted">调用云端 API；不占用本机模型内存。</span>
                   )}
                   {(selected.missingCapabilities ?? []).length > 0 ? (
-                    <span style={{ color: 'var(--amber)' }}>
+                    <span style={{ color: 'var(--amber-ink)' }}>
                       缺少必需能力：{(selected.missingCapabilities ?? []).join('、')}
                     </span>
                   ) : null}
@@ -545,7 +551,7 @@ export function ModelSlotsPanel({ onChanged }: ModelSlotsPanelProps): ReactEleme
                   <span className="muted mono">{model.path}</span>
                   {model.qualityNote !== '' ? <span className="muted">{model.qualityNote}</span> : null}
                   {!model.compatible && model.compatibilityNote !== '' ? (
-                    <span style={{ color: 'var(--amber)' }}>{model.compatibilityNote}</span>
+                    <span style={{ color: 'var(--amber-ink)' }}>{model.compatibilityNote}</span>
                   ) : null}
                   {allowed ? (
                     <span className="muted">用于检察官时按提示词约束 JSON；巡检失败只降级 warning。</span>
@@ -584,5 +590,124 @@ export function ModelSlotsPanel({ onChanged }: ModelSlotsPanelProps): ReactEleme
         </Panel>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * 主笔采样参数（`model_routes.params_json`，writer 路由）：
+ * top_p / repeat_penalty / seed / 关思考。此前只能裸调 API 或改库。
+ * 留空 = 不下发该参数（模型用自己的默认）；越界值服务端会丢弃并记警告。
+ */
+export function WriterSamplingPanel(): ReactElement {
+  const [route, setRoute] = useState<ModelRouteView | null>(null);
+  const [topP, setTopP] = useState('');
+  const [repeatPenalty, setRepeatPenalty] = useState('');
+  const [seed, setSeed] = useState('');
+  const [think, setThink] = useState<'on' | 'off' | ''>('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+
+  const load = useCallback(async (): Promise<void> => {
+    try {
+      const result = await api.listModelRoutes();
+      const writer = result.items.find((item) => item.taskType === 'writer') ?? null;
+      setRoute(writer);
+      const params = writer?.params ?? null;
+      setTopP(typeof params?.top_p === 'number' ? String(params.top_p) : '');
+      setRepeatPenalty(typeof params?.repeat_penalty === 'number' ? String(params.repeat_penalty) : '');
+      setSeed(typeof params?.seed === 'number' ? String(params.seed) : '');
+      setThink(params?.think === 'on' || params?.think === 'off' ? params.think : '');
+      setError('');
+    } catch (catchError) {
+      setError(catchError instanceof ApiError ? catchError.message : '读取主笔路由失败');
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const save = useCallback(async (): Promise<void> => {
+    setBusy(true);
+    setError('');
+    setMessage('');
+    const params: Record<string, unknown> = {};
+    const num = (value: string): number | null => {
+      const parsed = Number(value);
+      return value.trim() === '' || Number.isNaN(parsed) ? null : parsed;
+    };
+    const topPValue = num(topP);
+    const penaltyValue = num(repeatPenalty);
+    const seedValue = num(seed);
+    try {
+      if (topPValue !== null && (topPValue <= TOP_P_MIN_EXCLUSIVE || topPValue > TOP_P_MAX)) {
+        setError('top_p 必须在 (0, 1] 区间（例如 0.9）');
+        return;
+      }
+      if (penaltyValue !== null && (penaltyValue < REPEAT_PENALTY_MIN || penaltyValue > REPEAT_PENALTY_MAX)) {
+        setError(`重复惩罚必须在 ${String(REPEAT_PENALTY_MIN)}–${String(REPEAT_PENALTY_MAX)}（低于 0.8 等于鼓励重复）`);
+        return;
+      }
+      if (seedValue !== null && (!Number.isInteger(seedValue) || seedValue < 0 || seedValue > SEED_MAX)) {
+        setError('seed 必须是 0 到 2147483647 的整数；留空表示不固定');
+        return;
+      }
+      if (topPValue !== null) params.top_p = topPValue;
+      if (penaltyValue !== null) params.repeat_penalty = penaltyValue;
+      if (seedValue !== null) params.seed = seedValue;
+      if (think !== '') params.think = think;
+      // 采样参数和「选谁」同存一条路由：保存时必须原样带回主备模型，否则会把编制清空。
+      const saved = await api.saveModelRoute({
+        taskType: 'writer',
+        primaryModelId: route?.primaryModelId ?? null,
+        fallbackModelIds: route?.fallbackModelIds ?? [],
+        params,
+      });
+      setRoute(saved);
+      setMessage('采样参数已保存；从下一章生成开始生效。');
+    } catch (catchError) {
+      setError(catchError instanceof ApiError ? catchError.message : '保存采样参数失败');
+    } finally {
+      setBusy(false);
+    }
+  }, [route, repeatPenalty, seed, think, topP]);
+
+  return (
+    <Panel title="主笔采样参数">
+      <div className="stack">
+        <p className="muted">
+          只影响「主笔」的采样：top_p 与重复惩罚调文风的随机度和复读感，seed 固定后同参数可复现，
+          「关思考」适配会把正文写进思考通道的模型。留空 = 不下发，用模型默认；从下一章生效，已生成的章不变。
+        </p>
+        {error === '' ? null : <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p>}
+        {message === '' ? null : <p role="status">{message}</p>}
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="writer-top-p">top_p（0–1，留空用默认）</label>
+            <input id="writer-top-p" inputMode="decimal" value={topP} onChange={(event) => setTopP(event.target.value)} placeholder="0.9" />
+          </div>
+          <div className="field">
+            <label htmlFor="writer-repeat-penalty">重复惩罚（0.8–2，留空用默认）</label>
+            <input id="writer-repeat-penalty" inputMode="decimal" value={repeatPenalty} onChange={(event) => setRepeatPenalty(event.target.value)} placeholder="1.1" />
+          </div>
+          <div className="field">
+            <label htmlFor="writer-seed">seed（整数，留空不固定）</label>
+            <input id="writer-seed" inputMode="numeric" value={seed} onChange={(event) => setSeed(event.target.value)} placeholder="不固定" />
+          </div>
+          <div className="field">
+            <label htmlFor="writer-think">思考通道</label>
+            <select id="writer-think" value={think} onChange={(event) => setThink(event.target.value as 'on' | 'off' | '')}>
+              <option value="">模型默认</option>
+              <option value="off">关（正文跑进思考通道的模型选这个）</option>
+              <option value="on">开</option>
+            </select>
+          </div>
+        </div>
+        <Button disabled={busy} onClick={() => void save()} data-testid="writer-sampling-save">
+          {busy ? '保存中…' : '保存采样参数'}
+        </Button>
+      </div>
+    </Panel>
   );
 }

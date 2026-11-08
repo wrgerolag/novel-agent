@@ -15,8 +15,10 @@ import {
   CHAT_TIMEOUT_MAX_MS,
   CHAT_TIMEOUT_MIN_MS,
   CONTEXT_SEGMENT_KINDS,
+  DEFAULT_CONTEXT_WINDOW,
   EMBEDDING_TIMEOUT_MAX_MS,
   EMBEDDING_TIMEOUT_MIN_MS,
+  MAX_REFS_PER_WORK,
   RERANK_CANDIDATE_LIMIT_DEFAULT,
   RERANK_CANDIDATE_LIMIT_MAX,
   RERANK_CANDIDATE_LIMIT_MIN,
@@ -31,18 +33,22 @@ import {
   ApiError,
   type AbTestView,
   type BackupView,
+  type BudgetView,
   type ChapterItem,
   type ModelConfigView,
   type PipelineView,
   type PromptTemplateView,
   type WorkSettingsView,
 } from '../api/client';
-import { Button, Chip, Panel, Skeleton, Tabs } from '../components';
+import { Button, Panel, Skeleton, Tabs , Badge } from '../components';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
-import { ModelSlotsPanel } from './ModelSlotsPanel';
+import { imitationStrengthLabel } from '../lib/imitation-strength';
+import { ModelSlotsPanel, WriterSamplingPanel } from './ModelSlotsPanel';
 import { desktopShell } from '../lib/desktop-shell';
+import { SEGMENT_LABELS } from '../lib/context-manifest';
 import { DesktopSettingsPanel } from './DesktopSettingsPanel';
+import { ResearchSettingsCard } from '../features/ResearchSettingsCard';
 import {
   CAPABILITY_BADGES,
   REQUIRED_CAPABILITIES,
@@ -82,22 +88,6 @@ function isLocalModelConfig(item: ModelConfigView): boolean {
 function isLocalChatModel(item: ModelConfigView): boolean {
   return item.kind === 'chat' && isLocalModelConfig(item);
 }
-
-const SEGMENT_LABELS: Record<string, string> = {
-  bible: '设定圣经（人物/世界观/时间线/伏笔）',
-  outline: '当前章纲与相邻章纲',
-  constraint: '记忆约束包（mustKeep / mustNot / 时间线）',
-  previous_chapter: '上一章全文',
-  future_plan: '后续计划边界（只作「不得提前」约束）',
-  threads: '活跃叙事线索（伏笔/剧情线 ≤6）',
-  summary: '近章摘要 / 卷级摘要',
-  recall: '召回片段（混合检索）',
-  reference: '参考书片段（≤12 条）',
-  prompt: 'L1/L2/L4/L5 提示词核心',
-  sample: 'L3 文风样本（2–5 段）',
-  material: '灵感素材（作者精选，≤6 条，预算吃紧时先裁）',
-  output_reserve: '输出预留（不发送给模型）',
-};
 
 /** 设置页的模型角色；`rerank` 是召回精排（可选，配了才生效）。 */
 type ModelKindUi = 'chat' | 'embedding' | 'rerank';
@@ -264,6 +254,10 @@ function normalizePipelineView(raw: PipelineView): PipelineView {
       auditEvery: Number(cfg.auditEvery ?? 10),
       postAudit: cfg.postAudit === true,
       memoryCostCapMicro: String(cfg.memoryCostCapMicro ?? '300000'),
+      referencePlanning:
+        cfg.referencePlanning === 'off' || cfg.referencePlanning === 'always'
+          ? cfg.referencePlanning
+          : 'auto',
     },
     roles: {
       memory: raw.roles?.memory ?? EMPTY_PIPELINE_ROLE,
@@ -276,10 +270,22 @@ function normalizePipelineView(raw: PipelineView): PipelineView {
   };
 }
 
+const SETTINGS_TAB_IDS = ['slots', 'models', 'pipeline', 'params', 'prompt', 'data'] as const;
+
+/** 深链定位初始 Tab：`#/settings/data`、`#/settings/params` 等（来自 409 错误的 actionUrl）。 */
+function tabFromHash(): string {
+  const segment = window.location.hash.replace(/^#\/?/u, '').split('/').filter((part) => part !== '')[1];
+  if (segment !== undefined && SETTINGS_TAB_IDS.includes(segment as (typeof SETTINGS_TAB_IDS)[number])) {
+    return segment;
+  }
+  return 'models';
+}
+
 export function SettingsPage(): ReactElement {
   const { notify } = useToast();
   const work = useResolvedWorkId();
-  const [tab, setTab] = useState('models');
+  const [tab, setTab] = useState<string>(tabFromHash);
+  const [night, setNight] = useState<boolean>(() => document.documentElement.dataset.theme === 'night');
   const desktop = useMemo(() => desktopShell(), []);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -302,6 +308,10 @@ export function SettingsPage(): ReactElement {
   const [autonomy, setAutonomy] = useState<'step' | 'auto_after_outline' | 'checkpoint'>('auto_after_outline');
   const [autoRevise, setAutoRevise] = useState(true);
   const [paramError, setParamError] = useState('');
+  const [budget, setBudget] = useState<BudgetView | null>(null);
+  const [budgetLimitYuan, setBudgetLimitYuan] = useState('');
+  const [budgetAction, setBudgetAction] = useState<'warn' | 'pause'>('warn');
+  const [budgetError, setBudgetError] = useState('');
 
   const [promptLayer, setPromptLayer] = useState<'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'L6' | 'L7'>('L1');
   const [prompts, setPrompts] = useState<readonly PromptTemplateView[]>([]);
@@ -359,6 +369,7 @@ export function SettingsPage(): ReactElement {
           auditEvery: pipeline.config.auditEvery,
           postAudit: pipeline.config.postAudit,
               memoryCostCapYuan: Number(pipeline.config.memoryCostCapMicro) / 1e6,
+              referencePlanning: pipeline.config.referencePlanning,
             }),
         ),
       );
@@ -423,6 +434,12 @@ export function SettingsPage(): ReactElement {
         setStrength(current.imitationStrength);
         setAutonomy(current.autonomyMode);
         setAutoRevise(current.autoRevise);
+        const savedBudget = await api.getBudget(work.id).catch(() => null);
+        setBudget(savedBudget);
+        setBudgetLimitYuan(
+          savedBudget !== null && savedBudget.hasBudget ? String(Number(savedBudget.limitMicro) / 1e6) : '',
+        );
+        setBudgetAction(savedBudget !== null && savedBudget.hasBudget ? savedBudget.action : 'warn');
       }
     } catch (catchError) {
       setError(catchError instanceof ApiError ? catchError.message : '设置加载失败');
@@ -560,7 +577,14 @@ export function SettingsPage(): ReactElement {
         }
         const chatCapabilities: Record<string, unknown> = {
           ...existingCapabilities,
-          context_len: existingCapabilities['context_len'] ?? 128000,
+          // 运行时 resolveContextWindow 只读 context_window。历史上这里写的是
+          // context_len，于是无论库里配了什么，窗口都回落到 128K——本机 24K 模型
+          // 会被按 102.4K 组装上下文，上游直接报错或静默截断。旧键做兼容读入，
+          // 新数据一律写正确键。
+          context_window:
+            existingCapabilities['context_window'] ??
+            existingCapabilities['context_len'] ??
+            DEFAULT_CONTEXT_WINDOW,
           file_reference: draft.fileReference,
           json_schema: draft.jsonSchema,
           stream: true,
@@ -694,11 +718,11 @@ export function SettingsPage(): ReactElement {
   const saveParams = useCallback(async (): Promise<void> => {
     const count = Number(refCount);
     if (!Number.isInteger(count) || count < 1) {
-      setParamError('参考书数量必须是 1–10 的整数');
+      setParamError(`参考书数量必须是 1–${String(MAX_REFS_PER_WORK)} 的整数`);
       return;
     }
-    if (count > 10) {
-      setParamError('最多 10 本参考书；第 11 本会被拦截');
+    if (count > MAX_REFS_PER_WORK) {
+      setParamError(`最多 ${String(MAX_REFS_PER_WORK)} 本参考书；第 ${String(MAX_REFS_PER_WORK + 1)} 本会被拦截`);
       return;
     }
     setParamError('');
@@ -719,6 +743,26 @@ export function SettingsPage(): ReactElement {
       setParamError(catchError instanceof ApiError ? catchError.message : '参数保存失败');
     }
   }, [refCount, strength, autonomy, autoRevise, work.id, notify]);
+
+  const saveBudget = useCallback(async (): Promise<void> => {
+    if (work.id === '') return;
+    setBudgetError('');
+    const limitYuan = Number(budgetLimitYuan);
+    if (budgetLimitYuan.trim() === '' || Number.isNaN(limitYuan) || limitYuan <= 0) {
+      setBudgetError('预算上限必须是大于 0 的元数，例如 50');
+      return;
+    }
+    try {
+      const saved = await api.putBudget(work.id, { limitYuan, action: budgetAction });
+      setBudget(saved);
+      notify(
+        '预算已保存',
+        budgetAction === 'pause' ? '超限后暂停发起新任务，已完成章节保留' : '超限后仅告警，不中断生成',
+      );
+    } catch (catchError) {
+      setBudgetError(catchError instanceof ApiError ? catchError.message : '预算保存失败');
+    }
+  }, [budgetAction, budgetLimitYuan, notify, work.id]);
 
   const selectedTemplate = useMemo(
     () => prompts.find((item) => item.layer === promptLayer) ?? null,
@@ -941,7 +985,7 @@ export function SettingsPage(): ReactElement {
   usePageCommands(commands);
 
   const refWarning = Number(refCount) >= 6 && Number(refCount) <= 10
-    ? '6–10 本参考书可能稀释本书文风，请确认质量影响；超过 10 本会被接口拦截。'
+    ? `6–${String(MAX_REFS_PER_WORK)} 本参考书可能稀释本书文风，请确认质量影响；超过 ${String(MAX_REFS_PER_WORK)} 本会被接口拦截。`
     : '';
 
   return (
@@ -953,6 +997,19 @@ export function SettingsPage(): ReactElement {
           <p>模型编制 / 模型 / 创作参数 / 提示词 / 数据；Key 仅显示后 4 位。</p>
         </div>
         <div className="row">
+          <Button
+            variant="ghost"
+            onClick={() => {
+              const nextNight = !night;
+              if (nextNight) document.documentElement.dataset.theme = 'night';
+              else delete document.documentElement.dataset.theme;
+              localStorage.setItem('novel:theme', nextNight ? 'night' : 'day');
+              setNight(nextNight);
+            }}
+          >
+            {night ? '日间纸' : '夜间纸'}
+          </Button>
+          <Button variant="ghost" onClick={() => { window.location.hash = '#/components'; }}>组件库</Button>
           {tab === 'models' ? <Button variant="primary" onClick={() => void saveModels()}>保存模型设置</Button> : null}
           {tab === 'params' ? <Button variant="primary" onClick={() => void saveParams()}>保存参数</Button> : null}
           {tab === 'prompt' ? <Button variant="primary" onClick={() => void savePrompt()}>保存模板</Button> : null}
@@ -973,7 +1030,12 @@ export function SettingsPage(): ReactElement {
               {
                 id: 'slots',
                 label: '模型编制',
-                content: <ModelSlotsPanel onChanged={() => void load()} />,
+                content: (
+                  <div className="stack">
+                    <ModelSlotsPanel onChanged={() => void load()} />
+                    <WriterSamplingPanel />
+                  </div>
+                ),
               },
               {
                 id: 'models',
@@ -990,9 +1052,9 @@ export function SettingsPage(): ReactElement {
                         <section key={kind} aria-label={`${meta.short}模型`} className="stack">
                           <div className="spread">
                             <h3 style={{ fontFamily: 'var(--serif)' }}>{meta.title}</h3>
-                            <Chip selected tone={draft.latencyMs === null ? 'amber' : 'green'}>
+                            <Badge tone={draft.latencyMs === null ? 'amber' : 'green'}>
                               {draft.latencyMs === null ? '未测试' : `连通 ${String(draft.latencyMs)}ms`}
-                            </Chip>
+                            </Badge>
                           </div>
                           <div className="field">
                             <label htmlFor={`${kind}-provider`}>服务商</label>
@@ -1182,7 +1244,7 @@ export function SettingsPage(): ReactElement {
                         const selectedMissing = selected === undefined ? [] : missingCapabilities(role, selected.capabilities);
                         const selectedLocal = selected !== undefined && isLocalChatModel(selected);
                         return (
-                          <div className="panel" key={role} data-testid={`role-card-${role}`}>
+                          <div className="person-card" key={role} data-testid={`role-card-${role}`}>
                             <h3>
                               {label}
                               <span className="muted"> · {hint}</span>
@@ -1240,17 +1302,17 @@ export function SettingsPage(): ReactElement {
                             {view.modelId === null ? (
                               <span className="muted">
                                 {role === 'memory'
-                                  ? '未绑定：记忆官不参与，主笔用本地上下文'
+                                  ? '未绑定＝自动跟随「记忆抽取」路由：路由里有能力齐全的模型就按间隔自动跑；一个都没有才跳过，主笔仍用本地上下文'
                                   : role === 'auditor'
-                                    ? '未绑定：不自动巡检'
+                                    ? '未绑定＝自动跟随「全书巡检」路由：巡检开关打开且路由里有支持结构化输出的模型就自动跑；否则跳过'
                                     : '未绑定：没有主笔无法生成'}
                               </span>
                             ) : selectedLocal ? (
-                              <span style={{ color: 'var(--amber)' }}>
+                              <span style={{ color: 'var(--amber-ink)' }}>
                                 本机模型只按「模型编制」的全局选择启停；作品级绑定不会单独拉起本机进程。
                               </span>
                             ) : selectedMissing.length > 0 ? (
-                              <span style={{ color: 'var(--amber)' }}>
+                              <span style={{ color: 'var(--amber-ink)' }}>
                                 缺少必需能力：{selectedMissing.map(capabilityLabel).join('、')}（保存会被拒绝）
                               </span>
                             ) : (
@@ -1324,6 +1386,30 @@ export function SettingsPage(): ReactElement {
                         </select>
                       </div>
                       <div className="field">
+                        <label htmlFor="pipeline-planning">参考书按需检索</label>
+                        <select
+                          id="pipeline-planning"
+                          value={pipeline.config.referencePlanning}
+                          onChange={(event) =>
+                            setPipeline({
+                              ...pipeline,
+                              config: {
+                                ...pipeline.config,
+                                referencePlanning: event.target.value as 'off' | 'auto' | 'always',
+                              },
+                            })
+                          }
+                        >
+                          <option value="auto">开：仅「重」仿写档（默认）</option>
+                          <option value="always">开：每章都规划</option>
+                          <option value="off">关：只用章纲词项检索</option>
+                        </select>
+                        <p className="muted">
+                          开时每章动笔前多一次轻量调用：模型先看参考书目录，说出「这一章该翻哪几处」，
+                          系统再按这些意图去检索，与章纲词项召回的片段合并。关掉不影响其他任何环节。
+                        </p>
+                      </div>
+                      <div className="field">
                         <label htmlFor="pipeline-cap">记忆官单次成本上限（元）</label>
                         <input
                           id="pipeline-cap"
@@ -1347,7 +1433,7 @@ export function SettingsPage(): ReactElement {
                     {pipeline.warnings.length === 0 ? null : (
                       <ul className="list-plain" aria-label="流水线告警">
                         {pipeline.warnings.map((warning) => (
-                          <li key={warning}><span style={{ color: 'var(--amber)' }}>{warning}</span></li>
+                          <li key={warning}><span style={{ color: 'var(--amber-ink)' }}>{warning}</span></li>
                         ))}
                       </ul>
                     )}
@@ -1363,36 +1449,75 @@ export function SettingsPage(): ReactElement {
                 content: workSettings === null && work.id === '' ? (
                   <p>请先在作品库选择或创建作品，再设置创作参数。</p>
                 ) : (
-                  <div className="form-grid">
-                    <div className="field">
-                      <label htmlFor="ref-count">参考书数量（1–10）</label>
-                      <input id="ref-count" type="number" min={1} max={10} value={refCount} onChange={(event) => setRefCount(event.target.value)} />
-                      {refWarning === '' ? null : <span style={{ color: 'var(--amber)' }}>{refWarning}</span>}
-                      {paramError === '' ? null : <span role="alert" style={{ color: 'var(--accent-ink)' }}>{paramError}</span>}
+                  <div className="stack">
+                    <div className="form-grid">
+                      <div className="field">
+                        <label htmlFor="ref-count">{`参考书数量（1–${String(MAX_REFS_PER_WORK)}）`}</label>
+                        <input id="ref-count" type="number" min={1} max={MAX_REFS_PER_WORK} value={refCount} onChange={(event) => setRefCount(event.target.value)} />
+                        {refWarning === '' ? null : <span style={{ color: 'var(--amber-ink)' }}>{refWarning}</span>}
+                        {paramError === '' ? null : <span role="alert" style={{ color: 'var(--accent-ink)' }}>{paramError}</span>}
+                      </div>
+                      <div className="field">
+                        <label htmlFor="imitation">仿写强度</label>
+                        <select id="imitation" value={strength} onChange={(event) => setStrength(event.target.value as typeof strength)}>
+                          {/* 与融合面板、采用通知共用同一份文案：三处写法不一致时作者对不上自己选了哪档 */}
+                          <option value="light">{imitationStrengthLabel('light')}</option>
+                          <option value="medium">{imitationStrengthLabel('medium')}</option>
+                          <option value="heavy">{imitationStrengthLabel('heavy')}</option>
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="autonomy">自主档位</label>
+                        <select id="autonomy" value={autonomy} onChange={(event) => setAutonomy(event.target.value as typeof autonomy)}>
+                          <option value="step">逐章确认</option>
+                          <option value="auto_after_outline">大纲确认后全自动</option>
+                          <option value="checkpoint">关键节点确认</option>
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="auto-revise">自动修订</label>
+                        <select id="auto-revise" value={autoRevise ? 'on' : 'off'} onChange={(event) => setAutoRevise(event.target.value === 'on')}>
+                          <option value="on">开（只改语言不改剧情）</option>
+                          <option value="off">关</option>
+                        </select>
+                      </div>
                     </div>
-                    <div className="field">
-                      <label htmlFor="imitation">仿写强度</label>
-                      <select id="imitation" value={strength} onChange={(event) => setStrength(event.target.value as typeof strength)}>
-                        <option value="light">轻（样本 2 段）</option>
-                        <option value="medium">中（样本 3 段）</option>
-                        <option value="heavy">重（样本 5 段）</option>
-                      </select>
+
+                    <div className="field" data-testid="budget-field">
+                      <label htmlFor="budget-limit">预算上限（元，按云端模型用量累计）</label>
+                      <div className="row">
+                        <input
+                          id="budget-limit"
+                          type="number"
+                          min={0}
+                          step="any"
+                          placeholder={budget !== null && budget.hasBudget ? '' : '未设置（不限制）'}
+                          value={budgetLimitYuan}
+                          onChange={(event) => setBudgetLimitYuan(event.target.value)}
+                          style={{ maxWidth: 180 }}
+                        />
+                        <select
+                          aria-label="超限动作"
+                          value={budgetAction}
+                          onChange={(event) => setBudgetAction(event.target.value as 'warn' | 'pause')}
+                        >
+                          <option value="warn">超限仅告警</option>
+                          <option value="pause">超限暂停新任务</option>
+                        </select>
+                        <Button size="sm" onClick={() => void saveBudget()} data-testid="budget-save">保存预算</Button>
+                      </div>
+                      {budget !== null && budget.hasBudget ? (
+                        <span className="muted">
+                          已用 ¥ {(Number(budget.usedMicro) / 1e6).toFixed(4)} / 上限 ¥ {(Number(budget.limitMicro) / 1e6).toFixed(2)}（{budget.pct.toFixed(1)}%）
+                        </span>
+                      ) : null}
+                      {budgetError === '' ? null : (
+                        <span role="alert" style={{ color: 'var(--accent-ink)' }}>{budgetError}</span>
+                      )}
                     </div>
-                    <div className="field">
-                      <label htmlFor="autonomy">自主档位</label>
-                      <select id="autonomy" value={autonomy} onChange={(event) => setAutonomy(event.target.value as typeof autonomy)}>
-                        <option value="step">逐章确认</option>
-                        <option value="auto_after_outline">大纲确认后全自动</option>
-                        <option value="checkpoint">关键节点确认</option>
-                      </select>
-                    </div>
-                    <div className="field">
-                      <label htmlFor="auto-revise">自动修订</label>
-                      <select id="auto-revise" value={autoRevise ? 'on' : 'off'} onChange={(event) => setAutoRevise(event.target.value === 'on')}>
-                        <option value="on">开（只改语言不改剧情）</option>
-                        <option value="off">关</option>
-                      </select>
-                    </div>
+
+                    {/* 查资料提供商（FR-24）：Key 密文存储、免 Key 档默认可用 */}
+                    <ResearchSettingsCard />
                   </div>
                 ),
               },

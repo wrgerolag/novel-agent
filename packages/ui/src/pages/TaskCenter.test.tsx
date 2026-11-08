@@ -29,7 +29,7 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
   requested.push(`${method} ${path}${url.search}`);
 
   if (method === 'GET' && path === '/works') {
-    return json({ items: [{ id: 'w1', title: '任务作品', genre: '悬疑', status: 'writing', targetLength: 800000, wordCountCached: 5200, chapterCountCached: 3, rowVersion: 0, createdAt: now, updatedAt: now }], nextCursor: null });
+    return json({ items: [{ id: 'w1', title: '任务作品', genre: '悬疑', status: 'writing', targetLength: 800000, wordCount: 5200, chapterCount: 3, rowVersion: 0, createdAt: now, updatedAt: now }], nextCursor: null });
   }
   if (method === 'GET' && path === '/works/w1') {
     return json({ id: 'w1', title: '任务作品', genre: '悬疑', status: 'writing', targetLength: 800000, rowVersion: 0, createdAt: now, updatedAt: now });
@@ -68,6 +68,15 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     tasks = tasks.map((task) => (task.id === 't-run' ? { ...task, status: 'cancelled' } : task));
     return json({ id: 't-run', status: 'cancelled' });
   }
+  // 其余任务的控制接口：批量操作一次会打多条，逐条列举会变成维护负担
+  const control = /^\/tasks\/([^/]+)\/(pause|resume|cancel)$/u.exec(path);
+  if (method === 'POST' && control !== null) {
+    const id = control[1] ?? '';
+    const action = control[2] ?? '';
+    const nextStatus = action === 'pause' ? 'paused' : action === 'resume' ? 'running' : 'cancelled';
+    tasks = tasks.map((task) => (task.id === id ? { ...task, status: nextStatus } : task));
+    return json({ id, status: nextStatus });
+  }
   if (method === 'GET' && path === '/generations/g1') {
     return json({ id: 'g1', status: 'completed', version: { id: 'v1', versionNo: 1, wordCount: 5200 } });
   }
@@ -103,8 +112,10 @@ beforeEach(() => {
   tasks = [
     {
       id: 't-run',
-      type: 'chapter_batch',
+      type: 'chapter_write_batch',
       status: 'running',
+      workId: 'w1',
+      workTitle: '任务作品',
       doneUnits: 2,
       totalUnits: 10,
       currentUnit: 'ch-3',
@@ -120,7 +131,7 @@ beforeEach(() => {
     },
     {
       id: 't-paused',
-      type: 'chapter_batch',
+      type: 'chapter_write_batch',
       status: 'paused',
       doneUnits: 4,
       totalUnits: 10,
@@ -166,6 +177,12 @@ describe('S2-UI-03 任务中心', () => {
 
     const runningCard = document.querySelector('[data-testid="task-card-t-run"]');
     expect(document.querySelector('[data-testid="task-status-t-run"]')?.textContent).toBe('执行中');
+    // 任务中心默认列全库任务（不能只看当前作品，否则切书/在作品库打开就「看不到任务」）
+    expect(
+      requested.some((line) => line.startsWith('GET /tasks?limit=') && !line.includes('workId=')),
+    ).toBe(true);
+    // 跨作品列表必须能看出任务属于哪本书
+    expect(document.querySelector('[data-testid="task-work-t-run"]')?.textContent).toContain('任务作品');
     expect(runningCard?.textContent).toContain('当前章：第 3 章');
     expect(runningCard?.textContent).toContain('已完成 5200 字');
     expect(runningCard?.textContent).toContain('进度 2/10');
@@ -175,6 +192,84 @@ describe('S2-UI-03 任务中心', () => {
     expect(document.querySelector('[data-testid="task-status-t-paused"]')?.textContent).toBe('已暂停');
     expect(document.querySelector('[data-testid="task-eta-t-paused"]')?.textContent).toContain('计算中');
     expect(pausedCard).not.toBeNull();
+  });
+
+  it('在跑的任务排在前面：已完成的默认折叠在「已结束」里，不把跑着的顶出首屏', async () => {
+    // 服务端把已完成排在前面（列表按创建时间倒序时很常见），界面必须自己纠正
+    tasks = [
+      {
+        id: 't-done',
+        type: 'chapter_write_batch',
+        status: 'completed',
+        workTitle: '任务作品',
+        doneUnits: 10,
+        totalUnits: 10,
+        currentChapterNo: 10,
+        wordsDone: 20_000,
+        remainingUnits: 0,
+        etaMs: 0,
+        etaReliable: true,
+        errorCode: null,
+        errorMessageJson: null,
+        startedAt: now,
+        pausedAt: null,
+      },
+      ...tasks,
+    ];
+    await renderApp();
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('button[aria-label="打开任务中心"]')?.click();
+      await Promise.resolve();
+    });
+    await waitFor(() => document.querySelector('[data-testid="task-card-t-run"]') !== null, 8000);
+    await waitFor(() => document.querySelector('[data-testid="task-card-t-done"]') !== null, 8000);
+
+    const activeList = document.querySelector('[aria-label="进行中的任务列表"]');
+    const settled = document.querySelector('details.task-section--settled') as HTMLDetailsElement | null;
+    expect(activeList).not.toBeNull();
+    expect(settled).not.toBeNull();
+    // 默认收起：历史不该抢走首屏
+    expect(settled?.open).toBe(false);
+    expect(settled?.querySelector('summary')?.textContent).toContain('已结束');
+    expect(settled?.querySelector('summary')?.textContent).toContain('1');
+    // 已完成那张卡在 details 里，不在进行中列表里
+    expect(activeList?.querySelector('[data-testid="task-card-t-done"]')).toBeNull();
+    expect(settled?.querySelector('[data-testid="task-card-t-done"]')).not.toBeNull();
+    // 进行中区在已结束区之前
+    expect(
+      activeList!.compareDocumentPosition(settled!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('全部暂停：只对执行体真会停的任务发请求，档案抽取这类不掺进来', async () => {
+    const base = tasks[0] as Record<string, unknown>;
+    tasks = [
+      base,
+      { ...base, id: 't-run2', doneUnits: 0, currentChapterNo: 4, wordsDone: 0 },
+      // 档案抽取 pause:false —— 点了不会停，批量里必须排除
+      { ...base, id: 't-ext', type: 'archive_extract', doneUnits: 3, totalUnits: 200 },
+    ];
+    await renderApp();
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('button[aria-label="打开任务中心"]')?.click();
+      await Promise.resolve();
+    });
+    await waitFor(() => document.querySelector('[data-testid="task-card-t-run2"]') !== null, 8000);
+
+    const pauseAll = document.querySelector<HTMLButtonElement>('[data-testid="task-pause-all"]');
+    expect(pauseAll).not.toBeNull();
+    // 只数「能暂停的」：2 个批量生成，不含档案抽取
+    expect(pauseAll?.textContent).toContain('2');
+
+    await act(async () => {
+      pauseAll?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitFor(() => document.querySelector('[data-testid="task-status-t-run"]')?.textContent === '已暂停', 8000);
+    await waitFor(() => document.querySelector('[data-testid="task-status-t-run2"]')?.textContent === '已暂停', 8000);
+    expect(requested.some((line) => line === 'POST /tasks/t-run/pause')).toBe(true);
+    expect(requested.some((line) => line === 'POST /tasks/t-run2/pause')).toBe(true);
+    expect(requested.some((line) => line === 'POST /tasks/t-ext/pause')).toBe(false);
   });
 
   it('暂停/继续/取消：按状态启用，操作后刷新状态', async () => {

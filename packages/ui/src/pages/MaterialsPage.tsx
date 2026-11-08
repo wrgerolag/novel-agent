@@ -13,7 +13,7 @@ import {
   type MaterialView,
   type SearchItemView,
 } from '../api/client';
-import { Button, Chip, Panel, Skeleton } from '../components';
+import { Button, Chip, Panel, Skeleton , Badge } from '../components';
 import { useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
 
@@ -173,7 +173,7 @@ export function MaterialsPage({ workId }: { readonly workId?: string } = {}): Re
 
       {error !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p> : null}
 
-      <div className="workspace-grid">
+      <div className="materials-grid">
         <section className="workspace-col" aria-label="素材清单">
           <Panel title="素材" actions={<span className="muted mono">{String(items.length)}</span>}>
             <div className="row" style={{ flexWrap: 'wrap' }}>
@@ -200,13 +200,13 @@ export function MaterialsPage({ workId }: { readonly workId?: string } = {}): Re
             ) : null}
             {loading ? <Skeleton lines={4} label="正在加载素材" /> : null}
             {!loading && items.length === 0 ? (
-              <p className="muted" data-testid="materials-empty">没有符合条件的素材。</p>
+              <p className="muted" data-testid="materials-empty">没有符合条件的素材。在正文里选中一段点「存素材」，或清掉标签筛选再试。</p>
             ) : null}
             <ul className="list-plain" aria-label="素材列表">
               {loading ? null : items.map((item) => (
                 <li key={item.id} data-testid="material-item" style={{ display: 'block' }}>
                   <div className="row">
-                    <Chip selected tone={item.kind === 'excerpt' ? 'amber' : 'green'}>{KIND_LABEL[item.kind]}</Chip>
+                    <Badge tone={item.kind === 'excerpt' ? 'amber' : 'green'}>{KIND_LABEL[item.kind]}</Badge>
                     <strong>{item.title ?? item.content.slice(0, 16)}</strong>
                     <Button size="sm" variant="ghost" onClick={() => void copy(item)}>复制</Button>
                     <Button size="sm" variant="ghost" onClick={() => void remove(item.id)}>删除</Button>

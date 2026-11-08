@@ -17,6 +17,15 @@ export type EngineId = NovelId;
 // ── 网关（S1-AI-01） ──
 export { classifyFetchFailure, errorForStatus, ModelGatewayError, parseRetryAfterMs } from './gateway/errors';
 export type { ModelErrorCode, ModelErrorOptions } from './gateway/errors';
+export {
+  assertAsciiConfig,
+  badCharMessage,
+  findBadChar,
+  normalizeAsciiPunctuation,
+} from './gateway/ascii-guard';
+export type { BadChar } from './gateway/ascii-guard';
+export { inspectKeyShape } from './gateway/key-shape';
+export type { KeyShapeCode, KeyShapeProblem } from './gateway/key-shape';
 export { createFakeGateway, FAKE_CHUNK_SIZE } from './gateway/fake-provider';
 export { createGatewayFromConfig, resolveGatewayTimeoutMs } from './gateway/from-config';
 export type { FromConfigOptions } from './gateway/from-config';
@@ -91,6 +100,20 @@ export {
   EMBED_VERSIONS_PER_RUN,
 } from './embedding/embed-versions';
 export type { EmbedVersionsOptions, EmbedVersionsResult } from './embedding/embed-versions';
+
+// ── 查资料适配器（FR-24；设计 §4，fetch seam 可替身、只取摘要） ──
+export {
+  createBaiduHtmlSearcher,
+  createBingHtmlSearcher,
+  createFakeResearchSearcher,
+  createResearchSearcher,
+  createTavilySearcher,
+  isBaiduAdBlock,
+  parseBaiduResults,
+  parseBingResults,
+  parseTavilyResults,
+} from './research';
+export type { FakeResearchSearcher, ResearchSearchHit, ResearchSearchOptions, ResearchSearcher } from './research';
 
 // ── 检索 / 向量索引（S1-AI-03；ADR-05） ──
 export {
@@ -297,7 +320,7 @@ export {
 } from './pipeline/constraint-bundle';
 export type { ConstraintBundle, ConstraintEvidence, ParseBundleOptions } from './pipeline/constraint-bundle';
 export { auditInterval, memoryInterval, shouldAudit, shouldCallMemory } from './pipeline/frequency';
-export { capabilityEnabled, checkRoleCapabilities, validatePipelineRoles } from './pipeline/roles';
+export { capabilityEnabled, checkRoleCapabilities, pickCapableRoleModel, validatePipelineRoles } from './pipeline/roles';
 export type { PipelineRolesInput, PipelineRolesValidation, RoleCapabilityInput } from './pipeline/roles';
 export { estimateMemoryTokens, runMemoryStage } from './pipeline/memory';
 export type {
@@ -370,7 +393,39 @@ export { archiveMaxTokensFor, archiveSampling, extractArchive, chaptersFromBodie
 export { finalizeStyle, mergeExtraction } from './archive/merge';
 export { parseArchiveJson } from './archive/parse';
 export { ARCHIVE_SYSTEM_PROMPT, buildArchiveUserPrompt } from './archive/prompts';
+export {
+  buildQuickArchiveUserPrompt,
+  QUICK_ARCHIVE_CONFIDENCE_CAP,
+  QUICK_ARCHIVE_SYSTEM_PROMPT,
+  sampledExtraction,
+} from './archive/quick';
 export { EMPTY_EXTRACTION } from './archive/types';
+// ── 续写分析（批次 B/C：梗概 → 前情账本 + 未回收线索） ──
+export {
+  analyzeSequelThreads,
+  buildSequelRecap,
+  chunkChapters,
+  dedupeThreads,
+  EMPTY_RECAP,
+  formatSummaryBlock,
+  mergeRecap,
+  parseSequelRecapOutput,
+  parseSequelThreadsOutput,
+  recapFromJson,
+  renderRecap,
+  SEQUEL_FACT_MAX_ITEMS,
+  SEQUEL_RECAP_BATCH_CHAPTERS,
+  SEQUEL_THREAD_MAX_ITEMS,
+  SEQUEL_THREADS_BATCH_CHAPTERS,
+  splitFactChapterNo,
+} from './sequel/analyze';
+export type {
+  ChapterSummary,
+  SequelCharacterState,
+  SequelRecap,
+  SequelStepReceipt,
+  SequelThreadDraft,
+} from './sequel/analyze';
 export type {
   ArchiveExtraction,
   ExtractArchiveOptions,
@@ -394,6 +449,25 @@ export {
   runLlmConsistencyCheck,
 } from './check/llm-checker';
 export type { LlmCheckInput, LlmCheckIssue, LlmCheckResult } from './check/llm-checker';
+
+// ── 生成前检索规划（A+B 的 B 层）：模型自己决定「这一章翻参考书哪几处」 ──
+export {
+  buildRetrievalCatalogText,
+  buildRetrievalUserPrompt,
+  matchCatalogBook,
+  parseRetrievalPlanText,
+  planReferenceRetrieval,
+  RETRIEVAL_CATALOG_MAX_CHAPTERS,
+  RETRIEVAL_PLAN_MAX_QUERIES,
+  RETRIEVAL_PLAN_QUERY_MAX_CHARS,
+  RETRIEVAL_PLAN_TIMEOUT_MS,
+} from './chapter/retrieval-plan';
+export type {
+  PlanRetrievalInput,
+  RetrievalCatalogBook,
+  RetrievalIntent,
+  RetrievalPlanResult,
+} from './chapter/retrieval-plan';
 
 // ── 确定性校对（批次 6.1）：零 token ──
 export {
@@ -433,6 +507,7 @@ export {
   buildAiStyleCalibration,
   computeAiStyleRawFeatures,
   computeAiStyleReport,
+  quickStyleSignals,
   f1FeatureVector,
   f1Index,
   rankAuc,
@@ -453,6 +528,7 @@ export type {
   AiStyleLabel,
   AiStyleProfile,
   AiStyleRawFeatures,
+  QuickStyleSignals,
   AiStyleReport,
   AiStyleSample,
   AiStyleScoreThresholds,

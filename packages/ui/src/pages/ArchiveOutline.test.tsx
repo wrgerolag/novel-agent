@@ -51,12 +51,28 @@ let archivesByRef: Record<string, ArchiveView> = {};
 /** 自有稿件档案（`ref_id=null` 且 `source_kind=own_manuscript`）。 */
 let ownArchive: ArchiveView | null = null;
 /**
+ * 档案确认状态与确认请求次数：`archives.status` 的 confirmed 值建表就有，
+ * 但接线之前全仓没有写入方，作品状态机的 draft→planning 因此永远进不去。
+ */
+let archiveStatus: 'draft' | 'confirmed' = 'draft';
+const confirmCalls: { id: string; confirmed: boolean }[] = [];
+/**
  * 待确认实体提案：档案页的审批面板用它。
  * `batchDecideCalls` 记录批量裁决请求——作者点「批准所选 N 条」必须只发**一个**请求，
  * 逐条发就成了逐条克隆整份设定圣经。
  */
 let proposalRows: Record<string, unknown>[] = [];
 const batchDecideCalls: { ids: readonly string[]; decision: string }[] = [];
+/** 抽取任务的逐轮状态：非空时 GET /tasks/t-archive 按游标返回，测试调 advanceArchiveTask() 推进。 */
+let archiveTaskQueue: Record<string, unknown>[] = [];
+let archiveTaskCursor = 0;
+function advanceArchiveTask(): void {
+  archiveTaskCursor += 1;
+}
+/** 「续写 · 仿写」tab 的两个面板桩数据：切 tab 才会挂载，路由见 fetchMock 末段。 */
+let sequelProgress: Record<string, unknown>;
+let fusionPlansView: Record<string, unknown>;
+let workRow: Record<string, unknown>;
 let root: Root | null = null;
 let container: HTMLElement;
 
@@ -244,7 +260,12 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     });
   }
   if (method === 'GET' && path === '/tasks/t-archive') {
-    return json({ task: { id: 't-archive', status: 'completed', errorCode: null } });
+    // 游标式任务状态：测试推进游标才换状态，不依赖 1500ms 轮询的真实时序（全量套件下定时器会被挤兑）
+    const task =
+      archiveTaskQueue.length === 0
+        ? { id: 't-archive', status: 'completed', errorCode: null }
+        : archiveTaskQueue[Math.min(archiveTaskCursor, archiveTaskQueue.length - 1)];
+    return json({ task });
   }
   if (method === 'GET' && path === '/works/w1/archive-extractions/run-archive') {
     return json({ run: { doneChapters: 1, skippedChapters: 0 }, steps: [] });
@@ -277,6 +298,10 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     };
     return json(archive);
   }
+
+  if (method === 'GET' && path === '/works/w1/sequel') return json(sequelProgress);
+  if (method === 'GET' && path === '/works/w1/fusion-plans') return json(fusionPlansView);
+  if (method === 'GET' && path === '/works/w1') return json(workRow);
 
   if (method === 'GET' && path === '/works/w1/outlines') return json({ items: outlines });
   if (method === 'GET' && path === '/outlines/o2') {
@@ -314,6 +339,17 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     const ids = Array.isArray(body?.['ids']) ? (body?.['ids'] as string[]) : [];
     batchDecideCalls.push({ ids, decision: String(body?.['decision'] ?? '') });
     return json({ approved: ids.length, rejected: 0, skipped: 0, bible: null });
+  }
+  // 确认档案（服务端顺带把作品从草稿推进到规划中）
+  const archiveConfirm = /^\/archives\/([^/]+)\/confirm$/u.exec(path);
+  if (method === 'POST' && archiveConfirm !== null) {
+    const confirmed = body?.['confirmed'] !== false;
+    archiveStatus = confirmed ? 'confirmed' : 'draft';
+    confirmCalls.push({ id: archiveConfirm[1] as string, confirmed });
+    return json({
+      archive: { ...archive, status: archiveStatus },
+      workStatusTransitioned: confirmed,
+    });
   }
 
   return failure('E_NOT_FOUND', `未覆盖的 mock 路由：${method} ${path}`, 404);
@@ -404,6 +440,7 @@ beforeEach(() => {
     version: 1,
     rowVersion: 0,
     sourceKind: 'reference',
+    status: archiveStatus,
     plotSummary: '初始梗概',
     characters: [{ id: 'c1', name: '林晚', role: '主角', identity: '档案员', traits: '冷静' }],
     world: [{ id: 'w1', name: '记忆档案馆', rule: '记忆可存档', taboo: null }],
@@ -411,9 +448,47 @@ beforeEach(() => {
   };
   archivesByRef = {};
   ownArchive = null;
+  archiveStatus = 'draft';
+  confirmCalls.length = 0;
   refRows = [];
   proposalRows = [];
   batchDecideCalls.length = 0;
+  archiveTaskQueue = [];
+  archiveTaskCursor = 0;
+  sequelProgress = {
+    originKind: 'new',
+    source: null,
+    chapterCount: 4,
+    maxChapterNo: 4,
+    nextChapterNo: 5,
+    analyzedThroughChapterNo: 4,
+    summarizedChapters: 4,
+    pendingSummaryChapters: 0,
+    recap: null,
+    threads: { total: 0, pending: 0 },
+    lastRun: null,
+  };
+  fusionPlansView = {
+    latest: null,
+    adopted: null,
+    effectiveRefIds: [],
+    excluded: [],
+    refCount: 2,
+    imitationStrength: 'medium',
+    attachedCount: 0,
+  };
+  workRow = {
+    id: 'w1',
+    title: '记忆档案馆',
+    genre: '悬疑',
+    status: 'writing',
+    targetLength: null,
+    wordCount: 100000,
+    chapterCount: 4,
+    rowVersion: 1,
+    createdAt: now,
+    updatedAt: now,
+  };
   const payload = {
     genre: '悬疑',
     theme: '记忆与身份',
@@ -495,6 +570,11 @@ describe('S1-UI-03 档案页 / 大纲页', () => {
     await waitFor(() => batchDecideCalls.length === 1);
     expect(batchDecideCalls[0]?.ids).toEqual(['q1', 'q2', 'q3']);
     await waitFor(() => document.querySelector('[data-testid="entity-proposal"]') === null);
+    // 批准后给「去设定页核对」入口：批准只是写入，作者要能一眼看到写进圣经的成果
+    await waitFor(() => document.querySelector('[data-testid="proposal-approved-hint"]') !== null);
+    expect(document.querySelector('[data-testid="proposal-approved-hint"]')?.textContent).toContain('3 条实体写进设定圣经');
+    await click(document.querySelector('[data-testid="goto-bible-check"]') as HTMLElement);
+    await waitFor(() => window.location.hash === '#/bible/w1');
   });
 
   it('四类档案编辑并保存新版本，提示仅对后续章节生效', async () => {
@@ -520,6 +600,43 @@ describe('S1-UI-03 档案页 / 大纲页', () => {
     expect(body.characters[0]?.identity).toBe('记忆档案员');
     expect(body.style.pov).toBe('第一人称');
     expect(archive.version).toBe(2);
+  });
+
+  it('确认档案：徽标从「待校正」翻到「已确认」，并提示作品已进入规划中', async () => {
+    await renderApp('#/works/w1/archive');
+    await waitFor(() => document.querySelector('[data-testid="archive-status"]') !== null);
+    expect(document.querySelector('[data-testid="archive-status"]')?.textContent).toBe('待校正');
+    expect(buttonByText('确认档案')).toBeDefined();
+
+    await click(buttonByText('确认档案'));
+    await waitFor(() => confirmCalls.length === 1);
+    expect(confirmCalls[0]).toEqual({ id: 'a1', confirmed: true });
+    await waitFor(() => document.querySelector('[data-testid="archive-status"]')?.textContent === '已确认');
+    // 提示要说清「下一步去哪」，否则作者确认完档案还是不知道作品能动了
+    await waitFor(() => document.body.textContent?.includes('规划中') === true);
+
+    await click(buttonByText('撤回确认'));
+    await waitFor(() => confirmCalls.length === 2);
+    expect(confirmCalls[1]).toEqual({ id: 'a1', confirmed: false });
+    await waitFor(() => document.querySelector('[data-testid="archive-status"]')?.textContent === '待校正');
+  });
+
+  it('续写 · 仿写 tab 可见且可切：两个面板都渲染；full 变体来源只读、无落地按钮', async () => {
+    await renderApp('#/works/w1/archive');
+    await waitFor(() => (document.querySelector<HTMLTextAreaElement>('#archive-plot')?.value ?? '') === '初始梗概');
+    const tab = buttonByText('续写 · 仿写');
+    await click(tab);
+    await waitFor(() => document.querySelector('[data-testid="fusion-prompt"]') !== null);
+    // 续写面板：账本 + 只读来源 + 分轮控件
+    expect(document.querySelector('[data-testid="sequel-ledger"]')?.textContent).toContain('4');
+    expect(document.querySelector('[data-testid="sequel-source-fixed"]')?.textContent).toContain('续写来源未定');
+    expect(document.querySelector('[data-testid="sequel-round"]')).not.toBeNull();
+    expect([...document.querySelectorAll('button')].some((node) => node.textContent?.includes('落地成正文'))).toBe(false);
+    // 仿写面板：prompt 必填、参与集合摊开
+    expect(document.querySelector('[data-testid="fusion-participation"]')?.textContent).toContain('参考书数量');
+    expect(document.querySelector('[data-testid="fusion-prompt"]')).not.toBeNull();
+    const generate = [...document.querySelectorAll('button')].find((node) => node.textContent?.includes('生成三份方案'));
+    expect(generate).toBeDefined();
   });
 
   it('参考书逐本开关参与融合，超出「参考书数量」上限时显示后端原因', async () => {
@@ -682,6 +799,62 @@ describe('S1-UI-03 档案页 / 大纲页', () => {
       (call) => call[1]?.method === 'POST' && String(call[0]).endsWith('/works/w1/archives'),
     );
     expect(JSON.parse(String(post?.[1]?.body))).toMatchObject({ resume_run_id: 'run-1' });
+  });
+
+  it('抽取进度逐轮上屏：跑完收口、不谎报失败；真失败才报错码', async () => {
+    archiveTaskQueue = [
+      { id: 't-archive', status: 'running', doneUnits: 0, totalUnits: 3, currentUnit: 'ch1', errorCode: null },
+      { id: 't-archive', status: 'running', doneUnits: 1, totalUnits: 3, currentUnit: 'ch2', errorCode: null },
+      { id: 't-archive', status: 'completed', doneUnits: 3, totalUnits: 3, currentUnit: '', errorCode: null },
+    ];
+    await renderApp('#/works/w1/archive');
+    await waitFor(() => document.body.textContent?.includes('初始梗概') === true);
+    await click(buttonByText('从参考书抽取'));
+    // 游标推进各帧：每轮 1500ms 的真实轮询时序在全量套件下不可靠，状态由测试控制
+    await waitFor(
+      () => (document.querySelector('[data-testid="archive-extract-progress"]')?.textContent ?? '').includes('正在 ch1') === true,
+      10_000,
+    );
+    advanceArchiveTask();
+    await waitFor(() => (document.querySelector('[data-testid="archive-extract-progress"]')?.textContent ?? '').includes('1/3') === true, 10_000);
+    advanceArchiveTask();
+    // 跑完：进度行收掉、页面不出现「档案抽取失败」的谎报
+    await waitFor(() => document.querySelector('[data-testid="archive-extract-progress"]') === null, 20_000);
+    expect(document.body.textContent).not.toContain('档案抽取失败');
+    expect(document.body.textContent).toContain('档案已抽取');
+
+    // 真失败才报错：错误码原样摆到页面上
+    archiveTaskCursor = 0;
+    archiveTaskQueue = [
+      { id: 't-archive', status: 'running', doneUnits: 0, totalUnits: 2, currentUnit: 'ch1', errorCode: null },
+      { id: 't-archive', status: 'failed', doneUnits: 0, totalUnits: 2, currentUnit: '', errorCode: 'E_UPSTREAM' },
+    ];
+    await click(buttonByText('从参考书抽取'));
+    await waitFor(
+      () => (document.querySelector('[data-testid="archive-extract-progress"]')?.textContent ?? '').includes('正在 ch1') === true,
+      10_000,
+    );
+    advanceArchiveTask();
+    await waitFor(() => (document.body.textContent ?? '').includes('E_UPSTREAM') === true, 10000);
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain('E_UPSTREAM');
+  }, 40000);
+
+  it('L2 章纲表：草稿时行不可点；确认后行点击带章号进工作台，「下一步」条随时指出卡点', async () => {
+    await renderApp('#/works/w1/outline');
+    await waitFor(() => document.querySelector('[data-testid="l2-chapter-table"]') !== null);
+    const row = document.querySelector<HTMLTableRowElement>('[data-testid="l2-chapter-row"]') as HTMLTableRowElement;
+    // L2 还是草稿：行点击不跳（门禁未解除），下一步条指「确认 L2 章纲」
+    await click(row);
+    expect(window.location.hash).toBe('#/works/w1/outline');
+    expect(document.querySelector('[data-testid="outline-next-step"]')?.textContent).toContain('确认 L2 章纲');
+
+    await click(buttonByText('确认 L2'));
+    await waitFor(() =>
+      (document.querySelector('[data-testid="outline-next-step"]')?.textContent ?? '').includes('进入工作台写作') === true,
+    );
+    // 确认后行可点：带上章号直接落到工作台那一章
+    await click(row);
+    await waitFor(() => window.location.hash === '#/works/w1/workspace/1');
   });
 
   it('L0 十字段必填；改上级使 L2 失效；L2 确认前不可进入创作', async () => {

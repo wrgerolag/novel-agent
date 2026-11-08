@@ -114,6 +114,13 @@ describe('单章生成端到端', () => {
     expect(request?.messages[0]?.content).not.toContain('【设定圣经】');
     // output_reserve 是预留位，不能作为内容发给模型。
     expect(userContent).not.toContain('output_reserve');
+    // 提示词这次真的进了预算表（此前生产链路 promptCore 恒空，提示词在预算之外）
+    const promptSegment = result.contextManifest.segments.find((segment) => segment.kind === 'prompt');
+    expect(promptSegment).toBeDefined();
+    expect(promptSegment?.tokens ?? 0).toBeGreaterThan(0);
+    // 而且只发送一次：prompt 段只做计量，正文仍由 bundle 拼进 messages，
+    // 若 contextBlock 没把它排除，整份提示词会在 user 消息里再出现一遍。
+    expect(userContent).not.toContain('你是小说主笔');
 
     expect(result.versionNo).toBe(1);
     expect(result.text).toBe(CHAPTER_TEXT);

@@ -6,6 +6,15 @@
  */
 'use strict';
 
+/**
+ * 章节「待复核」原因码（迁移 0051 的 CHECK 值域）。
+ *
+ * 用联合类型而不是 string：库里已有 CHECK 兜底，但编译器这一层能更早挡住
+ * 「随手传一句中文」的老写法（全仓曾同时存在中文整句与两种码值）。
+ * 加新原因要同时改：这里、迁移里的 CHECK、`ui/lib/stale-reason.ts` 的文案表。
+ */
+export type StaleReason = 'chapter_rollback' | 'task_rollback' | 'outline_changed' | 'setting_changed';
+
 export interface ChapterSummaryRecord {
   readonly id: string;
   readonly workId: string;
@@ -100,6 +109,11 @@ export interface SaveVersionInput {
 export interface TaskSummaryRecord {
   readonly id: string;
   readonly workId: string;
+  /**
+   * 所属作品标题（`listTasks` 联查返回）。
+   * 任务中心默认列全部作品，没有它就只能显示一串 uuid，作者分不清是哪本书的任务。
+   */
+  readonly workTitle?: string | null;
   readonly type: string;
   readonly status: string;
   readonly autonomyMode: string | null;
@@ -239,6 +253,40 @@ export interface CreateChapterGenerationResult {
   readonly unitKey: string;
   readonly chapterNo: number;
   readonly deduped: boolean;
+}
+
+export interface CreateChapterBatchInput {
+  readonly workId: string;
+  readonly chapterIds: readonly string[];
+  readonly autonomyMode?: string;
+  readonly mode?: 'byok' | 'platform';
+  readonly modelId?: string | null;
+  /** EX-15：重复点「批量生成」要幂等回已有批，而不是两条批互相抢同一批章。 */
+  readonly dedupeKey?: string | null;
+  /** 批量期间接管巡检节奏（每 N 章 + 收尾各巡检一次），并跳过章内按频率的自动巡检。 */
+  readonly autoAudit?: boolean;
+  /** 巡检间隔（每 N 章），默认 5；仅在 autoAudit 生效时使用。 */
+  readonly auditEvery?: number;
+}
+
+export interface ChapterBatchUnit {
+  readonly generationId: string;
+  readonly chapterId: string;
+  readonly chapterNo: number;
+  readonly unitKey: string;
+  /** 源稿冻结（PRD FR-09）：发起生成时该章的 current_version_id。 */
+  readonly baseVersionId: string | null;
+}
+
+export interface CreateChapterBatchResult {
+  readonly taskId: string;
+  readonly units: readonly ChapterBatchUnit[];
+  readonly deduped: boolean;
+}
+
+export interface AdoptChaptersResult {
+  readonly adopted: readonly ChapterSummaryRecord[];
+  readonly skipped: readonly { readonly id: string; readonly chapterNo: number }[];
 }
 
 export interface UpdateGenerationMetaInput {
@@ -672,6 +720,13 @@ export interface ChapterStore {
   listVersionDetails(chapterId: string): Promise<readonly ChapterVersionBodyRecord[]>;
   rollback(chapterId: string, targetVersionId: string): Promise<{ version: ChapterVersionBodyRecord; chapter: ChapterSummaryRecord }>;
   adopt(chapterId: string, versionId?: string): Promise<ChapterSummaryRecord>;
+  /**
+   * 批量采纳（一键定稿多章草稿）：一个事务里逐章置 `adopted`。
+   *
+   * 有 id 不存在或没有可采纳版本 → 整批 409，绝不「点 5 章实际定了 3 章」；
+   * 已经是 adopted 的计入 skipped（重复提交不该报错）。
+   */
+  adoptChapters(input: { readonly workId: string; readonly chapterIds: readonly string[] }): Promise<AdoptChaptersResult>;
 
   /** 待合并修订稿（state='pending'）。 */
   listPendingRevisions(chapterId: string): Promise<readonly PendingRevisionRecord[]>;
@@ -739,6 +794,45 @@ export interface ChapterStore {
   /** 取消同作品 chapter_write 的 paused 任务（重试生成前调用，释放 ux_active_task）。 */
   cancelPausedChapterTasks(workId: string): Promise<number>;
   createChapterGeneration(input: CreateChapterGenerationInput): Promise<CreateChapterGenerationResult>;
+  /**
+   * 批量串行生成（PRD FR-06.8）：**一条** `chapter_write_batch` 任务挂 N 章，
+   * 每章一个检查点（`task_steps.unit_key = ch-N`）与一条生成记录。
+   *
+   * 之所以不建 N 条任务：`ux_active_task` 限定同作品同类型只能有一条活跃任务，
+   * 而「暂停=当前章写完后生效、取消=阻止下一章」需要一个能整体控制的游标。
+   */
+  createChapterBatchGeneration(input: CreateChapterBatchInput): Promise<CreateChapterBatchResult>;
+  /**
+   * 批量停在半途时释放**还没开始**的章：生成记录落 aborted/paused，
+   * 章节从 generating 回 planned（有旧稿的回落 draft）。返回放回的章数。
+   *
+   * 正在跑的那章不由本方法收尾——它的完成/失败归生成流程自己管。
+   */
+  releaseBatchPendingUnits(taskId: string, reason: 'user_cancelled' | 'user_paused'): Promise<number>;
+  /**
+   * 启动新批前作废旧的 `paused` 批量任务（与单章的 `cancelPausedChapterTasks` 同构）。
+   *
+   * `retry` 只清状态、不接手执行（执行器在内存里，重启即失），所以停在半途的旧批
+   * 必须有明确下场：作废它并释放未开始的章，否则它会永远挡着作者重开一批。
+   */
+  cancelPausedBatchTasks(workId: string): Promise<number>;
+  /**
+   * 批量生成的前置校验读数：这些章号里哪些真的有章节行、是否有生效章纲、是否已有正文。
+   *
+   * 一次查回来（而不是运行时逐章问两次），是因为批量要同时报出「哪几章不存在」
+   * 「哪几章缺章纲」和「断档处哪些章没有正文」——PRD 验收要求点名到具体章号，
+   * 不能只说「章纲不连续」。
+   */
+  inspectBatchChapters(
+    workId: string,
+    chapterNos: readonly number[],
+  ): Promise<readonly {
+    readonly chapterId: string;
+    readonly chapterNo: number;
+    readonly hasOutline: boolean;
+    /** current_version_id 非空 = 已有正文（adopted/draft 都算），批量断档放行靠它。 */
+    readonly hasBody: boolean;
+  }[]>;
   markGenerationRunning(id: string): Promise<void>;
   updateGenerationMeta(id: string, input: UpdateGenerationMetaInput): Promise<void>;
   /** 回填耗时并**从 usage_ledger 重算** token/成本（入参 usage 仅保留兼容，不参与计算）。 */
@@ -823,7 +917,7 @@ export interface ChapterStore {
   markChaptersStaleByIds(
     workId: string,
     chapterIds: readonly string[],
-    reason: string,
+    reason: StaleReason,
   ): Promise<number>;
   /** 通读 / 可读导出（批次 7.2 / 7.4）：当前版本正文，按章号升序。 */
   listManuscript(input: ListManuscriptInput): Promise<readonly ManuscriptChapterRecord[]>;
@@ -835,6 +929,15 @@ export interface ChapterStore {
   /** 记录实际使用的模型（EX-04：切换后与发起时不同）。 */
   updateGenerationModel(id: string, input: { modelId: string | null; mode?: 'byok' | 'platform' | null }): Promise<void>;
   getGeneration(id: string): Promise<GenerationDetailRecord | null>;
+  /**
+   * 本章最近一次主笔生成（上下文清单用）。
+   *
+   * 不能改用 `currentVersion.generationId`：作者手改一段正文就会产一条 origin=human 的新版本，
+   * 它的 generationId 是空的，而「这次生成发了什么」并不会因此消失。
+   */
+  latestChapterGeneration(
+    chapterId: string,
+  ): Promise<(Omit<GenerationDetailRecord, 'usage' | 'version'>) | null>;
   resetChapterAfterGeneration(chapterId: string): Promise<void>;
 
   listTasks(input: { workId?: string; status?: string; cursor?: string; limit?: number }): Promise<{ items: readonly TaskSummaryRecord[]; nextCursor: string | null }>;
@@ -848,6 +951,6 @@ export interface ChapterStore {
   markChaptersStaleAfter(
     workId: string,
     chapterNo: number,
-    reason: string,
+    reason: StaleReason,
   ): Promise<readonly { readonly id: string; readonly chapterNo: number }[]>;
 }

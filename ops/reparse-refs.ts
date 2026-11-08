@@ -30,8 +30,8 @@ import {
   importReferenceBook,
   type EmbeddingProvider,
 } from '@novel/ai-engine';
-import { EncryptedFileVault, createPgPool, createRepositories } from '@novel/storage';
-import { loadConfig, resolveEmbeddingProvider } from '@novel/server';
+import { EncryptedFileVault, createAuthoringStore, createPgPool, createRepositories } from '@novel/storage';
+import { buildRefProfile, loadConfig, resolveEmbeddingProvider } from '@novel/server';
 import { parseTarget, resolveTargetUrl } from './lib/db-target';
 
 function argOf(argv: readonly string[], name: string): string | null {
@@ -66,6 +66,7 @@ async function main(): Promise<void> {
   const pool = createPgPool(resolveTargetUrl(config, target));
   const sql = asSqlDb(pool);
   const repos = createRepositories(pool, { dataDir: config.dataDir });
+  const store = createAuthoringStore(pool as never);
 
   const dryRun = flagOn(argv, 'dry-run');
   const skipEmbed = flagOn(argv, 'no-embed');
@@ -209,6 +210,18 @@ async function main(): Promise<void> {
             `清理陈旧向量 ${String(embedded.staleDeleted)}，缺向量 ${String(staleChunks.rows[0]?.n ?? 0)}\n`,
         );
         reembedded += 1;
+        // 画像：正文重切了，画像文本与指纹都会变——不重建的话推荐层会一直用旧书的画像。
+        // 失败不挡重解析主流程（书本身已 ready），只提醒。
+        try {
+          const profileOutcome = await buildRefProfile({ store, provider, refId: row.id });
+          if (profileOutcome.status === 'built') {
+            process.stderr.write(`    画像已重建（${String(profileOutcome.chars)} 字）\n`);
+          } else if (profileOutcome.status !== 'unchanged') {
+            process.stderr.write(`    ⚠️ 画像未重建：${profileOutcome.status}\n`);
+          }
+        } catch (profileError) {
+          process.stderr.write(`    ⚠️ 画像重建失败：${(profileError as Error).message}\n`);
+        }
       }
     } catch (error) {
       failed += 1;

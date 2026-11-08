@@ -6,7 +6,8 @@
  */
 'use strict';
 
-import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { MAX_REFS_PER_WORK } from '@novel/shared-types';
 import {
   api,
   ApiError,
@@ -18,14 +19,25 @@ import {
   type ExtractionRunView,
   type LibraryRefItem,
   type OutlineDetailView,
+  type MaterializeChaptersView,
   type OutlineView,
   type RefItem,
 } from '../api/client';
-import { Button, Chip, Panel, Skeleton, StatStrip, Tabs } from '../components';
+import { Button, Chip, Panel, Skeleton, StatStrip, Tabs , Badge } from '../components';
 import { OutlineCandidatesPanel } from '../features/OutlineCandidatesPanel';
 import { OutlineChangePanel } from '../features/OutlineChangePanel';
 import { OutlineRefinePanel } from '../features/OutlineRefinePanel';
+import { FusionPlansPanel } from '../features/FusionPlansPanel';
+import { SequelPanel } from '../features/SequelPanel';
 import { usePageCommands, useToast } from '../context';
+import {
+  ARCHIVE_POLL_MS,
+  ARCHIVE_WATCH_MS,
+  archiveProgressText,
+  isTaskCancelledStatus,
+  watchArchiveTask,
+} from '../lib/archive-progress';
+import { formatOutlinePeople, formatOutlinePlainText } from '../lib/outline-field-text';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
 
 const L0_FIELDS = [
@@ -205,9 +217,10 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
   const [selectedOwn, setSelectedOwn] = useState(false);
   const [refs, setRefs] = useState<readonly RefItem[]>([]);
   /** 参与中的本数、「参考书数量」上限与每作品 10 本硬上限。 */
-  const [refStats, setRefStats] = useState({ participating: 0, refCount: 3, limit: 10 });
+  const [refStats, setRefStats] = useState({ participating: 0, refCount: 3, limit: MAX_REFS_PER_WORK });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState('');
   const [plot, setPlot] = useState('');
   const [characters, setCharacters] = useState<readonly ArchiveCharacter[]>([]);
@@ -221,6 +234,15 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
   const [deciding, setDeciding] = useState('');
   const [selectedProposalIds, setSelectedProposalIds] = useState<readonly string[]>([]);
   const [batchBusy, setBatchBusy] = useState(false);
+  /** 批量批准后给「去设定页核对」入口：批准只是写入，作者要能一眼看到写进圣经的成果。 */
+  const [approvedCount, setApprovedCount] = useState(0);
+  /** 抽取四态（与向导同一口径）：watch 窗口内「正在抽」；交还后「后台还在跑」。 */
+  const [extractProgress, setExtractProgress] = useState('');
+  const [extractPending, setExtractPending] = useState(false);
+  /** 本轮是抽样建档还是逐章精抽：只影响文案与收尾（抽样没有逐章运行摘要）。 */
+  const [extractVariant, setExtractVariant] = useState<'quick' | 'full'>('full');
+  const [extractCanceled, setExtractCanceled] = useState(false);
+  const archiveTaskId = useRef('');
   const [style, setStyle] = useState({
     pov: '',
     paragraphRhythm: '',
@@ -330,50 +352,164 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     }
   };
 
-  const extract = async (
-    source: 'reference' | 'own' = 'reference',
-    resumeRunId?: string,
-  ): Promise<void> => {
-    if (resolved.id === '') return;
-    setSaving(true);
-    setError('');
-    try {
-      const { taskId, runId, resumed } = await api.startArchive(
-        resolved.id,
-        source,
-        resumeRunId,
-      );
-      const task = await api.waitForTask(taskId, { intervalMs: 400, timeoutMs: 120_000 });
-      if (task.status !== 'completed') throw new Error(task.errorCode ?? `档案抽取未完成（${task.status}）`);
-      const detail = await api.getExtractionRun(resolved.id, runId).catch(() => null);
-      setRunSummary(detail?.run ?? null);
-      setLatestSource(source);
-      // 抽完切到对应来源：自有→自有最新；参考书→全局最新，否则会停在旧选择上看不到结果
-      if (source === 'own') {
-        if (!selectedOwn || selectedRefId !== null) {
-          setSelectedOwn(true);
-          setSelectedRefId(null);
-        } else {
-          await load();
-        }
-      } else if (selectedOwn || selectedRefId !== null) {
-        setSelectedOwn(false);
+  /** 抽取结束后的收尾：拉运行摘要、切到对应来源、把结果摆出来。 */
+  const finishExtract = async (source: 'reference' | 'own', runId: string, resumed: boolean): Promise<void> => {
+    const detail = await api.getExtractionRun(resolved.id, runId).catch(() => null);
+    setRunSummary(detail?.run ?? null);
+    setLatestSource(source);
+    // 抽完切到对应来源：自有→自有最新；参考书→全局最新，否则会停在旧选择上看不到结果
+    if (source === 'own') {
+      if (!selectedOwn || selectedRefId !== null) {
+        setSelectedOwn(true);
         setSelectedRefId(null);
       } else {
         await load();
       }
-      notify(
-        resumed ? '已继续抽取' : '档案已抽取',
-        detail === null
-          ? '可继续编辑人物、世界观与文风'
-          : `完成 ${String(detail.run.doneChapters)} 章，跳过 ${String(detail.run.skippedChapters)} 章；新实体待确认`,
+    } else if (selectedOwn || selectedRefId !== null) {
+      setSelectedOwn(false);
+      setSelectedRefId(null);
+    } else {
+      await load();
+    }
+    notify(
+      resumed ? '已继续抽取' : '档案已抽取',
+      detail === null
+        ? '可继续编辑人物、世界观与文风'
+        : `完成 ${String(detail.run.doneChapters)} 章，跳过 ${String(detail.run.skippedChapters)} 章；新实体待确认`,
+    );
+  };
+
+  /**
+   * 抽取是分钟级到小时级的后台任务：先盯 90 秒（进度逐轮上屏），
+   * 还没跑完就把控制权交还给作者——本页转后台轮询，跑完自动更新，绝不谎报「失败」。
+   */
+  const extract = async (
+    source: 'reference' | 'own' = 'reference',
+    resumeRunId?: string,
+    mode: 'quick' | 'full' = 'full',
+  ): Promise<void> => {
+    if (resolved.id === '') return;
+    setSaving(true);
+    setExtractVariant(mode);
+    setError('');
+    setExtractCanceled(false);
+    setExtractPending(false);
+    setExtractProgress('排队中…');
+    try {
+      const started = await api.startArchive(
+        resolved.id,
+        source,
+        resumeRunId,
+        mode,
       );
+      archiveTaskId.current = started.taskId;
+      const result = await watchArchiveTask({
+        deadlineAt: Date.now() + ARCHIVE_WATCH_MS,
+        now: () => Date.now(),
+        sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        poll: async () => (await api.getTask(started.taskId)).task,
+        onProgress: setExtractProgress,
+      });
+      setExtractProgress(result.progress);
+      if (result.kind === 'completed') {
+        archiveTaskId.current = '';
+        if (mode === 'quick') {
+          // 抽样没有逐章运行摘要（不建 run）；拉最新档案 + 提案即可
+          await load();
+          setRunSummary(null);
+          setLatestSource('reference');
+          if (selectedOwn) {
+            setSelectedOwn(false);
+            setSelectedRefId(null);
+          }
+          notify(
+            '抽样建档完成',
+            started.skippedBooks !== undefined && started.skippedBooks > 0
+              ? `已建 ${String(started.books ?? 0)} 本（每次最多 3 本），还有 ${String(started.skippedBooks)} 本没建：再点一次会接着建`
+              : '已生成档案草案（无逐章证据）；待确认实体可逐条审批，要更完整再点「逐章精抽」',
+          );
+          return;
+        }
+        await finishExtract(source, started.runId ?? '', started.resumed === true);
+        return;
+      }
+      if (result.kind === 'running') {
+        setExtractPending(true);
+        notify(
+          mode === 'quick' ? '抽样建档在后台继续' : '抽取在后台继续',
+          `${result.progress}；这一页会盯着进度，跑完自动更新`,
+        );
+        return;
+      }
+      if (result.kind === 'canceled') {
+        archiveTaskId.current = '';
+        setExtractCanceled(true);
+        return;
+      }
+      archiveTaskId.current = '';
+      setError(result.reason);
     } catch (catchError) {
       setError(errorText(catchError, '档案抽取失败'));
     } finally {
       setSaving(false);
     }
   };
+
+  /** 取消后台抽取：不再继续花模型调用费；想补档案随时能重做或续跑。 */
+  const cancelExtract = async (): Promise<void> => {
+    const taskId = archiveTaskId.current;
+    if (taskId === '') return;
+    try {
+      await api.cancelTask(taskId);
+      archiveTaskId.current = '';
+      setExtractPending(false);
+      setExtractCanceled(true);
+      notify('已取消抽取', '不会再产生模型调用费；想补档案随时可以重做');
+    } catch (catchError) {
+      setError(errorText(catchError, '取消抽取失败'));
+    }
+  };
+
+  /** 交还控制权后本页继续盯：跑完/取消/真失败都自动收口，作者不用守着。 */
+  useEffect(() => {
+    if (!extractPending) return undefined;
+    const timer = setInterval(() => {
+      const taskId = archiveTaskId.current;
+      if (taskId === '') return;
+      void api.getTask(taskId).then(async (detail) => {
+        const task = detail.task;
+        setExtractProgress(archiveProgressText(task));
+        if (task.status === 'completed') {
+          archiveTaskId.current = '';
+          setExtractPending(false);
+          const latestExtraction = await api.getLatestArchiveExtraction(resolved.id).catch(() => null);
+          setRunSummary(latestExtraction?.run ?? null);
+          setLatestSource(latestExtraction?.source ?? null);
+          setLatestRemaining(latestExtraction?.remainingChapters ?? 0);
+          await load();
+          notify(
+            '档案抽取完成',
+            latestExtraction?.run == null
+              ? '新实体待确认'
+              : `完成 ${String(latestExtraction.run.doneChapters)} 章，跳过 ${String(latestExtraction.run.skippedChapters)} 章；新实体待确认`,
+          );
+          return;
+        }
+        if (isTaskCancelledStatus(task.status)) {
+          archiveTaskId.current = '';
+          setExtractPending(false);
+          setExtractCanceled(true);
+          return;
+        }
+        if (task.status === 'failed') {
+          archiveTaskId.current = '';
+          setExtractPending(false);
+          setError(task.errorCode ?? '档案抽取失败');
+        }
+      }).catch(() => undefined);
+    }, ARCHIVE_POLL_MS);
+    return () => clearInterval(timer);
+  }, [extractPending, resolved.id, load, notify]);
 
   const save = useCallback(async (): Promise<void> => {
     if (archive === null) {
@@ -410,6 +546,36 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     [save],
   );
   usePageCommands(commands);
+
+  /**
+   * 确认档案（PRD §9.2「档案生成完成 → 用户校正」那一步的落点）。
+   * archives.status 的 confirmed 值建表就有，但此前全仓没有写入方，
+   * 作品状态机 draft→planning 因此永远进不去；这个按钮就是那个扳机。
+   */
+  const markArchiveConfirmed = async (confirmed: boolean): Promise<void> => {
+    if (archive === null) {
+      notify('无法确认', '当前作品尚无档案', 'error');
+      return;
+    }
+    setConfirming(true);
+    setError('');
+    try {
+      const result = await api.confirmArchive(archive.id, confirmed);
+      applyArchive({ ...archive, status: result.archive.status });
+      notify(
+        confirmed ? '档案已确认' : '档案已撤回确认',
+        confirmed
+          ? result.workStatusTransitioned
+            ? '作品已进入「规划中」，可以提需求出大纲了'
+            : '本版档案标记为已确认'
+          : '下一版档案确认前，设定仍按草稿对待',
+      );
+    } catch (catchError) {
+      setError(errorText(catchError, '档案确认失败'));
+    } finally {
+      setConfirming(false);
+    }
+  };
 
   const decide = async (proposal: EntityProposalView, decision: 'approve' | 'reject'): Promise<void> => {
     setDeciding(proposal.id);
@@ -448,6 +614,7 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
       const decidedIds = new Set(target.map((proposal) => proposal.id));
       setProposals((current) => current.filter((item) => !decidedIds.has(item.id)));
       setSelectedProposalIds([]);
+      if (decision === 'approve' && result.approved > 0) setApprovedCount(result.approved);
       notify(
         decision === 'approve' ? `已批准 ${String(result.approved)} 条` : `已驳回 ${String(result.rejected)} 条`,
         decision === 'approve'
@@ -498,21 +665,64 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
             <Button
               variant="ghost"
               onClick={() => void extract(latestSource, runSummary?.id)}
-              disabled={saving}
+              disabled={saving || extractPending}
             >
               继续抽取剩余 {String(resumeRemaining)} 章
             </Button>
           ) : null}
-          <Button variant={archive === null ? 'primary' : 'ghost'} onClick={() => void extract('reference')} disabled={saving}>
+          <Button variant={archive === null ? 'primary' : 'ghost'} onClick={() => void extract('reference')} disabled={saving || extractPending}>
             从参考书抽取
           </Button>
-          <Button variant="ghost" onClick={() => void extract('own')} disabled={saving}>
+          <Button
+            variant="ghost"
+            data-testid="archive-quick"
+            onClick={() => void extract('reference', undefined, 'quick')}
+            disabled={saving || extractPending}
+            title="只读书名、章节标题与几段节选，每本书一次调用，分钟级出草案（无逐章证据）"
+          >
+            抽样快速建档
+          </Button>
+          <Button variant="ghost" onClick={() => void extract('own')} disabled={saving || extractPending}>
             从本书章节抽取
           </Button>
+          {extractPending ? (
+            <Button variant="ghost" onClick={() => void cancelExtract()} data-testid="archive-extract-cancel">
+              取消抽取
+            </Button>
+          ) : null}
         </div>
       </header>
 
       {error !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p> : null}
+
+      {saving && extractProgress !== '' ? (
+        <p role="status" data-testid="archive-extract-progress">
+          {extractVariant === 'quick'
+            ? `正在抽样建档 · ${extractProgress}；每本书一次调用，几分钟内出草案。`
+            : `正在抽取档案 · ${extractProgress}；不想等可以先去写别的，这一页会盯着。`}
+        </p>
+      ) : null}
+      {extractPending ? (
+        <p role="status" data-testid="archive-extract-pending">
+          {`档案还在后台抽取（${extractProgress}）。跑完这一页自动更新，不用守着；也可以取消。`}
+        </p>
+      ) : null}
+      {extractCanceled ? (
+        <p role="status" data-testid="archive-extract-canceled">
+          已取消抽取：不会再产生模型调用费。想补档案，点「继续抽取剩余」或重新抽取即可。
+        </p>
+      ) : null}
+
+      {approvedCount > 0 && proposals.length === 0 ? (
+        <div className="row" data-testid="proposal-approved-hint" style={{ alignItems: 'center' }}>
+          <span>
+            已有 {String(approvedCount)} 条实体写进设定圣经（同一个版本）。
+          </span>
+          <Button size="sm" onClick={() => { window.location.hash = `#/bible/${resolved.id}`; }} data-testid="goto-bible-check">
+            去设定页核对
+          </Button>
+        </div>
+      ) : null}
 
       {proposals.length > 0 ? (
         <Panel
@@ -612,7 +822,28 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
               { label: '参考书', value: refs.length, hint: '当前作品' },
             ]}
           />
-          <Panel title="档案编辑">
+          <Panel
+            title="档案编辑"
+            actions={
+              <div className="row">
+                {/* Badge 不透传 data-testid，锚点放在外层 span 上 */}
+                <span data-testid="archive-status">
+                  <Badge tone={archive?.status === 'confirmed' ? 'green' : 'amber'}>
+                    {archive?.status === 'confirmed' ? '已确认' : '待校正'}
+                  </Badge>
+                </span>
+                <Button
+                  size="sm"
+                  variant={archive?.status === 'confirmed' ? 'ghost' : 'primary'}
+                  data-testid="archive-confirm"
+                  disabled={confirming || archive === null}
+                  onClick={() => void markArchiveConfirmed(archive?.status !== 'confirmed')}
+                >
+                  {archive?.status === 'confirmed' ? '撤回确认' : '确认档案'}
+                </Button>
+              </div>
+            }
+          >
             {archiveSummaries.length < 2 ? null : (
               <div className="chip-row" role="group" aria-label="按书切换档案">
                 <Chip
@@ -804,6 +1035,17 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
                     </>
                   ),
                 },
+                {
+                  id: 'sequel',
+                  label: '续写 · 仿写',
+                  content: (
+                    <div className="stack">
+                      {/* full 变体：档案页正文来源早已定死——隐藏落地按钮、来源只读，只盯进度与账本 */}
+                      <SequelPanel workId={resolved.id} refs={refs} variant="full" onChanged={() => void load()} />
+                      <FusionPlansPanel workId={resolved.id} />
+                    </div>
+                  ),
+                },
               ]}
             />
             <p className="muted" style={{ marginTop: 12 }}>保存后生成新档案版本，后续生成使用新档案；已完成章节不会自动改写。</p>
@@ -819,6 +1061,26 @@ function latestOf(items: readonly OutlineView[], level: 'L0' | 'L1' | 'L2'): Out
   return items.filter((item) => item.level === level).sort((a, b) => b.version - a.version)[0] ?? null;
 }
 
+/** 确认后要说清章节到哪一步了：新建了几章，还是那些章本来就在工作台。 */
+/**
+ * 确认 L2 之后到底发生了什么，一次说清：建了几章待写 + 改纲让几章要重看。
+ * 原来只报「建出 N 章」，作者改完纲看不到哪些既有章节受影响，等于级联白做。
+ */
+function confirmL2Hint(
+  materialized: MaterializeChaptersView | undefined,
+  cascade?: { markedStale: number; unbound: number; rebound: number },
+): string {
+  const stalePart =
+    cascade === undefined || cascade.markedStale === 0
+      ? ''
+      : `；${String(cascade.markedStale)} 章与新章纲对不上，已标待复核`;
+  if (materialized === undefined) return `现在可以进入工作台创作${stalePart}`;
+  if (materialized.created.length > 0) {
+    return `已按章纲建出 ${String(materialized.created.length)} 章待写，可进入工作台${stalePart}`;
+  }
+  return `${String(materialized.outlineChapterCount)} 章已在工作台，可进入创作${stalePart}`;
+}
+
 export function OutlinePage({ workId }: { readonly workId?: string }): ReactElement {
   const { notify } = useToast();
   const resolved = useResolvedWorkId(workId);
@@ -829,6 +1091,8 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  /** L2 表默认只摆前 8 章防长书刷屏；点「展开全部」才全量。 */
+  const [l2Expanded, setL2Expanded] = useState(false);
 
   const load = useCallback(async (): Promise<void> => {
     if (resolved.id === '') return;
@@ -840,7 +1104,18 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
       const l0 = latestOf(result.items, 'L0');
       if (l0 !== null) {
         const payload = l0.payload ?? {};
-        setForm(Object.fromEntries(L0_FIELDS.map(([key]) => [key, String(payload[key] ?? '')])));
+        // 人物只回填名字，与保存时的 `split(/[、,，]/)` 对称；其余字段统一走可读文本，
+        // 免得结构化返回值在输入框里变成 `[object Object]`（2026-11-03）。
+        setForm(
+          Object.fromEntries(
+            L0_FIELDS.map(([key]) => [
+              key,
+              key === 'mainCharacters'
+                ? formatOutlinePeople(payload[key])
+                : formatOutlinePlainText(payload[key]),
+            ]),
+          ),
+        );
       }
       const l2 = latestOf(result.items, 'L2');
       setL2Detail(l2 === null ? null : await api.getOutline(l2.id));
@@ -875,10 +1150,17 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
     setError('');
     try {
       const payload: Record<string, unknown> = { ...form };
-      payload.mainCharacters = (form.mainCharacters ?? '')
-        .split(/[、,，]/u)
-        .map((item) => item.trim())
-        .filter((item) => item !== '');
+      const originalPeople = l0.payload?.['mainCharacters'];
+      const peopleText = form.mainCharacters ?? '';
+      // 没动过「主要人物」就保留原结构（对象数组带 role/description），
+      // 否则一次保存会把结构化人物降级成纯名字数组；改过才按顿号重新切分。
+      payload.mainCharacters =
+        originalPeople !== undefined && peopleText === formatOutlinePeople(originalPeople)
+          ? originalPeople
+          : peopleText
+              .split(/[、,，]/u)
+              .map((item) => item.trim())
+              .filter((item) => item !== '');
       await api.updateOutline(l0.id, payload);
       await load();
       setNotice('上级大纲已更新：L1/L2 已失效，需重新生成并确认 L2 后才能进入创作。');
@@ -895,10 +1177,10 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
     setSaving(true);
     setError('');
     try {
-      await api.confirmOutline(l2.id);
+      const confirmed = await api.confirmOutline(l2.id);
       await load();
       setNotice('');
-      notify('L2 已确认', '现在可以进入工作台创作');
+      notify('L2 已确认', confirmL2Hint(confirmed.materialized, confirmed.cascade));
     } catch (catchError) {
       setError(errorText(catchError, 'L2 确认失败（请先确认上级大纲）'));
     } finally {
@@ -948,8 +1230,30 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
       </header>
 
       {error !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p> : null}
-      {notice !== '' ? <p role="status" style={{ color: 'var(--amber)' }}>{notice}</p> : null}
+      {notice !== '' ? <p role="status" style={{ color: 'var(--amber-ink)' }}>{notice}</p> : null}
       {loading ? <Panel title="大纲"><Skeleton lines={4} height={22} label="正在加载大纲" /></Panel> : null}
+
+      {!loading ? (() => {
+        // 「采→确认→进台」一条链：随时把当前卡点（下一个该点的按钮）摆到最上面，不用满页找。
+        let step: { label: string; run: (() => void) | null } | null = null;
+        if (l0 === null) step = null;
+        else if (l0.status !== 'confirmed') step = { label: '确认 L0 总纲', run: () => void confirmLevel(l0, 'L0') };
+        else if (l1 === null || l1.status === 'invalidated') step = { label: '在上方「大纲候选」生成 L1 卷纲', run: null };
+        else if (l1.status !== 'confirmed') step = { label: '确认 L1 卷纲', run: () => void confirmLevel(l1, 'L1') };
+        else if (l2 === null || l2.status === 'invalidated') step = { label: '在上方「大纲候选」生成 L2 章纲', run: null };
+        else if (l2.status !== 'confirmed') step = { label: '确认 L2 章纲', run: () => void confirmL2() };
+        else step = { label: '进入工作台写作', run: () => { window.location.hash = `#/works/${resolved.id}/workspace`; } };
+        return step === null ? null : (
+          <div className="row" data-testid="outline-next-step" style={{ alignItems: 'center', marginBottom: 12 }}>
+            <strong>下一步</strong>
+            {step.run === null ? (
+              <span className="muted">{step.label}</span>
+            ) : (
+              <Button variant="primary" size="sm" onClick={step.run} disabled={saving}>{step.label}</Button>
+            )}
+          </div>
+        );
+      })() : null}
 
       {!loading ? (
         <OutlineCandidatesPanel
@@ -989,9 +1293,9 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
             title="L0 总纲 · 十字段"
             actions={
               <div className="row">
-                <Chip selected tone={l0.status === 'confirmed' ? 'green' : 'amber'}>
+                <Badge tone={l0.status === 'confirmed' ? 'green' : 'amber'}>
                   {l0.status === 'confirmed' ? '已确认' : '草稿'}
-                </Chip>
+                </Badge>
                 {l0.status !== 'confirmed' ? (
                   <Button size="sm" onClick={() => void confirmLevel(l0, 'L0')} disabled={saving}>
                     确认 L0
@@ -1015,7 +1319,7 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
           </Panel>
 
           {descendantsInvalidated ? (
-            <p role="alert" style={{ color: 'var(--amber)' }}>
+            <p role="alert" style={{ color: 'var(--amber-ink)' }}>
               上级大纲已更新，L1/L2 已被标记为失效；需重新生成并确认 L1/L2 后才能进入创作。
             </p>
           ) : null}
@@ -1025,7 +1329,7 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
               title="L1 卷纲"
               actions={
                 <div className="row">
-                  <Chip selected tone={l1?.status === 'confirmed' ? 'green' : 'amber'}>{l1?.status ?? '未生成'}</Chip>
+                  <Badge tone={l1?.status === 'confirmed' ? 'green' : 'amber'}>{l1?.status ?? '未生成'}</Badge>
                   {l1 !== null && l1.status !== 'confirmed' ? (
                     <Button
                       size="sm"
@@ -1042,22 +1346,39 @@ export function OutlinePage({ workId }: { readonly workId?: string }): ReactElem
             </Panel>
             <Panel
               title="L2 章纲"
-              actions={<Chip selected tone={l2?.status === 'confirmed' ? 'green' : 'amber'}>{l2?.status ?? '未生成'}</Chip>}
+              actions={<Badge tone={l2?.status === 'confirmed' ? 'green' : 'amber'}>{l2?.status ?? '未生成'}</Badge>}
             >
               {l2Detail === null ? <p>尚未生成 L2。</p> : (
-                <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                  <caption className="visually-hidden">L2 章纲列表</caption>
-                  <thead><tr><th scope="col" style={{ textAlign: 'left' }}>章</th><th scope="col" style={{ textAlign: 'left' }}>标题</th><th scope="col" style={{ textAlign: 'left' }}>钩子</th></tr></thead>
-                  <tbody>
-                    {l2Detail.chapters.slice(0, 8).map((chapter) => (
-                      <tr key={chapter.id}>
-                        <td>{chapter.chapterNo}</td>
-                        <td>{chapter.title ?? '—'}</td>
-                        <td>{chapter.hook ?? '—'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                <div className="stack">
+                  <table style={{ width: '100%', borderCollapse: 'collapse' }} data-testid="l2-chapter-table">
+                    <caption className="visually-hidden">L2 章纲列表</caption>
+                    <thead><tr><th scope="col" style={{ textAlign: 'left' }}>章</th><th scope="col" style={{ textAlign: 'left' }}>标题</th><th scope="col" style={{ textAlign: 'left' }}>钩子</th></tr></thead>
+                    <tbody>
+                      {(l2Expanded ? l2Detail.chapters : l2Detail.chapters.slice(0, 8)).map((chapter) => (
+                        <tr
+                          key={chapter.id}
+                          data-testid="l2-chapter-row"
+                          style={{ cursor: canCreate ? 'pointer' : 'default' }}
+                          onClick={() => {
+                            if (canCreate) {
+                              window.location.hash = `#/works/${resolved.id}/workspace/${String(chapter.chapterNo)}`;
+                            }
+                          }}
+                          title={canCreate ? `去工作台写第 ${String(chapter.chapterNo)} 章` : '确认 L2 后可点行进入工作台'}
+                        >
+                          <td>{chapter.chapterNo}</td>
+                          <td>{chapter.title ?? '—'}</td>
+                          <td>{chapter.hook ?? '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {l2Detail.chapters.length > 8 ? (
+                    <Button size="sm" variant="ghost" onClick={() => setL2Expanded((value) => !value)} data-testid="l2-expand">
+                      {l2Expanded ? '收起' : `展开全部 ${String(l2Detail.chapters.length)} 章`}
+                    </Button>
+                  ) : null}
+                </div>
               )}
             </Panel>
             {/* 采纳改纲会产出一版新的 L2（草稿态），所以裁决完要重拉一次大纲视图。 */}

@@ -136,7 +136,16 @@ async function pickPort(candidates: readonly number[]): Promise<number> {
 
 export async function startService(options: ServiceHostOptions): Promise<ServiceHandles> {
   const log = options.log ?? (() => undefined);
-  const readyTimeoutMs = options.readyTimeoutMs ?? 120_000;
+  /**
+   * 就绪超时：默认 10 分钟，而不是 2 分钟。
+   *
+   * 带迁移启动时，迁移器会先做一次**整库 pg_dump 升级前备份**再执行迁移——
+   * 本机实测 584MB 的库这一次备份就要两分钟以上，2 分钟超时会先于迁移完成触发
+   * `init_timeout`，服务被杀掉、迁移根本没跑（作者看到的是「数据库没启动完成」，
+   * 实际是备份还没结束）。就绪探测本身是轻量 HTTP 轮询，放宽超时不会掩盖真正的启动失败：
+   * 进程退出与致命错误仍然立即失败。
+   */
+  const readyTimeoutMs = options.readyTimeoutMs ?? 600_000;
   const port = await pickPort(options.portCandidates ?? DEFAULT_PORTS);
 
   let output = '';
@@ -216,5 +225,8 @@ export async function startService(options: ServiceHostOptions): Promise<Service
     await new Promise((sleep) => setTimeout(sleep, 300));
   }
   child.kill();
-  throw new Error(`服务在 ${String(readyTimeoutMs)}ms 内未就绪｜${output.slice(-600)}`);
+  throw new Error(
+    `服务在 ${String(readyTimeoutMs)}ms 内未就绪｜若刚更新过版本，可能是升级前的整库备份仍在进行：` +
+      `先退出应用，在仓库根执行 pnpm db:migrate 完成迁移后再启动｜${output.slice(-600)}`,
+  );
 }

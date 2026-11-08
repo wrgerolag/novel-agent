@@ -23,6 +23,7 @@ import { applyMigrations, createDoctorRuntime, ensureDataDirs } from './doctor';
 import { ConfigError, loadConfig } from './config';
 import { createLogger } from './logger';
 import { createOpsRuntime } from './ops/runtime';
+import { startReconcileLoop } from './ops/reconcile-loop';
 import { createAuthoringRuntime } from './authoring/runtime';
 import { createChapterRuntime } from './chapter/runtime';
 import { createTransferRuntime } from './transfer/runtime';
@@ -149,6 +150,19 @@ async function main(): Promise<void> {
     logger.warn('PG 不可达：跳过启动期对账（EX-22 降级只读）');
   }
 
+  /**
+   * 运行期对账循环（ADR-07：每 30s 修偏）。
+   * 此前 `reconcileTick` 只有 `POST /ops/reconcile` 手动能触发，注释写的「每 30s 由任务引擎跑」
+   * 在运行期并不存在——崩溃后的心跳失联、租约丢失、活跃生成卡死都不会自动修。
+   * 与任务心跳同批上线：没有心跳就启用它会把 30–90s 的长调用误判成失联。
+   */
+  const reconcileLoop = dbAvailable
+    ? startReconcileLoop({
+        run: () => ops.reconcile({ mode: 'tick' }),
+        logger,
+      })
+    : null;
+
   // 7) 创作域运行时（API-01；PG 不可用时写路由返回 503，读路由也不假装成功）
   // KeyVault：模型 Key 加密存 data/keys/keys.enc（Windows 主密钥走 DPAPI）。
   const vault = new EncryptedFileVault({
@@ -231,6 +245,7 @@ async function main(): Promise<void> {
   // 优雅退出
   const shutdown = async (signal: string): Promise<void> => {
     logger.info('收到退出信号，正在关闭', { signal });
+    reconcileLoop?.stop();
     backupScheduler?.stop();
     await app.close().catch(() => undefined);
     await ops.dispose().catch(() => undefined);

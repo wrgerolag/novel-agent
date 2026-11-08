@@ -14,8 +14,9 @@ import {
   type OutlineDetailView,
   type OutlineView,
 } from '../api/client';
-import { Button, Chip, Panel } from '../components';
+import { Button, Panel , Badge } from '../components';
 import { useToast } from '../context';
+import { formatOutlineField } from '../lib/outline-field-text';
 import { diffOutline, type OutlineDiff } from '../lib/outline-diff';
 import { inflightKey } from '../lib/inflight-task';
 import { ReferencePicker } from './ReferencePicker';
@@ -55,10 +56,7 @@ function latestOf(items: readonly OutlineView[], level: Level): OutlineView | nu
 }
 
 function valueText(value: unknown): string {
-  if (value === null || value === undefined) return '—';
-  if (Array.isArray(value)) return value.length === 0 ? '—' : value.map((item) => String(item)).join('、');
-  if (typeof value === 'object') return JSON.stringify(value);
-  return String(value);
+  return formatOutlineField(value);
 }
 
 function statusLabel(status: 'added' | 'removed' | 'changed' | 'unchanged'): string {
@@ -72,6 +70,53 @@ function chapterLines(chapter: OutlineCandidateChapterView | null): string {
     `事件：${valueText(chapter.events)}`,
     `钩子：${chapter.hook ?? '—'}`,
   ].join('；');
+}
+
+/**
+ * 章纲对比表：默认 20 章、可展开全书。
+ *
+ * 以前硬截前 20 章——全书 200 章纲的修订只能看到十分之一，
+ * 后面 180 章的改动等于盲改。
+ */
+function ChapterDiffTable({
+  chapters,
+}: {
+  readonly chapters: OutlineDiff['chapters'];
+}): ReactElement {
+  const [expanded, setExpanded] = useState(false);
+  const shown = expanded ? chapters : chapters.slice(0, 20);
+  return (
+    <div className="stack">
+      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+        <caption className="visually-hidden">章纲对比</caption>
+        <thead>
+          <tr>
+            <th scope="col" style={{ textAlign: 'left' }}>章</th>
+            <th scope="col" style={{ textAlign: 'left' }}>状态</th>
+            <th scope="col" style={{ textAlign: 'left' }}>原</th>
+            <th scope="col" style={{ textAlign: 'left' }}>修订稿</th>
+          </tr>
+        </thead>
+        <tbody>
+          {shown.map((chapter) => (
+            <tr key={chapter.chapterNo} style={chapter.status !== 'unchanged' ? { background: 'var(--amber-weak)' } : undefined}>
+              <td>{chapter.chapterNo} · {chapter.title}</td>
+              <td>{statusLabel(chapter.status)}{chapter.changedFields.length > 0 ? `（${chapter.changedFields.join('/')}）` : ''}</td>
+              <td>{chapterLines(chapter.before)}</td>
+              <td>{chapterLines(chapter.after)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {chapters.length > 20 ? (
+        <div className="row">
+          <Button size="sm" variant="ghost" onClick={() => setExpanded(!expanded)} data-testid="outline-diff-toggle">
+            {expanded ? '收起' : `展开全部 ${String(chapters.length)} 章`}
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function DiffView({ diff }: { readonly diff: OutlineDiff }): ReactElement {
@@ -128,29 +173,8 @@ function DiffView({ diff }: { readonly diff: OutlineDiff }): ReactElement {
       ) : null}
 
       {diff.chapters.length > 0 ? (
-        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-          <caption className="visually-hidden">章纲对比</caption>
-          <thead>
-            <tr>
-              <th scope="col" style={{ textAlign: 'left' }}>章</th>
-              <th scope="col" style={{ textAlign: 'left' }}>状态</th>
-              <th scope="col" style={{ textAlign: 'left' }}>原</th>
-              <th scope="col" style={{ textAlign: 'left' }}>修订稿</th>
-            </tr>
-          </thead>
-          <tbody>
-            {diff.chapters.slice(0, 20).map((chapter) => (
-              <tr key={chapter.chapterNo} style={chapter.status !== 'unchanged' ? { background: 'var(--amber-weak)' } : undefined}>
-                <td>{chapter.chapterNo} · {chapter.title}</td>
-                <td>{statusLabel(chapter.status)}{chapter.changedFields.length > 0 ? `（${chapter.changedFields.join('/')}）` : ''}</td>
-                <td>{chapterLines(chapter.before)}</td>
-                <td>{chapterLines(chapter.after)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <ChapterDiffTable chapters={diff.chapters} />
       ) : null}
-      {diff.chapters.length > 20 ? <p className="muted">仅展示前 20 章，共 {String(diff.chapters.length)} 章。</p> : null}
     </div>
   );
 }
@@ -196,6 +220,17 @@ function ExpansionPreview({
     );
   }
   if (candidate.chapters.length === 0) return <p className="muted">模型没有返回可读章纲。</p>;
+  return <ExpansionChapterTable chapters={candidate.chapters} />;
+}
+
+/** 展开结果预览的章表：同样可展开全书（200 章纲不能只给人看前 20 章）。 */
+function ExpansionChapterTable({
+  chapters,
+}: {
+  readonly chapters: readonly OutlineCandidateChapterView[];
+}): ReactElement {
+  const [expanded, setExpanded] = useState(false);
+  const shown = expanded ? chapters : chapters.slice(0, 20);
   return (
     <div className="stack" data-testid="outline-expand-preview">
       <table style={{ width: '100%', borderCollapse: 'collapse' }}>
@@ -209,7 +244,7 @@ function ExpansionPreview({
           </tr>
         </thead>
         <tbody>
-          {candidate.chapters.slice(0, 20).map((chapter) => (
+          {shown.map((chapter) => (
             <tr key={chapter.chapterNo}>
               <td>{chapter.chapterNo}</td>
               <td>{chapter.title ?? '—'}</td>
@@ -219,7 +254,13 @@ function ExpansionPreview({
           ))}
         </tbody>
       </table>
-      {candidate.chapters.length > 20 ? <p className="muted">仅展示前 20 章，共 {String(candidate.chapters.length)} 章。</p> : null}
+      {chapters.length > 20 ? (
+        <div className="row">
+          <Button size="sm" variant="ghost" onClick={() => setExpanded(!expanded)} data-testid="outline-expand-toggle">
+            {expanded ? '收起' : `展开全部 ${String(chapters.length)} 章`}
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -293,6 +334,14 @@ export function OutlineRefinePanel({
     },
   });
   const generating = inflight.busy;
+
+  // 批次被新的一轮重写（taskId 非空且已有候选）时，上一轮的失败提示作废；
+  // 只看「有候选」会误清：批次里可能是上一轮成功留下的结果，这一轮照样失败了。
+  const refineTaskId = batch?.taskId ?? null;
+  const refineCandidateCount = batch?.candidates.length ?? 0;
+  useEffect(() => {
+    if (refineTaskId !== null && refineCandidateCount > 0) inflight.dismissFailure();
+  }, [refineTaskId, refineCandidateCount, inflight.dismissFailure]);
 
   useEffect(() => {
     if (levelTouched) return;
@@ -411,7 +460,7 @@ export function OutlineRefinePanel({
   return (
     <Panel
       title="AI 修改、细化与展开"
-      actions={<Chip selected tone="accent">{LEVEL_LABELS[level]}</Chip>}
+      actions={<Badge tone="accent">{LEVEL_LABELS[level]}</Badge>}
     >
       <div className="stack">
         <p className="muted">
@@ -520,13 +569,13 @@ export function OutlineRefinePanel({
             title={`${intent === 'expand' ? '展开候选' : '修订候选'} · ${candidate.angle}`}
             actions={
               <div className="row">
-                <Chip selected tone={batch.status === 'selected' ? 'green' : 'amber'}>
+                <Badge tone={batch.status === 'selected' ? 'green' : 'amber'}>
                   {batch.status === 'selected'
                     ? '已采用'
                     : intent === 'expand'
                       ? `共 ${expansionCount}`
                       : `改动 ${String(diff?.changedCount ?? 0)} 处`}
-                </Chip>
+                </Badge>
               </div>
             }
           >

@@ -7,10 +7,14 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  CHAPTER_WORD_TARGET_DEFAULT,
+  CHAPTER_WORD_TARGET_MAX,
+  CHAPTER_WORD_TARGET_MIN,
   CONTEXT_WINDOW_MAX,
   CONTEXT_WINDOW_MIN,
   DEFAULT_CONTEXT_WINDOW,
   estimateOutputTokensForChars,
+  normalizeChapterWordTarget,
   resolveChatTimeoutMs,
   resolveContextWindow,
   resolveTokenRatio,
@@ -42,6 +46,11 @@ describe('resolveContextWindow', () => {
   it('小数向下取整（窗口必须是整数 token）', () => {
     expect(resolveContextWindow({ context_window: 24_576.9 })).toBe(24_576);
   });
+
+  it('兼容设置页历史键 context_len，且新键优先（老库配置不被作废）', () => {
+    expect(resolveContextWindow({ context_len: 24_576 })).toBe(24_576);
+    expect(resolveContextWindow({ context_window: 32_768, context_len: 24_576 })).toBe(32_768);
+  });
 });
 
 describe('estimateOutputTokensForChars', () => {  it('3000 字一章 → 2118 token（1 token≈1.7 字，再加 1.2 余量）', () => {
@@ -57,6 +66,33 @@ describe('estimateOutputTokensForChars', () => {  it('3000 字一章 → 2118 to
   it('随字数单调递增', () => {
     expect(estimateOutputTokensForChars(1000)).toBeLessThan(estimateOutputTokensForChars(2000));
     expect(estimateOutputTokensForChars(2000)).toBeLessThan(estimateOutputTokensForChars(3000));
+  });
+
+  it('4000 字一章（项目统一口径）→ 2824 token，预留必须容得下整章', () => {
+    expect(estimateOutputTokensForChars(CHAPTER_WORD_TARGET_DEFAULT)).toBe(2824);
+  });
+});
+
+describe('normalizeChapterWordTarget（单章 4000 字的统一口径）', () => {
+  it('区间内的值原样保留（作者把某章改成 2500 字不被覆盖）', () => {
+    expect(normalizeChapterWordTarget(2500)).toBe(2500);
+    expect(normalizeChapterWordTarget(CHAPTER_WORD_TARGET_MIN)).toBe(CHAPTER_WORD_TARGET_MIN);
+    expect(normalizeChapterWordTarget(CHAPTER_WORD_TARGET_MAX)).toBe(CHAPTER_WORD_TARGET_MAX);
+  });
+
+  it('实测过的 250 以及缺失/非数/越界一律回落 4000', () => {
+    expect(normalizeChapterWordTarget(250)).toBe(CHAPTER_WORD_TARGET_DEFAULT);
+    expect(normalizeChapterWordTarget(undefined)).toBe(CHAPTER_WORD_TARGET_DEFAULT);
+    expect(normalizeChapterWordTarget(null)).toBe(CHAPTER_WORD_TARGET_DEFAULT);
+    expect(normalizeChapterWordTarget('abc')).toBe(CHAPTER_WORD_TARGET_DEFAULT);
+    expect(normalizeChapterWordTarget(0)).toBe(CHAPTER_WORD_TARGET_DEFAULT);
+    expect(normalizeChapterWordTarget(-5)).toBe(CHAPTER_WORD_TARGET_DEFAULT);
+    expect(normalizeChapterWordTarget(900719)).toBe(CHAPTER_WORD_TARGET_DEFAULT);
+  });
+
+  it('数字字符串可用（模型有时把字数写成 "3500"），小数四舍五入', () => {
+    expect(normalizeChapterWordTarget('3500')).toBe(3500);
+    expect(normalizeChapterWordTarget(3200.6)).toBe(3201);
   });
 });
 

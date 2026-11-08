@@ -11,6 +11,7 @@
 'use strict';
 
 import { realFetchStub, seam, type FetchStub } from '@novel/storage';
+import { assertAsciiConfig } from './ascii-guard';
 import { classifyFetchFailure, errorForStatus, ModelGatewayError } from './errors';
 import { parseSse } from './sse';
 import type { ChatGateway, ChatRequest, ChatResult, ChunkHandler } from './types';
@@ -40,10 +41,16 @@ interface OpenAiChunk {
     };
     readonly finish_reason?: string | null;
   }[];
+  /**
+   * 用量统计。**可能是 `null`**：OpenAI 官方与百炼（DashScope 兼容模式）在
+   * `stream_options.include_usage` 下，每一帧都带 `"usage": null`，只有最后一帧是对象。
+   * 早先只判 `!== undefined`，遇到 null 直接读 `.prompt_tokens` 抛 TypeError，
+   * 又被兜成「模型流中断」——看着像网络断，实际是我方解析缺陷（2026-11-03 实踩）。
+   */
   readonly usage?: {
     readonly prompt_tokens?: number;
     readonly completion_tokens?: number;
-  };
+  } | null;
 }
 
 /** 构造 OpenAI 兼容网关。 */
@@ -76,6 +83,19 @@ function samplingBody(sampling: ChatRequest['sampling']): Record<string, unknown
   return body;
 }
 
+/**
+ * 流内异常是不是「我方解析缺陷」（而不是网络/上游中断）。
+ *
+ * 判据：是 `TypeError` 且文案里没有网络特征词。`usage: null` 那种
+ * `Cannot read properties of null (reading 'prompt_tokens')` 归此类；
+ * undici 的 `terminated` / `fetch failed` / `socket hang up` 不算（那是真断流，可续写）。
+ * 抽成纯函数是为了能单测——为它造一个必崩的坏帧，代价比收益大。
+ */
+export function isParserDefect(error: unknown): boolean {
+  if (!(error instanceof TypeError)) return false;
+  return !/terminated|fetch failed|socket|network|aborted|other side closed|ECONN/iu.test(error.message);
+}
+
 export function createOpenAiCompatibleGateway(options: OpenAiCompatibleOptions): ChatGateway {
   const base = options.baseUrl.replace(/\/+$/, '');
   const url = `${base}/chat/completions`;
@@ -86,8 +106,14 @@ export function createOpenAiCompatibleGateway(options: OpenAiCompatibleOptions):
   return {
     provider,
     model: options.model,
-
+    // 暴露给上层（callModel）：上游 abort 用的是这个值，上层计时器应与它对齐，
+    // 不能再用 60s 默认值把本机主笔的 30 分钟配置压掉。
+    timeoutMs,
     async streamChat(request: ChatRequest, onChunk?: ChunkHandler): Promise<ChatResult> {
+      // 坏字符（全角冒号之类）必须在 fetch 之前拦：否则 Node 抛 ByteString TypeError，
+      // 会被兜成「模型服务不可达」，排查方向整体跑偏（见 ascii-guard.ts 的由来）。
+      assertAsciiConfig('Key', options.apiKey);
+      assertAsciiConfig('baseUrl', options.baseUrl, 'E_UPSTREAM');
       const startedAt = Date.now();
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -141,7 +167,8 @@ export function createOpenAiCompatibleGateway(options: OpenAiCompatibleOptions):
               // 单帧坏 JSON 不该整段失败（厂商偶尔插入非 JSON 心跳）
               continue;
             }
-            if (chunk.usage !== undefined) {
+            // `usage: null` 是常态（见 OpenAiChunk.usage 的注释），只有末帧才是对象
+            if (chunk.usage !== undefined && chunk.usage !== null) {
               tokensIn = chunk.usage.prompt_tokens ?? tokensIn;
               tokensOut = chunk.usage.completion_tokens ?? tokensOut;
             }
@@ -164,7 +191,16 @@ export function createOpenAiCompatibleGateway(options: OpenAiCompatibleOptions):
         } catch (streamError) {
           // 流中途被切断（EX-06）：保留已收到的文本，让上层决定「续写 or 重试」
           if (streamError instanceof ModelGatewayError) throw streamError;
-          throw new ModelGatewayError('E_STREAM_TRUNCATED', `模型流中断：${(streamError as Error).message}`, {
+          const detail = (streamError as Error).message;
+          // 读流失败与「我方解析崩了」要分开说：两者都保留 partialText，但前者是网络、
+          // 后者是缺陷（2026-11-03 的 `usage: null` 就是这样被报成「流中断」的）。
+          if (isParserDefect(streamError)) {
+            throw new ModelGatewayError('E_UPSTREAM', `模型响应结构异常（我方解析缺陷，不是网络问题）：${detail}`, {
+              partialText: text,
+              cause: streamError,
+            });
+          }
+          throw new ModelGatewayError('E_STREAM_TRUNCATED', `模型流中断：${detail}`, {
             partialText: text,
             cause: streamError,
           });
@@ -206,7 +242,12 @@ export function createOpenAiCompatibleGateway(options: OpenAiCompatibleOptions):
           throw error;
         }
         const classified = classifyFetchFailure(error);
-        throw new ModelGatewayError(classified.code, classified.message, {
+        // 端点必须带上：`fetch failed` 本身没有信息量，写出 URL 才能一眼看出
+        // 是哪个模型、是不是本机服务没起（2026-11-03：三个候选全失败，实际是 127.0.0.1:8137 没在听）。
+        const withEndpoint = classified.message.includes(url)
+          ? classified.message
+          : `${classified.message}（${url}）`;
+        throw new ModelGatewayError(classified.code, withEndpoint, {
           partialText: text,
           cause: error,
         });

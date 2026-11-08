@@ -67,6 +67,6 @@ export function selectSamplesByStrength<T>(
 /** L4 模板的 `{{structureInstruction}}`。 */
 export function structureInstructionFor(strength: ImitationStrength): string {
   return STRENGTH_PROFILES[strength].includeStructure
-    ? '先按样本归纳场景推进顺序，再写本章；只借鉴结构，不照搬原句。'
+    ? '可参考样本的叙事节奏与场景转换的手感，但本章的结构由本章的事件与人物决定，不照搬原句。'
     : '只参考样本的语感与句长，不复制其结构。';
 }

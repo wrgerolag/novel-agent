@@ -23,13 +23,22 @@ const CONTINUATION_V1 = `任务：从以下片段之后续写 {{wordTarget}} 字
 片段：{{tail}}`;
 
 /**
- * 单条模板相对 v1 的字符增量上限。实测值：章纲 +357、续写 +96；
+ * 单条模板相对 v1 的字符增量上限。实测值：章纲 +357（批次 3）→ +451（0039 补
+ * 「一律简体中文」+「单章 4000 字」两条口径）→ +475（0040 去套路化：hook 放宽为
+ * 多种收尾、function 去五档节拍器，净 +24）→ +546（0041 补 L0 字段形状：
+ * mainCharacters 固定 name/role/description 数组、lengthTarget 明确全书字数，
+ * 修的是「三份候选三种人物形态、界面出现 [object Object]」的真实缺陷）；
+ * 续写 +96 → +122（0040 补「冲突升级要有因果，不硬补动作」）。
  * 上限留了约 10–50% 余量，再往里塞规则就该拆新层而不是继续加长。
+ * 抬上限必须带实测数字与理由：语言口径修的是「生成整份英文大纲」的真实缺陷，
+ * 字数口径修的是「模型自填 250 字」的真实缺陷；0040 修的是「每章结尾必是疑问/
+ * 威胁、功能字段被当节拍器循环」的真实缺陷（作者授权的口径变更）；0041 修的是
+ * L0 结构化字段没有形状约定、模型每次给不同结构（界面无法渲染）的缺陷，均不可省。
  */
-const OUTLINE_MAX_GROWTH_CHARS = 420;
+const OUTLINE_MAX_GROWTH_CHARS = 600;
 const CONTINUATION_MAX_GROWTH_CHARS = 160;
-/** token 估算（estimatePromptTokens 按 1.7 字符/元估）：章纲实测 +607、续写实测 +163。 */
-const MAX_GROWTH_TOKENS = 700;
+/** token 估算（estimatePromptTokens 按 1.7 字符/元估）：章纲 +607 → +767 → +808（0040）→ +928（0041）。 */
+const MAX_GROWTH_TOKENS = 1_000;
 
 function chapterBundle(l4Content: string, versionId: string) {
   return assemblePrompt({
@@ -65,7 +74,7 @@ describe('批次 3 模板膨胀门禁', () => {
     expect(after.bundleHash).not.toBe(before.bundleHash);
   });
 
-  it('单条模板的 token 增量不超过上限（章纲 +607、续写 +163 为当前实测）', () => {
+  it('单条模板的 token 增量不超过上限（章纲 +928、续写 +207 为当前实测）', () => {
     const outlineDelta = estimatePromptTokens(L4_OUTLINE_TEMPLATE_V2) - estimatePromptTokens(OUTLINE_V1);
     const continuationDelta =
       estimatePromptTokens(L4_CONTINUATION_TEMPLATE_V2) - estimatePromptTokens(CONTINUATION_V1);

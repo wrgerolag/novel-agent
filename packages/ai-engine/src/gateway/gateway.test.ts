@@ -9,7 +9,7 @@ import { ModelGatewayError } from './errors';
 import { createFakeGateway } from './fake-provider';
 import { createGatewayFromConfig, resolveGatewayTimeoutMs } from './from-config';
 import { isRetryableModelError } from './failover';
-import { createOpenAiCompatibleGateway } from './openai-compatible';
+import { createOpenAiCompatibleGateway, isParserDefect } from './openai-compatible';
 import { parseFrame, parseSse } from './sse';
 import type { ChatRequest, ChatGateway } from './types';
 
@@ -181,6 +181,43 @@ describe('① 正常流式：文本拼接 + usage + TTFT', () => {
   });
 });
 
+describe('①-补：usage 为 null 的中间帧（DashScope / OpenAI 原生行为）', () => {
+  it('每帧带 "usage": null 时不炸，末帧的对象照常计入', async () => {
+    const body = [
+      'data: {"choices":[{"delta":{"content":"甲"}}],"usage":null}',
+      '',
+      'data: {"choices":[{"delta":{"content":"乙"}}],"usage":null}',
+      '',
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":null}',
+      '',
+      'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}}',
+      '',
+      'data: [DONE]',
+      '',
+    ].join('\n');
+    const result = await gatewayWith(new ScriptedFetch().pushText(body)).streamChat(REQUEST);
+    expect(result.text).toBe('甲乙');
+    expect(result.usage).toEqual({ tokensIn: 12, tokensOut: 3 });
+    expect(result.finishReason).toBe('stop');
+  });
+});
+
+describe('流内异常归类（isParserDefect）', () => {
+  it('读属性踩 null 属我方解析缺陷，不能当成断流', () => {
+    expect(isParserDefect(new TypeError("Cannot read properties of null (reading 'prompt_tokens')"))).toBe(true);
+  });
+
+  it('undici 的 terminated / fetch failed 是真断流（可续写）', () => {
+    expect(isParserDefect(new TypeError('terminated'))).toBe(false);
+    expect(isParserDefect(new TypeError('fetch failed'))).toBe(false);
+    expect(isParserDefect(new TypeError('other side closed'))).toBe(false);
+  });
+
+  it('非 TypeError 一律按断流处理（宁可多给续写机会）', () => {
+    expect(isParserDefect(new Error('boom'))).toBe(false);
+  });
+});
+
 describe('从 model_configs 行装配（FR-13）', () => {
   const record = {
     id: '11111111-1111-4111-8111-111111111111',
@@ -257,6 +294,12 @@ describe('从 model_configs 行装配（FR-13）', () => {
     expect(resolveGatewayTimeoutMs(local27b)).toBe(1_800_000);
     expect(resolveGatewayTimeoutMs(local27b, 10_000), '探活传 10s 时要压过配置').toBe(10_000);
     expect(resolveGatewayTimeoutMs({ ...record, capabilities: null })).toBe(60_000);
+  });
+
+  it('网关把生效超时暴露在 gateway.timeoutMs 上（server 侧 callModel 要与它对齐）', () => {
+    const local27b = { ...record, capabilities: { stream: true, timeout_ms: 1_800_000 } };
+    expect(createGatewayFromConfig(local27b, 'sk-test').timeoutMs).toBe(1_800_000);
+    expect(createGatewayFromConfig({ ...record, capabilities: null }, 'sk-test').timeoutMs).toBe(60_000);
   });
 
   it('本机回环 baseUrl + 空 Key → 可用，且整个 authorization 头都不发', async () => {

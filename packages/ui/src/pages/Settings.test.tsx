@@ -61,6 +61,9 @@ let modelsStore: Record<string, unknown>[] = [];
 const backupPosts: Record<string, unknown>[] = [];
 const restorePosts: Record<string, unknown>[] = [];
 let backupsStore: Record<string, unknown>[] = [];
+/** 预算编辑（深链引导批次）：GET/PUT /works/w1/budget 的状态与请求记录。 */
+let budgetStore: Record<string, unknown> | null = null;
+const budgetPuts: Record<string, unknown>[] = [];
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify({ code: 0, data, message: '' }), {
@@ -83,7 +86,7 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
   const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null;
 
   if (method === 'GET' && path === '/works') {
-    return json({ items: [{ id: 'w1', title: '测试作品', genre: '悬疑', status: 'writing', targetLength: 800000, wordCountCached: 0, chapterCountCached: 0, rowVersion: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }], nextCursor: null });
+    return json({ items: [{ id: 'w1', title: '测试作品', genre: '悬疑', status: 'writing', targetLength: 800000, wordCount: 0, chapterCount: 0, rowVersion: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }], nextCursor: null });
   }
   if (method === 'GET' && path === '/settings') return json(globalSettings);
   if (method === 'PUT' && path === '/settings') {
@@ -191,6 +194,26 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     if (String(body?.backupId ?? '') === '') return failure('E_VALIDATION', 'backupId 必传', 400);
     return json({ restored: true, backupId: String(body?.backupId ?? '') });
   }
+  if (method === 'GET' && path === '/works/w1/budget') {
+    return json(
+      budgetStore ?? { hasBudget: false, limitMicro: '0', usedMicro: '0', pct: 0, level: 'ok', action: 'warn', blockNew: false, alert80Sent: false, alert100Sent: false },
+    );
+  }
+  if (method === 'PUT' && path === '/works/w1/budget') {
+    budgetPuts.push(body ?? {});
+    budgetStore = {
+      hasBudget: true,
+      limitMicro: String(Math.round(Number(body?.limitYuan ?? 0) * 1_000_000)),
+      usedMicro: '0',
+      pct: 0,
+      level: 'ok',
+      action: body?.action === 'pause' ? 'pause' : 'warn',
+      blockNew: false,
+      alert80Sent: false,
+      alert100Sent: false,
+    };
+    return json(budgetStore);
+  }
   return failure('E_NOT_FOUND', `未覆盖的 mock 路由：${method} ${path}`, 404);
 });
 
@@ -241,13 +264,11 @@ async function renderSettings(): Promise<void> {
   localStorage.setItem('novel:lastWorkId', 'w1');
   container = document.getElementById('root') as HTMLElement;
   root = createRoot(container);
+  window.location.hash = '#/settings';
   await act(async () => {
     root?.render(<App />);
   });
-  await act(async () => {
-    window.location.hash = '#/settings';
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
+  await flush();
   await waitFor(() => document.body.textContent?.includes('对话模型（主笔/大纲）') === true);
 }
 
@@ -284,6 +305,8 @@ beforeEach(() => {
     },
   ];
   modelsStore = [];
+  budgetStore = null;
+  budgetPuts.length = 0;
   vi.stubGlobal('fetch', fetchMock);
   fetchMock.mockClear();
 });
@@ -298,6 +321,41 @@ afterEach(async () => {
 });
 
 describe('S1-UI-05 设置页', () => {
+  it('深链 #/settings/params 直达创作参数；预算回显用量、保存发 PUT、非法上限拦截', async () => {
+    budgetStore = {
+      hasBudget: true,
+      limitMicro: '5000000',
+      usedMicro: '1000000',
+      pct: 20,
+      level: 'ok',
+      action: 'pause',
+      blockNew: false,
+      alert80Sent: false,
+      alert100Sent: false,
+    };
+    localStorage.setItem('novel:lastWorkId', 'w1');
+    container = document.getElementById('root') as HTMLElement;
+    root = createRoot(container);
+    window.location.hash = '#/settings/params';
+    await act(async () => {
+      root?.render(<App />);
+    });
+    await waitFor(() => document.querySelector('[data-testid="budget-field"]') !== null);
+    const limitInput = document.querySelector<HTMLInputElement>('#budget-limit') as HTMLInputElement;
+    expect(limitInput.value).toBe('5');
+    expect(document.querySelector('[data-testid="budget-field"]')?.textContent).toContain('已用 ¥ 1.0000 / 上限 ¥ 5.00');
+
+    await fill(limitInput, '0');
+    await click(buttonByText('保存预算'));
+    await waitFor(() => (document.querySelector('[data-testid="budget-field"]')?.textContent ?? '').includes('必须是大于 0') === true);
+    expect(budgetPuts.length).toBe(0);
+
+    await fill(limitInput, '20');
+    await click(buttonByText('保存预算'));
+    await waitFor(() => budgetPuts.length > 0);
+    expect(budgetPuts[0]).toMatchObject({ limitYuan: 20, action: 'pause' });
+  });
+
   it('双模型分别测试；Key 只显示后 4 位且保存不含明文', async () => {
     await renderSettings();
     await fill(document.querySelector<HTMLInputElement>('#chat-base') as HTMLInputElement, 'https://api.example.com/v1');
@@ -314,10 +372,13 @@ describe('S1-UI-05 设置页', () => {
     await click(buttonByText('保存模型设置'));
     await waitFor(() => modelPosts.some((post) => post.kind === 'chat'));
     const chatPost = modelPosts.find((post) => post.kind === 'chat') as {
-      capabilities: { stream?: boolean; context_len?: number };
+      capabilities: { stream?: boolean; context_window?: number; context_len?: number };
     };
-    // 主笔按能力位取模型：保存对话模型若不带 stream，设置页就永远配不出可用主笔
-    expect(chatPost.capabilities).toMatchObject({ stream: true, context_len: 128000 });
+    // 主笔按能力位取模型：保存对话模型若不带 stream，设置页就永远配不出可用主笔。
+    // 窗口键必须是 context_window（运行时 resolveContextWindow 只读它）；
+    // 历史写法 context_len 会让 24K 本机模型被按 128K 组装上下文。
+    expect(chatPost.capabilities).toMatchObject({ stream: true, context_window: 128000 });
+    expect(chatPost.capabilities.context_len).toBeUndefined();
 
     await waitFor(() => settingsPuts.some((put) => put.models !== undefined));
     const saved = settingsPuts.find((put) => put.models !== undefined) as { models: { chat: Record<string, unknown> } };

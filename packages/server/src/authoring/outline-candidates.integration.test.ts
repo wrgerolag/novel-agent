@@ -160,6 +160,19 @@ describe('大纲候选（参考书 + 提示词）', () => {
     expect(sent).toContain('记忆档案馆');
     expect(sent).toContain('稳健商业向');
     expect(sent).toContain('L0');
+
+    // 大纲族第一次真的进了成本账本（此前候选/修订/展开都不写 usage_ledger，
+    // 成本看板对它们完全瞎）。三次调用 → 三条 writer 账。
+    const ledger = await db.pool.query<{ n: number; tokens_in: number; tokens_out: number }>(
+      `SELECT count(*)::int AS n,
+              coalesce(sum(tokens_in), 0)::int AS tokens_in,
+              coalesce(sum(tokens_out), 0)::int AS tokens_out
+         FROM usage_ledger WHERE work_id = $1 AND role = 'writer'`,
+      [workId],
+    );
+    expect(ledger.rows[0]?.n).toBe(3);
+    expect(ledger.rows[0]?.tokens_in ?? 0).toBeGreaterThan(0);
+    expect(ledger.rows[0]?.tokens_out ?? 0).toBeGreaterThan(0);
   });
 
   it('采用第 2 份 → 生成 L0 草稿；重复采用 409', async () => {

@@ -9,10 +9,15 @@
  * 1. 在跑的任务登记在**模块作用域**（不随卸载消失），重新挂载即接回；
  * 2. 批次行带 `task_id`（迁移 0038 起服务端回填），**整页刷新**后也能接回。
  */
+import { LIVE_TASK_STATUSES as SHARED_LIVE_TASK_STATUSES } from '@novel/shared-types';
 import type { TaskView } from '../api/client';
 
 /** 还会自己往前走的状态。`paused` 只有在带错误码时才算停住（见 `taskOutcome`）。 */
-export const LIVE_TASK_STATUSES: ReadonlySet<string> = new Set(['queued', 'running', 'paused']);
+/**
+ * 「还活着」的任务状态：唯一口径在 shared-types（服务端 prepareTask 互斥、
+ * 存储层活跃守卫、界面角标/轮询/通知/客户端等待循环都读它）。这里只保留 Set 形态。
+ */
+export const LIVE_TASK_STATUSES: ReadonlySet<string> = new Set<string>(SHARED_LIVE_TASK_STATUSES);
 
 export interface InflightEntry {
   readonly taskId: string;
@@ -49,13 +54,72 @@ export interface AttachableBatch {
 }
 
 /**
- * 面板该盯哪个任务：内存登记优先；否则用批次上的 `task_id`
- * ——但只在「还没有候选、批次未被采用」时，否则会把已完成的历史批次又点亮成生成中。
+ * 已经判定结束（失败/完成）的任务：批次行上还挂着它的 `task_id`，但**不能再点亮成「生成中」**。
+ *
+ * 为什么需要：单元失败的任务会被置成 `paused + 错误码`，批次仍是 `proposed / 0 候选`，
+ * 于是 `attachableTaskId` 每次轮询到「停住」后清掉登记，effect 立刻按批次又把它接回来——
+ * 界面永久停在「生成中」，按钮被 `disabled={generating}` 锁死，作者连重试都点不了
+ * （2026-11-03 实踩：三个候选全 `fetch failed` 后卡了 47 分钟）。
+ *
+ * 只放内存不够：整页刷新/重启后又会接回来闪一次。所以落到 localStorage，键按「哪一格」存；
+ * 重新发起生成（`attach`）时由 `clearSettled` 清掉。
  */
-export function attachableTaskId(batch: AttachableBatch | null, inflight: InflightEntry | null): string | null {
+const SETTLED_PREFIX = 'novel:settled-task:';
+const settledInMemory = new Map<string, string>();
+
+function storage(): Storage | null {
+  try {
+    return typeof window === 'undefined' ? null : window.localStorage;
+  } catch {
+    return null; // 隐私模式/被禁用的 localStorage 会直接抛
+  }
+}
+
+/** 记下「这一格的这个任务已经结束」，之后不再把它当成在跑。 */
+export function markSettled(key: string, taskId: string): void {
+  settledInMemory.set(key, taskId);
+  try {
+    storage()?.setItem(`${SETTLED_PREFIX}${key}`, taskId);
+  } catch {
+    // 配额满/被禁用：内存登记仍生效，只是重启后会再闪一次
+  }
+}
+
+export function settledTaskId(key: string): string | null {
+  const cached = settledInMemory.get(key);
+  if (cached !== undefined) return cached;
+  try {
+    const stored = storage()?.getItem(`${SETTLED_PREFIX}${key}`) ?? null;
+    if (stored !== null) settledInMemory.set(key, stored);
+    return stored;
+  } catch {
+    return null;
+  }
+}
+
+export function clearSettled(key: string): void {
+  settledInMemory.delete(key);
+  try {
+    storage()?.removeItem(`${SETTLED_PREFIX}${key}`);
+  } catch {
+    // 同上：清不掉也只是多记一条
+  }
+}
+
+/**
+ * 面板该盯哪个任务：内存登记优先；否则用批次上的 `task_id`
+ * ——但只在「还没有候选、批次未被采用、且这个任务还没被判过结束」时，
+ * 否则会把已完成/已失败的历史批次又点亮成生成中。
+ */
+export function attachableTaskId(
+  batch: AttachableBatch | null,
+  inflight: InflightEntry | null,
+  settled: string | null = null,
+): string | null {
   if (inflight !== null) return inflight.taskId;
   if (batch === null) return null;
   if (batch.taskId === null || batch.status !== 'proposed' || batch.candidates.length > 0) return null;
+  if (settled !== null && settled === batch.taskId) return null;
   return batch.taskId;
 }
 

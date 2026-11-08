@@ -95,7 +95,8 @@ describe('① 128k 正常预算', () => {
     expect(bibleLine?.minTokens).toBe(4_000);
     const outputLine = result.manifest.budget.lines.find((line) => line.kind === 'output_reserve');
     expect(outputLine?.targetTokens).toBe(9_216);
-    expect(outputLine?.minTokens).toBe(5_000);
+    // 输出预留改由单章字数决定，预算表不再设会抬高低字数章节的下限。
+    expect(outputLine?.minTokens).toBe(0);
   });
 
   it('ContextAssembler class 与纯函数结果一致', () => {
@@ -316,7 +317,7 @@ describe('④ token 估算与预算缩放', () => {
     expect(bible?.targetTokens).toBe(22_528);
     expect(bible?.minTokens).toBe(4_000);
     expect(output?.targetTokens).toBe(9_216);
-    expect(output?.minTokens).toBe(5_000);
+    expect(output?.minTokens).toBe(0);
     expect(BUDGET_SPECS.reference.trimCounts).toEqual([12, 6, 3, 0]);
     // 首值 5 = 「重」档上限（PRD 7.4：轻 1–2 / 中 2–3 / 重 3–5）；中档可观测阶梯仍是 3→2→1。
     expect(BUDGET_SPECS.sample.trimCounts).toEqual([5, 3, 2, 1, 0]);
@@ -365,5 +366,45 @@ describe('⑤ 灵感素材段（S3-UI-02 / FR-20）', () => {
     // 参考书排在素材之后才被动：作者精选的内容优先让路。
     const firstReferenceTrim = result.manifest.trimLog.findIndex((event) => event.kind === 'reference');
     expect(firstReferenceTrim).toBeGreaterThan(0);
+  });
+});
+
+/**
+ * 清单失真的两处回归钉子（2026-11-04）：
+ * 调用方写死 tokens 会让必需段被低估、manifest 少报；输出预留被 minTokens
+ * 二次抬高会白压输入且与网关 max_tokens 不同值。两者都不报错、只在结果里显形。
+ */
+describe('清单口径：显式 tokens 与输出预留', () => {
+  const longText = '人物设定与关系展开。'.repeat(200);
+
+  it('显式 tokens 小于正文估算时按估算取，不再让写死常数成为低估后门', () => {
+    const result = buildContext(baseSources({
+      bible: [{ id: 'bible-long', content: longText, tokens: 80 }],
+    }));
+    const expected = estimateTokens(longText, result.manifest.calibratedK);
+    expect(expected).toBeGreaterThan(80);
+    expect(segment(result, 'bible')?.tokens).toBe(expected);
+  });
+
+  it('显式 tokens 大于正文估算时仍以显式为准（不破坏调用方主动高估）', () => {
+    const result = buildContext(baseSources({
+      bible: [{ id: 'bible-short', content: '短', tokens: 3_000 }],
+    }));
+    expect(segment(result, 'bible')?.tokens).toBe(3_000);
+  });
+
+  it('传了按章目标字数算的 outputReserveTokens 就原样使用，不被 minTokens 抬高', () => {
+    const reserve = 2_824; // 4000 字 / 1.7 × 1.2（shared-types.estimateOutputTokensForChars）
+    const result = buildContext(baseSources({ outputReserveTokens: reserve }));
+    expect(result.manifest.reservedOutputTokens).toBe(reserve);
+    expect(segment(result, 'output_reserve')?.tokens).toBe(reserve);
+    // 未被抬高才有意义：旧实现的 minTokens=5000 会把 2824 抬到 5000，白占 2176 token。
+    expect(reserve).toBeLessThan(5_000);
+    expect(BUDGET_SPECS.output_reserve.minTokens).toBe(0);
+  });
+
+  it('没传 outputReserveTokens 时回落到按窗口比例缩放的目标值（保持旧行为）', () => {
+    const result = buildContext(baseSources());
+    expect(result.manifest.reservedOutputTokens).toBe(9_216);
   });
 });

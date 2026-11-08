@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DesktopInfo, DesktopModelApplyResult } from '@novel/shared-types';
 
-import { ModelSlotsPanel } from './ModelSlotsPanel';
+import { ModelSlotsPanel, WriterSamplingPanel } from './ModelSlotsPanel';
 
 let root: Root | null = null;
 let container: HTMLElement;
@@ -285,5 +285,89 @@ describe('ModelSlotsPanel', () => {
       rerank: 'm-rerank',
     });
     expect(container.textContent).toContain('模型编制已生效');
+  });
+});
+
+describe('WriterSamplingPanel 主笔采样参数', () => {
+  const writerRoute = {
+    taskType: 'writer',
+    label: '主笔',
+    primaryModelId: 'm-writer',
+    primary: null,
+    fallbackModelIds: ['m-auditor'],
+    fallbacks: [],
+    params: { top_p: 0.9, think: 'off' },
+    configured: true,
+  };
+
+  async function setInput(id: string, value: string): Promise<void> {
+    const input = container.querySelector<HTMLInputElement>(`#${id}`);
+    if (input === null) throw new Error(`找不到输入框：${id}`);
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    setter?.call(input, value);
+    await act(async () => {
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await Promise.resolve();
+    });
+  }
+
+  async function save(): Promise<void> {
+    const button = container.querySelector<HTMLButtonElement>('[data-testid="writer-sampling-save"]');
+    if (button === undefined || button === null) throw new Error('找不到保存按钮');
+    await act(async () => {
+      button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  it('回显 writer 路由参数；越界 top_p 拦截不发请求；合法保存带回原主备模型', async () => {
+    const puts: Record<string, unknown>[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/models/routes') && init?.method === 'PUT') {
+        puts.push(JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>);
+        return jsonResponse({ ...writerRoute, params: (JSON.parse(String(init.body ?? '{}')) as { params?: unknown }).params });
+      }
+      if (String(url).includes('/models/routes')) return jsonResponse({ items: [writerRoute] });
+      return jsonResponse({});
+    }));
+    await act(async () => {
+      root?.render(<WriterSamplingPanel />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.querySelector<HTMLInputElement>('#writer-top-p')?.value).toBe('0.9');
+    expect(container.querySelector<HTMLSelectElement>('#writer-think')?.value).toBe('off');
+
+    await setInput('writer-top-p', '1.5');
+    await save();
+    expect(puts).toHaveLength(0);
+    expect(container.textContent).toContain('top_p 必须在');
+
+    await setInput('writer-top-p', '0.8');
+    await save();
+    expect(puts[0]).toMatchObject({
+      taskType: 'writer',
+      primaryModelId: 'm-writer',
+      fallbackModelIds: ['m-auditor'],
+      params: { top_p: 0.8, think: 'off' },
+    });
+    expect(container.textContent).toContain('从下一章生成开始生效');
+  });
+
+  it('重复惩罚越界与 seed 非整数各自拦截', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ items: [writerRoute] })));
+    await act(async () => {
+      root?.render(<WriterSamplingPanel />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await setInput('writer-repeat-penalty', '0.5');
+    await save();
+    expect(container.textContent).toContain('重复惩罚必须在');
+    await setInput('writer-repeat-penalty', '');
+    await setInput('writer-seed', '1.5');
+    await save();
+    expect(container.textContent).toContain('seed 必须是');
   });
 });

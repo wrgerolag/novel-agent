@@ -1,13 +1,16 @@
 /**
  * 桌面版库来源的判定（纯函数，main.ts 只负责执行它的结论）。
  *
- * 规则按「先不骗人」排序：
+ * 规则按「先不骗人」排序（2026-11-07 按用户裁决调整优先级：本机 PG 优先）：
  * 1. 显式配置（或 `NOVEL_DATABASE_URL`）说用哪个就用哪个；
- * 2. 已有随包集群（`pgdata/PG_VERSION`）时装到没打过照面的外部实例上是危险的，
- *    继续用随包，不再打扰；
- * 3. 两者都没有 → **问一次**，默认项由「默认端口上有没有东西在听」决定。
+ * 2. **没写过配置时，本机 PostgreSQL（默认端口 5432）优先**：端口上有实例在听就直接
+ *    附着 `DEFAULT_TARGET`，不再问、也不沿用随包集群——随包只是本机不可用时的兜底。
+ *    密码不对会走既有的 `db_connect`「重填密码」路径，填一次就存进 DPAPI，之后自动带上；
+ * 3. 本机不在听：已有随包集群就沿用随包；什么都没有才问（默认选随包）。
  *
- * 绝不「探测到外部实例就自动切过去」：连接串猜错一次的后果是用户以为书丢了。
+ * 依旧绝不「显式配置说外部却连不上就悄悄回落随包」：回落 = initdb 一个新空库 =
+ * 用户以为书丢了。已有随包集群 + 本机可达时自动切外部不会丢书——数据还在随包
+ * 集群里，向导里选回「随包数据库」就能看到。
  */
 import type { DatabaseConfig } from './desktop-config';
 import type { ExternalPgTarget } from '@novel/desktop-runtime';
@@ -73,7 +76,7 @@ export interface DatabasePlanInput {
   readonly envSource?: string | null;
   /** 数据目录下已有随包集群。 */
   readonly bundledClusterExists: boolean;
-  /** 默认端口（5432）上有东西在听。 */
+  /** 默认端口（5432）上有东西在听：成立时直接附着本机 PG（没写过配置的前提下）。 */
   readonly defaultPortReachable: boolean;
 }
 
@@ -128,11 +131,11 @@ export function planDatabaseSource(input: DatabasePlanInput): DatabasePlan {
     return { kind: 'external', target };
   }
 
-  // 没写过配置：已有的随包集群优先沿用，否则才问。
+  // 没写过配置：本机 PostgreSQL（默认端口）优先（2026-11-07 用户裁决）。
+  // 随包集群只是「本机不可用」时的兜底——不该因为曾经 initdb 过就永久接管库来源。
+  if (input.defaultPortReachable) {
+    return { kind: 'external', target: DEFAULT_TARGET };
+  }
   if (input.bundledClusterExists) return { kind: 'bundled' };
-  return {
-    kind: 'ask',
-    suggested: input.defaultPortReachable ? 'external' : 'bundled',
-    prefill: DEFAULT_TARGET,
-  };
+  return { kind: 'ask', suggested: 'bundled', prefill: DEFAULT_TARGET };
 }

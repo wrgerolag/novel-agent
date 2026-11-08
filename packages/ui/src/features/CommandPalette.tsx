@@ -7,6 +7,7 @@
 'use strict';
 
 import { useEffect, useId, useMemo, useRef, useState, type ReactElement } from 'react';
+import { useOverlayFocus } from '../components';
 import type { PageCommand } from '../context';
 
 export interface PaletteCommand extends PageCommand {
@@ -28,6 +29,8 @@ export function CommandPalette({
   const [selected, setSelected] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listId = useId();
+  // B1-6：与 Dialog/Drawer 同一套模态纪律（Tab 陷阱 / 滚动锁 / 焦点归还）。
+  const panelRef = useOverlayFocus(open, onClose);
   const filtered = useMemo(() => {
     const keyword = query.trim().toLowerCase();
     if (keyword === '') return commands;
@@ -59,7 +62,7 @@ export function CommandPalette({
 
   return (
     <div className="command-overlay">
-      <div className="command-panel" role="dialog" aria-modal="true" aria-label="命令面板">
+      <div className="command-panel" role="dialog" aria-modal="true" aria-label="命令面板" ref={panelRef}>
         <label className="visually-hidden" htmlFor={`${listId}-input`}>搜索命令</label>
         <input
           id={`${listId}-input`}

@@ -22,23 +22,28 @@ interface Thread {
 
 let version = 1;
 let threads: Thread[] = [];
+let characterRows: Record<string, unknown>[] = [];
+let worldRows: Record<string, unknown>[] = [];
+let timelineRows: Record<string, unknown>[] = [];
 /** 每次保存都换掉全部 id（模拟服务端「复制新版本」的语义）。 */
 let cycles = 0;
 const patches: Record<string, unknown>[] = [];
+const entityPatches: Record<string, unknown>[] = [];
 const created: Record<string, unknown>[] = [];
+const entityCreated: Record<string, unknown>[] = [];
 const deleted: string[] = [];
+const entityDeleted: string[] = [];
 const impactRequests: Record<string, unknown>[] = [];
 const staleRequests: Record<string, unknown>[] = [];
 
 function bible(): Record<string, unknown> {
-  const stamp = `v${String(version)}`;
   return {
-    id: `bible-${stamp}`,
+    id: `bible-v${String(version)}`,
     workId: WORK,
     version,
-    characters: [{ id: `char-${stamp}`, name: '沈砚', role: '主角', identity: '守塔人', appearance: null, ability: null, traits: null, speech: null, firstChapterNo: 1, status: 'active', notes: null }],
-    world: [{ id: `world-${stamp}`, name: '灯塔运转', rule: '光束每十二秒一圈', taboo: null }],
-    timeline: [{ id: `time-${stamp}`, label: '沈父失踪', storyTime: '今年三月', chapterNo: 1, event: null, characters: null }],
+    characters: characterRows.map((row) => ({ ...row })),
+    world: worldRows.map((row) => ({ ...row })),
+    timeline: timelineRows.map((row) => ({ ...row })),
     foreshadows: threads,
   };
 }
@@ -47,8 +52,11 @@ function seed(): void {
   version = 1;
   cycles = 0;
   patches.length = 0;
+  entityPatches.length = 0;
   created.length = 0;
+  entityCreated.length = 0;
   deleted.length = 0;
+  entityDeleted.length = 0;
   impactRequests.length = 0;
   staleRequests.length = 0;
   threads = [
@@ -58,6 +66,9 @@ function seed(): void {
     { id: 't2', label: '登记簿上的名字', setChapterNo: 11, plannedPayoffChapterNo: 13, status: 'open', notes: null },
     { id: 't3', label: '陀螺仪被卡死', setChapterNo: 10, plannedPayoffChapterNo: 12, status: 'settled', notes: '偏七度，人为' },
   ];
+  characterRows = [{ id: 'char', name: '沈砚', role: '主角', identity: '守塔人', appearance: null, ability: null, traits: null, speech: null, firstChapterNo: 1, status: 'active', notes: null }];
+  worldRows = [{ id: 'world', name: '灯塔运转', rule: '光束每十二秒一圈', taboo: null }];
+  timelineRows = [{ id: 'time', label: '沈父失踪', storyTime: '今年三月', chapterNo: 1, event: null, characters: null }];
 }
 
 let root: Root | null = null;
@@ -96,13 +107,13 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     return json({
       items: [
         {
-          id: `char-v${String(version)}`,
+          id: String(characterRows[0]?.id ?? 'char'),
           chapters: [
             { chapterNo: 2, title: '第 2 章', sources: ['body'] },
             { chapterNo: 5, title: '第 5 章', sources: ['body', 'outline'] },
           ],
         },
-        { id: `world-v${String(version)}`, chapters: [] },
+        { id: String(worldRows[0]?.id ?? 'world'), chapters: [] },
       ],
     });
   }
@@ -128,6 +139,11 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     version += 1;
     cycles += 1;
     threads = threads.map((thread) => ({ ...thread, id: `${thread.id}-r${String(cycles)}` }));
+    const restamp = (rows: Record<string, unknown>[]): Record<string, unknown>[] =>
+      rows.map((row) => ({ ...row, id: `${String(row.id).replace(/-v\d+$/u, '')}-v${String(version)}` }));
+    characterRows = restamp(characterRows);
+    worldRows = restamp(worldRows);
+    timelineRows = restamp(timelineRows);
   };
 
   if (method === 'POST' && path === `/works/${WORK}/bible/foreshadows`) {
@@ -162,6 +178,41 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     threads = threads.filter((thread) => thread.id !== entityId);
     cycleIds();
     return json(bible());
+  }
+
+  // 人物 / 世界观 / 时间线的增改删（行内编辑批次）
+  const entityRowsOf = (kind: string): Record<string, unknown>[] =>
+    kind === 'characters' ? characterRows : kind === 'world' ? worldRows : timelineRows;
+  const entityPost = /^\/works\/w1\/bible\/(characters|world|timeline)$/u.exec(path);
+  if (method === 'POST' && entityPost !== null) {
+    const kind = entityPost[1] as string;
+    const rows = entityRowsOf(kind);
+    const nameKey = kind === 'timeline' ? 'label' : 'name';
+    if (String(body?.[nameKey] ?? '') === '') return conflict(`${nameKey} 必填且不能为空`);
+    entityCreated.push({ kind, ...(body ?? {}) });
+    const row = { id: `new-${kind}-${String(entityCreated.length)}`, ...(body ?? {}) };
+    rows.push(row);
+    cycleIds();
+    return json({ bible: bible(), entity: { ...row } }, 201);
+  }
+  const entityItem = /^\/works\/w1\/bible\/(characters|world|timeline)\/([\w-]+)$/u.exec(path);
+  if (entityItem !== null && (method === 'PATCH' || method === 'DELETE')) {
+    const kind = entityItem[1] as string;
+    const entityId = entityItem[2] as string;
+    const rows = entityRowsOf(kind);
+    // 口径：只认最新版本的 id（保存后 id 全换新）
+    const index = rows.findIndex((row) => String(row.id) === entityId);
+    if (index < 0) return conflict(`${kind}(${entityId}) 不在最新圣经版本中`);
+    if (method === 'DELETE') {
+      entityDeleted.push(entityId);
+      rows.splice(index, 1);
+      cycleIds();
+      return json(bible());
+    }
+    entityPatches.push({ kind, entityId, ...(body ?? {}) });
+    rows[index] = { ...rows[index], ...(body ?? {}) };
+    cycleIds();
+    return json({ bible: bible(), entity: { id: entityId, ...(body ?? {}) } });
   }
 
   return new Response(JSON.stringify({ code: 'E_NOT_FOUND', data: null, message: `未覆盖：${method} ${path}` }), {
@@ -207,6 +258,14 @@ async function setInputValue(input: HTMLInputElement, value: string): Promise<vo
   setter?.call(input, value);
   await act(async () => {
     input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+async function setAreaValue(area: HTMLTextAreaElement, value: string): Promise<void> {
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+  setter?.call(area, value);
+  await act(async () => {
+    area.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
 
@@ -309,6 +368,55 @@ describe('线索板（设定圣经）', () => {
     await waitFor(() => (container.textContent ?? '').includes('光束每十二秒一圈'));
     await click(buttonByText('时间线（1）'));
     await waitFor(() => (container.textContent ?? '').includes('沈父失踪'));
+  });
+
+  it('行内编辑人物：改身份一句话保存发 PATCH，页面换用返回的新圣经', async () => {
+    await click(buttonByText('人物（1）'));
+    await waitFor(() => (container.textContent ?? '').includes('沈砚'));
+    await click(buttonByText('编辑'));
+    await waitFor(() => container.querySelector('[data-testid="entity-editor-save"]') !== null);
+    const identityArea = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="一句话识别"]') as HTMLTextAreaElement;
+    expect(identityArea.value).toBe('守塔人');
+    await setAreaValue(identityArea, '守塔人，也是最后一位点灯人');
+    await click(buttonByText('保存（+1 版本，仅对后续章节生效）'));
+    await waitFor(() => entityPatches.length === 1);
+    expect(entityPatches[0]).toMatchObject({ kind: 'characters', entityId: 'char', identity: '守塔人，也是最后一位点灯人' });
+    // 保存后编辑器收起，列表显示新值（来自服务端返回的新圣经）
+    await waitFor(() => container.querySelector('[data-testid="entity-editor-save"]') === null);
+    await waitFor(() => (container.textContent ?? '').includes('守塔人，也是最后一位点灯人'));
+  });
+
+  it('新增世界观：填名称与规则保存发 POST，卡片出现在列表', async () => {
+    await click(buttonByText('世界观（1）'));
+    await waitFor(() => (container.textContent ?? '').includes('灯塔运转'));
+    await click(buttonByText('新增世界观'));
+    await waitFor(() => container.querySelector('[data-testid="entity-editor-save"]') !== null);
+    await setInputValue(container.querySelector<HTMLInputElement>('input[aria-label="名称"]') as HTMLInputElement, '潮汐异常');
+    await setAreaValue(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="规则"]') as HTMLTextAreaElement, '大潮之夜灯塔必须熄灭一次');
+    await click(buttonByText('保存（+1 版本，仅对后续章节生效）'));
+    await waitFor(() => entityCreated.length === 1);
+    expect(entityCreated[0]).toMatchObject({ kind: 'world', name: '潮汐异常', rule: '大潮之夜灯塔必须熄灭一次' });
+    await waitFor(() => (container.textContent ?? '').includes('大潮之夜灯塔必须熄灭一次'));
+  });
+
+  it('名称留空不保存：不发请求', async () => {
+    await click(buttonByText('人物（1）'));
+    await waitFor(() => (container.textContent ?? '').includes('沈砚'));
+    await click(buttonByText('新增人物'));
+    await waitFor(() => container.querySelector('[data-testid="entity-editor-save"]') !== null);
+    await click(buttonByText('保存（+1 版本，仅对后续章节生效）'));
+    await flush();
+    expect(entityCreated.length).toBe(0);
+    expect(container.textContent ?? '').toContain('还差个名字');
+  });
+
+  it('删除时间线条目：发 DELETE，行消失', async () => {
+    await click(buttonByText('时间线（1）'));
+    await waitFor(() => (container.textContent ?? '').includes('沈父失踪'));
+    await click(buttonByText('删除'));
+    await waitFor(() => entityDeleted.length === 1);
+    expect(entityDeleted[0]).toBe('time');
+    await waitFor(() => (container.textContent ?? '').includes('还没有时间线条目'));
   });
 
   it('批次 6.4：依赖页反查实体出现在哪几章，并标出章纲来源', async () => {

@@ -44,6 +44,11 @@ export interface ReferencePassage {
   readonly priority: number;
   readonly chunkId: string;
   readonly refId: string;
+  /**
+   * RRF 融合分（**不是**余弦/词法原始分，两者量纲不同）。
+   * 只在「多次检索合并」时有意义：同一份融合分才能判断哪条更该留下。
+   */
+  readonly score?: number;
 }
 
 export interface RefRecallOutcome {
@@ -295,6 +300,7 @@ export async function recallReferencePassages(
     priority: limit - index,
     chunkId: hit.chunkId,
     refId: hit.refId,
+    score: hit.score,
   }));
 
   const notes = [note, rerankNote].filter((item): item is string => item !== null);

@@ -2,18 +2,19 @@
 
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
 import { api, ApiError, type WorkItem } from '../api/client';
-import { Button, Chip, Panel, Skeleton, StatStrip } from '../components';
+import { Button, Chip, Panel, Progress, Skeleton, StatStrip , Badge } from '../components';
 import { usePageCommands, useToast } from '../context';
+import { putWizardMode } from '../lib/wizard-draft';
+import { formatWords, progressPercent } from '../lib/word-count';
 
-function formatWan(value: number): string {
-  return `${(value / 10000).toFixed(1)} 万`;
-}
-
+/** PRD §9.2 的五个状态各有名字，不再把「规划中」和「创作中」糊成「连载中」。 */
 function statusLabel(status: string): string {
   if (status === 'archived') return '已归档';
-  if (status === 'completed') return '已完结';
+  if (status === 'completed') return '已完成';
   if (status === 'draft') return '草稿';
-  return '连载中';
+  if (status === 'planning') return '规划中';
+  if (status === 'writing') return '创作中';
+  return status;
 }
 
 export function LibraryPage(): ReactElement {
@@ -55,7 +56,7 @@ export function LibraryPage(): ReactElement {
 
   const commands = useMemo(
     () => [
-      { id: 'library.new', label: '新建作品', hint: '打开 4 步新建向导', run: () => { window.location.hash = '#/works/new'; } },
+      { id: 'library.new', label: '新建作品', hint: '打开 5 步新建向导', run: () => { window.location.hash = '#/works/new'; } },
       { id: 'library.import', label: '导入旧稿', hint: '半成品导入', run: () => { window.location.hash = '#/import'; } },
     ],
     [],
@@ -63,7 +64,7 @@ export function LibraryPage(): ReactElement {
   usePageCommands(commands);
 
   const stats = useMemo(() => {
-    const words = works.reduce((sum, work) => sum + work.wordCountCached, 0);
+    const words = works.reduce((sum, work) => sum + work.wordCount, 0);
     const writing = works.filter((work) => work.status === 'writing' || work.status === 'draft' || work.status === 'planning').length;
     const archived = works.filter((work) => work.status === 'archived').length;
     return { words, writing, archived };
@@ -82,14 +83,31 @@ export function LibraryPage(): ReactElement {
     }
   };
 
+  /** 标记完成 / 重新打开：作品状态机的两个用户动作（PRD §9.2），状态由服务端判定。 */
+  const changeWorkStage = async (work: WorkItem, action: 'complete' | 'reopen'): Promise<void> => {
+    setBusyId(work.id);
+    try {
+      const updated = action === 'complete' ? await api.completeWork(work.id) : await api.reopenWork(work.id);
+      notify(
+        action === 'complete' ? '已标记完成' : '已重新打开',
+        `《${work.title}》现在处于「${statusLabel(updated.status)}」`,
+      );
+      await load();
+    } catch (catchError) {
+      notify('操作失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
+    } finally {
+      setBusyId('');
+    }
+  };
+
   const removeWork = async (work: WorkItem): Promise<void> => {
-    if (!window.confirm(`确定删除《${work.title}》？删除前会自动备份整库，删除后作品库不再显示。`)) return;
+    if (!window.confirm(`确定删除《${work.title}》？作品库不再显示，已挂载的参考书仍留在素材池。`)) return;
     setBusyId(work.id);
     try {
       await api.deleteWork(work.id, work.rowVersion);
       // 其他页面按 lastWorkId 解析当前作品，留着已删 id 会让它们报「作品不存在」。
       if (localStorage.getItem('novel:lastWorkId') === work.id) localStorage.removeItem('novel:lastWorkId');
-      notify('作品已删除', `《${work.title}》已从作品库移除；删除前备份已保留`);
+      notify('作品已删除', `《${work.title}》已从作品库移除；挂载的参考书保留在素材池`);
       await load();
     } catch (catchError) {
       notify('删除失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');
@@ -108,6 +126,17 @@ export function LibraryPage(): ReactElement {
         </div>
         <div className="row">
           <Button variant="ghost" onClick={() => { window.location.hash = '#/import'; }}>导入旧稿</Button>
+          {/* 设计里写的「作品库『续写这本』」此前只有一句 tooltip：这里补上真入口 */}
+          <Button
+            variant="ghost"
+            data-testid="library-sequel"
+            onClick={() => {
+              putWizardMode('sequel');
+              window.location.hash = '#/works/new';
+            }}
+          >
+            续写一本
+          </Button>
           <Button variant="primary" onClick={() => { window.location.hash = '#/works/new'; }}>新建作品</Button>
         </div>
       </header>
@@ -115,7 +144,7 @@ export function LibraryPage(): ReactElement {
       <StatStrip
         items={[
           { label: '进行中', value: stats.writing, hint: '含草稿与规划中' },
-          { label: '累计字数', value: formatWan(stats.words), hint: '全部筛选结果' },
+          { label: '累计字数', value: formatWords(stats.words), hint: '全部筛选结果' },
           { label: '已归档', value: stats.archived, hint: includeArchived ? '当前可见' : '默认隐藏' },
         ]}
       />
@@ -141,7 +170,7 @@ export function LibraryPage(): ReactElement {
           <div className="row" role="group" aria-label="状态筛选" style={{ alignSelf: 'flex-end' }}>
             <Chip selected={status === ''} onClick={() => setStatus('')}>全部状态</Chip>
             <Chip selected={status === 'writing'} onClick={() => setStatus('writing')}>连载中</Chip>
-            <Chip selected={status === 'completed'} tone="green" onClick={() => setStatus('completed')}>已完结</Chip>
+            <Chip selected={status === 'completed'} tone="green" onClick={() => setStatus('completed')}>已完成</Chip>
             <Chip selected={status === 'archived'} tone="amber" onClick={() => setStatus('archived')}>已归档</Chip>
           </div>
         </div>
@@ -164,25 +193,28 @@ export function LibraryPage(): ReactElement {
       ) : (
         <div className="library-grid">
           {works.map((work) => {
-            const percent =
-              work.targetLength === null || work.targetLength <= 0
-                ? 0
-                : Math.min(100, Math.round((work.wordCountCached / work.targetLength) * 100));
+            const percent = progressPercent(work.wordCount, work.targetLength) ?? 0;
             return (
               <article className="book-card" key={work.id}>
                 <div className={`book-spine${work.status === 'completed' ? ' book-spine--green' : work.status === 'archived' ? ' book-spine--amber' : ''}`} />
                 <div style={{ flex: 1 }}>
                   <div className="spread">
                     <h2 className="book-title">{work.title}</h2>
-                    <Chip selected tone={work.status === 'completed' ? 'green' : work.status === 'archived' ? 'amber' : 'accent'}>
+                    <Badge tone={work.status === 'completed' ? 'green' : work.status === 'archived' ? 'amber' : 'accent'}>
                       {statusLabel(work.status)}
-                    </Chip>
+                    </Badge>
                   </div>
                   <div className="book-meta">
-                    {work.genre ?? '未设定类型'} · {formatWan(work.wordCountCached)}字 · {work.chapterCountCached} 章
+                    {work.genre ?? '未设定类型'} · {formatWords(work.wordCount)}字 · {work.chapterCount} 章
                   </div>
-                  <div className="progress" aria-label={`进度 ${String(percent)}%`}>
-                    <div className="progress__bar" style={{ width: `${String(percent)}%` }} />
+                  <div style={{ marginTop: 8 }}>
+                    <Progress
+                      variant="line"
+                      value={percent}
+                      max={100}
+                      label={`${work.title} 进度`}
+                      valueText={`${String(percent)}%`}
+                    />
                   </div>
                   <div className="spread" style={{ marginTop: 8 }}>
                     <span className="book-meta">{percent}% · 更新于 {new Date(work.updatedAt).toLocaleDateString('zh-CN')}</span>
@@ -197,6 +229,14 @@ export function LibraryPage(): ReactElement {
                           <Button size="sm" variant="ghost" onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/archive`; }}>档案</Button>
                           <Button size="sm" variant="ghost" onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/outline`; }}>大纲</Button>
                           <Button size="sm" variant="ghost" onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/workspace`; }}>打开</Button>
+                          <Button size="sm" variant="ghost" data-testid={`work-extend-${work.id}`} onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/extend`; }}>续写/仿写</Button>
+                          {/* 标记完成 / 重新打开：状态机里这两个用户动作此前没有界面，作品永远停在创作中 */}
+                          {work.status === 'writing' && (
+                            <Button size="sm" variant="ghost" data-testid={`work-complete-${work.id}`} onClick={() => void changeWorkStage(work, 'complete')} disabled={busyId === work.id}>标记完成</Button>
+                          )}
+                          {work.status === 'completed' && (
+                            <Button size="sm" variant="ghost" data-testid={`work-reopen-${work.id}`} onClick={() => void changeWorkStage(work, 'reopen')} disabled={busyId === work.id}>重新打开</Button>
+                          )}
                           <Button size="sm" variant="ghost" onClick={() => void setArchived(work, true)} disabled={busyId === work.id}>归档</Button>
                           <Button size="sm" variant="danger" onClick={() => void removeWork(work)} disabled={busyId === work.id}>删除</Button>
                         </>

@@ -172,6 +172,23 @@ export async function transferRoutes(app: FastifyInstance, options: TransferRout
     return send(reply, request, await runtime.commitImport(params(request).id ?? ''), 201);
   });
 
+  /**
+   * 续写桥接（FR-12 增强）：把库内参考书的正文落地成本作品自有章节。
+   *
+   * 放在 transfer 侧而不是 authoring 侧：它和 `/imports/:id/commit` 做的是同一件事
+   * （外部正文 → `chapters` + `chapter_versions(origin='import')` + 规则体检），
+   * 只是正文来源从"上传的文件"换成"已入库的 `ref_chapters` 区间"。
+   * 路径参数名沿用 `/works/:id/refs/:refId/...`，与 api 侧同一棵树，不新造参数名。
+   */
+  app.post('/works/:id/refs/:refId/materialize-manuscript', async (request, reply) => {
+    return send(
+      reply,
+      request,
+      await runtime.materializeManuscriptFromRef(params(request).id ?? '', params(request).refId ?? ''),
+      201,
+    );
+  });
+
   // S2-AI-06：`detector=fullbook_llm` 只筛巡检官产出（与规则检测 rule/llm 分开看）。
   app.get('/works/:id/consistency-issues', async (request, reply) => {
     const query = (request.query ?? {}) as Record<string, unknown>;

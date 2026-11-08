@@ -7,7 +7,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ARCHIVE_POLL_MS, archiveProgressText, watchArchiveTask } from './archive-progress';
 
-const task = (over: Partial<{ status: string; doneUnits: number; totalUnits: number; currentUnit: string | null; errorCode: string | null }>) => ({
+const task = (over: Partial<{ type: string; status: string; doneUnits: number; totalUnits: number; currentUnit: string | null; errorCode: string | null }>) => ({
+  type: 'archive_extract',
   status: 'running',
   doneUnits: 0,
   totalUnits: 0,
@@ -19,6 +20,12 @@ const task = (over: Partial<{ status: string; doneUnits: number; totalUnits: num
 describe('archiveProgressText', () => {
   it('有分母时报「done/total 批」并带上正在处理的单位', () => {
     expect(archiveProgressText(task({ doneUnits: 3, totalUnits: 200, currentUnit: 'ch4' }))).toBe('3/200 批 · 正在 ch4');
+  });
+
+  it('抽样建档按「本」计，不冒充逐章批次', () => {
+    expect(
+      archiveProgressText(task({ type: 'archive_quick_extract', doneUnits: 1, totalUnits: 3, currentUnit: 'book2' })),
+    ).toBe('1/3 本 · 正在 book2');
   });
 
   it('没有分母或还没开始时也给出可读的一行，不出现 0/0 或 undefined', () => {
@@ -58,6 +65,16 @@ describe('watchArchiveTask', () => {
       poll: async () => task({ status: 'canceled', doneUnits: 4, totalUnits: 200 }) as never,
     });
     expect(result).toEqual({ kind: 'canceled', progress: '4/200 批' });
+  });
+
+  it('服务端真实口径是 cancelled（双 l）：同样按取消处理，不能当「还在跑」', async () => {
+    const result = await watchArchiveTask({
+      deadlineAt: 1000,
+      now: () => 0,
+      sleep: async () => undefined,
+      poll: async () => task({ status: 'cancelled', doneUnits: 9, totalUnits: 200 }) as never,
+    });
+    expect(result).toEqual({ kind: 'canceled', progress: '9/200 批' });
   });
 
   it('超过观察窗口只报 running，不判失败，也不无限轮询', async () => {

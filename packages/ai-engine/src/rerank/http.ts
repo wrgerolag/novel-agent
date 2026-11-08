@@ -11,6 +11,8 @@
  */
 'use strict';
 
+import { badCharMessage, findBadChar } from '../gateway/ascii-guard';
+
 export interface RerankCandidate {
   /** 输入 `documents` 的下标（不是 chunk id——调用方自己映射回去）。 */
   readonly index: number;
@@ -112,6 +114,12 @@ export function createHttpRerankProvider(options: HttpRerankOptions): RerankProv
     model,
     async rerank(input) {
       if (input.documents.length === 0) return [];
+      // Key / baseUrl 混进全角标点时，Node 设 header 那一刻抛 ByteString TypeError，
+      // 表现成「重排失败静默回落 RRF」，根因就被埋了（见 gateway/ascii-guard.ts）。
+      const badKey = findBadChar(apiKey);
+      if (badKey !== null) throw new RerankError('E_RERANK_FAILED', badCharMessage('Key', badKey));
+      const badUrl = findBadChar(endpoint);
+      if (badUrl !== null) throw new RerankError('E_RERANK_FAILED', badCharMessage('baseUrl', badUrl));
       const body: Record<string, unknown> = {
         query: input.query,
         documents: [...input.documents],

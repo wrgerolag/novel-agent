@@ -27,6 +27,8 @@ import {
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   readonly variant?: 'primary' | 'secondary' | 'ghost' | 'danger';
   readonly size?: 'sm' | 'md' | 'lg';
+  /** 异步进行中：置 aria-busy + disabled，文案由调用方给（测试按文本断言，不改动） */
+  readonly loading?: boolean;
 }
 
 export function Button({
@@ -34,15 +36,23 @@ export function Button({
   size = 'md',
   className = '',
   type = 'button',
+  loading = false,
+  disabled,
+  children,
   ...rest
 }: ButtonProps): ReactElement {
   const variantClass = variant === 'secondary' ? '' : ` ui-button--${variant}`;
   return (
     <button
       type={type}
-      className={`ui-button${variantClass}${size === 'md' ? '' : ` ui-button--${size}`}${className === '' ? '' : ` ${className}`}`}
+      className={`ui-button${variantClass}${size === 'md' ? '' : ` ui-button--${size}`}${loading ? ' ui-button--loading' : ''}${className === '' ? '' : ` ${className}`}`}
+      disabled={disabled === true || loading}
+      aria-busy={loading ? true : undefined}
       {...rest}
-    />
+    >
+      {loading ? <span className="ui-button__spinner" aria-hidden="true" /> : null}
+      {children}
+    </button>
   );
 }
 
@@ -67,6 +77,20 @@ export function Chip({
       {...rest}
     />
   );
+}
+
+// ── Badge（B1-3）：只读状态徽标。替代「为了上色被迫传 selected」的静态 Chip，
+//    不可聚焦、无 aria-pressed——键盘用户不再遇到 20+ 个点了没反应的假按钮。
+export interface BadgeProps {
+  readonly tone?: 'accent' | 'green' | 'amber' | 'neutral';
+  readonly variant?: 'pill' | 'plain';
+  readonly children?: ReactNode;
+}
+
+export function Badge({ tone = 'neutral', variant = 'pill', children }: BadgeProps): ReactElement {
+  const toneClass = tone === 'neutral' ? '' : ` ui-badge--${tone}`;
+  const variantClass = variant === 'pill' ? '' : ' ui-badge--plain';
+  return <span className={`ui-badge${toneClass}${variantClass}`}>{children}</span>;
 }
 
 // ── Panel ────────────────────────────────────────────────────────────────
@@ -183,12 +207,15 @@ export function ToastRegion({
 }
 
 // ── Dialog / Drawer ──────────────────────────────────────────────────────
-function useOverlayFocus(open: boolean, onClose: () => void): React.RefObject<HTMLDivElement> {
+export function useOverlayFocus(open: boolean, onClose: () => void): React.RefObject<HTMLDivElement> {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const node = ref.current;
+    // 滚动锁（B1-6）：aria-modal 不该是一句空话——背景还能滚就不算模态。
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     const focusables = (): HTMLElement[] =>
       node === null
         ? []
@@ -218,6 +245,7 @@ function useOverlayFocus(open: boolean, onClose: () => void): React.RefObject<HT
     document.addEventListener('keydown', onKey);
     return () => {
       document.removeEventListener('keydown', onKey);
+      document.body.style.overflow = previousOverflow;
       previous?.focus();
     };
   }, [open, onClose]);
@@ -373,6 +401,8 @@ export interface VirtualListProps<T> {
   readonly itemHeight?: number;
   readonly overscan?: number;
   readonly label: string;
+  /** 序号栏（0001…）：自带编号的行（如「第 N 章」）关掉它，窄栏里能省回 52px。 */
+  readonly showIndex?: boolean;
   readonly renderItem: (item: T, index: number) => ReactNode;
 }
 
@@ -382,6 +412,7 @@ export function VirtualList<T>({
   itemHeight = 32,
   overscan = 6,
   label,
+  showIndex = true,
   renderItem,
 }: VirtualListProps<T>): ReactElement {
   const [scrollTop, setScrollTop] = useState(0);
@@ -414,8 +445,8 @@ export function VirtualList<T>({
                 aria-posinset={index + 1}
                 style={{ top: index * itemHeight, height: itemHeight }}
               >
-                <span className="ui-virtual__index">{String(index + 1).padStart(4, '0')}</span>
-                <span>{renderItem(item, index)}</span>
+                {showIndex ? <span className="ui-virtual__index">{String(index + 1).padStart(4, '0')}</span> : null}
+                <span className="ui-virtual__content">{renderItem(item, index)}</span>
               </div>
             );
           })}
@@ -469,6 +500,87 @@ export function DiffView({
   );
 }
 
+// ── Progress ─────────────────────────────────────────────────────────────
+/**
+ * 唯一的进度条。此前四种手写条各写各的（5px / 3px / 8px / 干脆没有），
+ * 同一个「进度」在四个页面长得不一样。
+ *
+ * 形态按「单位数」自动选：≤40 用章格（能数出还剩几章，比百分比有实感），
+ * 超过就降级连续细条——600 章的批量任务塞成 600 格会细到看不见。
+ */
+export type ProgressTone = 'accent' | 'green' | 'amber' | 'neutral';
+
+/** 章格形态的上限：再多就不是「数得清」而是「一片噪点」了。 */
+export const PROGRESS_SEGMENT_MAX = 40;
+
+export interface ProgressProps {
+  /** 已完成单位（章 / 步）。indeterminate 或 max<=0 时忽略。 */
+  readonly value: number;
+  /** 总单位。<=0 表示未知（大纲/解析类任务），显示不定进度。 */
+  readonly max: number;
+  readonly tone?: ProgressTone;
+  /** auto=按 max 自动选形态；segment/line 强制。 */
+  readonly variant?: 'auto' | 'segment' | 'line';
+  readonly size?: 'sm' | 'md';
+  /** 总量未知：横条来回跑，不承诺百分比。 */
+  readonly indeterminate?: boolean;
+  /** 有单位正在跑：下一格画成空心框（「正在写这一章」）。 */
+  readonly active?: boolean;
+  readonly label: string;
+  readonly valueText?: string;
+}
+
+export function Progress({
+  value,
+  max,
+  tone = 'accent',
+  variant = 'auto',
+  size = 'md',
+  indeterminate = false,
+  active = false,
+  label,
+  valueText,
+}: ProgressProps): ReactElement {
+  const total = Number.isFinite(max) && max > 0 ? Math.floor(max) : 0;
+  const done = total === 0 ? 0 : Math.min(Math.max(Number.isFinite(value) ? Math.floor(value) : 0, 0), total);
+  const unknown = indeterminate || total === 0;
+  const segment = !unknown && (variant === 'segment' || (variant === 'auto' && total <= PROGRESS_SEGMENT_MAX));
+  const percent = unknown ? 0 : Math.round((done / total) * 100);
+
+  return (
+    <div
+      className={`ui-progress ui-progress--${tone} ui-progress--${size}${segment ? ' ui-progress--segment' : ''}`}
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={unknown ? undefined : 0}
+      aria-valuemax={unknown ? undefined : total}
+      aria-valuenow={unknown ? undefined : done}
+      aria-valuetext={valueText}
+    >
+      {unknown ? (
+        <div className="ui-progress__track">
+          <div className="ui-progress__fill ui-progress__fill--indeterminate" />
+        </div>
+      ) : segment ? (
+        <div className="ui-progress__cells">
+          {Array.from({ length: total }, (_, index) => (
+            <span
+              key={index}
+              className={`ui-progress__cell${
+                index < done ? ' ui-progress__cell--done' : index === done && active ? ' ui-progress__cell--now' : ''
+              }`}
+            />
+          ))}
+        </div>
+      ) : (
+        <div className="ui-progress__track">
+          <div className="ui-progress__fill" style={{ width: `${String(percent)}%` }} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 export const COMPONENT_NAMES = [
   'Button',
   'Chip',
@@ -482,6 +594,7 @@ export const COMPONENT_NAMES = [
   'Tabs',
   'VirtualList',
   'DiffView',
+  'Progress',
 ] as const;
 
 export type ComponentName = (typeof COMPONENT_NAMES)[number];

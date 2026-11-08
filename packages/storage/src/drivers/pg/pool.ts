@@ -19,6 +19,24 @@ export const NOVEL_APPLICATION_NAME = 'novel-agent';
 export type PgPool = Pool;
 
 /**
+ * 服务端语句级护栏（毫秒）。
+ *
+ * 背景：此前池只配了 max / connectionTimeout / idleTimeout，任何一条跑飞的 SQL
+ * （大书 `word_similarity` 全量算分、usage 大表 GROUP BY、异常未提交事务占着行锁）
+ * 都会一直占住 10 个连接里的一格，打满后整个服务不可用且没有 503 触发点。
+ * 默认给得偏宽松，只兜「真卡死」，不掐正常的大书查询；需要更严的部署可覆盖。
+ */
+export interface PgPoolTimeouts {
+  readonly statementMs?: number;
+  readonly idleInTransactionMs?: number;
+  readonly lockMs?: number;
+}
+
+export const DEFAULT_STATEMENT_TIMEOUT_MS = 120_000;
+export const DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS = 60_000;
+export const DEFAULT_LOCK_TIMEOUT_MS = 15_000;
+
+/**
  * 构造连接池（参数显式化，连接字符串由 config 层传入）。
  *
  * **必须注册 `error` 监听**（架构 §10 EX-22 的捕获层写了「全局 `pool.on('error')`」，
@@ -26,7 +44,12 @@ export type PgPool = Pool;
  * `pg_terminate_backend`、`pg_restore --clean`）后会在池上 emit `error`；
  * **无监听即 uncaughtException，整个服务崩溃**，而 EX-22 要求的是「503 只读降级、进程不退出」。
  */
-export function createPgPool(connectionString: string, max = 10, onError?: (error: Error) => void): Pool {
+export function createPgPool(
+  connectionString: string,
+  max = 10,
+  onError?: (error: Error) => void,
+  timeouts: PgPoolTimeouts = {},
+): Pool {
   const config: PoolConfig = {
     connectionString,
     max,
@@ -35,6 +58,13 @@ export function createPgPool(connectionString: string, max = 10, onError?: (erro
     idleTimeoutMillis: 30_000,
     // PG 服务端消息（如「数据库 "novel_agent" 不存在」）按 UTF8 解码，避免 Windows 控制台乱码
     client_encoding: 'UTF8',
+    // 三条服务端护栏：单条语句 / 事务内空转 / 等锁。缺了它们，一条跑飞的查询
+    // 或忘了提交的事务会永久占住连接与行锁，max=10 打满后整个服务不可用。
+    // probes/pg/probe.ts 的 `SET LOCAL statement_timeout` 仍可按需覆盖本会话。
+    statement_timeout: timeouts.statementMs ?? DEFAULT_STATEMENT_TIMEOUT_MS,
+    idle_in_transaction_session_timeout:
+      timeouts.idleInTransactionMs ?? DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS,
+    lock_timeout: timeouts.lockMs ?? DEFAULT_LOCK_TIMEOUT_MS,
   };
   const pool = new Pool(config);
   pool.on('error', (error: Error) => {

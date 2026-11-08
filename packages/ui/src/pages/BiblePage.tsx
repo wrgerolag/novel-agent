@@ -30,9 +30,42 @@ interface ThreadRow {
   readonly plannedPayoffChapterNo: number | null;
   readonly status: Status;
   readonly notes: string | null;
+  /** 续写分析抽出来的草稿（origin='sequel' 且 confirmed=false）要在这一页被逐条确认。 */
+  readonly origin: 'manual' | 'sequel';
+  readonly confirmed: boolean;
 }
 
 const EMPTY_FORM = { label: '', set: '', payoff: '' };
+
+interface EntityField {
+  readonly key: string;
+  readonly label: string;
+  readonly multiline?: boolean;
+  readonly numeric?: boolean;
+}
+
+/** 人物/世界观/时间线的可编辑字段（与服务端 BIBLE_ENTITY_COLUMNS 白名单同一口径）。 */
+const ENTITY_FIELDS: Readonly<Record<'characters' | 'world' | 'timeline', readonly EntityField[]>> = {
+  characters: [
+    { key: 'name', label: '姓名' },
+    { key: 'role', label: '身份 / 定位' },
+    { key: 'identity', label: '一句话识别', multiline: true },
+    { key: 'appearance', label: '外貌', multiline: true },
+    { key: 'speech', label: '语言习惯', multiline: true },
+    { key: 'notes', label: '备注', multiline: true },
+  ],
+  world: [
+    { key: 'name', label: '名称' },
+    { key: 'rule', label: '规则', multiline: true },
+    { key: 'taboo', label: '禁忌', multiline: true },
+  ],
+  timeline: [
+    { key: 'label', label: '事件' },
+    { key: 'storyTime', label: '故事时间' },
+    { key: 'chapterNo', label: '章节号', numeric: true },
+    { key: 'event', label: '描述', multiline: true },
+  ],
+};
 
 export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactElement {
   const resolved = useResolvedWorkId(workId);
@@ -82,6 +115,8 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
         plannedPayoffChapterNo: item.plannedPayoffChapterNo,
         status: item.status,
         notes: item.notes,
+        origin: item.origin ?? 'manual',
+        confirmed: item.confirmed !== false,
       })),
     [bible],
   );
@@ -104,14 +139,15 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
 
   // 每次保存都产出新的圣经版本，实体的旧 id 立即失效。所以一律用接口返回的
   // 整本新圣经覆盖本地状态，绝不拿缓存的旧 id 去改下一处（那样会吃到 409）。
+  // okTitle 允许传函数：批量确认这类操作的文案依赖接口返回值（版本号/剩余条数）。
   const run = useCallback(
-    (action: () => Promise<BibleView>, okTitle: string) => {
+    (action: () => Promise<BibleView>, okTitle: string | ((next: BibleView) => string)) => {
       setBusy(true);
       action()
         .then((nextBible) => {
           setBible(nextBible);
           setError(null);
-          notify(okTitle);
+          notify(typeof okTitle === 'function' ? okTitle(nextBible) : okTitle);
         })
         .catch((cause: unknown) => {
           const message = cause instanceof ApiError ? cause.message : String(cause);
@@ -163,6 +199,129 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
   const removeRow = (row: ThreadRow): void => {
     run(() => api.deleteBibleEntity(resolved.id, 'foreshadows', row.id), `已删除「${row.label}」`);
   };
+
+  /** 续写抽出来的未确认草稿（确认前不进大纲提示词，也不该当既定事实）。 */
+  const pendingDrafts = useMemo(() => rows.filter((row) => !row.confirmed), [rows]);
+
+  /**
+   * 确认草稿：一个请求只产一个圣经版本。
+   * 逐条走通用 PATCH 会每确认一条克隆一整本圣经，且克隆行的 id 会变——
+   * 第二条起必然 409，所以这里必须走批量入口。
+   */
+  const confirmDrafts = (ids?: readonly string[]): void => {
+    let confirmed: { confirmed: number; bibleVersion: number; remaining: number } | null = null;
+    run(
+      async () => {
+        confirmed = await api.confirmSequelThreads(resolved.id, ids);
+        const fresh = await api.getBible(resolved.id);
+        if (fresh === null) throw new Error('确认后读不到设定圣经');
+        return fresh;
+      },
+      // 批量确认要说出产出了哪个圣经版本、还剩几条：作者才知道确认真的落库了
+      () => {
+        const result = confirmed;
+        return result === null
+          ? ids === undefined ? '已确认全部待确认线索' : '已确认该条线索'
+          : `线索已确认 · 圣经版本 v${String(result.bibleVersion)} · 剩余 ${String(result.remaining)} 条`;
+      },
+    );
+  };
+
+  // ── 人物 / 世界观 / 时间线 行内编辑 ─────────────────────────────────────
+  // 每次保存才 +1 版本（显式点「保存」），编辑中途不落库；id 为空表示新增。
+  const [editor, setEditor] = useState<{
+    entity: 'characters' | 'world' | 'timeline';
+    id: string | null;
+    values: Record<string, string>;
+  } | null>(null);
+
+  const startEdit = (entity: 'characters' | 'world' | 'timeline', id: string, item: object): void => {
+    const fields = ENTITY_FIELDS[entity];
+    const source = item as Record<string, unknown>;
+    setEditor({
+      entity,
+      id,
+      values: Object.fromEntries(fields.map((field) => [field.key, String(source[field.key] ?? '')])),
+    });
+  };
+
+  const startCreate = (entity: 'characters' | 'world' | 'timeline'): void => {
+    const fields = ENTITY_FIELDS[entity];
+    setEditor({ entity, id: null, values: Object.fromEntries(fields.map((field) => [field.key, ''])) });
+  };
+
+  const saveEntity = (): void => {
+    if (editor === null) return;
+    const fields = ENTITY_FIELDS[editor.entity];
+    const patch: Record<string, unknown> = {};
+    for (const field of fields) {
+      const raw = (editor.values[field.key] ?? '').trim();
+      if (raw === '') continue;
+      patch[field.key] = field.numeric ? Number(raw) : raw;
+    }
+    const nameKey = editor.entity === 'timeline' ? 'label' : 'name';
+    if (patch[nameKey] === undefined) {
+      notify('还差个名字', editor.entity === 'timeline' ? '给这个事件起个名字再保存' : '给这条设定起个名字再保存', 'error');
+      return;
+    }
+    const isCreate = editor.id === null;
+    const saved = editor;
+    setEditor(null);
+    run(
+      () =>
+        (isCreate
+          ? api.createBibleEntity(resolved.id, saved.entity, patch)
+          : api.updateBibleEntity(resolved.id, saved.entity, saved.id ?? '', patch)
+        ).then((result) => result.bible),
+      isCreate ? '已新增条目' : '已保存（新圣经版本）',
+    );
+  };
+
+  const removeEntity = (entity: 'characters' | 'world' | 'timeline', id: string, label: string): void => {
+    run(() => api.deleteBibleEntity(resolved.id, entity, id), `已删除「${label}」`);
+  };
+
+  const editorPanel = editor === null ? null : (
+    <Panel title={editor.id === null ? '新增条目' : '编辑条目'}>
+      <div className="form-grid">
+        {ENTITY_FIELDS[editor.entity].map((field) => (
+          <div className="field" key={field.key}>
+            <label htmlFor={`entity-${field.key}`}>{field.label}</label>
+            {field.multiline === true ? (
+              <textarea
+                id={`entity-${field.key}`}
+                aria-label={field.label}
+                value={editor.values[field.key] ?? ''}
+                onChange={(event) =>
+                  setEditor((current) =>
+                    current === null ? current : { ...current, values: { ...current.values, [field.key]: event.target.value } },
+                  )
+                }
+              />
+            ) : (
+              <input
+                id={`entity-${field.key}`}
+                aria-label={field.label}
+                inputMode={field.numeric === true ? 'numeric' : undefined}
+                value={editor.values[field.key] ?? ''}
+                onChange={(event) =>
+                  setEditor((current) =>
+                    current === null ? current : { ...current, values: { ...current.values, [field.key]: event.target.value } },
+                  )
+                }
+              />
+            )}
+          </div>
+        ))}
+      </div>
+      <div className="row">
+        <Button variant="primary" disabled={busy} onClick={saveEntity} data-testid="entity-editor-save">
+          保存（+1 版本，仅对后续章节生效）
+        </Button>
+        <Button variant="ghost" onClick={() => setEditor(null)}>取消</Button>
+      </div>
+    </Panel>
+  );
 
   const gotoChapter = (chapterNo: number | null): string =>
     chapterNo === null ? '#' : `#/works/${resolved.id}/workspace/${String(chapterNo)}`;
@@ -242,6 +401,7 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
       {!loading && bible === null ? (
         <div className="empty-state">
           <p>{error ?? '这部作品还没有设定圣经。可先从参考书抽取档案，或在新建向导中完成确认。'}</p>
+          <Button onClick={() => { window.location.hash = `#/works/${resolved.id}/archive`; }}>去档案页抽取</Button>
         </div>
       ) : null}
 
@@ -275,6 +435,22 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
                 label: `线索${overdueIds.size > 0 ? `（${String(overdueIds.size)} 逾期）` : ''}`,
                 content: (
                   <div className="stack">
+                    {pendingDrafts.length > 0 ? (
+                      <div className="row" data-testid="thread-draft-bar">
+                        <span className="muted">
+                          {`续写分析提出 ${String(pendingDrafts.length)} 条待确认线索；确认后才进入大纲提示词。`}
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          disabled={busy}
+                          onClick={() => confirmDrafts()}
+                          data-testid="thread-confirm-all"
+                        >
+                          全部确认
+                        </Button>
+                      </div>
+                    ) : null}
                     {rows.length === 0 ? (
                       <p className="muted">还没有登记线索。写下第一个准备在后面回收的伏笔。</p>
                     ) : (
@@ -296,6 +472,11 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
                               <tr key={row.id} style={overdue ? { background: 'var(--amber-weak)' } : undefined}>
                                 <td>
                                   {row.label}
+                                  {row.origin === 'sequel' && !row.confirmed ? (
+                                    <span className="ui-badge ui-badge--amber" data-testid={`thread-draft-${row.id}`}>
+                                      待确认
+                                    </span>
+                                  ) : null}
                                   {row.notes === null ? null : <div className="muted">{row.notes}</div>}
                                 </td>
                                 <td>
@@ -324,6 +505,17 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
                                     <Button disabled={busy} onClick={() => setStatus(row, 'abandoned')}>
                                       废弃
                                     </Button>
+                                    {row.confirmed ? null : (
+                                      <Button
+                                        size="sm"
+                                        variant="primary"
+                                        disabled={busy}
+                                        onClick={() => confirmDrafts([row.id])}
+                                        data-testid={`thread-confirm-${row.id}`}
+                                      >
+                                        确认
+                                      </Button>
+                                    )}
                                     <Button disabled={busy} onClick={() => removeRow(row)}>
                                       删除
                                     </Button>
@@ -377,14 +569,32 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
                 label: `人物（${String(characters.length)}）`,
                 content: (
                   <div className="stack">
+                    <div className="row">
+                      <Button size="sm" onClick={() => startCreate('characters')} disabled={busy} data-testid="bible-character-create">
+                        新增人物
+                      </Button>
+                      <span className="muted">保存显式点「保存」，编辑中途不落库、不涨版本。</span>
+                    </div>
+                    {editor !== null && editor.entity === 'characters' ? editorPanel : null}
                     {characters.length === 0 ? (
-                      <p className="muted">还没有人物条目。</p>
+                      <p className="muted">还没有人物条目。可以从档案页批准抽取提案，或在这里手填。</p>
                     ) : (
                       characters.map((character) => (
                         <div className="person-card" key={character.id}>
-                          <strong>{character.name}</strong>
-                          {character.role === null ? null : <span className="muted"> · {character.role}</span>}
+                          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'baseline' }}>
+                            <span>
+                              <strong>{character.name}</strong>
+                              {character.role === null ? null : <span className="muted"> · {character.role}</span>}
+                            </span>
+                            <span className="row">
+                              <Button size="sm" onClick={() => startEdit('characters', character.id, character)} disabled={busy}>编辑</Button>
+                              <Button size="sm" variant="ghost" onClick={() => removeEntity('characters', character.id, character.name)} disabled={busy}>删除</Button>
+                            </span>
+                          </div>
                           {character.identity === null ? null : <p>{character.identity}</p>}
+                          {character.appearance === null ? null : <p className="muted">{character.appearance}</p>}
+                          {character.speech === null ? null : <p className="muted">语言：{character.speech}</p>}
+                          {character.notes === null ? null : <p className="muted">备注：{character.notes}</p>}
                         </div>
                       ))
                     )}
@@ -396,12 +606,24 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
                 label: `世界观（${String(world.length)}）`,
                 content: (
                   <div className="stack">
+                    <div className="row">
+                      <Button size="sm" onClick={() => startCreate('world')} disabled={busy} data-testid="bible-world-create">
+                        新增世界观
+                      </Button>
+                    </div>
+                    {editor !== null && editor.entity === 'world' ? editorPanel : null}
                     {world.length === 0 ? (
                       <p className="muted">还没有世界观条目。</p>
                     ) : (
                       world.map((item) => (
                         <div className="person-card" key={item.id}>
-                          <strong>{item.name}</strong>
+                          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'baseline' }}>
+                            <strong>{item.name}</strong>
+                            <span className="row">
+                              <Button size="sm" onClick={() => startEdit('world', item.id, item)} disabled={busy}>编辑</Button>
+                              <Button size="sm" variant="ghost" onClick={() => removeEntity('world', item.id, item.name)} disabled={busy}>删除</Button>
+                            </span>
+                          </div>
                           {item.rule === null ? null : <p>{item.rule}</p>}
                           {item.taboo === null ? null : <p className="muted">禁忌：{item.taboo}</p>}
                         </div>
@@ -472,6 +694,12 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
                 label: `时间线（${String(timeline.length)}）`,
                 content: (
                   <div className="stack">
+                    <div className="row">
+                      <Button size="sm" onClick={() => startCreate('timeline')} disabled={busy} data-testid="bible-timeline-create">
+                        新增时间线
+                      </Button>
+                    </div>
+                    {editor !== null && editor.entity === 'timeline' ? editorPanel : null}
                     {timeline.length === 0 ? (
                       <p className="muted">还没有时间线条目。</p>
                     ) : (
@@ -482,6 +710,7 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
                             <th scope="col" style={{ textAlign: 'left' }}>事件</th>
                             <th scope="col" style={{ textAlign: 'left' }}>故事时间</th>
                             <th scope="col" style={{ textAlign: 'left' }}>章节</th>
+                            <th scope="col" style={{ textAlign: 'left' }}>操作</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -494,6 +723,12 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
                               <td>{item.storyTime ?? '—'}</td>
                               <td>
                                 <a href={gotoChapter(item.chapterNo)}>第 {item.chapterNo ?? '—'} 章</a>
+                              </td>
+                              <td>
+                                <div className="row">
+                                  <Button size="sm" onClick={() => startEdit('timeline', item.id, item)} disabled={busy}>编辑</Button>
+                                  <Button size="sm" variant="ghost" onClick={() => removeEntity('timeline', item.id, item.label)} disabled={busy}>删除</Button>
+                                </div>
                               </td>
                             </tr>
                           ))}

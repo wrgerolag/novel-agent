@@ -2,7 +2,7 @@
  * UI 的页内路由（hash 路由，不引第三方 router）。
  *
  * 8 个演示页 + `works/new`（5 步向导）+ `works/:id/import` + `import`（旧稿导入）
- * + `refs`（参考书总览）+ `components/<slug>`（12 个组件示例）。
+ * + `refs`（参考书总览）+ `components/<slug>`（13 个组件示例）。
  */
 'use strict';
 
@@ -25,7 +25,8 @@ export const NAV_PAGES: readonly NavPage[] = [
   { id: 'stats', label: '统计', icon: '计' },
   { id: 'transfer', label: '导入导出', icon: '传' },
   { id: 'settings', label: '设置', icon: '设' },
-  { id: 'components', label: '组件库', icon: '件' },
+  // 组件库（#/components）不再占主导航：开发演示页让出竖向空间（B1），
+  // 路由保留，入口在「设置 → 组件库」。
 ];
 
 export interface AppRoute {
@@ -51,6 +52,7 @@ export function titleFor(route: AppRoute): string {
   if (route.page === 'works' && route.segments[1] === 'outline') return '大纲';
   if (route.page === 'works' && route.segments[1] === 'workspace') return '工作台';
   if (route.page === 'works' && route.segments[1] === 'read') return '通读';
+  if (route.page === 'works' && route.segments[1] === 'extend') return '续写与仿写';
   if (route.page === 'import') return '导入旧稿';
   if (route.page === 'components' && route.segments[0] !== undefined) {
     const name = COMPONENT_NAMES.find((item) => componentSlug(item) === route.segments[0]);

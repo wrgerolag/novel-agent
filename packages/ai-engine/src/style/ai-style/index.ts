@@ -22,6 +22,8 @@ export type { AiStyleCalibrateOptions } from './calibrate';
 export { scoreAiStyleSamples } from './evaluate';
 export type { AiStyleScoreInput } from './evaluate';
 export { AI_STYLE_LEXICON } from './lexicon';
+export { quickStyleSignals, SHORT_SENTENCE_CHARS, SAME_LEN_BAND } from './quick-diagnostics';
+export type { QuickStyleSignals } from './quick-diagnostics';
 export {
   AI_STYLE_BAND_VERSION,
   AI_STYLE_CALIBRATION_VERSION,

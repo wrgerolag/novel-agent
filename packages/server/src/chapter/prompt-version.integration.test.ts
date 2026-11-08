@@ -19,6 +19,12 @@ import {
   type FailoverCandidate,
 } from '@novel/ai-engine';
 import {
+  L4_FUSION_PLAN_TEMPLATE_V1,
+  L4_SEQUEL_RECAP_TEMPLATE_V1,
+  L4_SEQUEL_SUMMARY_TEMPLATE_V1,
+  L4_SEQUEL_THREADS_TEMPLATE_V1,
+} from '@novel/prompt-kit';
+import {
   createAuthoringStore,
   createChapterStore,
   createPromptStore,
@@ -153,7 +159,12 @@ afterAll(async () => {
 describe('S2-AI-02 提示词版本库', () => {
   it('内置模板已播种：七层主模板 + L4 的任务模板（章纲/候选/修订/展开/续写/三种局部建议）', async () => {
     const view = (await runtime.listPrompts(workId)) as {
-      items: { key: string; layer: string; currentVersion: { versionNo: number } | null; versions: unknown[] }[];
+      items: {
+        key: string;
+        layer: string;
+        currentVersion: { versionNo: number; content?: string } | null;
+        versions: unknown[];
+      }[];
     };
     const keys = view.items.map((item) => item.key).sort();
     expect(keys).toEqual([
@@ -162,10 +173,14 @@ describe('S2-AI-02 提示词版本库', () => {
       'L3.samples',
       'L4.chapter_draft',
       'L4.continuation',
+      'L4.fusion_plan',
       'L4.outline',
       'L4.outline_candidates',
       'L4.outline_expand',
       'L4.outline_refine',
+      'L4.sequel_recap',
+      'L4.sequel_summary',
+      'L4.sequel_threads',
       'L4.suggest_add_action',
       'L4.suggest_next_beats',
       'L4.suggest_rewrite_dialogue',
@@ -173,9 +188,51 @@ describe('S2-AI-02 提示词版本库', () => {
       'L6.detection',
       'L7.eval',
     ]);
+    // 0047 播种的四条（续写三条 + 仿写一条）：库里的正文必须与内置常量**逐字一致**，
+    // 否则"库优先、常量兜底"两条路径会跑出两套提示词，A/B 与回滚都失去意义。
+    const seeded: Readonly<Record<string, string>> = {
+      'L4.sequel_summary': L4_SEQUEL_SUMMARY_TEMPLATE_V1,
+      'L4.sequel_threads': L4_SEQUEL_THREADS_TEMPLATE_V1,
+      'L4.sequel_recap': L4_SEQUEL_RECAP_TEMPLATE_V1,
+      'L4.fusion_plan': L4_FUSION_PLAN_TEMPLATE_V1,
+    };
+    for (const [key, content] of Object.entries(seeded)) {
+      const item = view.items.find((entry) => entry.key === key);
+      expect(item?.currentVersion?.versionNo, `${key} 首播种应为 v1`).toBe(1);
+      expect(item?.currentVersion?.content, `${key} 与内置常量逐字一致`).toBe(content);
+    }
     for (const item of view.items) {
-      expect(item.currentVersion?.versionNo).toBe(1);
+      expect(item.currentVersion, `${item.key} 必须有生效版本`).not.toBeNull();
       expect(item.versions.length).toBeGreaterThanOrEqual(1);
+    }
+    // 四个大纲模板：0039 补「一律简体中文 + 单章 4000 字」、0040 去公式化 → v3；
+    // 0041 补 L0 字段形状 → 三条升 v4（展开模板不写 L0 payload，仍 v3）；
+    // 0042 把 L0 的字段清单换成 JSON 骨架（本地小模型稳定漏 pacing/lengthTarget）→ 候选/修订升 v5。
+    // 只新增版本不删历史，所以这里钉当前版本号与当前内容。
+    const outlineVersions: Readonly<Record<string, number>> = {
+      'L4.outline': 4,
+      'L4.outline_candidates': 5,
+      'L4.outline_refine': 5,
+      'L4.outline_expand': 3,
+    };
+    for (const [key, expectedVersion] of Object.entries(outlineVersions)) {
+      const item = view.items.find((entry) => entry.key === key);
+      expect(item?.currentVersion?.versionNo, `${key} 当前应为 v${String(expectedVersion)}`).toBe(expectedVersion);
+      expect(item?.currentVersion?.content).toContain('简体中文');
+      expect(item?.currentVersion?.content).toContain('4000');
+    }
+    // 0040 去套路化：续写与下文走向建议各升一版。
+    for (const key of ['L4.continuation', 'L4.suggest_next_beats']) {
+      const item = view.items.find((entry) => entry.key === key);
+      expect(item?.currentVersion?.versionNo, `${key} 0040 后应为 v2`).toBe(2);
+    }
+    // L2 文风另有 0043 的正向句长锚（0040 只删了「短句为主」、没补正向落点）→ v3。
+    const l2 = view.items.find((entry) => entry.key === 'L2.style');
+    expect(l2?.currentVersion?.versionNo, 'L2.style 0043 后应为 v3').toBe(3);
+    expect(l2?.currentVersion?.content).toContain('句长随场景走');
+    for (const key of ['L1.system', 'L4.chapter_draft']) {
+      const item = view.items.find((entry) => entry.key === key);
+      expect(item?.currentVersion?.versionNo, `${key} 未受 0039/0040 影响，仍是 v1`).toBe(1);
     }
   });
 

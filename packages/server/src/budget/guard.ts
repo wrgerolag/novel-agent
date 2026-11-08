@@ -111,7 +111,7 @@ export function createBudgetGuard(options: BudgetGuardOptions): BudgetGuard {
         action: state.action,
         ...(input?.unitLabel === undefined ? {} : { unit: input.unitLabel }),
         nextAction: '提高预算或把超限动作改为「仅告警」后继续',
-        actionUrl: '/settings/budget',
+        actionUrl: '/settings/params',
       },
     );
   }

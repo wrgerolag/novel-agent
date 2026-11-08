@@ -379,15 +379,7 @@ async function main(): Promise<void> {
       wordsTotal += seed.body.length;
     }
 
-    // 作品级缓存列在 UI 列表/统计里被读取，fixture 直接落库后需重算。
-    await pool.query(
-      `UPDATE works
-          SET word_count_cached = COALESCE((SELECT SUM(word_count) FROM chapters WHERE work_id = $1 AND deleted_at IS NULL), 0),
-              chapter_count_cached = (SELECT COUNT(*) FROM chapters WHERE work_id = $1 AND deleted_at IS NULL),
-              updated_at = now()
-        WHERE id = $1`,
-      [workId],
-    );
+    // 字数/章数由存储层现算（迁移 0050 删了 works 上的缓存列），造数据不需要再回填。
 
     // ── 设定圣经（含伏笔）───────────────────────────────────────────────
     const bible = await pool.query<{ id: string }>(
@@ -450,12 +442,13 @@ async function main(): Promise<void> {
 
     await repos.tasks.complete(task.id).catch(() => undefined);
 
-    const summary = await pool.query<{ word_count_cached: number; chapter_count_cached: number }>(
-      'SELECT word_count_cached, chapter_count_cached FROM works WHERE id = $1',
+    const summary = await pool.query<{ chapter_count: number; word_count: number }>(
+      `SELECT count(*)::int AS chapter_count, coalesce(sum(word_count), 0)::int AS word_count
+         FROM chapters WHERE work_id = $1 AND deleted_at IS NULL`,
       [workId],
     );
     console.log(
-      `完成：新增 ${String(chaptersCreated)} 章 / 约 ${String(wordsTotal)} 字（本次写入）；作品现共 ${String(summary.rows[0]?.chapter_count_cached ?? 0)} 章 / ${String(summary.rows[0]?.word_count_cached ?? 0)} 字；新增素材 ${String(materialsCreated)} 条`,
+      `完成：新增 ${String(chaptersCreated)} 章 / 约 ${String(wordsTotal)} 字（本次写入）；作品现共 ${String(summary.rows[0]?.chapter_count ?? 0)} 章 / ${String(summary.rows[0]?.word_count ?? 0)} 字；新增素材 ${String(materialsCreated)} 条`,
     );
     console.log(`work_id=${workId}`);
   } finally {

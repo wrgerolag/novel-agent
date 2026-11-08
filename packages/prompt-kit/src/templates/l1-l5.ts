@@ -22,15 +22,15 @@ export const L1_SYSTEM_TEMPLATE = `你是{{genre}}题材小说的主笔，以{{p
 1. 只写当前章节，正文中不出现解释性旁白（如“以下是本章”）。
 2. 严格遵守设定圣经、已确认大纲与当前章纲，不擅自改变世界规则与人物既定事实。
 3. 可以借鉴参考书的风格与结构，不整段照搬原句。
-4. 用具体动作、感官与场景推进叙事，避免抽象总结和直接说教。
-5. 章末停在有张力的位置，不用总结句收尾。`;
+4. 叙事落在具体的场景、动作与可感的细节上，写清人物在当下处境里想要什么、做了什么；避免抽象总结和直接说教。
+5. 章末的收法由本章内容决定——悬而未决、情绪余韵、代价落地或关系变化都可以，不用总结句收尾。`;
 
 export const L2_STYLE_TEMPLATE = `写作风格（同一作品内稳定）：
 - 平均句长 {{avgSentenceLen}} 字；句长变异系数不低于 {{sentenceCv}}。
 - 对话占比 {{dialogueRatio}}；比喻密度 {{metaphorDensity}}。
 - 成语密度 {{idiomDensity}}；叙事视角 {{pov}}。
 - 段落节奏：{{paragraphRhythm}}。
-只执行以上可量化特征，不追加额外文风说明。`;
+以上量化特征是整体校准参考，用来把握倾向即可，不逐句凑指标，不追加额外文风说明。`;
 
 export const L3_SAMPLE_TEMPLATE = `以下样本只用于语感与节奏参考，不照搬其中的情节、人物或原句：
 {{samples}}`;
@@ -39,7 +39,7 @@ export const L4_CHAPTER_TEMPLATE = `任务：写{{chapterTitle}}（第{{chapterN
 本章核心事件：{{coreEvent}}
 出场人物：{{characters}}
 信息增量：{{infoGain}}
-章末悬念：{{hook}}
+章末收束：{{hook}}
 {{structureInstruction}}
 只输出章节正文，不写标题、注释或创作说明。`;
 
@@ -54,12 +54,16 @@ export type L4TaskKind =
   | 'polish'
   | 'import_check'
   | 'memory_extract'
-  | 'fullbook_audit';
+  | 'fullbook_audit'
+  | 'sequel_summary'
+  | 'sequel_threads'
+  | 'sequel_recap'
+  | 'fusion_plan';
 
 /**
  * 批次 3.2：章纲 v2（七字段，新增 `function` 章功能）。
  *
- * 与 `0018_prompt_layers_v2.sql` 播种到模板库 `L4.outline` 的内容**逐字一致**——
+ * 与 `0040_prompt_de_cliche.sql` 播种到模板库 `L4.outline` 的内容**逐字一致**——
  * 数据库模板优先，这里的常量只作模板库缺失时的兜底。
  */
 export const L4_OUTLINE_TEMPLATE_V2 = `任务：为作品《{{workTitle}}》生成 {{level}} 级大纲的章纲。
@@ -68,11 +72,12 @@ export const L4_OUTLINE_TEMPLATE_V2 = `任务：为作品《{{workTitle}}》生�
 - title：章名
 - events：核心事件（数组，按发生顺序）
 - infoGain：本章读者新获得的信息（一句话，写「知道了什么」，不写「发生了什么」）
-- hook：章末钩（一句话，必须是未解答的问题或刚出现的威胁）
-- function：本章在结构里的功能，建议值：过渡/蓄势/爆发/揭示/回收（可用更准确的词）
-- wordTarget：目标字数（整数）
-若 {{level}} 为 L0，payload 还必须含 genre/theme/centralConflict/ending/pov/pacing/lengthTarget/mainCharacters/worldHook/sellingPoint。
+- hook：章末收束（一句话，写出本章结束时停留的位置——未解的疑问、刚出现的变化、一个决定或情绪余韵均可，不用总结句）
+- function：用一两个词概括本章对主线的实际作用，按本章内容选词，不套固定节拍
+- wordTarget：目标字数（整数），本项目单章统一 4000 字，固定填 4000
+若 {{level}} 为 L0，payload 还必须含 genre/theme/centralConflict/ending/pov/pacing/lengthTarget/mainCharacters/worldHook/sellingPoint（lengthTarget 写全书总字数；mainCharacters 为 {"name","role","description"} 数组）。
 上一章末尾：{{previousHook}}
+全部字段一律用简体中文书写（本项目只做中文写作）：章名、事件、信息增量、钩子、章功能都不得写成英文，专有名词没有中文通行写法时用中文表述。
 只输出 JSON：{"payload":{...},"chapters":[...]}，不写正文。`;
 
 /**
@@ -98,9 +103,12 @@ export const L4_OUTLINE_CANDIDATES_TEMPLATE_V1 = `任务：为作品《{{workTit
 
 输出要求：
 - 只输出 JSON：{"payload":{...},"chapters":[...]}，不写解释或 Markdown 围栏。
-- L0：payload 必须含 genre/theme/centralConflict/ending/pov/pacing/lengthTarget/mainCharacters/worldHook/sellingPoint；chapters 输出 []。
+- 全部字段一律用简体中文书写（本项目只做中文写作）：书名、章名、卷名、事件、信息增量、钩子、章功能都不得写成英文，专有名词没有中文通行写法时用中文表述。
+- L0：payload 必须含以下十个字段，一个都不能少，chapters 输出 []。输出形状照抄（值换成你的内容）：
+  {"payload":{"genre":"","theme":"","centralConflict":"","ending":"","pov":"","pacing":"","lengthTarget":"","mainCharacters":[{"name":"","role":"","description":""}],"worldHook":"","sellingPoint":""},"chapters":[]}
+  lengthTarget 写全书总字数（如「100–150 万字」），不是单章字数；mainCharacters 至少两人；除 mainCharacters 外每个字段都写一段中文。
 - L1：payload 必须含 volumes（数组，每卷含 no/title/coreEvent/chapterFrom/chapterTo/goal）；chapters 输出 []。
-- L2（仅当层级为 L2 时执行本行）：chapters 输出 {{chapterCount}} 章，每章含 chapterNo/title/events/infoGain/hook/function/wordTarget；payload 输出 {}。
+- L2（仅当层级为 L2 时执行本行）：chapters 输出 {{chapterCount}} 章，每章含 chapterNo/title/events/infoGain/hook/function/wordTarget（hook 写本章结束时停留的位置，未解疑问、新变化、决定或情绪余韵均可）；wordTarget 固定填 4000（本项目单章统一 4000 字）；payload 输出 {}。
 - 人物与专名必须属于本作品；本候选的结构差异：{{angleDirective}}`;
 
 /**
@@ -125,10 +133,11 @@ export const L4_OUTLINE_REFINE_TEMPLATE_V1 = `任务：修改并细化作品《{
 
 输出要求：
 - 只输出 JSON：{"payload":{...},"chapters":[...],"warnings":["..."]}，不写解释或 Markdown 围栏。
-- 保持 {{level}} 级 schema：L0 十字段；L1 volumes（每卷含 no/title/coreEvent/chapterFrom/chapterTo/goal）；L2 chapters（含 chapterNo/title/events/infoGain/hook/function/wordTarget）。
+- 全部字段一律用简体中文书写（本项目只做中文写作）：书名、章名、卷名、事件、信息增量、钩子、章功能都不得写成英文，专有名词没有中文通行写法时用中文表述。
+- 保持 {{level}} 级 schema：L0 必须十个字段齐全（形状：{"payload":{"genre":"","theme":"","centralConflict":"","ending":"","pov":"","pacing":"","lengthTarget":"","mainCharacters":[{"name":"","role":"","description":""}],"worldHook":"","sellingPoint":""},"chapters":[]}，lengthTarget 为全书总字数）；L1 volumes（每卷含 no/title/coreEvent/chapterFrom/chapterTo/goal）；L2 chapters（含 chapterNo/title/events/infoGain/hook/function/wordTarget，其中 wordTarget 固定填 4000，本项目单章统一 4000 字）。
 - 输出必须是完整大纲，不是 diff；未要求改变的内容保持原样。
 - 不得擅自新增主要人物、改变结局方向或删除既有伏笔；确实需要时写入 warnings。
-- 只补全模式只填缺失/空字段；按建议修改模式做最小改动；修改并细化模式在建议范围内补足可执行细节。`;
+- 只补全模式只填缺失/空字段；按建议修改模式做最小改动；修改并细化模式在建议范围内补足因果与可执行细节，细化不是堆反转或堆事件。`;
 
 /**
  * 大纲展开模板（v1）：把已确认的 L0 展开为 L1、L1 展开为 L2；输出完整目标层级 JSON。
@@ -148,21 +157,119 @@ export const L4_OUTLINE_EXPAND_TEMPLATE_V1 = `任务：把作品《{{workTitle}}
 
 输出要求：
 - 只输出 JSON：{"payload":{...},"chapters":[...],"warnings":["..."]}，不写解释或 Markdown 围栏。
+- 全部字段一律用简体中文书写（本项目只做中文写作）：书名、章名、卷名、事件、信息增量、钩子、章功能都不得写成英文，专有名词没有中文通行写法时用中文表述。
 - 若 targetLevel 为 L1：payload 必须含 volumes（数组，每卷含 no/title/coreEvent/chapterFrom/chapterTo/goal）；chapters 输出 []。
-- 若 targetLevel 为 L2：chapters 输出 {{chapterCount}} 章，每章含 chapterNo/title/events/infoGain/hook/function/wordTarget；payload 输出 {}。
+- 若 targetLevel 为 L2：chapters 输出 {{chapterCount}} 章，每章含 chapterNo/title/events/infoGain/hook/function/wordTarget；wordTarget 固定填 4000（本项目单章统一 4000 字）；payload 输出 {}。
+- 展开时各章的场景、功能与目标要有差异，不连续重复同类场景或同一功能。
 - 不得新增主要人物、改变结局方向或删除上级已有关键事件/伏笔；确实需要时写入 warnings。
 - 输出必须是完整目标层级大纲，不是 diff。`;
 
 /**
+ * 续写·逐章梗概（v1）：一章压成一段话，作为线索判定与前情账本的输入。
+ *
+ * 为什么不复用档案抽取的那条提示词：档案抽取每章要产人物/关系/世界规则/文风的完整 JSON
+ * （本机实测 33.5 秒/章），而续写分析要的只是一句"这章发生了什么"。
+ * 用短提示词单跑一遍，成本是抽取的零头，还把 `chapter_summaries` 这张
+ * 「有表有读、全仓无写」的空段位第一次填上（生成期的「前情摘要」段一直在读它）。
+ */
+export const L4_SEQUEL_SUMMARY_TEMPLATE_V1 = `任务：把这一章正文压成一段剧情梗概，供后续续写判断"哪些坑还没填"。
+作品：《{{workTitle}}》第{{chapterNo}}章{{chapterTitle}}
+正文：
+{{body}}
+
+要求：
+- 不超过 {{maxChars}} 字，一段话，不分点、不加小标题；
+- 只写**发生了什么**（谁做了什么、局面变成什么样、留下了什么没解释），不写评价、不写感受、不替作者补充；
+- 人物用正文里出现的名字，不要改成"主角/她/他"；
+- 简体中文，只输出梗概正文本身，不要前后缀、不要 Markdown。`;
+
+/**
+ * 续写·未回收线索（v1）：从逐章梗概里找"埋了没还"的坑。
+ *
+ * 为什么按梗概批处理而不是逐章：单章看只能看到章末钩子，看不出"第三章提的东西
+ * 到第三十章仍没交代"——线索的定义本身就是跨章的。梗概已由档案抽取逐章落库
+ * （`ref_chapters.summary` / 作品自有章的摘要），这里只是给它加一个消费者。
+ */
+export const L4_SEQUEL_THREADS_TEMPLATE_V1 = `任务：从下面这段连续章节的梗概里，找出原作者**埋下但没有回收**的线索（悬念、未解释的设定、承诺过却没兑现的转折）。
+作品：《{{workTitle}}》（前 {{existingChapterCount}} 章是已完成的正文，本次只看第 {{rangeFrom}}–{{rangeTo}} 章）
+逐章梗概：
+{{summaries}}
+
+判定口径必须照此，不要把每章的小钩子都当线索：
+- 算线索：提出了却没交代的问题、出现后再没解释的人物/物件/规则、明确承诺"之后会……"的转折、埋了但没人认领的身份；
+- 不算线索：纯氛围描写、本段内已经解决的小悬念、章末的自然停留点；
+- 每条线索写一句中文短句（不超过 40 字），「setChapterNo」必须是它被埋下的那一章，且落在本段范围内。
+
+只输出 JSON：{"threads":[{"label":"","setChapterNo":0,"note":""}]}，不写解释或 Markdown 围栏。
+这一段确实没有未回收线索时输出 {"threads":[]}，不要为了凑数编。`;
+
+/**
+ * 续写·前情账本（v1）：只记既成事实，供章号偏移与"不许推翻原文"用。
+ *
+ * `previousRecap` 让它可以增量跑：一本 200 章的书不可能一次读完，
+ * 分批跑而不带上一批的账本，产出的就是"每批各自理解全书"。
+ */
+export const L4_SEQUEL_RECAP_TEMPLATE_V1 = `任务：把已完成正文压成续写要用的**前情账本**——只记既成事实，不评价、不预测、不替作者补写。
+作品：《{{workTitle}}》（共 {{existingChapterCount}} 章，本次第 {{rangeFrom}}–{{rangeTo}} 章）
+逐章梗概：
+{{summaries}}
+
+已有账本（为空则从零开始；不为空时在此基础上增量更新，**不得推翻已记录的事实**）：
+{{previousRecap}}
+
+只输出 JSON：
+{"summary":"到本段为止的一段中文概述（不超过 400 字）",
+ "facts":["不可推翻的既成事实，逐条，每条开头带出处章号，如「第12章：……」"],
+ "characters":[{"name":"","role":"","state":"此刻的状态：在哪、和谁在一起、已经知道什么","lastChapterNo":0}],
+ "openQuestions":["到本段结束时仍未解释的问题"]}
+要求：全部简体中文；「state」写"此刻怎样"而不是"曾经怎样"；同一个人物只保留最后一次状态；「facts」只收会影响后续剧情的硬事实（生死、身份、立过的誓、已揭的底牌）。`;
+
+/**
+ * 仿写·融合方案（v1）：把"哪本书供哪一维"从检索的隐式结果变成作者可选的方案。
+ *
+ * 一次调用产一份方案，由上层按取向各调一次（与大纲候选同一手法），
+ * 取向写在指令里而不是让模型自由发挥——自由发挥的三案通常长得一模一样。
+ */
+export const L4_FUSION_PLAN_TEMPLATE_V1 = `任务：为作品《{{workTitle}}》出一份多本参考书的融合方案（第 {{planNo}}/{{planCount}} 份，取向固定为：{{orientationLabel}}）。
+用户创作提示词（最高优先级）：
+{{userBrief}}
+
+参与融合的参考书（含各自的 id，「refId」必须原样照抄）：
+{{referenceCatalog}}
+
+参考书档案（结构、人物功能、世界规则、文风特征）：
+{{referenceDigest}}
+
+参考书片段（只作结构与氛围参考，不得整段复写）：
+{{referenceExcerpts}}
+
+本方案的取向（不得改成别的取向）：{{orientationDirective}}
+
+只输出 JSON：
+{"orientation":"{{orientation}}","name":"一句话方案名","oneLiner":"借什么、换成什么、写给谁看（不超过 120 字）",
+ "roles":[{"refId":"","refTitle":"","role":"style|structure|world|character|tone|avoid","weight":0}],
+ "keep":["要借鉴的**维度**，例如「三卷式递进揭露」「第一人称不可靠叙述」——不写具体情节"],
+ "avoid":["必须避开的原书标志：专名、标志性桥段、口头禅句式"],
+ "transplant":{"genre":"","worldRules":[""],"characterFunctions":[""]},
+ "readerPromise":"读者读完前三章得到的承诺",
+ "differentiators":["与原书拉开差异的做法"],
+ "recommendedStrength":"light|medium|heavy",
+ "riskNotes":["这条方案最容易写歪的地方"]}
+硬性要求：
+- 「roles」必须覆盖上面列出的每一本书，且整份方案**只能有一本** role 为 style；
+- 「weight」是 0–100 的整数，主导那本必须最高；
+- 「keep」只写可迁移的维度，不得复述原书情节；全部简体中文。`;
+
+/**
  * 批次 3.3：续写 v2——不再只喂 `tail`，而是「前情摘要 + 这场戏要改变什么 + 下一拍 + 尾巴」。
- * 与 `0018_prompt_layers_v2.sql` 的 `L4.continuation` 逐字一致。
+ * 与 `0040_prompt_de_cliche.sql` 的 `L4.continuation` 逐字一致。
  */
 export const L4_CONTINUATION_TEMPLATE_V2 = `任务：接着现有正文往下写 {{wordTarget}} 字，不重述前文。
 前情摘要：{{summary}}
 这场戏要改变什么：{{sceneChange}}
 下一拍要求：{{nextBeat}}
 已有正文结尾：{{tail}}
-要求：从结尾处无缝接续；人物、时间线、文风与上文一致；只写续写正文，不写标题或创作说明。`;
+要求：从结尾处无缝接续；人物、时间线、文风与上文一致；顺着上文当下的势头写，冲突升级要有因果，不硬补动作；只写续写正文，不写标题或创作说明。`;
 
 /** 批次 5：局部建议的三种模式。模板库 key：`L4.suggest_*`，输出统一是 JSON `{"items":[...]}`。 */
 export type SuggestMode = 'next_beats' | 'rewrite_dialogue' | 'add_action';
@@ -170,7 +277,7 @@ export type SuggestMode = 'next_beats' | 'rewrite_dialogue' | 'add_action';
 export const L4_SUGGEST_TEMPLATES: Readonly<Record<SuggestMode, { readonly key: string; readonly content: string }>> = {
   next_beats: {
     key: 'L4.suggest_next_beats',
-    content: `任务：为下面这段正文想 3 个**不同的**下文走向，每个一句话，必须是一个具体事件，不写气氛描写。
+    content: `任务：为下面这段正文想 3 个**不同的**下文走向，每个一句话，必须是一个具体事件；三个走向要有不同的因果或代价，不是同一件事的三种说法，不写气氛描写。
 上文：{{context}}
 当前片段：{{selection}}
 只输出 JSON：{"items":["走向1","走向2","走向3"]}，不写正文，不解释。`,
@@ -184,7 +291,7 @@ export const L4_SUGGEST_TEMPLATES: Readonly<Record<SuggestMode, { readonly key: 
   },
   add_action: {
     key: 'L4.suggest_add_action',
-    content: `任务：给下面这句台词补一个具体动作（手、眼、身体），不改台词本身。
+    content: `任务：给下面这句台词补一个贴合当下情境的具体动作，动作要能带出人物此刻的状态，不改台词本身。
 上文：{{context}}
 原句：{{selection}}
 只输出 JSON：{"items":["带动作的版本1","带动作的版本2"]}。`,
@@ -233,6 +340,34 @@ export const BUILT_IN_L4_TASK_TEMPLATES: Readonly<Record<L4TaskKind, L4TaskTempl
     taskKind: 'outline_expand',
     versionId: 'builtin-l4-outline-expand-v1',
     content: L4_OUTLINE_EXPAND_TEMPLATE_V1,
+    cacheable: false,
+    jsonSchemaBound: false,
+  },
+  sequel_summary: {
+    taskKind: 'sequel_summary',
+    versionId: 'builtin-l4-sequel-summary-v1',
+    content: L4_SEQUEL_SUMMARY_TEMPLATE_V1,
+    cacheable: false,
+    jsonSchemaBound: false,
+  },
+  sequel_threads: {
+    taskKind: 'sequel_threads',
+    versionId: 'builtin-l4-sequel-threads-v1',
+    content: L4_SEQUEL_THREADS_TEMPLATE_V1,
+    cacheable: false,
+    jsonSchemaBound: false,
+  },
+  sequel_recap: {
+    taskKind: 'sequel_recap',
+    versionId: 'builtin-l4-sequel-recap-v1',
+    content: L4_SEQUEL_RECAP_TEMPLATE_V1,
+    cacheable: false,
+    jsonSchemaBound: false,
+  },
+  fusion_plan: {
+    taskKind: 'fusion_plan',
+    versionId: 'builtin-l4-fusion-plan-v1',
+    content: L4_FUSION_PLAN_TEMPLATE_V1,
     cacheable: false,
     jsonSchemaBound: false,
   },

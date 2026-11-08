@@ -8,7 +8,7 @@
  */
 import { useCallback, useEffect, useState, type ReactElement } from 'react';
 import type { DesktopCloseAction, DesktopInfo } from '@novel/shared-types';
-import { Button, Chip } from '../components';
+import { Button, Badge } from '../components';
 import { desktopShell, type DesktopShell } from '../lib/desktop-shell';
 
 const SOURCE_LABEL: Record<DesktopInfo['databaseSource'], string> = {
@@ -162,10 +162,10 @@ export function DesktopSettingsPanel(): ReactElement | null {
   return (
     <div className="stack">
       <div className="row">
-        <Chip tone={info?.databaseSource === 'external' ? 'green' : 'amber'}>{SOURCE_LABEL[info?.databaseSource ?? 'undecided']}</Chip>
-        <Chip tone={info?.backendRunning === true ? 'green' : 'amber'}>
+        <Badge tone={info?.databaseSource === 'external' ? 'green' : 'amber'}>{SOURCE_LABEL[info?.databaseSource ?? 'undecided']}</Badge>
+        <Badge tone={info?.backendRunning === true ? 'green' : 'amber'}>
           {info?.backendRunning === true ? '本地服务运行中' : '本地服务已停止'}
-        </Chip>
+        </Badge>
       </div>
       {info === null ? (
         <p className="muted">读不到桌面壳状态（preload 与页面版本不同步时会这样）。重启应用可恢复。</p>

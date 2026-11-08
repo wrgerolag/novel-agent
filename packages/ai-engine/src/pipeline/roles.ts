@@ -35,6 +35,25 @@ export function checkRoleCapabilities(role: PipelineRole, input: RoleCapabilityI
   return { ok: missing.length === 0, missing };
 }
 
+/**
+ * 角色没显式绑定模型时，从该任务类型的路由候选里挑第一个**能力位齐全**的（PRD FR-22 自动触发）。
+ *
+ * 不按能力位挑就会这样：记忆官缺 `file_reference` 读不到全书、巡检官缺 `json_schema`
+ * 产不出结构化 issues——每次都在后台失败降级，作者却以为「自动巡检过了」。
+ * 宁可不跑，也不跑一次假的动作；返回 null 时调用方按「未配置」静默跳过。
+ */
+export function pickCapableRoleModel<T extends { readonly capabilities?: Record<string, unknown> | null }>(
+  candidates: readonly T[],
+  role: PipelineRole,
+): T | null {
+  const required = REQUIRED_CAPABILITIES[role];
+  for (const candidate of candidates) {
+    const capabilities = candidate.capabilities ?? null;
+    if (required.every((name) => capabilityEnabled(capabilities, name))) return candidate;
+  }
+  return null;
+}
+
 export interface PipelineRolesInput {
   readonly memory?: RoleCapabilityInput | null;
   readonly writer?: RoleCapabilityInput | null;

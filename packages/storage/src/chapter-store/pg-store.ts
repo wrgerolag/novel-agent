@@ -24,6 +24,8 @@ import type {
   ChapterVersionBodyRecord,
   ConsistencyIssueRecord,
   ConstraintBundleRecord,
+  ChapterBatchUnit,
+  CreateChapterBatchResult,
   CreateChapterGenerationResult,
   CreateChapterInput,
   GenerationDetailRecord,
@@ -479,6 +481,8 @@ interface TaskRow extends Record<string, unknown> {
   payload_json?: Record<string, unknown> | null;
   id: string;
   work_id: string;
+  /** `listTasks` 联查的作品标题；其它查询不带这一列。 */
+  work_title?: string | null;
   type: string;
   status: string;
   autonomy_mode: string | null;
@@ -502,6 +506,8 @@ const TASK_COLUMNS =
 const toTask = (row: TaskRow): TaskSummaryRecord => ({
   id: row.id,
   workId: row.work_id,
+  // 只有 listTasks 会联查这一列：缺省时按 null 返回，不编造标题
+  workTitle: row.work_title ?? null,
   type: row.type,
   status: row.status,
   autonomyMode: row.autonomy_mode,
@@ -595,7 +601,14 @@ async function readTaskDetail(q: Queryable, id: string): Promise<TaskDetailRecor
   };
 }
 
-/** 标记 > chapterNo 的有正文章节为 stale（返回完整受影响清单，重复调用结果一致）。 */
+/**
+ * 标记 > chapterNo 的有正文章节为 stale（返回完整受影响清单，重复调用结果一致）。
+ *
+ * 外部落地稿（`chapter_versions.origin='import'`，含 FR-12 导入旧稿与续写桥接落地的正文）
+ * 一律排除：stale 的语义是「前文改了，由它派生出来的后文要重看」，
+ * 而落地稿是**既成事实**，不是派生产物。不排除的后果是续写作品里改一句原文第 8 章，
+ * 9–46 章整片被标脏、工作台催作者重写别人写的书。
+ */
 async function markStale(
   q: Queryable,
   workId: string,
@@ -607,12 +620,49 @@ async function markStale(
         SET stale_at = COALESCE(stale_at, now()), stale_reason = $3, updated_at = now()
       WHERE work_id = $1 AND chapter_no > $2 AND deleted_at IS NULL
         AND current_version_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM chapter_versions v
+           WHERE v.id = chapters.current_version_id AND v.origin = 'import'
+        )
       RETURNING id, chapter_no`,
     [workId, chapterNo, reason],
   );
   return result.rows
     .map((row) => ({ id: row.id, chapterNo: row.chapter_no }))
     .sort((a, b) => a.chapterNo - b.chapterNo);
+}
+
+/** 批量任务的幂等键存在 `tasks.payload_json` 里（不为此加列：一个键对应 N 条生成记录）。 */
+function batchDedupeKeyOf(payload: unknown): string | null {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return null;
+  const key = (payload as Record<string, unknown>).dedupeKey;
+  return typeof key === 'string' ? key : null;
+}
+
+/** 认回已有批次的每一章：幂等命中时要能立刻报进度，而不是让作者重发一遍。 */
+async function readBatchUnits(
+  q: Queryable,
+  taskId: string,
+): Promise<readonly ChapterBatchUnit[]> {
+  const result = await q.query<{
+    id: string;
+    chapter_id: string;
+    chapter_no: number;
+    base_version_id: string | null;
+  }>(
+    `SELECT g.id, g.chapter_id, c.chapter_no, g.base_version_id
+       FROM generations g JOIN chapters c ON c.id = g.chapter_id
+      WHERE g.task_id = $1 AND g.kind = 'chapter'
+      ORDER BY c.chapter_no`,
+    [taskId],
+  );
+  return result.rows.map((row) => ({
+    generationId: row.id,
+    chapterId: row.chapter_id,
+    chapterNo: row.chapter_no,
+    unitKey: `ch-${String(row.chapter_no)}`,
+    baseVersionId: row.base_version_id ?? null,
+  }));
 }
 
 export function createChapterStore(pool: Pool): ChapterStore {
@@ -901,6 +951,41 @@ export function createChapterStore(pool: Pool): ChapterStore {
           [chapterId, target],
         );
         return toChapter(updated.rows[0] as ChapterRow);
+      });
+    },
+
+    async adoptChapters(input) {
+      return inTransaction(pool, async (client) => {
+        const adopted: ChapterSummaryRecord[] = [];
+        const skipped: { id: string; chapterNo: number }[] = [];
+        for (const chapterId of input.chapterIds) {
+          const current = await client.query<ChapterRow>(
+            `SELECT ${CHAPTER_COLUMNS} FROM chapters
+              WHERE id = $1 AND work_id = $2 AND deleted_at IS NULL FOR UPDATE`,
+            [chapterId, input.workId],
+          );
+          const chapter = current.rows[0];
+          if (chapter === undefined) {
+            throw new StateConflictError('chapters', `章节 ${chapterId} 不存在或不属于本作品`);
+          }
+          const target = chapter.current_version_id;
+          if (target === null) {
+            throw new StateConflictError('chapters', `第 ${String(chapter.chapter_no)} 章还没有可采纳的版本`);
+          }
+          if (chapter.status === 'adopted' && chapter.adopted_version_id === target) {
+            skipped.push({ id: chapter.id, chapterNo: chapter.chapter_no });
+            continue;
+          }
+          const updated = await client.query<ChapterRow>(
+            `UPDATE chapters
+                SET status = 'adopted', adopted_version_id = $2, current_version_id = $2,
+                    row_version = row_version + 1, updated_at = now()
+              WHERE id = $1 RETURNING ${CHAPTER_COLUMNS}`,
+            [chapter.id, target],
+          );
+          adopted.push(toChapter(updated.rows[0] as ChapterRow));
+        }
+        return { adopted, skipped };
       });
     },
 
@@ -2232,6 +2317,206 @@ export function createChapterStore(pool: Pool): ChapterStore {
       }
     },
 
+    async createChapterBatchGeneration(input): Promise<CreateChapterBatchResult> {
+      return inTransaction(pool, async (client) => {
+        const activeBatch = await client.query<TaskRow>(
+          `SELECT ${TASK_COLUMNS} FROM tasks
+            WHERE work_id = $1 AND type = 'chapter_write_batch'
+              AND status IN ('queued', 'running', 'paused')
+            ORDER BY created_at LIMIT 1`,
+          [input.workId],
+        );
+        const running = activeBatch.rows[0];
+        if (running !== undefined) {
+          if (
+            input.dedupeKey !== undefined &&
+            input.dedupeKey !== null &&
+            batchDedupeKeyOf(running.payload_json) === input.dedupeKey
+          ) {
+            return {
+              taskId: running.id,
+              units: await readBatchUnits(client, running.id),
+              deduped: true,
+            };
+          }
+          throw new StateConflictError(
+            'tasks',
+            `本作品这一批还在跑（任务 ${running.id}）：等当前章写完可暂停，也可直接取消`,
+          );
+        }
+
+        const locked: { chapterId: string; chapterNo: number; baseVersionId: string | null }[] = [];
+        for (const chapterId of input.chapterIds) {
+          const chapterResult = await client.query<ChapterRow>(
+            `SELECT ${CHAPTER_COLUMNS} FROM chapters WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+            [chapterId],
+          );
+          const chapter = chapterResult.rows[0];
+          if (chapter === undefined || chapter.work_id !== input.workId) {
+            throw new StateConflictError('chapters', `章节 ${chapterId} 不存在或不属于作品 ${input.workId}`);
+          }
+          const active = await client.query<{ id: string }>(
+            `SELECT id FROM generations
+              WHERE chapter_id = $1 AND kind = 'chapter' AND status IN ('queued', 'running', 'paused')
+              LIMIT 1`,
+            [chapterId],
+          );
+          if (active.rows[0] !== undefined) {
+            throw new StateConflictError(
+              'generations',
+              `第 ${String(chapter.chapter_no)} 章已有活跃的正文生成，不能同时并入批量`,
+            );
+          }
+          locked.push({
+            chapterId,
+            chapterNo: chapter.chapter_no,
+            baseVersionId: chapter.current_version_id,
+          });
+        }
+
+        const taskResult = await client.query<TaskRow>(
+          `INSERT INTO tasks (work_id, type, status, total_units, autonomy_mode, payload_json)
+           VALUES ($1, 'chapter_write_batch', 'queued', $2, $3, $4::jsonb)
+           RETURNING ${TASK_COLUMNS}`,
+          [
+            input.workId,
+            locked.length,
+            input.autonomyMode ?? null,
+            JSON.stringify({
+              chapterNos: locked.map((row) => row.chapterNo),
+              ...(input.dedupeKey === undefined || input.dedupeKey === null
+                ? {}
+                : { dedupeKey: input.dedupeKey }),
+              // 巡检参数进 payload：续跑/巡检节奏不依赖内存闭包，重启后读任务记录也能还原。
+              ...(input.autoAudit === undefined ? {} : { autoAudit: input.autoAudit }),
+              ...(input.auditEvery === undefined ? {} : { auditEvery: input.auditEvery }),
+            }),
+          ],
+        );
+        const task = taskResult.rows[0] as TaskRow;
+        const units: ChapterBatchUnit[] = [];
+        for (const chapter of locked) {
+          const unitKey = `ch-${String(chapter.chapterNo)}`;
+          await client.query(
+            `INSERT INTO task_steps (task_id, unit_key, status) VALUES ($1, $2, 'pending')`,
+            [task.id, unitKey],
+          );
+          const generationResult = await client.query<{ id: string }>(
+            `INSERT INTO generations
+               (work_id, chapter_id, task_id, kind, role, mode, status, base_version_id, model_id)
+             VALUES ($1,$2,$3,'chapter','writer',$4,'queued',$5,$6)
+             RETURNING id`,
+            [
+              input.workId,
+              chapter.chapterId,
+              task.id,
+              input.mode ?? 'byok',
+              chapter.baseVersionId,
+              input.modelId ?? null,
+            ],
+          );
+          const generationId = generationResult.rows[0]?.id;
+          if (generationId === undefined) throw new StateConflictError('generations', '批量生成记录插入失败');
+          await client.query(
+            `UPDATE chapters SET status = 'generating', row_version = row_version + 1, updated_at = now()
+              WHERE id = $1`,
+            [chapter.chapterId],
+          );
+          units.push({
+            generationId,
+            chapterId: chapter.chapterId,
+            chapterNo: chapter.chapterNo,
+            unitKey,
+            baseVersionId: chapter.baseVersionId,
+          });
+        }
+        return { taskId: task.id, units, deduped: false };
+      });
+    },
+
+    async releaseBatchPendingUnits(taskId, reason) {
+      return inTransaction(pool, async (client) => {
+        const freed = await client.query<{ id: string }>(
+          `WITH freed AS (
+             UPDATE generations
+                SET status = CASE WHEN $2 = 'user_cancelled' THEN 'aborted' ELSE 'paused' END,
+                    abort_reason = CASE WHEN $2 = 'user_cancelled' THEN 'user_cancelled' ELSE abort_reason END,
+                    updated_at = now()
+              WHERE task_id = $1 AND kind = 'chapter' AND status = 'queued'
+              RETURNING chapter_id
+           )
+           UPDATE chapters c
+              SET status = CASE WHEN c.current_version_id IS NULL THEN 'planned' ELSE 'draft' END,
+                  row_version = row_version + 1, updated_at = now()
+             FROM freed
+            WHERE c.id = freed.chapter_id AND c.status = 'generating'
+           RETURNING c.id`,
+          [taskId, reason],
+        );
+        return freed.rows.length;
+      });
+    },
+
+    async inspectBatchChapters(workId, chapterNos) {
+      const result = await pool.query<{ chapter_id: string; chapter_no: number; has_outline: boolean; has_body: boolean }>(
+        `SELECT c.id AS chapter_id, c.chapter_no,
+                EXISTS (
+                  SELECT 1 FROM outline_chapters oc
+                    JOIN outlines o ON o.id = oc.outline_id
+                   WHERE o.work_id = c.work_id AND o.level = 'L2' AND o.status = 'confirmed'
+                     AND oc.chapter_no = c.chapter_no
+                ) AS has_outline,
+                (c.current_version_id IS NOT NULL) AS has_body
+           FROM chapters c
+          WHERE c.work_id = $1 AND c.deleted_at IS NULL AND c.chapter_no = ANY($2::int[])
+          ORDER BY c.chapter_no`,
+        [workId, chapterNos],
+      );
+      return result.rows.map((row) => ({
+        chapterId: row.chapter_id,
+        chapterNo: row.chapter_no,
+        hasOutline: row.has_outline,
+        hasBody: row.has_body,
+      }));
+    },
+
+    async cancelPausedBatchTasks(workId) {
+      return inTransaction(pool, async (client) => {
+        const result = await client.query<{ id: string }>(
+          `WITH targets AS (
+             SELECT t.id FROM tasks t
+              WHERE t.work_id = $1 AND t.type = 'chapter_write_batch' AND t.status = 'paused'
+                AND NOT EXISTS (
+                  SELECT 1 FROM generations g
+                   WHERE g.task_id = t.id AND g.status IN ('queued', 'running')
+                )
+             FOR UPDATE OF t
+           ), freed AS (
+             UPDATE generations g
+                SET status = 'aborted', abort_reason = 'batch_superseded', updated_at = now()
+               FROM targets
+              WHERE g.task_id = targets.id AND g.status = 'paused'
+              RETURNING g.chapter_id
+           ), reset AS (
+             UPDATE chapters c
+                SET status = CASE WHEN c.current_version_id IS NULL THEN 'planned' ELSE 'draft' END,
+                    row_version = row_version + 1, updated_at = now()
+               FROM freed
+              WHERE c.id = freed.chapter_id AND c.status = 'generating'
+              RETURNING c.id
+           )
+           UPDATE tasks t
+              SET status = 'cancelled', pause_requested = false, finished_at = now(),
+                  row_version = row_version + 1, updated_at = now()
+             FROM targets
+            WHERE t.id = targets.id
+            RETURNING t.id`,
+          [workId],
+        );
+        return result.rows.length;
+      });
+    },
+
     async markGenerationRunning(id) {
       await pool.query(
         `UPDATE generations SET status = 'running', updated_at = now()
@@ -2355,6 +2640,23 @@ export function createChapterStore(pool: Pool): ChapterStore {
       } satisfies GenerationDetailRecord;
     },
 
+    async latestChapterGeneration(chapterId) {
+      const result = await pool.query<GenerationRow>(
+        `SELECT id, work_id, chapter_id, task_id, kind, role, status, model_id, mode,
+                prompt_bundle_hash, cache_prefix_hash, constraint_bundle_hash, context_manifest_json,
+                prompt_versions_json,
+                tokens_in, tokens_out, cost_micro::text AS cost_micro, duration_ms, ttft_ms,
+                error_code, created_at, updated_at
+           FROM generations
+          WHERE chapter_id = $1 AND kind = 'chapter'
+          ORDER BY created_at DESC
+          LIMIT 1`,
+        [chapterId],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toGeneration(row);
+    },
+
     async resetChapterAfterGeneration(chapterId) {
       await pool.query(
         `UPDATE chapters SET status = 'draft', row_version = row_version + 1, updated_at = now()
@@ -2367,7 +2669,11 @@ export function createChapterStore(pool: Pool): ChapterStore {
       const limit = Math.min(Math.max(input.limit ?? 20, 1), 100);
       const cursor = decodeCursor(input.cursor);
       const result = await pool.query<TaskRow>(
-        `SELECT ${TASK_COLUMNS} FROM tasks
+        // work_title：任务中心默认跨作品列任务，卡片要能显示「这是哪本书的任务」。
+        // 用相关子查询而不是 JOIN，避免 works 侧同名行把任务行放大（tasks.work_id 有外键，恒一行）。
+        `SELECT ${TASK_COLUMNS},
+                (SELECT w.title FROM works w WHERE w.id = tasks.work_id) AS work_title
+          FROM tasks
           WHERE ($1::uuid IS NULL OR work_id = $1)
             AND ($2::text IS NULL OR status = $2)
             AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4::uuid))

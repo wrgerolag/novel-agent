@@ -256,7 +256,8 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     const body = bodyOf(request);
     const rowVersion = rowVersionOf(body);
     const patch: Record<string, unknown> = {};
-    for (const key of ['title', 'genre', 'targetLength', 'pov', 'status'] as const) {
+    // status 不在白名单里：作品状态只能由状态机（archive/restore/complete/reopen/确认档案/确认章纲）改
+    for (const key of ['title', 'genre', 'targetLength', 'pov'] as const) {
       const snake = key === 'targetLength' ? 'target_length' : key;
       if (body[key] !== undefined) patch[key] = body[key];
       else if (body[snake] !== undefined) patch[key] = body[snake];
@@ -269,6 +270,23 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
       return send(reply, request, await runtime.archiveWork(params(request).id ?? '', archived));
     });
   }
+
+  // PRD §9.2 的两个用户动作：标记完成 / 重新打开。归档与恢复同样只走状态机，
+  // 作品状态没有「客户端直接 PATCH」这条路了（见下面 updateWork 的字段白名单）。
+  for (const [action, run] of [
+    ['complete', runtime.completeWork],
+    ['reopen', runtime.reopenWork],
+  ] as const) {
+    app.post(`/works/:id/${action}`, async (request, reply) => {
+      return send(reply, request, await run(params(request).id ?? ''));
+    });
+  }
+
+  app.post('/archives/:id/confirm', async (request, reply) => {
+    const body = bodyOf(request);
+    const confirmed = body.confirmed === undefined ? true : Boolean(body.confirmed);
+    return send(reply, request, await runtime.confirmArchive(params(request).id ?? '', confirmed));
+  });
 
   app.delete('/works/:id', async (request, reply) => {
     const body = bodyOf(request);
@@ -289,6 +307,7 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
       autonomyMode: 'autonomy_mode',
       autoRevise: 'auto_revise',
       embeddingMode: 'embedding_mode',
+      researchEnabled: 'research_enabled',
     } as const;
     for (const [camel, snake] of Object.entries(keys)) {
       const value = body[camel] ?? body[snake];
@@ -392,6 +411,35 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     );
   });
 
+  // 参考书推荐（新建向导第 2 步）：query 必填，genre/limit 可选。
+  // 路由是静态段 'recommend'，find-my-way 静态优先于 :refId，不会吃掉 detach/parse。
+  app.post('/works/:id/refs/recommend', async (request, reply) => {
+    const body = optionalBodyOf(request);
+    const query = typeof body.query === 'string' ? body.query.trim() : '';
+    if (query === '') throw validationError('query（创作想法）不能为空');
+    const genre = typeof body.genre === 'string' && body.genre.trim() !== '' ? body.genre.trim() : undefined;
+    let limit: number | undefined;
+    if (body.limit !== undefined && body.limit !== null) {
+      const parsed = Number(body.limit);
+      if (!Number.isInteger(parsed) || parsed < 1) throw validationError('limit 必须是正整数');
+      limit = parsed;
+    }
+    return send(
+      reply,
+      request,
+      await runtime.recommendRefs(params(request).id ?? '', {
+        query,
+        ...(genre === undefined ? {} : { genre }),
+        ...(limit === undefined ? {} : { limit }),
+      }),
+    );
+  });
+
+  // 画像建设进度（轮询用）：不触发嵌入，不返回书名与正文。
+  app.get('/refs/profile-status', async (request, reply) => {
+    return send(reply, request, await runtime.getRefProfileStatus());
+  });
+
   app.post('/works/:id/refs/:refId/parse', async (request, reply) => {
     return send(
       reply,
@@ -399,6 +447,78 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
       await runtime.startRefParse(params(request).id ?? '', params(request).refId ?? ''),
       202,
     );
+  });
+
+  // 续写：进度与三本账的现状（梗概覆盖率 / 账本游标 / 待确认线索数）
+  app.get('/works/:id/sequel', async (request, reply) => {
+    return send(reply, request, await runtime.getSequelProgress(params(request).id ?? ''));
+  });
+  /**
+   * 续写分析（异步）。`summaryBudget` 是本次最多补多少章梗概——一本 200 章的书
+   * 按本机实测要跑几十分钟，必须能分轮跑，也要能在界面上写清"这轮只处理 40 章"。
+   */
+  app.post('/works/:id/sequel/analyze', async (request, reply) => {
+    const body = optionalBodyOf(request);
+    const budget = body.summaryBudget;
+    if (budget !== undefined && (!Number.isInteger(Number(budget)) || Number(budget) < 1)) {
+      throw validationError('summaryBudget 必须是正整数');
+    }
+    return send(
+      reply,
+      request,
+      await runtime.startSequelAnalyze(params(request).id ?? '', {
+        ...(budget === undefined ? {} : { summaryBudget: Number(budget) }),
+      }),
+      202,
+    );
+  });
+
+  /**
+   * 确认续写抽出来的线索草稿：一个请求只产一个圣经版本。
+   * 不给 `ids` = 确认全部未确认草稿（作者扫完一遍想整批认下来的常见动作）。
+   */
+  app.post('/works/:id/sequel/threads/confirm', async (request, reply) => {
+    const body = optionalBodyOf(request);
+    const ids = Array.isArray(body.ids)
+      ? body.ids.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+      : undefined;
+    return send(
+      reply,
+      request,
+      await runtime.confirmSequelThreads(params(request).id ?? '', ids),
+    );
+  });
+
+  // 仿写：方案现状（最近一批 + 生效那一份 + 真实参与集合与截断原因）
+  app.get('/works/:id/fusion-plans', async (request, reply) => {    return send(reply, request, await runtime.getFusionPlans(params(request).id ?? ''));
+  });
+
+  /** 一次生成三份融合方案（异步）。`refIds` 不给 = 用当前参与集合。 */
+  app.post('/works/:id/fusion-plans', async (request, reply) => {
+    const body = optionalBodyOf(request);
+    const refIds = Array.isArray(body.refIds)
+      ? body.refIds.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+      : undefined;
+    return send(
+      reply,
+      request,
+      await runtime.startFusionPlans(params(request).id ?? '', {
+        ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
+        ...(refIds === undefined ? {} : { refIds }),
+      }),
+      202,
+    );
+  });
+
+  app.post('/fusion-plans/:id/adopt', async (request, reply) => {
+    const body = bodyOf(request);
+    const ordinal = Number(body.ordinal);
+    if (!Number.isInteger(ordinal) || ordinal < 1) throw validationError('ordinal 必须是正整数');
+    return send(reply, request, await runtime.adoptFusionPlan(params(request).id ?? '', ordinal), 201);
+  });
+
+  app.post('/fusion-plans/:id/discard', async (request, reply) => {
+    return send(reply, request, await runtime.discardFusionPlan(params(request).id ?? ''));
   });
 
   // 全库素材池（不带作品上下文）：一部作品都还没有时也要能看清有多少本、都是哪些。
@@ -457,6 +577,20 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
     // `source=own`：从本作品章节抽（body 同时接受 source_kind=own_manuscript，与档案字段同名）
     const source =
       body.source === 'own' || body.source_kind === 'own_manuscript' ? 'own' : 'reference';
+    // `mode=quick`：抽样快速建档（只读画像原料，每本书一次调用）。与逐章抽取共用入口，
+    // 因为对作者来说都是「给我弄一份档案」，只是快慢与颗粒度不同。
+    if (body.mode === 'quick') {
+      if (source === 'own') {
+        // 自有正文没有画像原料（画像是按参考书建的）：只能走逐章抽取
+        throw validationError('抽样建档只支持参考书；自有正文请用逐章抽取');
+      }
+      return send(
+        reply,
+        request,
+        await runtime.startQuickArchiveExtraction(params(request).id ?? ''),
+        202,
+      );
+    }
     const resumeRunId =
       typeof body.resume_run_id === 'string' && body.resume_run_id.trim() !== ''
         ? body.resume_run_id
@@ -666,7 +800,28 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
   });
 
   app.post('/outlines/:id/confirm', async (request, reply) => {
+    // 确认 L2 的后果（级联标脏 + 补齐章节 + 状态推进）现在全在 runtime 里，
+    // 路由只负责转发——原来「建章」写在这一层，换个入口（脚本/桌面）调用就悄悄不生效。
     return send(reply, request, await runtime.confirmOutline(params(request).id ?? ''));
+  });
+
+  // 历史作品或改纲后补齐：按当前生效的 L2 章纲把缺失的章节建出来，幂等。
+  app.post('/works/:id/chapters/materialize', async (request, reply) => {
+    return send(reply, request, await runtime.materializeChapters(params(request).id ?? ''));
+  });
+
+  // 章纲补缺：L2 缺号区间按全书大纲补齐（只插缺失章号），完成后自动物化成章节。
+  // adjustNeighbors=true 时允许同时微调缺口前后各 1 章（只限还没正文的章，走新版本 + 级联）。
+  app.post('/works/:id/outlines/fill-gaps', async (request, reply) => {
+    const body = bodyOf(request);
+    return send(
+      reply,
+      request,
+      await runtime.fillOutlineGaps(params(request).id ?? '', {
+        adjustNeighbors: body.adjustNeighbors === true,
+      }),
+      202,
+    );
   });
 
   app.post('/outlines/:id/regenerate', async (request, reply) => {
@@ -730,6 +885,43 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
       request,
       await runtime.discardOutlineCandidate(params(request).id ?? ''),
     );
+  });
+
+  // ── 大纲查资料（FR-24 / ADR-25；#77–#80） ──────────────────────────────
+  app.post('/works/:id/research', async (request, reply) => {
+    const body = optionalBodyOf(request);
+    const queries = Array.isArray(body.queries)
+      ? body.queries.filter((item): item is string => typeof item === 'string')
+      : [];
+    const result = await runtime.startResearch(params(request).id ?? '', {
+      queries,
+      ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
+    });
+    return send(reply, request, result, 202);
+  });
+
+  app.get('/works/:id/research', async (request, reply) => {
+    return send(reply, request, await runtime.getResearch(params(request).id ?? ''));
+  });
+
+  app.post('/research-batches/:id/items-decide', async (request, reply) => {
+    const body = bodyOf(request);
+    if (!Array.isArray(body.decisions) || body.decisions.length === 0) {
+      throw validationError('decisions 必须是非空数组');
+    }
+    const decisions = body.decisions.map((entry) => {
+      const row = (typeof entry === 'object' && entry !== null ? entry : {}) as Record<string, unknown>;
+      const idx = Number(row.idx);
+      if (!Number.isInteger(idx) || idx < 0 || typeof row.kept !== 'boolean') {
+        throw validationError('decisions 每项必须是 {idx: 非负整数, kept: 布尔值}');
+      }
+      return { idx, kept: row.kept };
+    });
+    return send(reply, request, await runtime.decideResearchItems(params(request).id ?? '', decisions));
+  });
+
+  app.post('/research-batches/:id/adopt', async (request, reply) => {
+    return send(reply, request, await runtime.adoptResearch(params(request).id ?? ''));
   });
 
   // ── 大纲修订（同层级按建议修改并细化；结果仍是候选，采用后才落草稿） ──────
@@ -964,6 +1156,19 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
 
   app.put('/settings', async (request, reply) => {
     return send(reply, request, await runtime.putAppSettings(bodyOf(request)));
+  });
+
+  // 查资料提供商配置（FR-24 设置卡片；安全视图，永不回 Key 明文）
+  app.get('/settings/research-providers', async (request, reply) => {
+    return send(reply, request, await runtime.getResearchProviders());
+  });
+
+  app.put('/settings/research-providers', async (request, reply) => {
+    return send(reply, request, await runtime.saveResearchProvider(bodyOf(request)));
+  });
+
+  app.post('/settings/research-providers/test', async (request, reply) => {
+    return send(reply, request, await runtime.testResearchProvider(bodyOf(request)));
   });
 
   app.setNotFoundHandler((request, _reply) => {

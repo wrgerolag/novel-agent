@@ -245,7 +245,6 @@ beforeAll(async () => {
     logger,
     pool: db.pool as never,
     vault,
-    backup: async () => undefined,
     onWorkDeleted: (workId) => runtime.cleanupWorkMemory(workId),
   });
 });

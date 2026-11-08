@@ -192,13 +192,13 @@ describe('FR-05 仿写强度决定 L3 样本段数与结构参考', () => {
     }
   });
 
-  it('结构参考指令按档位切换（轻=只借语感，中/重=先归纳结构再落地）', async () => {
+  it('结构参考指令按档位切换（轻=只借语感，中/重=参考节奏但结构由本章决定）', async () => {
     const light = await generateChapterWithStrength('light', 5);
     expect(light.prompt).toContain('只参考样本的语感与句长，不复制其结构。');
-    expect(light.prompt).not.toContain('先按样本归纳场景推进顺序');
+    expect(light.prompt).not.toContain('本章的结构由本章的事件与人物决定');
 
     const heavy = await generateChapterWithStrength('heavy', 6);
-    expect(heavy.prompt).toContain('先按样本归纳场景推进顺序，再写本章；只借鉴结构，不照搬原句。');
+    expect(heavy.prompt).toContain('可参考样本的叙事节奏与场景转换的手感，但本章的结构由本章的事件与人物决定，不照搬原句。');
   });
 
   it('档案没有样本时不编造样本段（空段不写 manifest，也不给结构指令）', async () => {

@@ -126,6 +126,20 @@ export class MigrationChecksumError extends Error {
   }
 }
 
+/**
+ * 账本孤儿错误：库里记着「已应用」，仓库里却没有对应迁移文件。
+ * 与 checksum 篡改是两类问题，不能混用错误码——修复方式也不同。
+ */
+export class MigrationLedgerError extends Error {
+  constructor(readonly ids: readonly string[]) {
+    super(
+      `schema_migrations 存在仓库里没有的账本行：${ids.join(', ')}——` +
+        '疑似从只含部分迁移的提交克隆、迁移文件被误删或未提交。拒绝继续，避免迁移序静默错位',
+    );
+    this.name = 'MigrationLedgerError';
+  }
+}
+
 /** 降级安装错误（库内版本比代码新）。 */
 export class SchemaVersionError extends Error {
   constructor(
@@ -231,6 +245,13 @@ export async function runMigrations(
       throw new MigrationChecksumError(file.id, recorded, file.checksum);
     }
   }
+
+  // 双向差集：只查「文件有、账本无」会把「账本有、文件已无」的孤儿行静默放过。
+  // 典型场景：从只含部分迁移的提交克隆、迁移文件被误删/未提交（本项目 0039~0042
+  // 就曾是未跟踪文件）——库里记着已应用，代码里却没有，升级序与模板指针都会错位。
+  const expectedIds = new Set(files.map((file) => file.id));
+  const orphans = [...applied.keys()].filter((id) => !expectedIds.has(id));
+  if (orphans.length > 0) throw new MigrationLedgerError(orphans);
 
   const pending = files.filter((file) => !applied.has(file.id));
   const alreadyApplied = files.filter((file) => applied.has(file.id)).map((f) => f.id);

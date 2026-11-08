@@ -181,8 +181,16 @@ const toAggregate = (row: AggregateRow | undefined): UsageAggregate => ({
   calls: row?.calls ?? 0,
 });
 
-const WORK_COLUMNS =
-  'id, title, status, row_version, word_count_cached, chapter_count_cached, created_at, updated_at, deleted_at';
+const WORK_COLUMNS = 'id, title, status, row_version, created_at, updated_at, deleted_at';
+/**
+ * 字数与章数现算（works 上的两个缓存列已由迁移 0050 删除：全仓没有写入方，
+ * 作品库因此长期显示 0 字 0 章）。相关子查询只在 works 作为唯一主表的 SELECT 里可用，
+ * 所以 INSERT/UPDATE 的 RETURNING 一律只取 WORK_COLUMNS，再走 readWork 回读。
+ */
+const WORK_STATS_COLUMNS = `(SELECT count(*)::int FROM chapters c
+                              WHERE c.work_id = works.id AND c.deleted_at IS NULL) AS chapter_count,
+        (SELECT coalesce(sum(c.word_count), 0)::int FROM chapters c
+                              WHERE c.work_id = works.id AND c.deleted_at IS NULL) AS word_count`;
 const CHAPTER_COLUMNS =
   'id, work_id, chapter_no, status, row_version, current_version_id, word_count, deleted_at';
 const TASK_COLUMNS =
@@ -208,8 +216,8 @@ interface WorkRow extends Record<string, unknown> {
   title: string;
   status: string;
   row_version: number;
-  word_count_cached: number;
-  chapter_count_cached: number;
+  word_count: number;
+  chapter_count: number;
   created_at: Date;
   updated_at: Date;
   deleted_at: Date | null;
@@ -277,8 +285,8 @@ const toWork = (row: WorkRow): WorkRecord => ({
   title: row.title,
   status: row.status,
   rowVersion: row.row_version,
-  wordCountCached: row.word_count_cached,
-  chapterCountCached: row.chapter_count_cached,
+  wordCount: row.word_count,
+  chapterCount: row.chapter_count,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   deletedAt: row.deleted_at,
@@ -419,28 +427,35 @@ export function createPgRepositories(pool: Pool): {
 } {
   const db = createExecutor(pool);
 
+  /** 带现算统计的单本回读；INSERT/UPDATE 之后一律走它，不再依赖已删除的缓存列。 */
+  async function readWork(id: string): Promise<WorkRecord | null> {
+    const result = await db.query<WorkRow>(
+      `SELECT ${WORK_COLUMNS}, ${WORK_STATS_COLUMNS} FROM works WHERE id = $1 AND deleted_at IS NULL`,
+      [id],
+    );
+    const row = result.rows[0];
+    return row === undefined ? null : toWork(row);
+  }
+
   const works: WorksRepository = {
     async create(input) {
-      const result = await db.query<WorkRow>(
+      const inserted = await db.query<{ id: string }>(
         `INSERT INTO works (title, genre, status) VALUES ($1, $2, COALESCE($3, 'draft'))
-         RETURNING ${WORK_COLUMNS}`,
+         RETURNING id`,
         [input.title, input.genre ?? null, input.status ?? null],
       );
-      return toWork(result.rows[0] as WorkRow);
+      const created = await readWork((inserted.rows[0] as { id: string }).id);
+      if (created === null) throw new Error(`新建作品回读失败：${String(inserted.rows[0]?.id)}`);
+      return created;
     },
 
     async getById(id) {
-      const result = await db.query<WorkRow>(
-        `SELECT ${WORK_COLUMNS} FROM works WHERE id = $1 AND deleted_at IS NULL`,
-        [id],
-      );
-      const row = result.rows[0];
-      return row === undefined ? null : toWork(row);
+      return readWork(id);
     },
 
     async list(input = {}) {
       const result = await db.query<WorkRow>(
-        `SELECT ${WORK_COLUMNS} FROM works
+        `SELECT ${WORK_COLUMNS}, ${WORK_STATS_COLUMNS} FROM works
           WHERE deleted_at IS NULL AND ($1::text IS NULL OR status = $1)
           ORDER BY updated_at DESC LIMIT $2`,
         [input.status ?? null, input.limit ?? 50],
@@ -449,15 +464,16 @@ export function createPgRepositories(pool: Pool): {
     },
 
     async updateStatus(id, expectedRowVersion, status) {
-      const result = await db.query<WorkRow>(
+      const result = await db.query<{ id: string }>(
         `UPDATE works SET status = $3, row_version = row_version + 1, updated_at = now()
           WHERE id = $1 AND row_version = $2 AND deleted_at IS NULL
-         RETURNING ${WORK_COLUMNS}`,
+         RETURNING id`,
         [id, expectedRowVersion, status],
       );
-      const row = result.rows[0];
-      if (row === undefined) throw new RowVersionConflictError('works', id, expectedRowVersion);
-      return toWork(row);
+      if (result.rows[0] === undefined) throw new RowVersionConflictError('works', id, expectedRowVersion);
+      const updated = await readWork(id);
+      if (updated === null) throw new RowVersionConflictError('works', id, expectedRowVersion);
+      return updated;
     },
 
     async softDelete(id, expectedRowVersion) {
@@ -689,6 +705,18 @@ export function createPgRepositories(pool: Pool): {
       const result = await db.query<TaskRow>(
         `SELECT ${TASK_COLUMNS} FROM tasks WHERE id = $1`,
         [id],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toTask(row);
+    },
+
+    async findLatest(workId, type) {
+      const result = await db.query<TaskRow>(
+        `SELECT ${TASK_COLUMNS} FROM tasks
+          WHERE work_id = $1 AND type = $2
+          ORDER BY created_at DESC
+          LIMIT 1`,
+        [workId, type],
       );
       const row = result.rows[0];
       return row === undefined ? null : toTask(row);
@@ -1299,7 +1327,7 @@ export function createPgRepositories(pool: Pool): {
 
     async aggregateByRole(workId, range) {
       const result = await db.query<
-        AggregateRow & { role: 'memory' | 'writer' | 'auditor' | 'embedding' }
+        AggregateRow & { role: 'memory' | 'writer' | 'auditor' | 'embedding' | 'research' }
       >(
         `SELECT role,
                 COALESCE(SUM(tokens_in), 0)::int AS tokens_in,

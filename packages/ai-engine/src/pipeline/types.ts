@@ -59,6 +59,14 @@ export const pipelineConfigSchema = z
     postAudit: z.boolean(),
     /** 记忆官单次成本上限（微元，默认 0.30 元）。 */
     memoryCostCapMicro: z.bigint().nonnegative(),
+    /**
+     * 生成前「检索规划」（A+B 的 B 层）：模型先看一眼参考书目录，再说这一章该翻哪几处。
+     * - `off`：不调规划模型，只有章纲词项那一条确定性检索；
+     * - `auto`（默认）：仅「重」仿写档开——那一档本来就要 3–5 段原句样本，多一次轻量调用的
+     *   收益最大；轻/中档保持零额外调用；
+     * - `always`：只要书有章节目录就规划。
+     */
+    referencePlanning: z.enum(['off', 'auto', 'always']).default('auto'),
   })
   .strict();
 
@@ -67,12 +75,18 @@ export type PipelineConfig = z.infer<typeof pipelineConfigSchema>;
 
 export function defaultPipelineConfig(): PipelineConfig {
   return {
+    // 三个角色都不预填模型：路由里有能力齐全的就自动用它（见 pipeline/gatewayForRole），
+    // 未绑定时不该判死，否则作者在本机配好模型也永远不会自动巡检。
     roles: { memory: null, writer: null, auditor: null },
     mode: 'checkpoint',
+    // 记忆官每 5 章一次、巡检官每 10 章一次（PRD 的频率分档；>20 万字与 >100 万字再切档）。
     checkpointEvery: 5,
     auditEvery: 10,
-    postAudit: false,
+    // 默认开：这里曾经是 false，于是「全书巡检」出厂就永不触发，作者写完几十章一次也没巡检过。
+    // 没有可用巡检模型时按未配置静默跳过，不会因为打开而多花一次钱。
+    postAudit: true,
     memoryCostCapMicro: DEFAULT_MEMORY_COST_CAP_MICRO,
+    referencePlanning: 'auto',
   };
 }
 
@@ -114,6 +128,10 @@ export function normalizePipelineConfig(raw: unknown): PipelineConfig {
   } else if (typeof capRaw === 'number' && Number.isFinite(capRaw) && capRaw >= 0) {
     memoryCostCapMicro = BigInt(Math.round(capRaw));
   }
+  const referencePlanning =
+    record.referencePlanning === 'off' || record.referencePlanning === 'always'
+      ? record.referencePlanning
+      : defaults.referencePlanning;
   return {
     roles,
     mode,
@@ -121,5 +139,6 @@ export function normalizePipelineConfig(raw: unknown): PipelineConfig {
     auditEvery,
     postAudit: record.postAudit === true,
     memoryCostCapMicro,
+    referencePlanning,
   };
 }

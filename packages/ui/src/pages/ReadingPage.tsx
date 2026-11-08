@@ -47,18 +47,26 @@ export function ReadingPage({ workId }: { readonly workId?: string } = {}): Reac
   const [noteBusy, setNoteBusy] = useState(false);
   const [noteError, setNoteError] = useState('');
   const [jumpTo, setJumpTo] = useState('');
+  /** 目标章还没加载时先记着，等 loaded 渲染完再滚动定位。 */
+  const [pendingJump, setPendingJump] = useState<number | null>(null);
+  const [jumping, setJumping] = useState(false);
   const selectionRef = useRef('');
   /** 7.2 补漏：引文落在第几段（null = 跨段或未对上）。 */
   const paragraphRef = useRef<number | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  const loadPage = useCallback(async (from: number | null): Promise<void> => {
+  /**
+   * `reset=true` 表示「从这一章重新开一页」，用于跳章/书签跳转；
+   * 不重置时是「加载更多」的追加语义。两者不能混用，否则跳到第 500 章会
+   * 把 500–519 追加到第 20 章之后，章序错乱且回不到前段。
+   */
+  const loadPage = useCallback(async (from: number | null, reset = false): Promise<void> => {
     if (resolved.id === '' || from === null) return;
     setLoading(true);
     setError('');
     try {
       const page = await api.getManuscript(resolved.id, { fromChapterNo: from, limit: PAGE_SIZE });
-      setLoaded((current) => (from <= 1 ? page.items : [...current, ...page.items]));
+      setLoaded((current) => (reset || from <= 1 ? page.items : [...current, ...page.items]));
       setNextFromChapterNo(page.nextFromChapterNo);
     } catch (catchError) {
       setError(catchError instanceof ApiError ? catchError.message : '正文加载失败');
@@ -66,6 +74,25 @@ export function ReadingPage({ workId }: { readonly workId?: string } = {}): Reac
       setLoading(false);
     }
   }, [resolved.id]);
+
+  /** 加载完成后再滚动：DOM 还没渲染出来时 querySelector 必然是 null。 */
+  useEffect(() => {
+    if (pendingJump === null || loading) return;
+    const target = document.querySelector<HTMLElement>(`[data-chapter-no="${String(pendingJump)}"]`);
+    if (target !== null) target.scrollIntoView({ block: 'start' });
+    setPendingJump(null);
+  }, [loaded, loading, pendingJump]);
+
+  const goToChapter = useCallback((chapterNo: number): void => {
+    const target = document.querySelector<HTMLElement>(`[data-chapter-no="${String(chapterNo)}"]`);
+    if (target !== null) {
+      target.scrollIntoView({ block: 'start' });
+      return;
+    }
+    setPendingJump(chapterNo);
+    setJumping(true);
+    void loadPage(chapterNo, true).finally(() => setJumping(false));
+  }, [loadPage]);
 
   useEffect(() => {
     if (resolved.id === '') return;
@@ -145,14 +172,7 @@ export function ReadingPage({ workId }: { readonly workId?: string } = {}): Reac
   const jump = (): void => {
     const chapterNo = Number(jumpTo);
     if (!Number.isInteger(chapterNo) || chapterNo < 1) return;
-    const target = document.querySelector<HTMLElement>(`[data-chapter-no="${String(chapterNo)}"]`);
-    if (target !== null) {
-      target.scrollIntoView({ block: 'start' });
-      return;
-    }
-    // 不在已加载范围内：从该章重新开一页（读完再继续往下加载）
-    void loadPage(chapterNo);
-    window.scrollTo({ top: 0 });
+    goToChapter(chapterNo);
   };
 
   const commands = useMemo(
@@ -203,12 +223,11 @@ export function ReadingPage({ workId }: { readonly workId?: string } = {}): Reac
                 </option>
               ))}
             </select>
-            <Button variant="ghost" onClick={jump} disabled={jumpTo === ''}>跳转</Button>
+            <Button variant="ghost" onClick={jump} disabled={jumpTo === '' || jumping}>
+              {jumping ? '跳转中…' : '跳转'}
+            </Button>
             {bookmark === null ? null : (
-              <Button variant="ghost" onClick={() => {
-                const target = document.querySelector<HTMLElement>(`[data-chapter-no="${String(bookmark)}"]`);
-                target?.scrollIntoView({ block: 'start' });
-              }}>
+              <Button variant="ghost" disabled={jumping} onClick={() => goToChapter(bookmark)}>
                 回到书签（第 {bookmark} 章）
               </Button>
             )}
@@ -244,7 +263,11 @@ export function ReadingPage({ workId }: { readonly workId?: string } = {}): Reac
         {!loading && nextFromChapterNo !== null ? (
           <Button onClick={() => void loadPage(nextFromChapterNo)}>加载更多（从第 {nextFromChapterNo} 章起）</Button>
         ) : null}
-        {!loading && nextFromChapterNo === null ? <p className="muted">已经到底了。</p> : null}
+        {!loading && nextFromChapterNo === null ? (
+          <p className="muted">
+            {loaded.length === 0 ? '这本书还没有正文，先去工作台写一章吧。' : '已经到底了。'}
+          </p>
+        ) : null}
         <div ref={bottomRef} />
       </div>
 

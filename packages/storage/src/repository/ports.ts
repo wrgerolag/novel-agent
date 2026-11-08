@@ -57,8 +57,8 @@ export interface WorkRecord {
   readonly title: string;
   readonly status: string;
   readonly rowVersion: number;
-  readonly wordCountCached: number;
-  readonly chapterCountCached: number;
+  readonly wordCount: number;
+  readonly chapterCount: number;
   readonly createdAt: Date;
   readonly updatedAt: Date;
   readonly deletedAt: Date | null;
@@ -229,6 +229,8 @@ export interface TasksRepository {
     payload?: Record<string, unknown> | null;
   }): Promise<TaskRecord>;
   getById(id: string): Promise<TaskRecord | null>;
+  /** 某作品某类型最近一条任务（续写面板读「上一轮结果」用）。 */
+  findLatest(workId: string, type: string): Promise<TaskRecord | null>;
   /** 按状态批量取任务（runner 启动兜底轮询 / reconcile 用）。 */
   listByStatus(statuses: string | readonly string[], limit?: number): Promise<TaskRecord[]>;
   /** queued → running；已在 running 时幂等返回。 */
@@ -584,7 +586,7 @@ export interface UsageAggregate {
 }
 
 export interface UsageAggregateByRole extends UsageAggregate {
-  readonly role: 'memory' | 'writer' | 'auditor' | 'embedding';
+  readonly role: 'memory' | 'writer' | 'auditor' | 'embedding' | 'research';
 }
 
 export interface UsageAggregateByModel extends UsageAggregate {
@@ -600,7 +602,7 @@ export interface UsageRecordInput {
   readonly generationId?: string | null;
   readonly modelId?: string | null;
   readonly mode?: 'byok' | 'platform' | null;
-  readonly role?: 'memory' | 'writer' | 'auditor' | 'embedding' | null;
+  readonly role?: 'memory' | 'writer' | 'auditor' | 'embedding' | 'research' | null;
   readonly tokensIn: number;
   readonly tokensOut: number;
   readonly cacheHitInputTokens?: number;

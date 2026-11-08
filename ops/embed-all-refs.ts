@@ -26,8 +26,8 @@ import {
   embedRefChunks,
   type EmbeddingProvider,
 } from '@novel/ai-engine';
-import { EncryptedFileVault, createPgPool, createRepositories } from '@novel/storage';
-import { loadConfig, resolveEmbeddingProvider } from '@novel/server';
+import { EncryptedFileVault, createAuthoringStore, createPgPool, createRepositories } from '@novel/storage';
+import { buildRefProfile, loadConfig, resolveEmbeddingProvider } from '@novel/server';
 import { parseTarget, resolveTargetUrl } from './lib/db-target';
 
 function argOf(argv: readonly string[], name: string): string | null {
@@ -53,6 +53,7 @@ async function main(): Promise<void> {
   const pool = createPgPool(resolveTargetUrl(config, target));
   const sql = asSqlDb(pool);
   const repos = createRepositories(pool, { dataDir: config.dataDir });
+  const store = createAuthoringStore(pool as never);
 
   const providerFlag = argOf(argv, 'provider') ?? 'model';
   let provider: EmbeddingProvider | null = null;
@@ -150,6 +151,18 @@ async function main(): Promise<void> {
         `✅ ${label}：${String(result.embedded)}/${String(result.chunkCount)} 块，` +
           `清理陈旧 ${String(result.staleDeleted)}，${String(Date.now() - bookStart)}ms\n`,
       );
+      // 画像：向量齐了顺手建/刷（推荐层的离线底座，一条 ~3000 字的嵌入）。
+      // 失败不挡批处理：书本身是 ready 的，只影响推荐层——打提醒，别静默。
+      try {
+        const profileOutcome = await buildRefProfile({ store, provider, refId: row.id });
+        if (profileOutcome.status === 'built') {
+          process.stderr.write(`    画像已建（${String(profileOutcome.chars)} 字）\n`);
+        } else if (profileOutcome.status !== 'unchanged') {
+          process.stderr.write(`    ⚠️ 画像未建立：${profileOutcome.status}\n`);
+        }
+      } catch (profileError) {
+        process.stderr.write(`    ⚠️ 画像构建失败：${(profileError as Error).message}\n`);
+      }
     } catch (error) {
       failed += 1;
       process.stderr.write(`❌ ${label}：${(error as Error).message}\n`);

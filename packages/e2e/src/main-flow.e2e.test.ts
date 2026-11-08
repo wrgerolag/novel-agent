@@ -323,14 +323,16 @@ describe('S1-QA-02 E2E 主流程', () => {
       const l2Id = (dataOf(l2) as { outlineId: string }).outlineId;
       expect((await app.inject({ method: 'POST', url: `/api/v1/outlines/${l2Id}/confirm` })).statusCode).toBe(200);
 
-      // 7) 建章 + 生成（capability：FakeProvider）
-      const createdChapter = await app.inject({
-        method: 'POST',
-        url: '/api/v1/chapters',
-        payload: { workId, chapterNo: 1, title: '雨停之后' },
-      });
-      expect(createdChapter.statusCode).toBe(201);
-      const chapterId = (dataOf(createdChapter) as { id: string }).id;
+      // 7) 确认 L2 就按章纲建出待写章节（PRD 9.2「章纲确认 → 创作中」），不再手工建章
+      const listed = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/chapters` });
+      expect(listed.statusCode).toBe(200);
+      const listedData = dataOf(listed) as {
+        items: readonly { id: string; chapterNo: number; status: string; title: string | null }[];
+      };
+      expect(listedData.items.map((item) => item.chapterNo)).toEqual([1, 2]);
+      expect(listedData.items.map((item) => item.title)).toEqual(['雨停之后', '匿名档案']);
+      expect(listedData.items.every((item) => item.status === 'planned')).toBe(true);
+      const chapterId = listedData.items[0]?.id ?? '';
 
       const started = await app.inject({
         method: 'POST',

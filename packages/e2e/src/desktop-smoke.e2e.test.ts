@@ -347,13 +347,14 @@ describe('S3-APP-01 ⑦ 桌面/Web 一致性的 12 项冒烟清单', () => {
   });
 
   it('7 生成：同一章两次生成产出两个版本且用量入账', async () => {
-    const createdChapter = await app.inject({
-      method: 'POST',
-      url: '/api/v1/chapters',
-      payload: { workId: state.workId, chapterNo: 1, title: '雨停之后' },
-    });
-    expect(createdChapter.statusCode).toBe(201);
-    state.chapterId = (dataOf(createdChapter) as { id: string }).id;
+    // 上一步确认 L2 已按章纲建出第 1、2 章（PRD 9.2），这里直接取用，不再手工建章
+    const listed = await app.inject({ method: 'GET', url: `/api/v1/works/${state.workId}/chapters` });
+    const items = (dataOf(listed) as {
+      items: readonly { id: string; chapterNo: number; status: string }[];
+    }).items;
+    expect(items.map((item) => item.chapterNo)).toEqual([1, 2]);
+    expect(items.every((item) => item.status === 'planned')).toBe(true);
+    state.chapterId = items[0]?.id ?? '';
 
     for (const key of ['smoke-gen-1', 'smoke-gen-2']) {
       const started = await app.inject({

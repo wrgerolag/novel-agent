@@ -13,7 +13,7 @@
  */
 import { useCallback, useEffect, useState, type ReactElement } from 'react';
 import { api, type OutlineChangeChapterView, type OutlineChangeView } from '../api/client';
-import { Button, Chip, Panel } from '../components';
+import { Button, Panel , Badge } from '../components';
 import { useToast } from '../context';
 
 function hookOf(chapter: OutlineChangeChapterView): string {
@@ -109,7 +109,7 @@ export function OutlineChangePanel({
   return (
     <Panel
       title="改纲待确认"
-      actions={<Chip selected tone="amber">{`${String(proposals.length)} 条提案`}</Chip>}
+      actions={<Badge tone="amber">{`${String(proposals.length)} 条提案`}</Badge>}
     >
       {error !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p> : null}
       <div className="stack">

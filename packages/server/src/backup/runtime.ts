@@ -2,7 +2,10 @@
  * 备份 / 恢复 / 删除运行时（S2-DATA-01 / FR-17）。
  *
  * 口径：
- * - 每日备份只保留 7 份（按 `backups.created_at` 升序删除最旧；文件与账本同步删）；
+ * - 按 kind 保留：daily 7 / manual 10 / pre_upgrade 3 / pre_delete 3 份
+ *   （按 `backups.created_at` 升序删最旧；文件与账本同步删；每类至少留 1 份）。
+ *   此前只清 daily，manual / pre_delete / pre_upgrade 与每次导出都只进不出，
+ *   单份全库 dump 实测约 1.2GB，长期自用必然写满盘；
  * - 备份默认不加密；`encrypt=true` 时必须给口令，产出 `.dump.enc`（AES-256-GCM）；
  * - 恢复前踢掉目标库活动连接（`datname = current_database()`），再加 `--clean --if-exists`；
  * - 加密备份解密到临时目录，恢复完必删（不留明文）；
@@ -30,6 +33,13 @@ import type { Logger } from '../logger';
 
 const BACKUP_KINDS: readonly BackupKind[] = ['manual', 'daily', 'pre_upgrade', 'pre_delete'];
 const DAILY_KEEP = 7;
+/** 各类备份的保留份数。每类至少留 1 份，见 pruneKind 的 floor。 */
+const BACKUP_KEEP: Readonly<Record<BackupKind, number>> = {
+  daily: DAILY_KEEP,
+  manual: 10,
+  pre_upgrade: 3,
+  pre_delete: 3,
+};
 // 清空业务数据时保留账本类表：迁移账本、备份账本、审计日志（否则刚做的备份记录会被删掉）。
 const LEDGER_TABLES = new Set(['schema_migrations', 'schema_meta', 'backups', 'audit_log']);
 
@@ -83,10 +93,15 @@ export function createBackupRuntime(options: BackupRuntimeOptions): BackupRuntim
     return store;
   }
 
-  async function pruneDaily(keep = DAILY_KEEP): Promise<{ removed: number; remaining: number }> {
-    const rows = [...(await requireStore().listByKind('daily'))];
+  async function pruneKind(
+    kind: BackupKind,
+    keep = BACKUP_KEEP[kind],
+  ): Promise<{ removed: number; remaining: number }> {
+    const rows = [...(await requireStore().listByKind(kind))];
     let removed = 0;
-    while (rows.length > keep) {
+    // 至少留 1 份：即使把 keep 配成 0，也不能把「清空数据前那份保险」删光。
+    const floor = Math.max(1, keep);
+    while (rows.length > floor) {
       const oldest = rows.shift();
       if (oldest === undefined) break;
       await rm(oldest.path, { force: true }).catch(() => undefined);
@@ -94,6 +109,10 @@ export function createBackupRuntime(options: BackupRuntimeOptions): BackupRuntim
       removed += 1;
     }
     return { removed, remaining: rows.length };
+  }
+
+  async function pruneDaily(keep = DAILY_KEEP): Promise<{ removed: number; remaining: number }> {
+    return pruneKind('daily', keep);
   }
 
   return {
@@ -121,7 +140,8 @@ export function createBackupRuntime(options: BackupRuntimeOptions): BackupRuntim
         sha256: result.sha256,
         ...(input.now === undefined ? {} : { createdAt: input.now }),
       });
-      if (kind === 'daily') await pruneDaily(DAILY_KEEP);
+      // 每创建一份就按该类保留策略清理一次，不再只有 daily 有上限。
+      await pruneKind(kind);
       logger.info('备份完成', { kind, sizeBytes: record.sizeBytes, encrypted: record.encrypted });
       return view(record);
     },
@@ -155,9 +175,19 @@ export function createBackupRuntime(options: BackupRuntimeOptions): BackupRuntim
           terminateConnections: true,
           ...(record.encrypted ? { passphrase: input.passphrase ?? '' } : {}),
         });
-        await requireStore()
-          .restoreRows(history)
-          .catch((error: unknown) => logger.warn('备份账本回写失败', { err: (error as Error).message }));
+        // pg_terminate_backend 会连应用自身 pool 的 idle 连接一起杀掉；
+        // 先验活再回写。失败不能静默吞掉——账本停在 dump 时点会让恢复之后
+        // 新建的备份记录「查无此条」，用户却以为一切正常。
+        let ledgerRestored = true;
+        try {
+          if (pool !== null) await pool.query('SELECT 1');
+          await requireStore().restoreRows(history);
+        } catch (ledgerError) {
+          ledgerRestored = false;
+          logger.warn('备份账本回写失败：恢复已完成，但之后新建的备份记录可能查不到', {
+            err: (ledgerError as Error).message,
+          });
+        }
         if (pool !== null) {
           await pool
             .query(
@@ -172,6 +202,7 @@ export function createBackupRuntime(options: BackupRuntimeOptions): BackupRuntim
           backupId,
           database: result.database,
           terminatedConnections: result.terminated,
+          ledgerRestored,
         };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

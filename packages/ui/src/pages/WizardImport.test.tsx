@@ -9,6 +9,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
+import { saveWizardDraft } from '../lib/wizard-draft';
 
 interface MockWork {
   id: string;
@@ -16,8 +17,8 @@ interface MockWork {
   genre: string | null;
   status: string;
   targetLength: number | null;
-  wordCountCached: number;
-  chapterCountCached: number;
+  wordCount: number;
+  chapterCount: number;
   rowVersion: number;
   createdAt: string;
   updatedAt: string;
@@ -59,6 +60,10 @@ let importRecord: MockImport | null = null;
 let failParseOnce = false;
 let exfiltrationAck = true;
 let settingsPatches: Record<string, unknown>[] = [];
+/** 参考书推荐（书籍画像推荐层）的替身状态。 */
+let recommendResult: Record<string, unknown> | null = null;
+let recommendCalls: { query?: string; genre?: string }[] = [];
+let profileStatusResult: Record<string, unknown> | null = null;
 let root: Root | null = null;
 let container: HTMLElement;
 
@@ -115,8 +120,8 @@ function work(partial: Partial<MockWork> & { id: string; title: string }): MockW
     genre: '悬疑',
     status: 'writing',
     targetLength: 800_000,
-    wordCountCached: 120_000,
-    chapterCountCached: 12,
+    wordCount: 120_000,
+    chapterCount: 12,
     rowVersion: 0,
     createdAt: now,
     updatedAt: now,
@@ -163,8 +168,8 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
       genre: typeof body?.genre === 'string' ? body.genre : null,
       status: 'draft',
       targetLength: typeof body?.target_length === 'number' ? body.target_length : null,
-      wordCountCached: 0,
-      chapterCountCached: 0,
+      wordCount: 0,
+      chapterCount: 0,
     });
     works = [...works, created];
     return json({ work: created, settings: {} }, 201);
@@ -188,6 +193,25 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     if (body?.row_version !== target.rowVersion) return failure('E_STATE_CONFLICT', 'row_version 冲突', 409);
     works = works.filter((item) => item.id !== target.id);
     return json({ deleted: true });
+  }
+  if (method === 'GET' && path === '/works/w-new') {
+    return json(work({ id: 'w-new', title: '续写作品' }));
+  }
+  if (method === 'GET' && path === '/works/w-new/sequel') {
+    // 续写面板会跟着向导一起挂上来：没有落地正文的空作品返回全零进度
+    return json({
+      originKind: 'new',
+      source: null,
+      chapterCount: 0,
+      maxChapterNo: 0,
+      nextChapterNo: 1,
+      analyzedThroughChapterNo: 0,
+      summarizedChapters: 0,
+      pendingSummaryChapters: 0,
+      recap: null,
+      threads: { total: 0, pending: 0 },
+      lastRun: null,
+    });
   }
   const refsMatch = /^\/works\/([^/]+)\/refs$/u.exec(path);
   if (refsMatch !== null && method === 'POST') {
@@ -278,6 +302,28 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
   const clarify = /^\/works\/([^/]+)\/clarify$/u.exec(path);
   if (method === 'POST' && clarify !== null) {
     return json({ questions: ['核心冲突是什么？', '主角最怕失去什么？'] });
+  }
+
+  // 参考书推荐（新建向导第 2 步，0052 书籍画像推荐层）
+  if (method === 'POST' && /^\/works\/[^/]+\/refs\/recommend$/u.test(path)) {
+    const call: { query?: string; genre?: string } = {};
+    if (typeof body?.query === 'string') call.query = body.query;
+    if (typeof body?.genre === 'string') call.genre = body.genre;
+    recommendCalls.push(call);
+    if (recommendResult === null) return failure('E_NOT_FOUND', 'recommendResult 未设置', 500);
+    return json(recommendResult);
+  }
+  if (method === 'GET' && path === '/refs/profile-status') {
+    return json(
+      profileStatusResult ?? {
+        totalRefs: 2,
+        readyRefs: 2,
+        profiledRefs: 2,
+        missingRefs: 0,
+        parsingRefs: 0,
+        embeddingReady: true,
+      },
+    );
   }
 
   // 素材池：全库共享的书（向导第 2 步挂载用）
@@ -406,6 +452,30 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
       ],
     });
   }
+  if (method === 'GET' && path === '/refs') {
+    // 全库素材池（不带作品上下文）：向导第 1 步选续写源书走的就是这条。
+    const q = url.searchParams.get('q') ?? '';
+    const items = pool
+      .filter((item) => (q === '' ? true : item.title.includes(q)))
+      .map((item) => ({
+        id: item.id,
+        title: item.title,
+        format: item.format,
+        sizeBytes: item.sizeBytes,
+        wordCount: item.wordCount,
+        chapterCount: item.chapterCount,
+        excludedChapters: item.excludedChapters,
+        status: item.status,
+        errorCode: item.errorCode,
+        createdAt: now,
+        workCount: item.workCount,
+        vectorChunks: item.status === 'ready' ? 40 : 0,
+        workIds: [] as string[],
+        fileName: `${item.title}-mock`,
+        filePath: `./data/refs/${item.id}`,
+      }));
+    return json({ items, total: items.length, limit: Number(url.searchParams.get('limit') ?? '30') });
+  }
   return failure('E_NOT_FOUND', `未覆盖的 mock 路由：${method} ${path}`, 404);
 });
 
@@ -445,6 +515,37 @@ async function click(element: HTMLElement): Promise<void> {
     await Promise.resolve();
   });
   await flush();
+}
+
+/** jsdom 里只有 `.click()` 会走勾选的激活行为；dispatchEvent 派发 MouseEvent 不改 `checked`。 */
+async function chooseRadio(input: HTMLInputElement): Promise<void> {
+  await act(async () => {
+    input.click();
+    await Promise.resolve();
+  });
+  await flush();
+}
+
+function modeInput(kind: 'new' | 'sequel' | 'imitation'): HTMLInputElement {
+  return document.querySelector<HTMLInputElement>(`[data-testid="wizard-mode-${kind}"] input`) as HTMLInputElement;
+}
+
+function titleModeInput(kind: 'origin' | 'originSuffix' | 'custom'): HTMLInputElement {
+  return document.querySelector<HTMLInputElement>(`[data-testid="sequel-title-${kind}"] input`) as HTMLInputElement;
+}
+
+function sourceInput(refId: string): HTMLInputElement {
+  const row = document.querySelector<HTMLElement>(`[data-testid="sequel-source-${refId}"]`);
+  return (row?.querySelector('input') ?? null) as HTMLInputElement;
+}
+
+/** 取第一条匹配请求的请求体（断言「发出去的到底是什么」，不看界面文案）。 */
+function bodyOfCall(
+  match: (input: string | URL | Request, init?: RequestInit) => boolean,
+): Record<string, unknown> | undefined {
+  const call = fetchMock.mock.calls.find((item) => match(item[0], item[1]));
+  const body = call?.[1]?.body;
+  return typeof body === 'string' ? (JSON.parse(body) as Record<string, unknown>) : undefined;
 }
 
 async function fill(input: HTMLInputElement | HTMLTextAreaElement, value: string): Promise<void> {
@@ -502,12 +603,14 @@ async function renderApp(hash: string): Promise<void> {
 
 beforeEach(() => {
   settingsPatches = [];
+  // 向导草稿只活在本次标签页：不清掉会把上一条用例的半成品带进下一条
+  window.sessionStorage.clear();
   document.body.innerHTML = '<div id="root"></div>';
   document.title = '小说创作智能体';
   document.documentElement.lang = 'zh-CN';
   works = [
     work({ id: 'w1', title: '连载作品' }),
-    work({ id: 'w2', title: '归档作品', status: 'archived', wordCountCached: 200_000 }),
+    work({ id: 'w2', title: '归档作品', status: 'archived', wordCount: 200_000 }),
   ];
   refs = [];
   pool = [
@@ -550,6 +653,19 @@ beforeEach(() => {
   importRecord = null;
   failParseOnce = false;
   exfiltrationAck = true;
+  recommendCalls = [];
+  profileStatusResult = null;
+  // 缺省给一个「无推荐结果」的良性响应：没写想法的面板只有手动入口，不打乱既有用例
+  recommendResult = {
+    items: [],
+    remainingSlots: 10,
+    limit: 10,
+    profiled: 0,
+    profileable: 0,
+    profiling: 0,
+    degraded: false,
+    reason: null,
+  };
   vi.stubGlobal('fetch', fetchMock);
   fetchMock.mockClear();
 });
@@ -643,8 +759,25 @@ describe('S1-UI-02 作品库 / 向导 / 导入页', () => {
     // 采用后大纲页的对话式修订面板出现（改哪里、怎么改都在那里说）
     await waitFor(() => document.body.textContent?.includes('AI 修改、细化与展开') === true, 5000);
     await click(buttonByExactText('完成'));
-    expect(window.location.hash).toBe('#/works');
+    // 完成后直达大纲页（下一步几乎总是确认 L2），不再落回作品库多一跳
+    expect(window.location.hash).toBe('#/works/w-new/outline');
     await waitFor(() => document.body.textContent?.includes('作品已创建') === true);
+  });
+
+  it('B0-3：第 2 步回退第 1 步再「下一步」，不重复创建作品（POST /works 只发一次）', async () => {
+    await renderApp('#/works/new');
+    await fill(document.querySelector<HTMLInputElement>('#wizard-title') as HTMLInputElement, '防重测试');
+    await click(buttonByText('下一步'));
+    await waitForPanel('2. 参考书');
+    await click(buttonByText('上一步'));
+    await waitFor(() => document.body.textContent?.includes('1. 基本信息') === true);
+    await click(buttonByText('下一步'));
+    await waitForPanel('2. 参考书');
+    const createCalls = fetchMock.mock.calls.filter(
+      (call) => String(call[0]).endsWith('/works') && call[1]?.method === 'POST',
+    );
+    expect(createCalls).toHaveLength(1);
+    expect(works.filter((work) => work.id === 'w-new')).toHaveLength(1);
   });
 
   it('向导第 2 步列出素材池并把已有的书挂到本作品（存量参考书不再显示为「无」）', async () => {
@@ -672,7 +805,106 @@ describe('S1-UI-02 作品库 / 向导 / 导入页', () => {
     const pending = document.querySelector<HTMLButtonElement>('[data-testid="pool-attach-p2"]') as HTMLButtonElement;
     expect(pending.disabled).toBe(true);
     await click(buttonByText('下一步'));
-    await waitForPanel('3. 档案确认');
+    await waitForPanel('3. 档案（可选增强）');
+  });
+
+  it('续写模式：第 1 步选源书就定了书名（默认沿用原名），且不把源书挂成参考书', async () => {
+    await renderApp('#/works/new');
+    await chooseRadio(modeInput('sequel'));
+    // 一进续写模式就把已解析完成的书摆出来：让作者先点一次「搜索」才知道有书可选，是隐藏步骤
+    await waitFor(() => document.querySelector('[data-testid="sequel-source-list"]') !== null);
+    expect(document.body.textContent).toContain('御兽契约录');
+    // p2 还在解析：落地不出章，不给选
+    expect(document.querySelector('[data-testid="sequel-source-p2"]')).toBeNull();
+
+    await chooseRadio(sourceInput('p1'));
+    expect(document.querySelector('[data-testid="sequel-title-preview"]')?.textContent).toContain('书名将为《御兽契约录》');
+
+    await click(buttonByText('下一步'));
+    await waitForPanel('2. 参考书');
+    const created = bodyOfCall((input, init) => /\/works$/u.test(String(input)) && init?.method === 'POST');
+    expect(created?.title).toBe('御兽契约录');
+    // PRD FR-12 规则 7：源书只当正文来源。挂成参考书会白占 10 本名额，还让同一本书既当前文又当范本
+    expect(
+      fetchMock.mock.calls.some((call) => String(call[0]).endsWith('/refs/attach') && call[1]?.method === 'POST'),
+    ).toBe(false);
+  });
+
+  it('续写模式：切「原名 + 续写」带后缀，切「自己起」才要作者填名', async () => {
+    await renderApp('#/works/new');
+    await chooseRadio(modeInput('sequel'));
+    await waitFor(() => document.querySelector('[data-testid="sequel-source-list"]') !== null);
+    await chooseRadio(sourceInput('p1'));
+
+    await chooseRadio(titleModeInput('originSuffix'));
+    expect(document.querySelector('[data-testid="sequel-title-preview"]')?.textContent).toContain('书名将为《御兽契约录 · 续写》');
+
+    await chooseRadio(titleModeInput('custom'));
+    const box = document.querySelector<HTMLInputElement>('[data-testid="sequel-title-input"]') as HTMLInputElement;
+    // 换成自己起时把已经认得出的原名留在框里，作者改字比重新打字省事
+    expect(box.value).toBe('御兽契约录');
+    await fill(box, '第二部·归墟');
+    await click(buttonByText('下一步'));
+    await waitForPanel('2. 参考书');
+    expect(bodyOfCall((input, init) => /\/works$/u.test(String(input)) && init?.method === 'POST')?.title).toBe('第二部·归墟');
+  });
+
+  it('续写模式：没选源书又要沿用原名时不建作品，把缺什么说清楚', async () => {
+    await renderApp('#/works/new');
+    await chooseRadio(modeInput('sequel'));
+    await waitFor(() => document.querySelector('[data-testid="sequel-source-list"]') !== null);
+    await click(buttonByText('下一步'));
+    expect(document.body.textContent).toContain('还没选要续写的那本书');
+    expect(
+      fetchMock.mock.calls.some((call) => /\/works$/u.test(String(call[0])) && call[1]?.method === 'POST'),
+    ).toBe(false);
+  });
+
+  it('续写模式：第 3 步抽的是自有档案（source=own），不是参考书档案', async () => {
+    await renderApp('#/works/new');
+    await chooseRadio(modeInput('sequel'));
+    await waitFor(() => document.querySelector('[data-testid="sequel-source-list"]') !== null);
+    await chooseRadio(sourceInput('p1'));
+    await click(buttonByText('下一步'));
+    await waitForPanel('2. 参考书');
+    // 续写不必挂参考书也能往下走：第 1 步挑中的源书就是正文来源
+    await click(buttonByText('下一步'));
+    await waitForPanel('3. 档案（可选增强）');
+    expect(document.body.textContent).toContain('续写作品要抽的是');
+    await waitFor(
+      () => fetchMock.mock.calls.some((call) => /\/archives$/u.test(String(call[0])) && call[1]?.method === 'POST'),
+      5000,
+    );
+    const body = bodyOfCall((input, init) => /\/archives$/u.test(String(input)) && init?.method === 'POST');
+    expect(body?.source).toBe('own');
+  });
+
+  it('刷新回来接着走：草稿里有作品 id 就直接回到第 2 步，不会建出第二本', async () => {
+    saveWizardDraft({
+      workId: 'w-new',
+      mode: 'sequel',
+      source: { refId: 'p1', title: '御兽契约录', chapterCount: 640, wordCount: 1_223_846 },
+      sequelTitleMode: 'origin',
+      title: '御兽契约录',
+      genre: '',
+      targetLength: '',
+      message: '',
+      recommendEnabled: true,
+    });
+    await renderApp('#/works/new');
+    await waitForPanel('2. 参考书');
+    expect(
+      fetchMock.mock.calls.some((call) => /\/works$/u.test(String(call[0])) && call[1]?.method === 'POST'),
+    ).toBe(false);
+  });
+
+  it('作品库「续写一本」把人送进续写模式的新建向导', async () => {
+    await renderApp('#/works');
+    await click(document.querySelector<HTMLElement>('[data-testid="library-sequel"]') as HTMLElement);
+    await waitFor(() => window.location.hash === '#/works/new');
+    await waitFor(
+      () => document.querySelector<HTMLInputElement>('[data-testid="wizard-mode-sequel"] input')?.checked === true,
+    );
   });
 
   it('跳过模板在未选模板时也可点，且类型框能吃模板外的题材', async () => {
@@ -701,7 +933,7 @@ describe('S1-UI-02 作品库 / 向导 / 导入页', () => {
     await click(buttonByText('下一步'));
     await waitForPanel('2. 参考书');
     await click(buttonByText('跳过参考书'));
-    await waitForPanel('3. 档案确认');
+    await waitForPanel('3. 档案（可选增强）');
     await waitFor(() => document.body.textContent?.includes('档案 v1') === true, 5000);
     await click(buttonByText('下一步'));
     await waitForPanel('4. 需求澄清');
@@ -712,7 +944,7 @@ describe('S1-UI-02 作品库 / 向导 / 导入页', () => {
     await click(document.querySelector<HTMLButtonElement>('[data-testid="skip-clarify"]') as HTMLButtonElement);
     await waitForPanel('5. 生成大纲');
     await click(buttonByExactText('完成'));
-    expect(window.location.hash).toBe('#/works');
+    expect(window.location.hash).toBe('#/works/w-new/outline');
   });
 
   it('S3-UI-03 选题材模板：预填题材/篇幅/L5 版本，第 4 步澄清文本已填好', async () => {
@@ -775,6 +1007,21 @@ describe('S1-UI-02 作品库 / 向导 / 导入页', () => {
     expect(fetchMock.mock.calls.some((call) => String(call[0]).endsWith('/settings') && call[1]?.method === 'PUT')).toBe(true);
   });
 
+  it('参考书默认走抽样快速建档（mode=quick）：分钟级出草案，不再一上来就逐章精抽', async () => {
+    await renderApp('#/works/new');
+    await fill(document.querySelector<HTMLInputElement>('#wizard-title') as HTMLInputElement, '抽样建档');
+    await click(buttonByText('下一步'));
+    await waitForPanel('2. 参考书');
+    await click(buttonByText('跳过参考书'));
+    await waitForPanel('3. 档案（可选增强）');
+    await waitFor(
+      () => fetchMock.mock.calls.some((call) => /\/archives$/u.test(String(call[0])) && call[1]?.method === 'POST'),
+      5000,
+    );
+    const body = bodyOfCall((input, init) => /\/archives$/u.test(String(input)) && init?.method === 'POST');
+    expect(body?.mode).toBe('quick');
+  });
+
   it('参考书解析失败可重试', async () => {
     failParseOnce = true;
     await renderApp('#/works/new');
@@ -797,7 +1044,7 @@ describe('S1-UI-02 作品库 / 向导 / 导入页', () => {
     await click(buttonByText('下一步'));
     await waitForPanel('2. 参考书');
     await click(buttonByText('跳过参考书'));
-    await waitForPanel('3. 档案确认');
+    await waitForPanel('3. 档案（可选增强）');
     await waitFor(
       () => (document.querySelector('[data-testid="archive-progress"]')?.textContent ?? '').includes('3/200 批 · 正在 ch4'),
       6000,
@@ -815,7 +1062,7 @@ describe('S1-UI-02 作品库 / 向导 / 导入页', () => {
     await click(buttonByText('下一步'));
     await waitForPanel('2. 参考书');
     await click(buttonByText('跳过参考书'));
-    await waitForPanel('3. 档案确认');
+    await waitForPanel('3. 档案（可选增强）');
     await waitFor(() => document.querySelector('[data-testid="archive-progress"]') !== null);
     // 跑着的时候「下一步」不给点：要么等，要么先跳过
     expect([...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => (b.textContent ?? '').trim() === '下一步')?.disabled).toBe(true);
@@ -829,6 +1076,110 @@ describe('S1-UI-02 作品库 / 向导 / 导入页', () => {
     await click(document.querySelector<HTMLButtonElement>('[data-testid="archive-skip"]') as HTMLButtonElement);
     await waitForPanel('4. 需求澄清');
   }, 20_000);
+
+  it('参考书推荐：第 1 步写想法，第 2 步自动推荐并勾选挂载', async () => {
+    recommendResult = {
+      items: [
+        { id: 'p1', title: '御兽契约录', format: 'txt', wordCount: 1_223_846, chapterCount: 640, workCount: 1, tier: 'primary' },
+        { id: 'p3', title: '末世囤货指南', format: 'epub', wordCount: 900_000, chapterCount: 420, workCount: 0, tier: 'related' },
+      ],
+      remainingSlots: 10,
+      limit: 10,
+      profiled: 2,
+      profileable: 0,
+      profiling: 0,
+      degraded: false,
+      reason: null,
+    };
+    await renderApp('#/works/new');
+    await fill(document.querySelector<HTMLInputElement>('#wizard-title') as HTMLInputElement, '推荐作品');
+    await fill(
+      document.querySelector<HTMLTextAreaElement>('#wizard-idea') as HTMLTextAreaElement,
+      '末世里靠囤货活下去',
+    );
+    await click(buttonByText('下一步'));
+    await waitForPanel('2. 参考书');
+    await waitFor(() => recommendCalls.length === 1);
+    expect(recommendCalls[0]?.query).toBe('末世里靠囤货活下去');
+    // 档位是排名不是百分比：只给「优先看」这类相对档
+    await waitFor(() => document.querySelector('[data-testid="ref-recommend-list"]') !== null);
+    expect(document.body.textContent).toContain('优先看');
+    expect(document.body.textContent).not.toContain('%');
+
+    // 勾选第一本并加入所选：走现有挂载接口，不自动挂载
+    const first = document.querySelector<HTMLInputElement>('[data-testid="ref-recommend-p1"] input') as HTMLInputElement;
+    await chooseRadio(first);
+    await click(buttonByExactText('加入所选（1）'));
+    await waitFor(
+      () => fetchMock.mock.calls.some((call) => String(call[0]).endsWith('/refs/attach') && call[1]?.method === 'POST') === true,
+    );
+    const attachBody = bodyOfCall((input, init) => String(input).endsWith('/refs/attach') && init?.method === 'POST');
+    expect(attachBody?.ref_id).toBe('p1');
+    await waitFor(() => document.body.textContent?.includes('已在本作品') === true);
+  });
+
+  it('参考书推荐：没有想法时面板里直接写一句也能找；不用推荐就隐藏面板', async () => {
+    await renderApp('#/works/new');
+    await fill(document.querySelector<HTMLInputElement>('#wizard-title') as HTMLInputElement, '手动想法作品');
+    await click(buttonByText('下一步'));
+    await waitForPanel('2. 参考书');
+    await waitFor(() => document.querySelector('[data-testid="ref-recommend-panel"]') !== null);
+    // 没想法就不该自动请求
+    expect(recommendCalls.length).toBe(0);
+
+    await fill(document.querySelector<HTMLInputElement>('#wizard-recommend-q') as HTMLInputElement, '修仙 斗法');
+    await click(buttonByExactText('找相关参考书'));
+    await waitFor(() => recommendCalls.length === 1);
+    expect(recommendCalls[0]?.query).toBe('修仙 斗法');
+
+    await click(document.querySelector<HTMLButtonElement>('[data-testid="ref-recommend-dismiss"]') as HTMLButtonElement);
+    await waitFor(() => document.querySelector('[data-testid="ref-recommend-panel"]') === null);
+    // 原有路径完好：素材池搜索框还在
+    expect(document.querySelector('[data-testid="pool-search"]')).not.toBeNull();
+  });
+
+  it('参考书推荐：没有嵌入模型时给明确提示，手动路径仍可用', async () => {
+    recommendResult = {
+      items: [],
+      remainingSlots: 10,
+      limit: 10,
+      profiled: 0,
+      profileable: 0,
+      profiling: 0,
+      degraded: true,
+      reason: 'no_embedding',
+    };
+    await renderApp('#/works/new');
+    await fill(document.querySelector<HTMLInputElement>('#wizard-title') as HTMLInputElement, '降级作品');
+    await fill(
+      document.querySelector<HTMLTextAreaElement>('#wizard-idea') as HTMLTextAreaElement,
+      '任何想法',
+    );
+    await click(buttonByText('下一步'));
+    await waitForPanel('2. 参考书');
+    await waitFor(() =>
+      (document.querySelector('[data-testid="ref-recommend-hint"]')?.textContent ?? '').includes('没有可用的嵌入模型'),
+    );
+    expect(document.querySelector('[data-testid="pool-title"]')).not.toBeNull();
+  });
+
+  it('参考书推荐：第 1 步的想法预填第 4 步的需求（仍可修改）', async () => {
+    await renderApp('#/works/new');
+    await fill(document.querySelector<HTMLInputElement>('#wizard-title') as HTMLInputElement, '预填作品');
+    await fill(
+      document.querySelector<HTMLTextAreaElement>('#wizard-idea') as HTMLTextAreaElement,
+      '档案员追查记忆被篡改',
+    );
+    await click(buttonByText('下一步'));
+    await waitForPanel('2. 参考书');
+    await click(buttonByText('跳过参考书'));
+    await waitForPanel('3. 档案（可选增强）');
+    await waitFor(() => document.body.textContent?.includes('档案 v1') === true, 9000);
+    await click(buttonByText('下一步'));
+    await waitForPanel('4. 需求澄清');
+    const box = document.querySelector<HTMLTextAreaElement>('#wizard-message') as HTMLTextAreaElement;
+    expect(box.value).toBe('档案员追查记忆被篡改');
+  });
 
   it('导入页：上传 → 解析 → 调章 → 提交体检', async () => {
     await renderApp('#/import');

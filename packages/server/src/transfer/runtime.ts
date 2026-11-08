@@ -97,6 +97,32 @@ export interface TransferRuntime {
     taskId: string;
     consistency: { issues: number; detected: number; taskStatus: string };
   }>;
+  /**
+   * 续写桥接（FR-12 增强）：把**库内参考书**的正文落地成本作品自有章节。
+   *
+   * 为什么必须落地成 `chapters`，而不是让生成器直接读参考书：单章生成的
+   * `previous_chapter` / `summary` / `recall`（`scope='work'` 向量按 `chapter_versions.id` 存）
+   * 三段全部只读作品正文；`refs` 是检索用的素材池，进不了这三段。
+   * 不落地就续写 = 生成器眼里"前面什么都没有"，它会自创一套人物接着写。
+   *
+   * 章号按**正文章的出现顺序**连续排（`role='content'`，感言/简介被排除），
+   * 已存在的章号一律跳过——中途失败可以原地重跑，不会产生第二版本。
+   */
+  materializeManuscriptFromRef(workId: string, refId: string): Promise<{
+    workId: string;
+    refId: string;
+    sourceTitle: string;
+    created: number;
+    skipped: number;
+    emptyChapters: number;
+    maxChapterNo: number;
+    totalWords: number;
+    consistency: { taskId: string; issues: number };
+    /** 落地后必须补自有档案，否则文风样本与逐章梗概都是空的。 */
+    requiresOwnArchive: true;
+    /** 源书原本挂在本书上并参与注入：落地时已把它退出参与集合（前端据此说明，不静默改状态）。 */
+    sourceStoppedParticipating: boolean;
+  }>;
   listIssues(
     workId: string,
     input?: { detector?: string; status?: string; limit?: number },
@@ -616,6 +642,162 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
         chapterCount: createdChapters.length,
         taskId: task.id,
         consistency: { issues: inserted, detected: detected.length, taskStatus: 'completed' },
+      };
+    },
+
+    async materializeManuscriptFromRef(workId, refId) {
+      const authoringStore = requireAuthoring();
+      const chapterStore = requireChapters();
+      const reposStore = requireRepos();
+      const work = await authoringStore.getWork(workId);
+      if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+      const ref = await authoringStore.getRef(refId);
+      if (ref === null) throw notFoundError(`参考书 ${refId} 不存在`);
+      if (ref.status !== 'ready') {
+        throw new ApiError(
+          409,
+          'E_STATE_CONFLICT',
+          `《${ref.title}》尚未解析完成（当前 ${ref.status}），先解析再落地为续写正文`,
+        );
+      }
+
+      const before = await authoringStore.getManuscriptSummary(workId);
+      // 允许重跑的唯一前提：这些章就是**同一本书**上一次落地出来的（全是 import 来源）。
+      // 别的混合一律拒绝——两本书的正文前后相接，人物与时间线必然打架，没有可解释的续写基线。
+      const sameSource =
+        work.sequelSource !== null && work.sequelSource.kind === 'ref' && work.sequelSource.refId === refId;
+      if (before.chapterCount > 0 && !(sameSource && before.importedCount === before.chapterCount)) {
+        throw new ApiError(
+          409,
+          'E_STATE_CONFLICT',
+          `本作品已有 ${String(before.chapterCount)} 章正文；续写落地只能对「还没有正文的作品」或「同一本书上次只落地了一半」的作品执行`,
+          { actionHint: '新建一部作品来续写，或先清理已有章节' },
+        );
+      }
+
+      const spans = await authoringStore.listRefChapterSpans(refId);
+      if (spans.length === 0) {
+        throw new ApiError(409, 'E_STATE_CONFLICT', `《${ref.title}》没有可落地的正文章（全书被标成感言/简介）`);
+      }
+      // 用落盘文件按 ref_chapters 的字符区间切片：`ref_chunks` 有 80 字重叠，拼起来会重复。
+      const parsed = await parseBook({ filePath: ref.filePath });
+      const existing = await readExistingBodies(workId);
+      const createdChapters: { chapterId: string; versionId: string; chapterNo: number; title: string; body: string }[] = [];
+      let skipped = 0;
+      let emptyChapters = 0;
+      let totalWords = 0;
+      for (const [position, span] of spans.entries()) {
+        const chapterNo = position + 1;
+        const body = parsed.text.slice(span.charStart, span.charEnd).trim();
+        if (body === '') {
+          // 空章不落库：`chapters` 里有章但没正文，会让工作台显示一个无法生成的空章
+          emptyChapters += 1;
+          continue;
+        }
+        if (existing.has(chapterNo)) {
+          skipped += 1;
+          continue;
+        }
+        const title = span.title ?? `第${String(chapterNo)}章`;
+        const created = await chapterStore.createChapter({
+          workId,
+          chapterNo,
+          title,
+          volumeNo: 1,
+          orderIndex: chapterNo,
+        });
+        const saved = await chapterStore.saveVersion({ chapterId: created.id, body, origin: 'import' });
+        createdChapters.push({
+          chapterId: created.id,
+          versionId: saved.version.id,
+          chapterNo,
+          title,
+          body,
+        });
+        totalWords += body.length;
+      }
+
+      const after = await authoringStore.getManuscriptSummary(workId);
+      await authoringStore.setWorkSequelSource(workId, {
+        kind: 'ref',
+        refId,
+        importId: null,
+        sourceTitle: ref.title,
+        chapterCount: after.chapterCount,
+        maxChapterNo: after.maxChapterNo,
+        totalWords,
+        materializedAt: new Date().toISOString(),
+      });
+
+      // 源书一旦成为前文，就不该再当参考书：它已逐章进了 `previous_chapter`，
+      // 再留在参与集合里就是同一本书注入两遍，还白占 10 本名额之一。
+      // 作者常常先自己挂载再落地（素材池挂载入口在参考书页），所以这一步归落地管，不归界面管。
+      const sourceStoppedParticipating = await authoringStore.setRefParticipate(workId, refId, false);
+
+      // 与导入旧稿同一口径：落地完立刻跑规则体检（不调模型、零成本），疑点不阻断只列清单。
+      const detected =
+        createdChapters.length === 0
+          ? []
+          : detectManuscriptContradictions(
+              createdChapters.map((chapter) => ({
+                chapterNo: chapter.chapterNo,
+                title: chapter.title,
+                body: chapter.body,
+              })),
+            );
+      const task = await reposStore.tasks.create({
+        workId,
+        type: 'consistency_check',
+        totalUnits: Math.max(createdChapters.length, 1),
+        payload: { refId, detector: 'sequel_materialize_v1' },
+      });
+      await reposStore.tasks.start(task.id);
+      const byChapterNo = new Map(createdChapters.map((chapter) => [chapter.chapterNo, chapter]));
+      const issues = detected.map((issue) => {
+        const target = byChapterNo.get(issue.chapterNo);
+        if (target === undefined) throw new Error(`矛盾定位到不存在的章节 ${String(issue.chapterNo)}`);
+        return {
+          chapterId: target.chapterId,
+          versionId: target.versionId,
+          dimension: issueDimension(issue),
+          severity: 'warn' as const,
+          spanStart: issue.spanStart,
+          spanEnd: issue.spanEnd,
+          quote: issue.quote,
+          evidence: issue.evidence as unknown as Record<string, unknown>,
+          detectorVersion: 'sequel-materialize-v1',
+        };
+      });
+      const inserted = issues.length === 0 ? 0 : await requireTransfers().insertConsistencyIssues(workId, issues);
+      if (executor !== null) {
+        await executor.query(
+          `UPDATE tasks SET done_units = total_units, current_unit = 'consistency', updated_at = now()
+            WHERE id = $1`,
+          [task.id],
+        );
+      }
+      await reposStore.tasks.complete(task.id);
+      logger.info('参考书正文落地为续写作品完成', {
+        workId,
+        refId,
+        created: createdChapters.length,
+        skipped,
+        emptyChapters,
+        maxChapterNo: after.maxChapterNo,
+      });
+      return {
+        workId,
+        refId,
+        sourceTitle: ref.title,
+        created: createdChapters.length,
+        skipped,
+        emptyChapters,
+        maxChapterNo: after.maxChapterNo,
+        totalWords,
+        consistency: { taskId: task.id, issues: inserted },
+        requiresOwnArchive: true,
+        /** 落地前源书挂在本书上且正在参与注入时，这里为 true：界面据此说明「它已退出检索段」。 */
+        sourceStoppedParticipating,
       };
     },
 

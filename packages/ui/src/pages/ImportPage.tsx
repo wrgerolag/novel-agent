@@ -5,7 +5,7 @@
 
 import { useState, type ReactElement } from 'react';
 import { api, ApiError, type ConsistencyIssue, type ImportChapter, type ImportView } from '../api/client';
-import { Button, Chip, Panel, Skeleton, StatStrip } from '../components';
+import { Button, Panel, Skeleton, StatStrip , Badge } from '../components';
 import { useToast } from '../context';
 
 export function ImportPage(): ReactElement {
@@ -125,7 +125,7 @@ export function ImportPage(): ReactElement {
           />
 
           {strategy === 'char_count' ? (
-            <p role="status" style={{ color: 'var(--amber)' }}>
+            <p role="status" style={{ color: 'var(--amber-ink)' }}>
               未识别到章节标题，已按每 3000 字降级切分；可在下方调整标题后保存。
             </p>
           ) : null}
@@ -168,8 +168,8 @@ export function ImportPage(): ReactElement {
           {record.committedAt !== null ? (
             <Panel title="3. 体检结果" actions={<Button onClick={() => { window.location.hash = '#/works'; }}>打开作品库</Button>}>
               <div className="row">
-                <Chip selected tone="green">已建档</Chip>
-                <Chip selected tone={issues.length > 0 ? 'amber' : 'green'}>{issues.length} 处问题</Chip>
+                <Badge tone="green">已建档</Badge>
+                <Badge tone={issues.length > 0 ? 'amber' : 'green'}>{issues.length} 处问题</Badge>
                 <span className="muted">自有稿件档案（own_manuscript）已创建</span>
               </div>
               {issues.length === 0 ? <p>未发现确定性矛盾。</p> : (
@@ -177,7 +177,7 @@ export function ImportPage(): ReactElement {
                   {issues.map((issue) => (
                     <li key={issue.id}>
                       <span>{issue.dimension} · {issue.quote}</span>
-                      <Chip selected tone="amber">{issue.severity}</Chip>
+                      <Badge tone="amber">{issue.severity}</Badge>
                     </li>
                   ))}
                 </ul>

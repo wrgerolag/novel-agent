@@ -14,13 +14,16 @@ import {
   createFakeGateway,
   createFailoverGateway,
   createHashEmbeddingProvider,
+  computeCostMicro,
   constraintBundleSections,
+  normalizePipelineConfig,
   runLlmConsistencyCheck,
   LLM_CHECK_DETECTOR_VERSION,
   runStyleRevision,
   AI_STYLE_VERSION,
   computeAiStyleReport,
   computeStyleMetrics,
+  quickStyleSignals,
   detectProofreadIssues,
   generateChapter,
   learnPetPhrases,
@@ -39,6 +42,7 @@ import {
   createPromptStore,
   createRepositories,
   type AuthoringStore,
+  type ChapterBatchUnit,
   type ChapterStore,
   type GenerationDetailRecord,
   type KeyVault,
@@ -50,7 +54,7 @@ import {
   type StyleFindingRecord,
   type TaskSummaryRecord,
 } from '@novel/storage';
-import { estimateOutputTokensForChars, normalizeSampling, resolveContextWindow, resolveTokenRatio, type ModelTaskType } from '@novel/shared-types';
+import { estimateOutputTokensForChars, normalizeSampling, resolveContextWindow, resolveTokenRatio, BATCH_ADOPT_MAX, CHAPTER_WORD_TARGET_DEFAULT, normalizeChapterWordTarget, type ModelTaskType } from '@novel/shared-types';
 
 import {
   L4_CONTINUATION_TEMPLATE_V2,
@@ -58,17 +62,28 @@ import {
   negativeListForWorkSetting,
   renderNegativeListByWorkSetting,
   renderTemplate,
+  resolveStrengthProfile,
   selectSamplesByStrength,
   sha256Hex,
   strengthFromWorkSetting,
   structureInstructionFor,
   type SuggestMode,
 } from '@novel/prompt-kit';
+import { isLocalChatBaseUrl, parkOllamaEmbedding } from '@novel/ai-engine';
+import { createResourceScheduler, type ResourceLease } from '../tasks/resource-scheduler';
+import {
+  computeFusionEffect,
+  describeRoles,
+  fusionDirectiveFor,
+  orderArchivesForSamples,
+  orderByFusionWeight,
+  sampleRefOrder,
+} from './fusion-effect';
 import { ApiError, notFoundError, validationError } from '../api/errors';
 import { budgetView, createBudgetGuard, type BudgetGuard } from '../budget/guard';
 import type { AppConfig } from '../config';
 import type { Logger } from '../logger';
-import { resolveChatCandidates } from '../models/resolver';
+import { resolveChatCandidates, resolveEmbeddingModel } from '../models/resolver';
 import { resolveEmbeddingProvider } from '../models/embedding-factory';
 import { resolveRerank } from '../models/rerank-factory';
 import { normalizeRerankCandidateLimit } from '../models/rerank-config';
@@ -77,11 +92,21 @@ import {
   type MemoryFileAdapter,
   type PipelineRuntime,
 } from './pipeline';
-import { outlineRecallTerms, recallReferencesForChapter } from './ref-recall';
+import { outlineRecallTerms, REFERENCE_MAX_ITEMS } from './ref-recall';
+import { buildRuleContext } from './rule-context';
+import { createTaskHeartbeat } from '../tasks/heartbeat';
+import { loadReferenceCatalog, recallReferencesWithPlan } from './ref-planning';
+import { buildStyleSamples } from './ref-samples';
+import {
+  batchStopFor,
+  missingOutlineChapters,
+  planBatchChapters,
+  remainingBatchChapterNos,
+} from './batch-chapters';
 import { recallOwnPassages } from './own-recall';
 import { createGenerationHub, type GenerationHub } from './sse-hub';
 
-const WORD_TARGET = 3000;
+const WORD_TARGET = CHAPTER_WORD_TARGET_DEFAULT;
 const FAKE_CHAPTER_TEXT =
   '雨落在旧档案馆的瓦上，林晚把最后一封信收进抽屉。她记得这封信的字迹，却记不起写信的人。\n\n'.repeat(45);
 
@@ -126,6 +151,11 @@ export interface ChapterRuntimeOptions {
   readonly rerank?: RerankProvider;
   /** 注入重排器时的候选数（12–100，缺省 50）；从模型配置装配时以 `capabilities.candidateLimit` 为准。 */
   readonly rerankCandidateLimit?: number;
+  /**
+   * 检索规划网关（A+B 的 B 层）：不注入 = 按 `memory_extract` 路由解析；返回 null = 跳过规划。
+   * 测试注入假网关即可断言「规划意图真的变成了检索」。
+   */
+  readonly plannerGatewayFactory?: () => ChatGateway | null | Promise<ChatGateway | null>;
 }
 
 export interface StartGenerationResult {
@@ -152,6 +182,8 @@ export interface ChapterRuntime {
   getVersion(id: string): Promise<Record<string, unknown>>;
   rollback(chapterId: string, versionId: string): Promise<Record<string, unknown>>;
   adopt(chapterId: string, versionId?: string): Promise<Record<string, unknown>>;
+  /** 一键定稿多章草稿：同一事务，任一章不可采纳就整批 409，绝不「点 5 章实际定了 3 章」。 */
+  adoptChapters(workId: string, chapterIds: readonly string[]): Promise<Record<string, unknown>>;
 
   /** 待合并修订稿（PRD FR-08）。 */
   listPendingRevisions(chapterId: string): Promise<Record<string, unknown>>;
@@ -172,8 +204,51 @@ export interface ChapterRuntime {
     /** A/B 用：覆盖指定层的提示词版本（S2-AI-02）。 */
     promptOverrides?: Partial<Record<PromptLayerCode, string>>;
   }): Promise<StartGenerationResult>;
+  /**
+   * 批量串行生成（PRD FR-06.8）：章号连续或断档处已有正文、每章有章纲。
+   *
+   * 一条 `chapter_write_batch` 任务挂着全部章，所以「暂停=当前章写完后生效」
+   * 「取消=阻止下一章开始」都落在同一个游标上，而不是十张互不相干的任务。
+   * `autoAudit` 生效时（含 false=显式关闭），批量期间巡检节奏由 runBatch 统一接管。
+   */
+  startBatchGeneration(
+    workId: string,
+    input: {
+      chapterNos: readonly number[];
+      autonomy?: string;
+      idempotencyKey?: string;
+      /** true=批量期间定期巡检并对问题章自动出待合并修订稿；false=批量期间不巡检；缺省=沿用章内按频率巡检。 */
+      autoAudit?: boolean;
+      /** 巡检间隔（每 N 章），默认 5。 */
+      auditEvery?: number;
+    },
+  ): Promise<{
+    readonly taskId: string;
+    readonly queued: readonly { readonly chapterNo: number; readonly generationId: string }[];
+    readonly deduped: boolean;
+  }>;
   regenerate(chapterId: string): Promise<StartGenerationResult>;
   getGeneration(id: string): Promise<GenerationDetailRecord>;
+  /**
+   * #68 本章最近一次主笔生成的「发送清单」（架构 §8.1：manifest 即发送清单）。
+   *
+   * 只读，不重算：作者想知道「这次到底把什么发出去了、预算吃了多少、裁了谁」，
+   * 数据早已在 `generations.context_manifest_json`，缺的是取回来的入口。
+   */
+  getChapterContext(chapterId: string): Promise<{
+    readonly generation: {
+      readonly id: string;
+      readonly status: string;
+      readonly createdAt: string;
+      readonly promptBundleHash: string | null;
+      readonly cachePrefixHash: string | null;
+      readonly constraintBundleHash: string | null;
+      readonly tokensIn: number;
+      readonly tokensOut: number;
+      readonly costMicro: string;
+    } | null;
+    readonly manifest: Record<string, unknown> | null;
+  }>;
   listTasks(input: { workId?: string; status?: string; cursor?: string; limit?: number }): Promise<Record<string, unknown>>;
   getTask(id: string): Promise<Record<string, unknown>>;
   controlTask(
@@ -411,13 +486,48 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
   const repos: RepositorySet | null = pool === null ? null : createRepositories(pool, { dataDir: config.dataDir });
   const hub = options.hub ?? createGenerationHub();
 
+  /**
+   * 在跑任务的心跳（20s 一次，对账阈值 60s 的 1/3）。
+   * 一次 35B 长调用实测 30–90s，中间不写心跳就会被运行期对账误判失联并置暂停。
+   */
+  const heartbeat = createTaskHeartbeat({
+    beat: async (taskId) => {
+      if (repos === null) return;
+      await repos.tasks.heartbeat(taskId);
+    },
+    onError: (error, taskId) => logger.warn('任务心跳失败（下一拍重试）', { taskId, err: errorMessageOf(error) }),
+  });
+
+  /** 本机主笔租约（与 authoring 共用同一套调度器语义）：同刻只放一条生成进模型。 */
+  const scheduler = createResourceScheduler({
+    parkEmbedding: async () => {
+      if (repos === null) return { parked: false, note: '数据库不可用，跳过让位' };
+      const resolved = await resolveEmbeddingModel(repos, options.vault ?? null, {
+        platformKeys: config.platformKeys,
+      }).catch(() => null);
+      if (resolved === null) return { parked: false, note: '未配置嵌入模型，无需让位' };
+      return parkOllamaEmbedding({
+        embeddingBaseUrl: resolved.config.baseUrl,
+        model: resolved.config.modelName,
+      });
+    },
+    onEvent: (event) => {
+      if (event.level === 'warn') logger.warn(event.message, event.detail);
+      else logger.info(event.message, event.detail);
+    },
+  });
+
   const jobs = new Set<Promise<void>>();
-  function track(job: Promise<void>): void {
+  function track(job: Promise<void>, taskId?: string): void {
+    if (taskId !== undefined) heartbeat.register(taskId);
     const guarded = job.catch((error: unknown) => {
       logger.error('章节生成后台任务异常', { err: errorMessageOf(error) });
     });
     jobs.add(guarded);
-    void guarded.finally(() => jobs.delete(guarded));
+    void guarded.finally(() => {
+      jobs.delete(guarded);
+      if (taskId !== undefined) heartbeat.unregister(taskId);
+    });
   }
 
   function requireStore(): ChapterStore {
@@ -457,24 +567,33 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
   }
 
   function readAiStyleCalibrationFile(): AiStyleCalibration | null {
-    const file = join(config.dataDir, 'style', 'calibration-v1.json');
-    if (!existsSync(file)) return null;
-    try {
-      const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<AiStyleCalibration>;
-      if (
-        parsed.version !== 'ai-style-calibration-v1' ||
-        typeof parsed.corpusHash !== 'string' ||
-        typeof parsed.sampleCount !== 'number' ||
-        parsed.band === undefined ||
-        parsed.activeMethod === undefined ||
-        parsed.cv === undefined
-      ) {
-        return null;
+    // 两条路径都要认：ops/ai-style.ts 的 --out 默认落在仓库内 bench/style/，
+    // 而运行时一直只读 dataDir/style/。历史实现二者不一致，导致「跑了 style:baseline
+    // 却仍报 calibration_missing」，FR-23 检测器因此长期恒 skipped。
+    const candidates = [
+      join(config.dataDir, 'style', 'calibration-v1.json'),
+      join(process.cwd(), 'bench', 'style', 'calibration-v1.json'),
+    ];
+    for (const file of candidates) {
+      if (!existsSync(file)) continue;
+      try {
+        const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<AiStyleCalibration>;
+        if (
+          parsed.version !== 'ai-style-calibration-v1' ||
+          typeof parsed.corpusHash !== 'string' ||
+          typeof parsed.sampleCount !== 'number' ||
+          parsed.band === undefined ||
+          parsed.activeMethod === undefined ||
+          parsed.cv === undefined
+        ) {
+          continue;
+        }
+        return parsed as AiStyleCalibration;
+      } catch {
+        // 这一个候选读坏了就试下一个；都不行才回落「缺校准」。
       }
-      return parsed as AiStyleCalibration;
-    } catch {
-      return null;
     }
+    return null;
   }
 
   const aiStyleCalibrationProvider = options.aiStyleCalibrationProvider ?? readAiStyleCalibrationFile;
@@ -644,6 +763,32 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     });
   }
 
+  /**
+   * 检索规划用哪条路由：`memory_extract`（便宜的记忆侧槽位）。
+   *
+   * 为什么不是 writer：规划只要一小段 JSON，用主笔模型等于给每章多买一次「贵」调用；
+   * 记忆官路由本来就在跑「读全书、产约束」这类活，语义最接近。没配记忆官时 resolver
+   * 会回落到其它 chat 模型（`streamChat` 只要求能对话），所以这里不额外判死。
+   *
+   * 返回 null = 没有可用模型 / fake 模式 / 无库：调用方据此跳过规划并留痕，不重试。
+   */
+  async function resolvePlannerGateway(): Promise<ChatGateway | null> {
+    const injected = options.plannerGatewayFactory;
+    if (injected !== undefined) {
+      return await Promise.resolve()
+        .then(() => injected())
+        .catch(() => null);
+    }
+    // fake 模式下不规划：测试要的是确定性，规划只会给每次生成多一次假调用
+    if (config.fakeModel) return null;
+    if (repos === null) return null;
+    const candidates = await resolveChatCandidates(repos, options.vault ?? null, {
+      taskType: 'memory_extract',
+      platformKeys: config.platformKeys,
+    }).catch(() => []);
+    return candidates[0]?.gateway ?? null;
+  }
+
   async function buildGenerationInput(
     chapterId: string,
     promptOverrides?: Partial<Record<PromptLayerCode, string>>,
@@ -668,6 +813,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     if (l2 === null) {
       throw new ApiError(409, 'E_STATE_CONFLICT', '章纲尚未确认，不能发起章节生成', {
         nextAction: '确认 L2 章纲',
+        actionUrl: `/works/${chapter.workId}/outline`,
       });
     }
     const outlineDetail = await authoringStore.getOutline(l2.id, { chapterLimit: 500 });
@@ -684,19 +830,17 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         bibleItems.push({
           id: `char-${character.id}`,
           content: `人物 ${character.name}：${character.role ?? ''} / ${character.identity ?? ''} / ${character.traits ?? ''}`,
-          tokens: 80,
         });
       }
       for (const rule of bible.world) {
         bibleItems.push({
           id: `world-${rule.id}`,
           content: `世界规则 ${rule.name}：${rule.rule ?? ''}；禁忌：${rule.taboo ?? ''}`,
-          tokens: 60,
         });
       }
     }
     if (bibleItems.length === 0) {
-      bibleItems.push({ id: 'bible-empty', content: '（暂无设定圣经，按章纲自由创作）', tokens: 20 });
+      bibleItems.push({ id: 'bible-empty', content: '（暂无设定圣经，按章纲自由创作）' });
     }
 
     // —— v1.3 上下文补强（Pagekin A-01~A-05）——
@@ -765,7 +909,6 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       materialItems.push({
         id: `material-${material.id}`,
         content: `素材「${material.title ?? material.content.slice(0, 20)}」${material.tags.length > 0 ? `（标签：${material.tags.join('、')}）` : ''}：${material.content}${from === null ? '' : `［来源：${from}］`}`,
-        tokens: 80,
       });
     }
 
@@ -778,21 +921,57 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       .listParticipatingRefIds(chapter.workId)
       .catch(() => [] as readonly string[]);
 
+    /**
+     * 仿写方案（批次 E）：作者选定的那一份在本章怎么生效。
+     * 没选过方案时 `referenceRefIds` 就是原参与集合、权重表为空，
+     * 下面每一处的行为与改动前逐字一致。
+     */
+    const adoptedFusionPlan = await authoringStore
+      .getAdoptedFusionPlan(chapter.workId)
+      .catch(() => null);
+    const fusion = computeFusionEffect(
+      adoptedFusionPlan === null
+        ? null
+        : { plans: adoptedFusionPlan.plans, selectedOrdinal: adoptedFusionPlan.selectedOrdinal },
+      participatingRefIds,
+    );
+    if (fusion.plan !== null) {
+      logger.info('本章按融合方案生效', {
+        chapterNo: chapter.chapterNo,
+        orientation: fusion.orientation,
+        roles: describeRoles(fusion.plan),
+        avoidedBooks: fusion.avoidedRefIds.length,
+      });
+    }
+
     // L3 样本（FR-05「轻 1–2 / 中 2–3 / 重 3–5」+ P-04 voice anchor + ADR-11「先减样本」）：
-    // 档案按书分档后，样本按导入顺序取「参与中的各本最新档案」再截断——
-    // 多本书各有声线，不会被合并端平均成一条。`ref_id IS NULL` 的存量档案仍可用。
+    // 两条腿——档案样本优先（模型挑过的，质量更高），不足的额度用参考书原文块补齐。
+    // 这样「不抽档案」也能有文风锚点，仿写强度不再是设置页上的死字段。
     const latestArchives = await authoringStore
       .listLatestArchives(chapter.workId)
       .catch(() => []);
-    const orderedArchives = [
-      ...participatingRefIds.flatMap((refId) => latestArchives.filter((item) => item.refId === refId)),
-      ...latestArchives.filter((item) => item.refId === null),
-    ];
+    const orderedArchives = orderArchivesForSamples(latestArchives, participatingRefIds, fusion);
+    const sampleOrder = sampleRefOrder(fusion, fusion.referenceRefIds);
     const sampleSourceIds = orderedArchives.map((item) => item.id);
-    const sampleItems = selectSamplesByStrength(
+    const sampleLimit = resolveStrengthProfile(strength).sampleLimit;
+    const archiveSampleTexts = selectSamplesByStrength(
       archiveStyleSamples(orderedArchives.flatMap((item) => item.style?.samples ?? [])),
       strength,
-    ).map((text, index) => ({
+    );
+    const missingSamples = Math.max(sampleLimit - archiveSampleTexts.length, 0);
+    // 原文块取样是零模型调用的纯 SQL：只有额度不足时才查，额度够了不多打一次库。
+    // 书序按方案排（文风锚在前），被标成 avoid 的书整本退出——它出现在样本里就是"照着仿"。
+    const rawSampleTexts =
+      missingSamples === 0 || sampleOrder.length === 0
+        ? []
+        : buildStyleSamples(
+            await authoringStore
+              .listRefStyleChunks(sampleOrder, { perRef: Math.min(missingSamples + 1, 4) })
+              .catch(() => []),
+            { limit: missingSamples },
+          );
+    const sampleTexts = [...archiveSampleTexts, ...rawSampleTexts];
+    const sampleItems = sampleTexts.map((text, index) => ({
       id: `sample-${sha256Hex(text).slice(0, 12)}-${String(index)}`,
       content: `参考样本 ${String(index + 1)}：${text}`,
     }));
@@ -822,12 +1001,26 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
             provider: options.rerank,
             candidateLimit: normalizeRerankCandidateLimit(options.rerankCandidateLimit),
           };
-    const refRecall = await recallReferencesForChapter(
+    // 生成前「检索规划」开关（A+B 的 B 层）：auto = 只有「重」仿写档才多花这一次轻量调用。
+    // 读原始 JSON 再 normalize，比走 getPipeline 少一次「角色模型是否存在」的查询。
+    const planningMode = normalizePipelineConfig(
+      await authoringStore.getPipeline(chapter.workId).catch(() => null),
+    ).referencePlanning;
+    const planningEnabled = planningMode === 'always' || (planningMode === 'auto' && strength === 'heavy');
+    // 书名映射：目录给规划器看，标签给作者看——两处都要「《书名》」，不要 uuid 前 8 位。
+    const refTitles = new Map(
+      (await authoringStore.listRefs(chapter.workId).catch(() => [])).map(
+        (ref) => [ref.id, ref.title] as const,
+      ),
+    );
+
+    const refRecall = await recallReferencesWithPlan(
       {
         pool,
         embedding,
         rerank: rerank?.provider ?? null,
         ...(rerank === null ? {} : { rerankCandidateLimit: rerank.candidateLimit }),
+        plannerGateway: () => resolvePlannerGateway(),
         warn: (message) => logger.warn(message),
       },
       {
@@ -836,7 +1029,15 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         summaries: summaryItems.map((item) => item.content),
         boostTerms,
         terms: [...outlineRecallTerms(outlineChapter ?? {}), ...boostTerms],
-        refIds: participatingRefIds,
+        refIds: fusion.referenceRefIds,
+        catalog:
+          planningEnabled && fusion.referenceRefIds.length > 0
+            ? await loadReferenceCatalog(authoringStore, {
+                refIds: fusion.referenceRefIds,
+                titles: refTitles,
+              })
+            : [],
+        enabled: planningEnabled,
       },
     );
     if (refRecall.note !== null || refRecall.degraded) {
@@ -847,7 +1048,46 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         note: refRecall.note ?? '无查询向量，走词法+实体',
       });
     }
-    const referenceItems = refRecall.passages.map((passage) => ({
+    if (refRecall.planStatus === 'completed' || refRecall.planStatus === 'skipped') {
+      logger.info('本章参考书检索规划', {
+        chapterNo: chapter.chapterNo,
+        status: refRecall.planStatus,
+        model: refRecall.planModel,
+        intents: refRecall.plan.map((item) => `${item.book ?? '全部'}：${item.query}（${String(item.hits)} 条）`),
+        added: refRecall.planAdded,
+        note: refRecall.planNote,
+      });
+    }
+    // 规划调用的成本也进账：否则「多花的那一次调用」在成本看板里完全隐形
+    if (refRecall.planUsage.tokensIn > 0 && repos !== null) {
+      const priceRow =
+        refRecall.planModel === null
+          ? null
+          : await repos.prices.resolve(refRecall.planModel, new Date()).catch(() => null);
+      const costMicro =
+        priceRow === null
+          ? 0n
+          : computeCostMicro({
+              tokensIn: refRecall.planUsage.tokensIn,
+              tokensOut: refRecall.planUsage.tokensOut,
+              rule: priceRuleFromRow(priceRow),
+            });
+      await repos.usage
+        .record({
+          workId: chapter.workId,
+          chapterId: chapter.id,
+          // 规划是记忆侧旁路（不是主笔），归 memory 便于成本看板按角色分账
+          role: 'memory',
+          tokensIn: refRecall.planUsage.tokensIn,
+          tokensOut: refRecall.planUsage.tokensOut,
+          costMicro,
+        })
+        .catch(() => undefined);
+    }
+    // 方案权重只做**小幅**优先（≤ +25%）：检索与重排已经挣到的排序不被推翻，
+    // 只在"分数接近"时让文风锚那本书更容易挤进 12 条的额度。
+    const orderedPassages = orderByFusionWeight(refRecall.passages, fusion, REFERENCE_MAX_ITEMS);
+    const referenceItems = orderedPassages.map((passage) => ({
       id: passage.id,
       content: passage.content,
       priority: passage.priority,
@@ -903,9 +1143,12 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       windows.push(resolveContextWindow(cfg.capabilities));
     }
     const modelWindow = windows.length === 0 ? resolveContextWindow(null) : Math.min(...windows);
+    // 本章目标字数：以章纲的 word_target 为准（作者可在大纲页改），缺它才用项目统一口径 4000。
+    // 此前这里写死 3000，章纲填多少都不生效，输出预留也跟着错。
+    const chapterWordTarget = normalizeChapterWordTarget(outlineChapter?.wordTarget ?? WORD_TARGET);
     // 输出预留按章目标算，不按窗口比例：24K 窗口下 9% 只有 ~1.8K token，
-    // 而写满 3000 字要 ~2.1K，按比例缩放的结果就是正文被截断（2026-10-28 实测踩过）。
-    const writerOutputTokens = estimateOutputTokensForChars(WORD_TARGET);
+    // 而写满 4000 字要 ~2.8K，按比例缩放的结果就是正文被截断（2026-10-28 实测踩过）。
+    const writerOutputTokens = estimateOutputTokensForChars(chapterWordTarget);
 
     const context: Parameters<typeof generateChapter>[1]['context'] = {
       modelWindow,
@@ -913,7 +1156,9 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       // k 也走 capabilities.token_ratio：不同分词器的模型按 1.7 一律算会系统性偏差
       k: resolveTokenRatio(primaryCapabilities),
       bible: bibleItems,
-      outline: [{ id: `outline-${String(chapter.chapterNo)}`, content: outlineText, tokens: 160 }],
+      // 不写死 tokens：章纲常含 events JSON / 信息增量 / 钩子，实际远超 160 token。
+      // 让组装器按正文估算，预算与 manifest 才不会低估这段必需内容。
+      outline: [{ id: `outline-${String(chapter.chapterNo)}`, content: outlineText }],
       previousChapter: previousChapterItems,
       futurePlan: futurePlanItems,
       threads: threadItems,
@@ -931,6 +1176,30 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         sample: sampleSourceIds.length === 0 ? 'none' : sampleSourceIds.join(','),
         reference: refRecall.refIds.length === 0 ? 'none' : refRecall.refIds.join(','),
         recall: ownRecall.versionIds.length === 0 ? 'none' : ownRecall.versionIds.join(','),
+      },
+      // 人读来源：上下文页要显示「本章参考了哪本书」，不是 8 位 uuid
+      sourceLabels: {
+        ...(sampleTexts.length === 0
+          ? {}
+          : {
+              sample:
+                archiveSampleTexts.length === 0
+                  ? '参考书原文取样'
+                  : rawSampleTexts.length === 0
+                    ? `档案样本 v${String(orderedArchives[0]?.version ?? '?')}`
+                    : `档案样本 ${String(archiveSampleTexts.length)} 段 + 原文取样 ${String(rawSampleTexts.length)} 段`,
+            }),
+        ...(refRecall.refIds.length === 0
+          ? {}
+          : {
+              reference:
+                refRecall.refIds
+                  .map((refId) => `《${refTitles.get(refId) ?? refId.slice(0, 8)}》`)
+                  .join('、') +
+                (refRecall.planStatus === 'completed' && refRecall.plan.length > 0
+                  ? `（按需检索 ${String(refRecall.plan.length)} 处）`
+                  : ''),
+            }),
       },
     };
 
@@ -957,7 +1226,9 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         : { versionId: resolved.versionId, content: resolved.content };
     };
     const promptL1 = await pickLayer('L1', 'builtin-l1', '你是小说主笔，只写当前章节；保持人物、时间线与世界观一致。');
-    const promptL2 = await pickLayer('L2', 'builtin-l2', '文风：短句为主，少用套话与总结句；对话推进情节。');
+    // 兜底文案与 0043 播种到模板库的 L2.style 同口径：模板库正常时走库里的版本，
+    // 库缺失时才用这一条，两处不能一个只说「别堆短句」、一个给了正向节奏锚。
+    const promptL2 = await pickLayer('L2', 'builtin-l2', '文风：与已有章节保持一致。句长随场景走：动作与对话密集处可以短，铺陈、心理与景物处要有承得住气息的长句；一段之内长短交替，不要让连续五句以上都落在同一个长度区间。不刻意堆短句，也不把每句都写成长句；少用套话与总结句；对话与叙述都为当前场景服务。');
     // L5 的优先级（PRD 7.4「轻/中/重 = 基础/标准/强化清单」要真的生效）：
     // A/B 覆盖 > 本作品自己的 L5 模板 > 仿写强度决定的清单 > 全局 L5 模板（0012/0013 播种的通用档）。
     // 全局模板不得压过作品级创作参数，否则 imitationStrength 会退化成设置页上的死字段。
@@ -984,7 +1255,10 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     // 「是否注入结构参考」这一腿（PRD 7.4）挂在 L4 动态段上：没有样本时不给指令，
     // 否则模型会收到一条「参考样本结构」的空引用。
     const structureInstruction =
-      sampleItems.length === 0 ? '' : `\n${structureInstructionFor(strength)}`;
+      (sampleItems.length === 0 ? '' : `\n${structureInstructionFor(strength)}`) +
+      // 融合方案的一句话指令（批次 E）：告诉主笔本章文风向哪本靠拢、结构取自哪本、必须避开什么。
+      // 没启用方案时是空串，与改动前逐字一致。
+      fusionDirectiveFor(fusion.plan);
     const prompt: Parameters<typeof generateChapter>[1]['prompt'] = {
       taskKind: 'chapter_draft',
       layers: {
@@ -994,21 +1268,19 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         L4: {
           versionId: l4Task.versionId,
           content: `${l4Task.content}
-写第 ${String(chapter.chapterNo)} 章《${chapter.title ?? ''}》，目标 ${String(WORD_TARGET)} 字。
-章纲：${outlineText}${structureInstruction}`,
+写第 ${String(chapter.chapterNo)} 章《${chapter.title ?? ''}》，目标 ${String(chapterWordTarget)} 字，正文一律简体中文书写。
+章纲见下方【章纲】段，按其中的事件、信息增量与章末收束写，不必复述。${structureInstruction}`,
         },
       },
-      vars: { chapterNo: chapter.chapterNo, wordTarget: WORD_TARGET },
+      vars: { chapterNo: chapter.chapterNo, wordTarget: chapterWordTarget },
       budget: { window: modelWindow, reservedTokens: writerOutputTokens },
     };
 
-    const ruleContext: Parameters<typeof generateChapter>[1]['ruleContext'] = {
+    const ruleContext: Parameters<typeof generateChapter>[1]['ruleContext'] = buildRuleContext({
       chapterNo: chapter.chapterNo,
-      characterFacts: [],
-      timelineConstraints: [],
-      foreshadows: [],
-      outlineEvents: [],
-    };
+      bible,
+      outlineEvents: outlineChapter?.events ?? [],
+    });
 
     return {
       chapter: detail as unknown as Record<string, unknown>,
@@ -1035,9 +1307,12 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     primaryMode: 'byok' | 'platform';
     primaryModelName: string | null;
     promptOverrides?: Partial<Record<PromptLayerCode, string>>;
+    /** 批量场景：巡检节奏由 runBatch 统一接管（每 N 章 + 收尾），章内不再按频率自动巡检。 */
+    skipAudit?: boolean;
   }): Promise<void> {
     const chapterStore = requireStore();
     const repository = requireRepos();
+    let writerLease: ResourceLease | null = null;
     let metaPublished = false;
     let partial = '';
     let firstTokenAt: number | null = null;
@@ -1165,6 +1440,24 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
         logger.warn('主笔路由参数有非法采样值，已丢弃', { dropped });
       }
 
+      /**
+       * 本机主笔：同一刻只放一条任务进模型。
+       * 跨作品并发时，两条 35B 生成会互相把对方从显存里挤出去（实测单章 41–48s → 225s），
+       * 所以这里向资源调度器取租约；云端模型不进队列（没有本机资源争抢）。
+       * 租约在 finally 释放，失败/取消都不会漏放。
+       */
+      if (params.primaryModelId !== null) {
+        const primaryConfig = await repository.models
+          .getById(params.primaryModelId)
+          .catch(() => null);
+        if (primaryConfig !== null && isLocalChatBaseUrl(primaryConfig.baseUrl)) {
+          writerLease = await scheduler.acquire('local_writer', {
+            scene: '单章生成',
+            taskId: params.taskId,
+          });
+        }
+      }
+
       const result = await generateChapter(repository, {
         workId: params.workId,
         chapterId: params.chapterId,
@@ -1283,8 +1576,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           reasoningChars: result.reasoningChars,
         });
       }
-      await repository.tasks.complete(params.taskId).catch(() => undefined);
-
+      // 任务收尾不在这里做：单章由 startGeneration 的包装层完成，
+      // 批量要等整批跑完再收——在这里 complete 会让第二章开始时撞「任务已 completed」。
       hub.publish(params.generationId, 'phase', {
         role: 'writer',
         status: 'completed',
@@ -1323,10 +1616,23 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       });
       const riskReport = riskOutcome.status === 'completed' ? (riskOutcome.report as AiStyleReport) : null;
       if (riskReport === null) {
+        // 缺校准不等于「什么都没测」：把免校准的确定性读数一并推给前端，
+        // 让作者能看到「这章短句占比多少」，而不是只有一句「诊断跳过」。
+        const signals = riskOutcome.quickSignals as
+          | { readonly shortSentenceRate?: number; readonly flags?: readonly string[] }
+          | undefined;
+        const shortRate =
+          typeof signals?.shortSentenceRate === 'number'
+            ? Math.round(signals.shortSentenceRate * 100)
+            : null;
         hub.publish(params.generationId, 'warning', {
           code: 'E_STYLE_RISK_SKIPPED',
-          message: '本次未生成 AI 文风风险诊断（校准缺失或计算失败）；本章仍可正常采纳。',
+          message:
+            shortRate === null
+              ? '本次未生成 AI 文风风险诊断（校准缺失或计算失败）；本章仍可正常采纳。'
+              : `本次未出风险分（缺人类语料校准）；免校准读数：短句占比 ${String(shortRate)}%。本章仍可正常采纳。`,
           reason: String(riskOutcome.reason ?? 'compute_failed'),
+          ...(signals === undefined ? {} : { quickSignals: signals }),
         });
       }
 
@@ -1376,7 +1682,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       }
 
       // ── 巡检官（S2-AI-06）：低频全书巡检，只报不改 ──
-      const audit = await requirePipeline()
+      // 批量场景（skipAudit）节奏归 runBatch：每 N 章一次 + 收尾一次，避免同章重复巡检烧两遍钱。
+      const audit = params.skipAudit === true ? null : await requirePipeline()
         .runAudit({
           workId: params.workId,
           chapterId: params.chapterId,
@@ -1528,6 +1835,9 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           : {}),
       });
       hub.finish(params.generationId);
+    } finally {
+      // 无论成功/失败/取消都放租约：漏放会让后续所有本机任务永远排队
+      writerLease?.release();
     }
   }
 
@@ -1557,6 +1867,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     if (l2 === null) {
       throw new ApiError(409, 'E_STATE_CONFLICT', '章纲尚未确认，不能发起章节生成', {
         nextAction: '确认 L2 章纲',
+        actionUrl: `/works/${chapter.workId}/outline`,
       });
     }
     // 预算门禁（S2-API-02）：action=pause 且预计超限 → 409，不取消已完成章。
@@ -1586,23 +1897,373 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     hub.ensure(created.generationId);
     if (!created.deduped) {
       track(
-        runGeneration({
-          generationId: created.generationId,
-          taskId: created.taskId,
-          unitKey: created.unitKey,
-          chapterId,
-          workId: chapter.workId,
-          baseVersionId: chapter.currentVersionId,
-          candidates: resolvedModel.candidates,
-          prices: resolvedModel.prices,
-          primaryModelId: resolvedModel.primaryModelId,
-          primaryMode: resolvedModel.primaryMode,
-          primaryModelName: resolvedModel.primaryModelName,
-          ...(input.promptOverrides === undefined ? {} : { promptOverrides: input.promptOverrides }),
-        }),
+        (async () => {
+          await runGeneration({
+            generationId: created.generationId,
+            taskId: created.taskId,
+            unitKey: created.unitKey,
+            chapterId,
+            workId: chapter.workId,
+            baseVersionId: chapter.currentVersionId,
+            candidates: resolvedModel.candidates,
+            prices: resolvedModel.prices,
+            primaryModelId: resolvedModel.primaryModelId,
+            primaryMode: resolvedModel.primaryMode,
+            primaryModelName: resolvedModel.primaryModelName,
+            ...(input.promptOverrides === undefined ? {} : { promptOverrides: input.promptOverrides }),
+          });
+          // 单章任务在这一章写完时就收口；批量由 runBatch 等整批跑完再收口。
+          await requireRepos()
+            .tasks.complete(created.taskId)
+            .catch(() => undefined);
+        })(),
+        created.taskId,
       );
     }
     return { generationId: created.generationId, taskId: created.taskId, deduped: created.deduped };
+  }
+
+  /**
+   * 批量的串行执行体：每章开始前重读一次任务，再决定要不要发起模型调用。
+   *
+   * 单章失败时 `runGeneration` 已把任务置 paused 并写好续跑游标，下一轮判据自然停手，
+   * 所以这里不再另造「连错 N 章才停」的熔断——两套停手判据同时存在只会互相打架。
+   */
+  async function runBatch(params: {
+    taskId: string;
+    workId: string;
+    units: readonly ChapterBatchUnit[];
+    /** 三态见函数注释：undefined=章内按频率巡检；true=本执行体接管巡检并自动修订；false=批量期间不巡检。 */
+    autoAudit?: boolean;
+    auditEvery?: number;
+  }): Promise<void> {
+    const chapterStore = requireStore();
+    const repository = requireRepos();
+
+    const auditManaged = params.autoAudit !== undefined;
+    const auditOn = auditManaged && params.autoAudit === true;
+    const auditEvery = Math.max(1, Math.trunc(params.auditEvery ?? 5));
+    const batchStartNo = params.units[0]?.chapterNo ?? 1;
+    let doneCount = 0;
+
+    for (const unit of params.units) {
+      const stop = batchStopFor(await repository.tasks.getById(params.taskId).catch(() => null));
+      if (stop !== 'continue') {
+        if (stop === 'pause') {
+          // requestPause 只置 pause_requested，「落 paused」按契约归执行器（TasksRepository 注释）。
+          // 不在这里收口，任务中心会一直显示还在跑，续跑游标也没有落点。
+          await repository.tasks
+            .pause(params.taskId, {
+              errorCode: 'E_USER_PAUSED',
+              errorMessageJson: {
+                inputSummary: `批量生成停在第 ${String(unit.chapterNo)} 章之前`,
+                actionsTaken: '已写完的章保留，未开始的章已退回原状态',
+                failureReason: '作者暂停',
+                resumeFrom: unit.unitKey,
+                attempt: 1,
+                errorCode: 'E_USER_PAUSED',
+              },
+            })
+            .catch(() => undefined);
+        }
+        await chapterStore
+          .releaseBatchPendingUnits(params.taskId, stop === 'cancel' ? 'user_cancelled' : 'user_paused')
+          .catch(() => 0);
+        return;
+      }
+      let resolved;
+      try {
+        resolved = await gatewayForGeneration();
+        // 预算逐章门禁：批量启动时一次预估盖不住 N 章的真实花费（PRD EX-18 按暂停策略）。
+        await requireBudget().assertCanStart(params.workId, {
+          unitLabel: `第 ${String(unit.chapterNo)} 章`,
+        });
+      } catch (error: unknown) {
+        await repository.tasks
+          .pause(params.taskId, {
+            errorCode: errorCodeOf(error),
+            errorMessageJson: {
+              failureReason: errorMessageOf(error),
+              resumeFrom: unit.unitKey,
+              attempt: 1,
+              errorCode: errorCodeOf(error),
+            },
+          })
+          .catch(() => undefined);
+        await chapterStore.releaseBatchPendingUnits(params.taskId, 'user_paused').catch(() => 0);
+        return;
+      }
+      await runGeneration({
+        generationId: unit.generationId,
+        taskId: params.taskId,
+        unitKey: unit.unitKey,
+        chapterId: unit.chapterId,
+        workId: params.workId,
+        baseVersionId: unit.baseVersionId,
+        candidates: resolved.candidates,
+        prices: resolved.prices,
+        primaryModelId: resolved.primaryModelId,
+        primaryMode: resolved.primaryMode,
+        primaryModelName: resolved.primaryModelName,
+        ...(auditManaged ? { skipAudit: true } : {}),
+      });
+      doneCount += 1;
+      // 每 N 章的质量闸：强制巡检本批窗口，发现问题时自动出待合并修订稿。
+      if (auditOn && doneCount % auditEvery === 0) {
+        await batchAuditStep({
+          workId: params.workId,
+          taskId: params.taskId,
+          fromChapter: batchStartNo,
+          toChapter: unit.chapterNo,
+          units: params.units,
+        });
+      }
+    }
+
+    // 收尾巡检：整批正常跑完（没有停手退出）再扫一次全窗口，把最后不满 N 章的尾巴也盖住。
+    if (auditOn) {
+      await batchAuditStep({
+        workId: params.workId,
+        taskId: params.taskId,
+        fromChapter: batchStartNo,
+        toChapter: params.units[params.units.length - 1]?.chapterNo ?? batchStartNo,
+        units: params.units,
+      });
+    }
+
+    const final = await repository.tasks.getById(params.taskId).catch(() => null);
+    if (final !== null && final.status === 'running') {
+      await repository.tasks.complete(params.taskId).catch(() => undefined);
+    }
+  }
+
+  /**
+   * 批量期间的质量闸：强制巡检 [fromChapter, toChapter] 窗口。
+   *
+   * 发现问题时对**本批次内**的章自动生成「待合并修订稿」：产物永远待合并
+   * （plot-invariant-v1 把关、作者逐段确认），绝不自动覆盖正文；
+   * 巡检或修订的任何失败都只降级成日志，绝不影响批量继续写章。
+   */
+  async function batchAuditStep(input: {
+    workId: string;
+    taskId: string;
+    fromChapter: number;
+    toChapter: number;
+    units: readonly ChapterBatchUnit[];
+  }): Promise<void> {
+    const unitByNo = new Map(input.units.map((unit) => [unit.chapterNo, unit]));
+    let outcome: Awaited<ReturnType<PipelineRuntime['runAudit']>>;
+    try {
+      outcome = await requirePipeline().runAudit({
+        workId: input.workId,
+        chapterNo: input.toChapter,
+        wordCount: 0,
+        force: true,
+        fromChapter: input.fromChapter,
+        toChapter: input.toChapter,
+      });
+    } catch (error: unknown) {
+      logger.warn('批量期间巡检失败（不影响生成）', { err: errorMessageOf(error) });
+      return;
+    }
+    if (!outcome.ran || outcome.issueCount === 0) return;
+    // 修订只瞄准本批次写出来的章：更早的章不在这一批的产物里，留给人工处理。
+    const targets = [...outcome.crossChapterRefs].filter((no) => unitByNo.has(no)).slice(0, 10);
+    for (const chapterNo of targets) {
+      const unit = unitByNo.get(chapterNo);
+      if (unit === undefined) continue;
+      try {
+        // runtime.reviseChapterStyle 是异步解引用：batchAuditStep 跑起来时对象早已构造完成。
+        await runtime.reviseChapterStyle(unit.chapterId, {
+          mode: 'auto',
+          styleHints: [
+            `全书巡检在本章发现一致性问题（共 ${String(outcome.issueCount)} 处）：${outcome.summary ?? '请保持与前文一致'}`,
+          ],
+        });
+      } catch (error: unknown) {
+        // plot-invariant 拒绝（E_PLOT_CHANGED）或修订模型失败都只降级：问题留在 consistency_issues 里人工处理。
+        logger.warn('批量巡检的自动修订未产出', {
+          chapterNo,
+          err: errorMessageOf(error),
+        });
+      }
+    }
+  }
+
+  /**
+   * 续跑一个暂停/失败的批量任务（2026-11-08 修）。
+   *
+   * 用户现场：暂停 → 退出程序 → 重启 → 点「继续」→ 一小段时间后自动暂停。
+   * 根因：`controlTask('resume')` 只把状态改回 running，**没有任何执行体被唤起**
+   * （批量执行体只活在发起它的进程里；wake 队列没有消费者），心跳停在 resume 那一刻，
+   * 60 秒后对账（reconcileTick 步骤 b）按 `E_QUEUE_LOST` 把它改成 paused。
+   *
+   * 正确的续跑 = **重新发起剩余章**：剩余 = 原任务 payload.chapterNos − 已有正文的章。
+   * 旧任务作废并注明被新批接替；巡检偏好沿用原 payload。
+   */
+  async function resumeBatchTask(taskId: string): Promise<{
+    readonly taskId: string;
+    readonly queued: readonly { readonly chapterNo: number; readonly generationId: string }[];
+    readonly deduped: boolean;
+    readonly previousTaskId: string;
+    readonly resumedChapterNos: readonly number[];
+  }> {
+    const chapterStore = requireStore();
+    const detail = await chapterStore.getTaskDetail(taskId);
+    if (detail === null) throw notFoundError(`任务 ${taskId} 不存在`);
+    const task = detail.task;
+    if (task.type !== 'chapter_write_batch') {
+      throw validationError('只有批量写章任务支持续跑');
+    }
+    if (!['paused', 'failed'].includes(task.status)) {
+      throw new ApiError(409, 'E_STATE_CONFLICT', `任务当前是 ${task.status}，只有已暂停/失败的任务能继续`, {
+        nextAction: '等当前章跑完，或取消后重新发起',
+      });
+    }
+    const payload = (task.payload ?? {}) as Record<string, unknown>;
+    const planned = Array.isArray(payload['chapterNos'])
+      ? payload['chapterNos'].filter((item): item is number => Number.isInteger(item))
+      : detail.steps
+          .filter((step) => /^ch-\d+$/u.test(step.unitKey))
+          .map((step) => Number(step.unitKey.slice(3)));
+    const inspected = await chapterStore.inspectBatchChapters(task.workId, planned);
+    const remaining = remainingBatchChapterNos({
+      plannedChapterNos: planned,
+      textedChapterNos: inspected.filter((row) => row.hasBody).map((row) => row.chapterNo),
+    });
+    if (remaining.length === 0) {
+      throw new ApiError(409, 'E_STATE_CONFLICT', '这批章都已经有正文了，没有可续跑的章', {
+        nextAction: '无需继续',
+      });
+    }
+    // 旧任务作废：留着会让新批撞上「本作品这一批还在跑」的 409。
+    await chapterStore.controlTask(task.id, 'cancel').catch(() => undefined);
+    const started = await startBatchGeneration(task.workId, {
+      chapterNos: remaining,
+      ...(typeof payload['autoAudit'] === 'boolean' ? { autoAudit: payload['autoAudit'] } : {}),
+      ...(Number.isInteger(payload['auditEvery']) ? { auditEvery: Number(payload['auditEvery']) } : {}),
+    });
+    return { ...started, previousTaskId: task.id, resumedChapterNos: remaining };
+  }
+
+  async function startBatchGeneration(
+    workId: string,
+    input: {
+      chapterNos: readonly number[];
+      autonomy?: string;
+      idempotencyKey?: string;
+      autoAudit?: boolean;
+      auditEvery?: number;
+    },
+  ): Promise<{
+    readonly taskId: string;
+    readonly queued: readonly { readonly chapterNo: number; readonly generationId: string }[];
+    readonly deduped: boolean;
+  }> {
+    const chapterStore = requireStore();
+    const authoringStore = requireAuthoring();
+
+    const work = await authoringStore.getWork(workId);
+    if (work === null) throw notFoundError(`作品 ${workId} 不存在`);
+
+    // 先 inspect 再 plan：断档放行需要知道**断档章**有没有正文，所以 inspect 按
+    // min..max 全区间查，而不是只查选中的章号（中间章不在选择列表里，但决定能不能跳）。
+    const rawNos = [...new Set(input.chapterNos.filter((no) => Number.isInteger(no) && no >= 1))].sort(
+      (a, b) => a - b,
+    );
+    const rangeNos: number[] = [];
+    if (rawNos.length > 0) {
+      for (let no = rawNos[0] as number; no <= (rawNos[rawNos.length - 1] as number); no += 1) {
+        rangeNos.push(no);
+      }
+    }
+    const inspected = await chapterStore.inspectBatchChapters(workId, rangeNos);
+    const plan = planBatchChapters({
+      chapterNos: input.chapterNos,
+      // 缺章要报「还不存在」而不是「没有正文」：inspect 全区间返回的就是已建的章。
+      knownChapterNos: inspected.map((row) => row.chapterNo),
+      textedChapterNos: inspected.filter((row) => row.hasBody).map((row) => row.chapterNo),
+    });
+    if (!plan.ok) throw validationError(plan.reason);
+    const chapterNos = plan.chapterNos;
+
+    const settings = await authoringStore.getAppSettings();
+    if (settings.exfiltrationAck !== true) {
+      throw new ApiError(409, 'E_EXFIL_UNACKED', '尚未确认「原文将发送至模型服务商」，请先在设置-数据页确认出域范围', {
+        actionUrl: '/settings/data',
+      });
+    }
+    const l2 = await authoringStore.getLatestConfirmedOutline(workId, 'L2');
+    if (l2 === null) {
+      throw new ApiError(409, 'E_STATE_CONFLICT', '章纲尚未确认，不能发起批量生成', {
+        nextAction: '确认 L2 章纲',
+        actionUrl: `/works/${workId}/outline`,
+      });
+    }
+
+    const idByNo = new Map(inspected.map((row) => [row.chapterNo, row.chapterId]));
+    const chapterIds = chapterNos.map((no) => {
+      const id = idByNo.get(no);
+      if (id === undefined) throw validationError(`第 ${String(no)} 章还不存在，先按章纲补齐章节`);
+      return id;
+    });
+    const withOutline = inspected.filter((row) => row.hasOutline).map((row) => row.chapterNo);
+    const noOutline = missingOutlineChapters(chapterNos, withOutline);
+    if (noOutline.length > 0) {
+      throw new ApiError(
+        409,
+        'E_STATE_CONFLICT',
+        `第 ${noOutline.map(String).join('、')} 章缺章纲：批量生成要求范围内每章都有章纲`,
+        { nextAction: '补齐章纲', actionUrl: `/works/${workId}/outline` },
+      );
+    }
+
+    await requireBudget().assertCanStart(workId, {
+      unitLabel: `第 ${String(chapterNos[0] ?? 1)}–${String(chapterNos[chapterNos.length - 1] ?? 1)} 章`,
+    });
+    const resolvedModel = await gatewayForGeneration();
+
+    // 停在半途的旧批不会有人接手（retry 只清状态），先作废它，否则新批永远 409。
+    await chapterStore.cancelPausedBatchTasks(workId);
+
+    const bucket = Math.floor(Date.now() / 300_000);
+    const dedupeKey =
+      input.idempotencyKey === undefined || input.idempotencyKey.trim() === ''
+        ? null
+        : `${input.idempotencyKey.trim()}#${String(bucket)}`;
+
+    const auditEvery =
+      input.auditEvery === undefined ? undefined : Math.max(1, Math.min(50, Math.trunc(input.auditEvery)));
+    const auditManaged = input.autoAudit !== undefined;
+
+    const created = await chapterStore.createChapterBatchGeneration({
+      workId,
+      chapterIds,
+      ...(input.autonomy === undefined ? {} : { autonomyMode: input.autonomy }),
+      mode: resolvedModel.primaryMode,
+      modelId: resolvedModel.primaryModelId,
+      ...(dedupeKey === null ? {} : { dedupeKey }),
+      ...(auditManaged ? { autoAudit: input.autoAudit === true } : {}),
+      ...(auditEvery === undefined ? {} : { auditEvery }),
+    });
+    for (const unit of created.units) hub.ensure(unit.generationId);
+    if (!created.deduped) {
+      track(
+        runBatch({
+          taskId: created.taskId,
+          workId,
+          units: created.units,
+          ...(auditManaged ? { autoAudit: input.autoAudit === true } : {}),
+          ...(auditEvery === undefined ? {} : { auditEvery }),
+        }),
+        created.taskId,
+      );
+    }
+    return {
+      taskId: created.taskId,
+      queued: created.units.map((unit) => ({ chapterNo: unit.chapterNo, generationId: unit.generationId })),
+      deduped: created.deduped,
+    };
   }
 
   /** 用量快照（成本看板唯一算法：getUsage 与 getStats 共用，禁止两套）。 */
@@ -1861,6 +2522,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       return {
         id: item.id,
         workId: item.workId,
+        workTitle: item.workTitle ?? null,
         type: item.type,
         status: item.status,
         doneUnits: item.doneUnits,
@@ -1912,6 +2574,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
     return {
       id: item.id,
       workId: item.workId,
+      workTitle: item.workTitle ?? null,
       type: item.type,
       status: item.status,
       doneUnits: item.doneUnits,
@@ -2052,6 +2715,26 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
 
     async adopt(chapterId, versionId) {
       return requireStore().adopt(chapterId, versionId) as unknown as Record<string, unknown>;
+    },
+
+    async adoptChapters(workId, chapterIds) {
+      const ids = [...new Set(chapterIds.filter((id) => typeof id === 'string' && id.trim() !== ''))];
+      if (ids.length === 0) throw validationError('chapterIds 必须是非空数组');
+      if (ids.length > BATCH_ADOPT_MAX) {
+        throw validationError(`单次最多批量采纳 ${String(BATCH_ADOPT_MAX)} 章`);
+      }
+      const result = await requireStore().adoptChapters({ workId, chapterIds: ids });
+      return {
+        adoptedCount: result.adopted.length,
+        skippedCount: result.skipped.length,
+        adopted: result.adopted.map((chapter) => ({
+          id: chapter.id,
+          chapterNo: chapter.chapterNo,
+          status: chapter.status,
+          wordCount: chapter.wordCount,
+        })),
+        skipped: result.skipped,
+      };
     },
 
     async listPendingRevisions(chapterId) {
@@ -2478,12 +3161,9 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           .filter((chapter) => chapter.chapterId !== null)
           .map((chapter) => chapter.chapterId as string),
       );
-      const names = entities.slice(0, 3).map((item) => item.name).join('、');
-      const marked = await requireStore().markChaptersStaleByIds(
-        workId,
-        chapterIds,
-        `设定「${names}${entities.length > 3 ? ' 等' : ''}」变更，需复核`,
-      );
+      // 原因一律码值（迁移 0051 起有 CHECK）；「哪几个设定变了」调用方本来就知道，
+      // 原来这里把中文整句写进库里，界面按原因决定要不要给重写入口时就永远匹配不上。
+      const marked = await requireStore().markChaptersStaleByIds(workId, chapterIds, 'setting_changed');
       return { marked };
     },
 
@@ -2689,7 +3369,7 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       });
       await repos.tasks.addStep({ taskId: task.id, unitKey: 'a' });
       await repos.tasks.addStep({ taskId: task.id, unitKey: 'b' });
-      track(runAbJob({ taskId: task.id, abTestId: abTest.id, chapterId, versionA, versionB }));
+      track(runAbJob({ taskId: task.id, abTestId: abTest.id, chapterId, versionA, versionB }), task.id);
       return { abTestId: abTest.id, taskId: task.id };
     },
 
@@ -3056,7 +3736,11 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           .catch(() => undefined);
       };
       if (calibration === null) {
-        logger.warn('AI 文风风险跳过：缺少校准文件（calibration-v1.json）', { chapterId });
+        // 不出风险分，但别让作者什么也看不到：给一份不依赖人类语料基线的
+        // 确定性读数（短句占比 / 连续同长句 / 套语命中），只提示、不拦截、不改状态。
+        // 这正好能验证 L2/L5 的句长节奏改动有没有起效。
+        const quickSignals = quickStyleSignals(body);
+        logger.warn('AI 文风风险跳过：缺少校准文件，改给免校准的确定性读数', { chapterId });
         await recordSkipped('calibration_missing');
         return {
           status: 'skipped',
@@ -3064,6 +3748,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           chapterId,
           versionId: detail.currentVersion?.id ?? null,
           detectorVersion: AI_STYLE_VERSION,
+          quickSignals,
+          note: '缺少人类语料校准（calibration-v1.json），本次不出风险分；以下为确定性的句长与套语读数。',
         };
       }
       try {
@@ -3347,6 +4033,10 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
 
     startGeneration,
 
+    async startBatchGeneration(workId, input) {
+      return startBatchGeneration(workId, input);
+    },
+
     async regenerate(chapterId) {
       return startGeneration(chapterId, {});
     },
@@ -3355,6 +4045,27 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       const generation = await requireStore().getGeneration(id);
       if (generation === null) throw notFoundError(`生成记录 ${id} 不存在`);
       return generation;
+    },
+
+    async getChapterContext(chapterId) {
+      const detail = await requireStore().getChapterDetail(chapterId);
+      if (detail === null) throw notFoundError(`章节 ${chapterId} 不存在`);
+      const generation = await requireStore().latestChapterGeneration(chapterId);
+      if (generation === null) return { generation: null, manifest: null };
+      return {
+        generation: {
+          id: generation.id,
+          status: generation.status,
+          createdAt: generation.createdAt.toISOString(),
+          promptBundleHash: generation.promptBundleHash,
+          cachePrefixHash: generation.cachePrefixHash,
+          constraintBundleHash: generation.constraintBundleHash,
+          tokensIn: generation.tokensIn,
+          tokensOut: generation.tokensOut,
+          costMicro: generation.costMicro,
+        },
+        manifest: generation.contextManifest,
+      };
     },
 
     async listTasks(input) {
@@ -3390,6 +4101,18 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
           staleChapters: result.staleChapters ?? [],
           staleCount: result.staleChapters?.length ?? 0,
         };
+      }
+      // 批量任务点「继续」：状态改 running 不会被任何执行体接手（60 秒后对账按 E_QUEUE_LOST
+      // 重新暂停，作者看到「继续后又自动暂停」）。改成**重新发起剩余章**，返回新任务号。
+      if (action === 'resume' || action === 'retry') {
+        const detail = await requireStore().getTaskDetail(id).catch(() => null);
+        if (
+          detail !== null &&
+          detail.task.type === 'chapter_write_batch' &&
+          ['paused', 'failed'].includes(detail.task.status)
+        ) {
+          return (await resumeBatchTask(id)) as unknown as Record<string, unknown>;
+        }
       }
       const result = await requireStore().controlTask(id, action);
       return result.task as unknown as Record<string, unknown>;

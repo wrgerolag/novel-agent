@@ -7,6 +7,7 @@
 'use strict';
 
 import { realFetchStub, seam, type FetchStub } from '@novel/storage';
+import { assertAsciiConfig } from '../gateway/ascii-guard';
 import { classifyFetchFailure, errorForStatus, ModelGatewayError } from '../gateway/errors';
 import { EmbeddingError } from './errors';
 import { HASH_EMBEDDING_DIM } from './hash';
@@ -61,6 +62,10 @@ export function createOpenAiCompatibleEmbeddingProvider(
       if (texts.length === 0) {
         return { vectors: [], tokensIn: 0, model: options.model, durationMs: 0 };
       }
+      // 与 chat 网关同口径：Key / baseUrl 里的全角标点会在设 header 时炸成
+      // ByteString TypeError，被兜成「不可达」，这里提前点名（见 gateway/ascii-guard.ts）。
+      assertAsciiConfig('Key', options.apiKey);
+      assertAsciiConfig('baseUrl', options.baseUrl, 'E_UPSTREAM');
 
       const vectors: number[][] = new Array<number[]>(texts.length);
       let tokensIn = 0;

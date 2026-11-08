@@ -120,6 +120,14 @@ export function classifyFetchFailure(error: unknown): ModelGatewayError {
   if (error instanceof ModelGatewayError) return error;
   const name = (error as { name?: string } | null)?.name ?? '';
   const message = (error as Error | null)?.message ?? String(error);
+  // 兜底：配置里混了非 ASCII（全角冒号等）时，Node 在设 header / 解析 URL 阶段就抛 TypeError，
+  // 一个字都没发出去。别把它说成「服务不可达」，否则排查会一路往网络上跑。
+  // 精确到「第几个字符」的报错在 `ascii-guard.ts`，这里只保证文案不误导。
+  if (/ByteString|Failed to parse URL|invalid header/i.test(message)) {
+    return new ModelGatewayError('E_UPSTREAM', `模型请求的地址或请求头含非法字符（不是网络问题）：${message}`, {
+      cause: error,
+    });
+  }
   if (name === 'AbortError' || /timeout|timed out|超时|aborted/i.test(message)) {
     return new ModelGatewayError('E_MODEL_TIMEOUT', `模型调用超时：${message}`, { cause: error });
   }

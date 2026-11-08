@@ -28,14 +28,19 @@ import type {
   CreateEntityProposalsInput,
   CreateExtractionRunInput,
   CreateOutlineCandidateBatchInput,
+  CreateFusionPlanInput,
   CreateOutlineInput,
   EntityProposalRecord,
   ExtractionRunRecord,
   ExtractionStepRecord,
+  ForeshadowDraftInput,
+  FusionPlanItem,
+  FusionPlanRecord,
   KnowledgeHit,
   LibraryRefRecord,
   ListMaterialsInput,
   ListWorksInput,
+  ManuscriptSummaryRecord,
   MaterialRecord,
   OutlineCandidate,
   OutlineCandidateBatchRecord,
@@ -45,13 +50,30 @@ import type {
   OutlineChangeRecord,
   CreateOutlineChangeInput,
   DecideOutlineChangeInput,
+  OutlineCascadeResult,
+  MaterializeChaptersResult,
   OutlineDetailRecord,
   OutlineRecord,
+  OutlineVolumeRange,
   Page,
   RecordExtractionStepInput,
   RefChapterRecord,
+  RefChapterSpanRecord,
   RefListRecord,
+  RefProfileCountsRecord,
+  RefProfileHitRecord,
+  RefProfileRecord,
+  RefProfileSourceRecord,
+  RefStyleChunkRecord,
+  ResearchBatchRecord,
+  ResearchItemInput,
+  ResearchItemRecord,
+  ResearchProviderRecord,
+  CreateResearchBatchInput,
+  UpdateResearchBatchInput,
+  SequelSourceRecord,
   UpdateMaterialInput,
+  UpdateFusionPlanInput,
   UpdateOutlineCandidateBatchInput,
   UpdateOutlineInput,
   UpdateWorkPatch,
@@ -60,6 +82,13 @@ import type {
   WorkListRecord,
   WorkSettingsRecord,
 } from './types';
+// 画像取样槽位是查询参数（值，不是类型）：与 types.ts 的口径注释同源。
+import {
+  REF_PROFILE_EXCERPT_SLOTS,
+  REF_PROFILE_MIN_CHUNK_CHARS,
+  REF_PROFILE_TITLE_SLOTS,
+} from './types';
+import type { ResearchBrief } from '@novel/shared-types';
 
 interface Queryable {
   query<R extends Record<string, unknown> = Record<string, unknown>>(
@@ -89,6 +118,65 @@ function numOrNull(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+/**
+ * pgvector 文本字面量（`'[0.1,0.2,...]'`），与 ai-engine 的 `toVectorLiteral` 同一条纪律：
+ * 非有限值立即失败、量化到 6 位小数（halfvec 只有约 3 位有效数字，更长只会膨胀 INSERT 文本）。
+ * storage 不能反向依赖 ai-engine，这里落一份同口径实现。
+ */
+function toPgVectorLiteral(values: readonly number[]): string {
+  if (values.length === 0) throw new StateConflictError('ref_profiles', '向量维度为 0（嵌入提供者没有返回向量）');
+  const parts: string[] = [];
+  for (let i = 0; i < values.length; i += 1) {
+    const value = values[i];
+    if (value === undefined || !Number.isFinite(value)) {
+      throw new StateConflictError('ref_profiles', `向量第 ${String(i)} 维不是有限数：${String(value)}`);
+    }
+    parts.push(String(Math.round(value * 1_000_000) / 1_000_000));
+  }
+  return `[${parts.join(',')}]`;
+}
+
+/**
+ * 取 L1 卷纲 payload 里的章节归属区间。
+ *
+ * 模型写的 payload 缺字段、把区间写成字符串、chapterTo 比 chapterFrom 小都是常态，
+ * 所以只保留三个数都能用的那条，其余静默丢掉：宁可全归第 1 卷，也不让建章整件事失败。
+ */
+export function parseOutlineVolumes(payload: unknown): readonly OutlineVolumeRange[] {
+  const raw =
+    typeof payload === 'object' && payload !== null && !Array.isArray(payload)
+      ? (payload as Record<string, unknown>).volumes
+      : undefined;
+  if (!Array.isArray(raw)) return [];
+  const ranges: OutlineVolumeRange[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue;
+    const volume = item as Record<string, unknown>;
+    const no = numOrNull(volume.no);
+    const chapterFrom = numOrNull(volume.chapterFrom);
+    const chapterTo = numOrNull(volume.chapterTo);
+    if (no === null || chapterFrom === null || chapterTo === null) continue;
+    if (no < 1 || chapterFrom < 1 || chapterTo < chapterFrom) continue;
+    ranges.push({
+      no: Math.trunc(no),
+      chapterFrom: Math.trunc(chapterFrom),
+      chapterTo: Math.trunc(chapterTo),
+    });
+  }
+  return ranges.sort((a, b) => a.no - b.no);
+}
+
+/** 章号落在哪一卷；区间重叠时取靠前的一卷，落在所有区间之外归第 1 卷。 */
+export function resolveVolumeNo(
+  chapterNo: number,
+  volumes: readonly OutlineVolumeRange[],
+): number {
+  for (const volume of volumes) {
+    if (chapterNo >= volume.chapterFrom && chapterNo <= volume.chapterTo) return volume.no;
+  }
+  return 1;
+}
+
 async function inTransaction<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
   try {
@@ -114,12 +202,74 @@ interface WorkRow extends Record<string, unknown> {
   pov: string | null;
   target_length: number | null;
   row_version: number;
-  word_count_cached: number;
-  chapter_count_cached: number;
+  /** 由 LEFT JOIN LATERAL 现算的别名（works 上已无缓存列，见迁移 0050）。 */
+  word_count: number;
+  chapter_count: number;
   cover_json: unknown;
+  origin_kind: string;
+  sequel_source_json: unknown;
+  sequel_analyzed_chapter_no: number;
+  sequel_recap_json: unknown;
   created_at: Date;
   updated_at: Date;
   deleted_at: Date | null;
+}
+
+/**
+ * 作品字数/章数一律现算：`chapters.word_count` 在每次落稿时维护，章数就是 chapters 行数，
+ * 聚合走 chapters_work_order_idx (work_id, order_index)。works 上原有过两个缓存列，
+ * 但全仓没有写入方，作品库因此长期显示 0 字 0 章（迁移 0050 把列删了）。
+ * 这两段 SQL 是唯一的取数口径，任何返回作品的查询都必须带上它们。
+ */
+const WORK_STATS_COLUMNS =
+  'coalesce(stats.chapter_count, 0)::int AS chapter_count, coalesce(stats.word_count, 0)::int AS word_count';
+const WORK_STATS_JOIN = `LEFT JOIN LATERAL (
+    SELECT count(*)::int AS chapter_count, coalesce(sum(c.word_count), 0)::int AS word_count
+      FROM chapters c
+     WHERE c.work_id = w.id AND c.deleted_at IS NULL
+   ) stats ON true`;
+const WORK_DETAIL_COLUMNS = `w.id, w.title, w.genre, w.status, w.pov, w.target_length, w.row_version,
+           ${WORK_STATS_COLUMNS}, w.cover_json, w.origin_kind, w.sequel_source_json,
+           w.sequel_analyzed_chapter_no, w.sequel_recap_json, w.created_at, w.updated_at, w.deleted_at`;
+
+/** 写完作品后按同一口径回读；`db` 允许是 pool 或事务里的 client。 */
+async function fetchWorkDetail(
+  db: { query<T>(sql: string, params?: readonly unknown[]): Promise<{ rows: T[] }> },
+  id: string,
+): Promise<WorkDetailRecord | null> {
+  const result = await db.query<WorkRow>(
+    `SELECT ${WORK_DETAIL_COLUMNS}
+       FROM works w
+       ${WORK_STATS_JOIN}
+      WHERE w.id = $1 AND w.deleted_at IS NULL`,
+    [id],
+  );
+  return result.rows[0] === undefined ? null : toWorkDetail(result.rows[0]);
+}
+
+/**
+ * JSONB 里的续写来源不能直接当可信对象用：手改过库、或旧版本写过别的形状时，
+ * 界面拿到的就是 undefined。这里只认「kind 与两个 id 至少一个对得上」，其余给 null
+ * ——null 的意思是「来源不可追溯」，比拿着半截数据算章号偏移安全。
+ */
+function toSequelSource(value: unknown): SequelSourceRecord | null {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const refId = typeof raw['refId'] === 'string' ? raw['refId'] : null;
+  const importId = typeof raw['importId'] === 'string' ? raw['importId'] : null;
+  const kind = raw['kind'] === 'import' && importId !== null ? 'import' : raw['kind'] === 'ref' && refId !== null ? 'ref' : null;
+  if (kind === null) return null;
+  const num = (item: unknown): number => (Number.isFinite(Number(item)) ? Math.trunc(Number(item)) : 0);
+  return {
+    kind,
+    refId,
+    importId,
+    sourceTitle: typeof raw['sourceTitle'] === 'string' ? raw['sourceTitle'] : '',
+    chapterCount: num(raw['chapterCount']),
+    maxChapterNo: num(raw['maxChapterNo']),
+    totalWords: num(raw['totalWords']),
+    materializedAt: typeof raw['materializedAt'] === 'string' ? raw['materializedAt'] : '',
+  };
 }
 
 const toWorkDetail = (row: WorkRow): WorkDetailRecord => ({
@@ -130,9 +280,16 @@ const toWorkDetail = (row: WorkRow): WorkDetailRecord => ({
   pov: row.pov,
   targetLength: row.target_length,
   rowVersion: row.row_version,
-  wordCountCached: row.word_count_cached,
-  chapterCountCached: row.chapter_count_cached,
+  wordCount: row.word_count,
+  chapterCount: row.chapter_count,
   cover: row.cover_json,
+  originKind: row.origin_kind === 'sequel' ? 'sequel' : 'new',
+  sequelSource: toSequelSource(row.sequel_source_json),
+  sequelAnalyzedChapterNo: Number.isFinite(row.sequel_analyzed_chapter_no) ? row.sequel_analyzed_chapter_no : 0,
+  sequelRecap:
+    row.sequel_recap_json !== null && typeof row.sequel_recap_json === 'object' && !Array.isArray(row.sequel_recap_json)
+      ? (row.sequel_recap_json as Record<string, unknown>)
+      : null,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   deletedAt: row.deleted_at,
@@ -144,8 +301,8 @@ const toWorkList = (row: WorkRow): WorkListRecord => ({
   genre: row.genre,
   status: row.status,
   targetLength: row.target_length,
-  wordCountCached: row.word_count_cached,
-  chapterCountCached: row.chapter_count_cached,
+  wordCount: row.word_count,
+  chapterCount: row.chapter_count,
   rowVersion: row.row_version,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
@@ -158,6 +315,8 @@ interface SettingsRow extends Record<string, unknown> {
   autonomy_mode: WorkSettingsRecord['autonomyMode'];
   auto_revise: boolean;
   embedding_mode: WorkSettingsRecord['embeddingMode'];
+  fusion_plan_id: string | null;
+  research_enabled: boolean;
   updated_at: Date;
 }
 
@@ -168,6 +327,8 @@ const toSettings = (row: SettingsRow): WorkSettingsRecord => ({
   autonomyMode: row.autonomy_mode,
   autoRevise: row.auto_revise,
   embeddingMode: row.embedding_mode,
+  fusionPlanId: row.fusion_plan_id ?? null,
+  researchEnabled: row.research_enabled === true,
   updatedAt: row.updated_at,
 });
 
@@ -611,7 +772,11 @@ async function readBible(q: Queryable, id: string): Promise<BibleRecord> {
     [id],
   );
   const foreshadows = await q.query<Record<string, unknown>>(
-    'SELECT * FROM bible_foreshadows WHERE bible_id = $1 ORDER BY created_at, id',
+    // 按埋设章号排：一批草稿在同一事务里写入，created_at 完全相同，
+    // 只按 `created_at, id` 排就等于按随机 uuid 排——作者看到的线索顺序没有意义。
+    // 与 `bible_timeline` 同一口径（chapter_no NULLS LAST 在前）。
+    `SELECT * FROM bible_foreshadows WHERE bible_id = $1
+      ORDER BY set_chapter_no NULLS LAST, created_at, id`,
     [id],
   );
   return {
@@ -663,6 +828,8 @@ async function readBible(q: Queryable, id: string): Promise<BibleRecord> {
             ? r.status
             : 'open',
         notes: (r.notes as string | null) ?? null,
+        origin: r.origin === 'sequel' ? 'sequel' : 'manual',
+        confirmed: r.confirmed !== false,
       }),
     ),
   };
@@ -820,6 +987,22 @@ interface OutlineChapterRow extends Record<string, unknown> {
   status: string;
 }
 
+/** 章纲条目 + 该章号是否已有章节行（决定要不要补建）。 */
+interface OutlineChapterMirrorRow extends Record<string, unknown> {
+  id: string;
+  chapter_no: number;
+  title: string | null;
+  has_chapter: boolean;
+}
+
+interface MaterializedChapterRow extends Record<string, unknown> {
+  id: string;
+  chapter_no: number;
+  title: string | null;
+  volume_no: number;
+  order_index: number;
+}
+
 const toOutlineChapter = (row: OutlineChapterRow): OutlineChapterRecord => ({
   id: row.id,
   chapterNo: row.chapter_no,
@@ -894,6 +1077,139 @@ const toOutlineCandidateBatch = (row: OutlineCandidateBatchRow): OutlineCandidat
   selectedOrdinal: row.selected_ordinal,
   outlineId: row.outline_id,
   taskId: row.task_id,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+interface FusionPlanRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  prompt_text: string;
+  source_json: unknown;
+  plans_json: unknown;
+  status: 'proposed' | 'adopted' | 'expired';
+  selected_ordinal: number | null;
+  task_id: string | null;
+  adopted_at: Date | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+/**
+ * jsonb → 方案清单。
+ *
+ * 这里**不判方案合不合法**（角色是否覆盖每本书、只能有一本 style 等）——那是
+ * `authoring/fusion-plans.ts` 在写入前做的事。存储层只保证"脏数据不炸界面"：
+ * 某行被手改坏时给空数组，而不是让整个作品页 500。
+ */
+function toFusionPlans(value: unknown): FusionPlanItem[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is FusionPlanItem => typeof item === 'object' && item !== null);
+}
+
+const toFusionPlan = (row: FusionPlanRow): FusionPlanRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  prompt: row.prompt_text,
+  source:
+    typeof row.source_json === 'object' && row.source_json !== null && !Array.isArray(row.source_json)
+      ? (row.source_json as Record<string, unknown>)
+      : {},
+  plans: toFusionPlans(row.plans_json),
+  status: row.status,
+  selectedOrdinal: row.selected_ordinal,
+  taskId: row.task_id,
+  adoptedAt: row.adopted_at,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+interface ResearchBatchRow extends Record<string, unknown> {
+  id: string;
+  work_id: string;
+  task_id: string | null;
+  provider: string;
+  queries_json: unknown;
+  brief_json: unknown;
+  fingerprint: string | null;
+  status: 'pending' | 'adopted' | 'expired';
+  adopted_at: Date | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+interface ResearchItemRow extends Record<string, unknown> {
+  id: string;
+  batch_id: string;
+  idx: number;
+  query: string;
+  title: string;
+  url: string;
+  snippet: string;
+  kept: boolean;
+  created_at: Date;
+}
+
+interface ResearchProviderRow extends Record<string, unknown> {
+  provider: string;
+  key_cipher: string | null;
+  key_last4: string | null;
+  config_json: unknown;
+  created_at: Date;
+  updated_at: Date;
+}
+
+/** jsonb → 查询串数组；脏数据给空数组而不是炸界面（与 toFusionPlans 同纪律）。 */
+function toResearchQueries(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string');
+}
+
+/** jsonb → 简报；形状合法性由 authoring/research.ts 的 validateBrief 在写入前保证，这里只防脏行。 */
+function toResearchBrief(value: unknown): ResearchBrief | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  return Array.isArray(raw.topics) ? (value as ResearchBrief) : null;
+}
+
+const toResearchBatch = (row: ResearchBatchRow): ResearchBatchRecord => ({
+  id: row.id,
+  workId: row.work_id,
+  taskId: row.task_id,
+  provider: row.provider,
+  queries: toResearchQueries(row.queries_json),
+  brief: toResearchBrief(row.brief_json),
+  fingerprint: row.fingerprint,
+  status: row.status,
+  adoptedAt: row.adopted_at,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+const toResearchItem = (row: ResearchItemRow): ResearchItemRecord => ({
+  id: row.id,
+  batchId: row.batch_id,
+  idx: row.idx,
+  query: row.query,
+  title: row.title,
+  url: row.url,
+  snippet: row.snippet,
+  kept: row.kept,
+  createdAt: row.created_at,
+});
+
+/**
+ * 安全视图：**绝不回 key_cipher**。hasKey 由 key_last4 推出——与 model_configs 同纪律：
+ * 真正的密文存进 KeyVault（运行时按 `research:<provider>` 取），表里只留 last4 供展示。
+ */
+const toResearchProvider = (row: ResearchProviderRow): ResearchProviderRecord => ({
+  provider: row.provider,
+  hasKey: row.key_last4 !== null && row.key_last4 !== '',
+  keyLast4: row.key_last4,
+  config:
+    typeof row.config_json === 'object' && row.config_json !== null && !Array.isArray(row.config_json)
+      ? (row.config_json as Record<string, unknown>)
+      : {},
   createdAt: row.created_at,
   updatedAt: row.updated_at,
 });
@@ -1111,7 +1427,7 @@ async function invalidateDescendantOutlines(
     level === 'L0' ? (['L1', 'L2'] as const) : level === 'L1' ? (['L2'] as const) : [];
   for (const descendant of descendantLevels) {
     await q.query(
-      `UPDATE outlines SET status = 'invalidated', invalidated_reason = '上级大纲已更新', updated_at = now()
+      `UPDATE outlines SET status = 'invalidated', invalidated_reason = 'parent_outline_changed', updated_at = now()
         WHERE work_id = $1 AND level = $2 AND status IN ('draft', 'confirmed')`,
       [workId, descendant],
     );
@@ -1138,7 +1454,7 @@ const BIBLE_ENTITY_COPY_COLUMNS: Readonly<Record<BibleEntity, readonly string[]>
   characters: ['name', 'role', 'appearance', 'identity', 'ability', 'traits', 'speech', 'first_chapter_no', 'status', 'notes'],
   world: ['name', 'rule', 'taboo'],
   timeline: ['label', 'story_time', 'chapter_no', 'event', 'characters_json'],
-  foreshadows: ['label', 'set_chapter_no', 'planned_payoff_chapter_no', 'status', 'notes'],
+  foreshadows: ['label', 'set_chapter_no', 'planned_payoff_chapter_no', 'status', 'notes', 'origin', 'confirmed'],
 };
 
 const BIBLE_ENTITY_COLUMNS: Readonly<Record<Exclude<BibleEntity, 'characters'>, readonly string[]>> = {
@@ -1150,6 +1466,10 @@ const BIBLE_ENTITY_COLUMNS: Readonly<Record<Exclude<BibleEntity, 'characters'>, 
     'status',
     'label',
     'notes',
+    // 线索板的「确认这条草稿」动作走 PATCH /bible/foreshadows/:id，
+    // 不加这列就只能删了重建，作者勾一次要丢一次历史。
+    'confirmed',
+    'origin',
   ],
 };
 
@@ -1218,15 +1538,15 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
       const limit = Math.min(Math.max(input.limit ?? 20, 1), 100);
       const cursor = decodeCursor(input.cursor);
       const result = await pool.query<WorkRow>(
-        `SELECT id, title, genre, status, pov, target_length, row_version,
-                word_count_cached, chapter_count_cached, cover_json, created_at, updated_at, deleted_at
-           FROM works
-          WHERE deleted_at IS NULL
-            AND ($1::text IS NULL OR status = $1)
-            AND ($2::boolean OR status <> 'archived' OR $1 = 'archived')
-            AND ($3::text IS NULL OR title ILIKE '%' || $3 || '%')
-            AND ($4::timestamptz IS NULL OR (updated_at, id) < ($4, $5::uuid))
-          ORDER BY updated_at DESC, id DESC
+        `SELECT ${WORK_DETAIL_COLUMNS}
+           FROM works w
+           ${WORK_STATS_JOIN}
+          WHERE w.deleted_at IS NULL
+            AND ($1::text IS NULL OR w.status = $1)
+            AND ($2::boolean OR w.status <> 'archived' OR $1 = 'archived')
+            AND ($3::text IS NULL OR w.title ILIKE '%' || $3 || '%')
+            AND ($4::timestamptz IS NULL OR (w.updated_at, w.id) < ($4, $5::uuid))
+          ORDER BY w.updated_at DESC, w.id DESC
           LIMIT $6`,
         [
           input.status ?? null,
@@ -1250,14 +1570,15 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
 
     async createWork(input) {
       return inTransaction(pool, async (client) => {
-        const workResult = await client.query<WorkRow>(
+        const workResult = await client.query<{ id: string }>(
           `INSERT INTO works (title, genre, target_length)
            VALUES ($1, $2, $3)
-           RETURNING id, title, genre, status, pov, target_length, row_version,
-                     word_count_cached, chapter_count_cached, cover_json, created_at, updated_at, deleted_at`,
+           RETURNING id`,
           [input.title, input.genre ?? null, input.targetLength ?? null],
         );
-        const work = toWorkDetail(workResult.rows[0] as WorkRow);
+        const workId = (workResult.rows[0] as { id: string }).id;
+        const work = await fetchWorkDetail(client, workId);
+        if (work === null) throw new Error(`新建作品回读失败：${workId}`);
         const settingsResult = await client.query<SettingsRow>(
           `INSERT INTO work_settings (work_id) VALUES ($1) RETURNING *`,
           [work.id],
@@ -1267,14 +1588,7 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
     },
 
     async getWork(id) {
-      const result = await pool.query<WorkRow>(
-        `SELECT id, title, genre, status, pov, target_length, row_version,
-                word_count_cached, chapter_count_cached, cover_json, created_at, updated_at, deleted_at
-           FROM works WHERE id = $1 AND deleted_at IS NULL`,
-        [id],
-      );
-      const row = result.rows[0];
-      return row === undefined ? null : toWorkDetail(row);
+      return fetchWorkDetail(pool, id);
     },
 
     async updateWork(id, expectedRowVersion, patch: UpdateWorkPatch) {
@@ -1291,8 +1605,7 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
                 row_version = row_version + 1,
                 updated_at = now()
           WHERE id = $1 AND row_version = $2 AND deleted_at IS NULL
-          RETURNING id, title, genre, status, pov, target_length, row_version,
-                    word_count_cached, chapter_count_cached, cover_json, created_at, updated_at, deleted_at`,
+          RETURNING id`,
         [
           id,
           expectedRowVersion,
@@ -1306,49 +1619,286 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
           patch.status ?? null,
         ],
       );
-      const row = result.rows[0];
-      if (row === undefined) throw new RowVersionConflictError('works', id, expectedRowVersion);
-      return toWorkDetail(row);
+      if (result.rows[0] === undefined) throw new RowVersionConflictError('works', id, expectedRowVersion);
+      const work = await fetchWorkDetail(pool, id);
+      if (work === null) throw new RowVersionConflictError('works', id, expectedRowVersion);
+      return work;
     },
 
     async setWorkArchived(id, archived) {
-      const result = await pool.query<WorkRow>(
+      const result = await pool.query<{ id: string }>(
         `UPDATE works
             SET status = CASE WHEN $2::boolean THEN 'archived' ELSE 'draft' END,
                 row_version = row_version + 1, updated_at = now()
           WHERE id = $1 AND deleted_at IS NULL
-          RETURNING id, title, genre, status, pov, target_length, row_version,
-                    word_count_cached, chapter_count_cached, cover_json, created_at, updated_at, deleted_at`,
+          RETURNING id`,
         [id, archived],
       );
-      const row = result.rows[0];
-      if (row === undefined) throw new StateConflictError('works', `作品 ${id} 不存在或已删除`);
-      return toWorkDetail(row);
+      if (result.rows[0] === undefined) throw new StateConflictError('works', `作品 ${id} 不存在或已删除`);
+      const work = await fetchWorkDetail(pool, id);
+      if (work === null) throw new StateConflictError('works', `作品 ${id} 不存在或已删除`);
+      return work;
+    },
+
+    async setWorkSequelSource(workId, source: SequelSourceRecord) {
+      const result = await pool.query<{ id: string }>(
+        `UPDATE works
+            SET origin_kind = 'sequel',
+                sequel_source_json = $2::jsonb,
+                row_version = row_version + 1,
+                updated_at = now()
+          WHERE id = $1 AND deleted_at IS NULL
+          RETURNING id`,
+        [workId, JSON.stringify(source)],
+      );
+      return result.rows[0] === undefined ? null : fetchWorkDetail(pool, workId);
+    },
+
+    async getManuscriptSummary(workId) {
+      // 只数未软删的章；`has_body` 看当前版本，`imported` 看那一版的来源。
+      // 用 current_version_id 反连而不是 EXISTS(origin)：回退过稿的章，来源应以生效那版为准。
+      const result = await pool.query<{
+        chapter_no: number;
+        has_body: boolean;
+        imported: boolean;
+      }>(
+        `SELECT c.chapter_no,
+                c.current_version_id IS NOT NULL AS has_body,
+                EXISTS (
+                  SELECT 1 FROM chapter_versions v
+                   WHERE v.id = c.current_version_id AND v.origin = 'import'
+                ) AS imported
+           FROM chapters c
+          WHERE c.work_id = $1 AND c.deleted_at IS NULL
+          ORDER BY c.chapter_no`,
+        [workId],
+      );
+      const rows = result.rows;
+      let lastBody: number | null = null;
+      for (const row of rows) {
+        if (row.has_body) lastBody = row.chapter_no;
+      }
+      return {
+        chapterCount: rows.length,
+        maxChapterNo: rows.length === 0 ? 0 : (rows[rows.length - 1]?.chapter_no ?? 0),
+        lastBodyChapterNo: lastBody,
+        chapterNos: rows.map((row) => row.chapter_no),
+        importedCount: rows.filter((row) => row.imported).length,
+      } satisfies ManuscriptSummaryRecord;
+    },
+
+    async getManuscriptTail(workId, maxChars) {
+      const limit = Math.min(Math.max(Math.trunc(maxChars), 1), 4_000);
+      const result = await pool.query<{ body: string }>(
+        `SELECT v.body
+           FROM chapters c
+           JOIN chapter_versions v ON v.id = c.current_version_id
+          WHERE c.work_id = $1 AND c.deleted_at IS NULL AND btrim(v.body) <> ''
+          ORDER BY c.chapter_no DESC
+          LIMIT 1`,
+        [workId],
+      );
+      const body = result.rows[0]?.body;
+      if (body === undefined) return null;
+      return body.length <= limit ? body : body.slice(body.length - limit);
+    },
+
+    async saveChapterSummaries(workId, items) {
+      // 先取本作品真实存在的章号：给不存在的章写梗概会撞外键，而且没人会看见这件事。
+      const existing = await pool.query<{ chapter_no: number }>(
+        `SELECT chapter_no FROM chapters WHERE work_id = $1 AND deleted_at IS NULL`,
+        [workId],
+      );
+      const known = new Set(existing.rows.map((row) => row.chapter_no));
+      const usable: { chapterNo: number; summary: string; wordCount: number; keyEvents: unknown }[] = [];
+      const missingChapterNos: number[] = [];
+      let blankSkipped = 0;
+      for (const item of items) {
+        const summary = (item.summary ?? '').trim();
+        if (!Number.isInteger(item.chapterNo) || !known.has(item.chapterNo)) {
+          missingChapterNos.push(item.chapterNo);
+          continue;
+        }
+        if (summary === '') {
+          blankSkipped += 1;
+          continue;
+        }
+        // 同一章给了两条：后一条覆盖前一条。留到 SQL 层会让 `ON CONFLICT DO UPDATE`
+        // 报「cannot affect row a second time」，整批一条都写不进去。
+        const previous = usable.findIndex((row) => row.chapterNo === item.chapterNo);
+        const row = { chapterNo: item.chapterNo, summary, wordCount: item.wordCount ?? 0, keyEvents: item.keyEvents ?? null };
+        if (previous >= 0) usable[previous] = row;
+        else usable.push(row);
+      }
+      if (usable.length === 0) return { written: 0, missingChapterNos, blankSkipped };
+
+      const result = await pool.query<{ chapter_id: string }>(
+        `INSERT INTO chapter_summaries (chapter_id, summary, key_events_json, word_count, level, updated_at)
+         SELECT c.id, item.summary, item.key_events, item.word_count, 'chapter', now()
+           FROM jsonb_to_recordset($2::jsonb) AS item(
+             chapter_no int, summary text, key_events jsonb, word_count int)
+           JOIN chapters c ON c.work_id = $1 AND c.chapter_no = item.chapter_no AND c.deleted_at IS NULL
+         ON CONFLICT (chapter_id) DO UPDATE
+            SET summary = EXCLUDED.summary,
+                key_events_json = EXCLUDED.key_events_json,
+                word_count = EXCLUDED.word_count,
+                updated_at = now()
+         RETURNING chapter_id`,
+        [
+          workId,
+          JSON.stringify(
+            usable.map((item) => ({
+              chapter_no: item.chapterNo,
+              summary: item.summary,
+              key_events: item.keyEvents,
+              word_count: item.wordCount,
+            })),
+          ),
+        ],
+      );
+      return { written: result.rows.length, missingChapterNos, blankSkipped };
+    },
+
+    async listChapterSummaries(workId, input) {
+      const from = Number.isInteger(input.fromChapterNo) ? (input.fromChapterNo as number) : 1;
+      const limit = Math.min(Math.max(input.limit ?? 40, 1), 200);
+      const result = await pool.query<{ chapter_no: number; summary: string }>(
+        `SELECT c.chapter_no, s.summary
+           FROM chapter_summaries s
+           JOIN chapters c ON c.id = s.chapter_id
+          WHERE c.work_id = $1 AND c.deleted_at IS NULL AND s.level = 'chapter'
+            AND c.chapter_no >= $2
+          ORDER BY c.chapter_no
+          LIMIT $3`,
+        [workId, from, limit],
+      );
+      return result.rows.map((row) => ({ chapterNo: row.chapter_no, summary: row.summary }));
+    },
+
+    async listChaptersWithoutSummaries(workId, limit) {
+      const bounded = Math.min(Math.max(Math.trunc(limit), 1), 200);
+      const result = await pool.query<{ chapter_no: number; title: string | null; body: string }>(
+        `SELECT c.chapter_no, c.title, v.body
+           FROM chapters c
+           JOIN chapter_versions v ON v.id = c.current_version_id
+          WHERE c.work_id = $1 AND c.deleted_at IS NULL
+            AND btrim(v.body) <> ''
+            AND NOT EXISTS (
+              SELECT 1 FROM chapter_summaries s WHERE s.chapter_id = c.id AND btrim(s.summary) <> ''
+            )
+          ORDER BY c.chapter_no
+          LIMIT $2`,
+        [workId, bounded],
+      );
+      return result.rows.map((row) => ({ chapterNo: row.chapter_no, title: row.title, body: row.body }));
+    },
+
+    async countChapterSummaries(workId) {
+      // 与 `listChapterSummaries` 同一组谓词，只是取 COUNT：列表有 200 条上限，数进度不能用它。
+      const result = await pool.query<{ n: string }>(
+        `SELECT count(*)::text AS n
+           FROM chapter_summaries s
+           JOIN chapters c ON c.id = s.chapter_id
+          WHERE c.work_id = $1 AND c.deleted_at IS NULL AND s.level = 'chapter'`,
+        [workId],
+      );
+      return Number.parseInt(result.rows[0]?.n ?? '0', 10);
+    },
+
+    async countChaptersWithoutSummaries(workId) {
+      const result = await pool.query<{ n: string }>(
+        `SELECT count(*)::text AS n
+           FROM chapters c
+           JOIN chapter_versions v ON v.id = c.current_version_id
+          WHERE c.work_id = $1 AND c.deleted_at IS NULL
+            AND btrim(v.body) <> ''
+            AND NOT EXISTS (
+              SELECT 1 FROM chapter_summaries s WHERE s.chapter_id = c.id AND btrim(s.summary) <> ''
+            )`,
+        [workId],
+      );
+      return Number.parseInt(result.rows[0]?.n ?? '0', 10);
+    },
+
+    async setSequelProgress(workId, progress) {
+      const recap =
+        progress.recap === undefined
+          ? null
+          : typeof progress.recap === 'object' && !Array.isArray(progress.recap)
+            ? JSON.stringify(progress.recap)
+            : null;
+      const result = await pool.query<{ id: string }>(
+        `UPDATE works
+            SET sequel_analyzed_chapter_no = GREATEST(sequel_analyzed_chapter_no, $2),
+                sequel_recap_json = CASE WHEN $3::text IS NULL THEN sequel_recap_json ELSE $3::jsonb END,
+                updated_at = now()
+          WHERE id = $1 AND deleted_at IS NULL
+          RETURNING id`,
+        [workId, Math.max(0, Math.trunc(progress.analyzedChapterNo)), recap],
+      );
+      return result.rows[0] === undefined ? null : fetchWorkDetail(pool, workId);
+    },
+
+    async createBibleTimelineFacts(workId, facts) {
+      const keyOf = (value: string): string => value.replace(/\s+/gu, '').toLocaleLowerCase('zh-CN');
+      const wanted: { chapterNo: number | null; event: string }[] = [];
+      const seen = new Set<string>();
+      for (const fact of facts) {
+        const event = (fact.event ?? '').trim();
+        if (event === '') continue;
+        const key = keyOf(event);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        wanted.push({
+          event,
+          chapterNo: Number.isInteger(fact.chapterNo) ? (fact.chapterNo as number) : null,
+        });
+      }
+      return inTransaction(pool, async (client) => {
+        const latest = await client.query<BibleRow>(
+          'SELECT * FROM story_bible WHERE work_id = $1 ORDER BY version DESC LIMIT 1',
+          [workId],
+        );
+        const current = latest.rows[0];
+        if (wanted.length === 0) {
+          if (current === undefined) throw new StateConflictError('story_bible', `作品 ${workId} 尚无设定圣经`);
+          return { bible: await readBible(client, current.id), created: 0, skipped: facts.length };
+        }
+        const taken = new Set<string>();
+        if (current !== undefined) {
+          const existing = await client.query<{ event: string | null }>(
+            'SELECT event FROM bible_timeline WHERE bible_id = $1',
+            [current.id],
+          );
+          for (const row of existing.rows) {
+            if (typeof row.event === 'string') taken.add(keyOf(row.event));
+          }
+        }
+        const fresh = wanted.filter((item) => !taken.has(keyOf(item.event)));
+        // `skipped` 的口径是「作者给了几条、真正新增几条」，所以同批内的重复也要算进去：
+        // 只数「库里已有」会让界面显示「3 条事实，落了 2 条」，那 1 条去哪了没人说得清。
+        const skipped = facts.length - fresh.length;
+        if (fresh.length === 0 && current !== undefined) {
+          return { bible: await readBible(client, current.id), created: 0, skipped };
+        }
+        const newId = await insertNextBible(client, workId, (current?.version ?? 0) + 1);
+        if (current !== undefined) await cloneBibleChildren(client, current.id, newId);
+        for (const item of fresh) {
+          await client.query(
+            `INSERT INTO bible_timeline (bible_id, label, chapter_no, event)
+             VALUES ($1, $2, $3, $4)`,
+            [newId, item.event.slice(0, 40), item.chapterNo, item.event],
+          );
+        }
+        return { bible: await readBible(client, newId), created: fresh.length, skipped };
+      });
     },
 
     async softDeleteWork(id, expectedRowVersion) {
-      return inTransaction(pool, async (client) => {
-        // 参考书是共享素材池：只收「仅挂在本作品」的书；被别的作品挂着的保留
-        const orphan = await client.query<{ id: string; file_path: string }>(
-          `SELECT r.id, r.file_path
-             FROM work_refs wr
-             JOIN refs r ON r.id = wr.ref_id
-            WHERE wr.work_id = $1
-              AND NOT EXISTS (
-                SELECT 1 FROM work_refs o WHERE o.ref_id = r.id AND o.work_id <> $1
-              )`,
-          [id],
-        );
+      await inTransaction(pool, async (client) => {
+        // 参考书是库级共享资产：删作品只解挂载，书/向量/文件全部保留。
+        // 连带删书是 DELETE /refs/:id 的语义（见「参考书多本融合」⑧：detach 保留库中书）。
         await client.query('DELETE FROM work_refs WHERE work_id = $1', [id]);
-        if (orphan.rows.length > 0) {
-          const ids = orphan.rows.map((row) => row.id);
-          // chunk_vec 是多态主键（无外键），必须按 scope 清，否则删书后向量变孤儿
-          await client.query(
-            "DELETE FROM chunk_vec WHERE scope = 'ref' AND scope_id = ANY($1::uuid[])",
-            [ids],
-          );
-          await client.query('DELETE FROM refs WHERE id = ANY($1::uuid[])', [ids]);
-        }
         const result = await client.query<{ id: string }>(
           `UPDATE works SET deleted_at = now(), row_version = row_version + 1, updated_at = now()
             WHERE id = $1 AND row_version = $2 AND deleted_at IS NULL RETURNING id`,
@@ -1357,7 +1907,6 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
         if ((result.rowCount ?? 0) === 0) {
           throw new RowVersionConflictError('works', id, expectedRowVersion);
         }
-        return { refFiles: orphan.rows.map((row) => row.file_path) };
       });
     },
 
@@ -1387,17 +1936,22 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
     },
 
     async updateWorkSettings(workId, patch: UpdateWorkSettingsPatch) {
+      // fusion_plan_id 不能用 COALESCE：`null` 在这里是"清掉方案"的有效值，
+      // 用 COALESCE 会把"清掉"和"没传"当成同一件事（其它几列也都不是可空列，才敢那么写）。
+      const hasFusionPlan = Object.prototype.hasOwnProperty.call(patch, 'fusionPlanId');
       const result = await pool.query<SettingsRow>(
         `INSERT INTO work_settings
-           (work_id, ref_count, imitation_strength, autonomy_mode, auto_revise, embedding_mode)
+           (work_id, ref_count, imitation_strength, autonomy_mode, auto_revise, embedding_mode, fusion_plan_id, research_enabled)
          VALUES ($1, COALESCE($2, 3), COALESCE($3, 'medium'), COALESCE($4, 'auto_after_outline'),
-                 COALESCE($5, true), COALESCE($6, 'remote'))
+                 COALESCE($5, true), COALESCE($6, 'remote'), $8::uuid, COALESCE($9, false))
          ON CONFLICT (work_id) DO UPDATE
            SET ref_count = COALESCE($2, work_settings.ref_count),
                imitation_strength = COALESCE($3, work_settings.imitation_strength),
                autonomy_mode = COALESCE($4, work_settings.autonomy_mode),
                auto_revise = COALESCE($5, work_settings.auto_revise),
                embedding_mode = COALESCE($6, work_settings.embedding_mode),
+               fusion_plan_id = CASE WHEN $7::boolean THEN $8::uuid ELSE work_settings.fusion_plan_id END,
+               research_enabled = COALESCE($9, work_settings.research_enabled),
                updated_at = now()
          RETURNING *`,
         [
@@ -1407,6 +1961,9 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
           patch.autonomyMode ?? null,
           patch.autoRevise ?? null,
           patch.embeddingMode ?? null,
+          hasFusionPlan,
+          patch.fusionPlanId ?? null,
+          patch.researchEnabled ?? null,
         ],
       );
       return toSettings(result.rows[0] as SettingsRow);
@@ -1633,6 +2190,67 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
       };
     },
 
+    async listRefChapterSpans(refId) {
+      const result = await pool.query<{
+        idx: number;
+        title: string | null;
+        char_start: number;
+        char_end: number;
+        word_count: number;
+      }>(
+        `SELECT idx, title, char_start, char_end, word_count FROM ref_chapters
+          WHERE ref_id = $1 AND role = 'content'
+          ORDER BY idx`,
+        [refId],
+      );
+      return result.rows.map(
+        (row): RefChapterSpanRecord => ({
+          idx: row.idx,
+          title: row.title,
+          charStart: row.char_start,
+          charEnd: row.char_end,
+          wordCount: row.word_count,
+        }),
+      );
+    },
+
+    async listRefStyleChunks(refIds, input = {}) {
+      if (refIds.length === 0) return [];
+      const perRef = Math.min(Math.max(input.perRef ?? 3, 1), 10);
+      const minChars = Math.max(input.minChars ?? 120, 0);
+      // `width_bucket` 把每本书的块按顺序切成 perRef 个桶，每桶只取第一块：
+      // 一次查询拿到「开头/中间/结尾」的位置样本，不用先 count 再算 OFFSET。
+      const result = await pool.query<{ chunk_id: string; ref_id: string; body: string }>(
+        `WITH scoped AS (
+           SELECT c.id AS chunk_id, c.ref_id, c.body,
+                  row_number() OVER (PARTITION BY c.ref_id ORDER BY c.idx) AS rn,
+                  count(*) OVER (PARTITION BY c.ref_id) AS total
+             FROM ref_chunks c
+             JOIN ref_chapters rc ON rc.id = c.ref_chapter_id
+            WHERE c.ref_id = ANY($1::uuid[])
+              AND rc.role = 'content'
+              AND c.char_len >= $3
+         ), bucketed AS (
+           SELECT chunk_id, ref_id, body, rn,
+                  width_bucket(rn, 1, total + 1, $2) AS bucket
+             FROM scoped
+         ), picked AS (
+           SELECT DISTINCT ON (ref_id, bucket) chunk_id, ref_id, body, rn, bucket
+             FROM bucketed
+            ORDER BY ref_id, bucket, rn
+         )
+         SELECT chunk_id, ref_id, body FROM picked ORDER BY ref_id, bucket`,
+        [refIds, perRef, minChars],
+      );
+      return result.rows.map(
+        (row): RefStyleChunkRecord => ({
+          refId: row.ref_id,
+          chunkId: row.chunk_id,
+          body: row.body,
+        }),
+      );
+    },
+
     async deleteRef(id) {
       return inTransaction(pool, async (client) => {
         // chunk_vec 是多态主键（无外键），必须先按 scope 与 chunk_id 两个方向清，
@@ -1649,6 +2267,190 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
         );
         return result.rows[0]?.file_path ?? null;
       });
+    },
+
+    // ── 参考书书籍画像（0052_ref_profiles.sql）───────────────────────────
+    // 与 chunk_vec 同一条纪律：pgvector 参数是文本形式，必须显式 ::halfvec(2560)。
+    // 本表第一版不建 HNSW（128 本实测精确扫描 1.5ms），因此不走 withVectorSession。
+
+    async getRefProfileSource(refId) {
+      const refResult = await pool.query<{ id: string; title: string }>(
+        'SELECT id, title FROM refs WHERE id = $1',
+        [refId],
+      );
+      const ref = refResult.rows[0];
+      if (ref === undefined) return null;
+      // 章节标题：width_bucket 把章按顺序切成 N 个桶，每桶取第一章的标题——
+      // 与 listRefStyleChunks 同一招，「开头/中间/结尾」都有代表，不只取前几章。
+      const titlesResult = await pool.query<{ title: string }>(
+        `WITH scoped AS (
+           SELECT title, row_number() OVER (ORDER BY idx) AS rn, count(*) OVER () AS total
+             FROM ref_chapters
+            WHERE ref_id = $1 AND role = 'content' AND COALESCE(title, '') <> ''
+         ), bucketed AS (
+           SELECT title, rn, width_bucket(rn, 1, total + 1, $2) AS bucket FROM scoped
+         ), picked AS (
+           SELECT DISTINCT ON (bucket) title, bucket FROM bucketed ORDER BY bucket, rn
+         )
+         SELECT title FROM picked ORDER BY bucket`,
+        [refId, REF_PROFILE_TITLE_SLOTS],
+      );
+      // 正文节选：同上，但取块正文；碎块（<120 字）不进画像——
+      // 它们多是标题行或残段，嵌进去只会稀释题材信号。
+      const excerptResult = await pool.query<{ body: string }>(
+        `WITH scoped AS (
+           SELECT c.body, row_number() OVER (ORDER BY c.idx) AS rn, count(*) OVER () AS total
+             FROM ref_chunks c
+             JOIN ref_chapters rc ON rc.id = c.ref_chapter_id
+            WHERE c.ref_id = $1 AND rc.role = 'content' AND c.char_len >= $2
+         ), bucketed AS (
+           SELECT body, rn, width_bucket(rn, 1, total + 1, $3) AS bucket FROM scoped
+         ), picked AS (
+           SELECT DISTINCT ON (bucket) body, bucket FROM bucketed ORDER BY bucket, rn
+         )
+         SELECT body FROM picked ORDER BY bucket`,
+        [refId, REF_PROFILE_MIN_CHUNK_CHARS, REF_PROFILE_EXCERPT_SLOTS],
+      );
+      return {
+        refId: ref.id,
+        title: ref.title,
+        chapterTitles: titlesResult.rows.map((row) => row.title),
+        excerpts: excerptResult.rows.map((row) => row.body),
+      } satisfies RefProfileSourceRecord;
+    },
+
+    async getRefProfile(refId) {
+      const result = await pool.query<{
+        ref_id: string;
+        profile_text: string;
+        dim: number;
+        model_id: string | null;
+        source_hash: string;
+        embedded_at: Date;
+        updated_at: Date;
+      }>(
+        `SELECT ref_id, profile_text, dim, model_id, source_hash, embedded_at, updated_at
+           FROM ref_profiles WHERE ref_id = $1`,
+        [refId],
+      );
+      const row = result.rows[0];
+      if (row === undefined) return null;
+      return {
+        refId: row.ref_id,
+        profileText: row.profile_text,
+        dim: Number(row.dim),
+        modelId: row.model_id,
+        sourceHash: row.source_hash,
+        embeddedAt: row.embedded_at,
+        updatedAt: row.updated_at,
+      } satisfies RefProfileRecord;
+    },
+
+    async upsertRefProfile(refId, input) {
+      if (input.embedding.length !== input.dim) {
+        throw new StateConflictError(
+          'ref_profiles',
+          `画像向量维度 ${String(input.embedding.length)} ≠ 声明 ${String(input.dim)}（ref ${refId}）`,
+        );
+      }
+      await pool.query(
+        `INSERT INTO ref_profiles (ref_id, profile_text, embedding, dim, model_id, source_hash)
+         VALUES ($1::uuid, $2, $3::halfvec(2560), $4, $5::uuid, $6)
+         ON CONFLICT (ref_id) DO UPDATE SET
+           profile_text = EXCLUDED.profile_text,
+           embedding = EXCLUDED.embedding,
+           dim = EXCLUDED.dim,
+           model_id = EXCLUDED.model_id,
+           source_hash = EXCLUDED.source_hash,
+           embedded_at = now(),
+           updated_at = now()`,
+        [refId, input.profileText, toPgVectorLiteral(input.embedding), input.dim, input.modelId, input.sourceHash],
+      );
+    },
+
+    async listRefsNeedingProfile(modelId, limit) {
+      const result = await pool.query<{ id: string; title: string }>(
+        `SELECT r.id, r.title
+           FROM refs r
+           LEFT JOIN ref_profiles rp ON rp.ref_id = r.id AND rp.model_id IS NOT DISTINCT FROM $1::uuid
+          WHERE r.status = 'ready' AND rp.ref_id IS NULL
+          ORDER BY r.created_at, r.id
+          LIMIT ${String(Math.max(1, limit))}`,
+        [modelId],
+      );
+      return result.rows;
+    },
+
+    async searchRefProfiles(input) {
+      if (input.embedding.length !== 2560) {
+        throw new StateConflictError(
+          'ref_profiles',
+          `查询向量维度 ${String(input.embedding.length)} ≠ 列类型 halfvec(2560)`,
+        );
+      }
+      const result = await pool.query<{
+        id: string;
+        title: string;
+        format: string;
+        word_count: number;
+        chapter_count: number;
+        work_count: number;
+        score: number | string;
+      }>(
+        `SELECT r.id, r.title, r.format, r.word_count, r.chapter_count,
+                (SELECT count(*)::int FROM work_refs w2 WHERE w2.ref_id = r.id) AS work_count,
+                1 - (rp.embedding <=> $1::halfvec(2560)) AS score
+           FROM ref_profiles rp
+           JOIN refs r ON r.id = rp.ref_id
+          WHERE r.status = 'ready'
+            AND rp.model_id IS NOT DISTINCT FROM $2::uuid
+            AND NOT EXISTS (
+              SELECT 1 FROM work_refs wr
+               WHERE wr.ref_id = r.id AND wr.work_id = $3::uuid
+            )
+            AND NOT (r.id = ANY($4::uuid[]))
+          ORDER BY rp.embedding <=> $1::halfvec(2560), r.created_at, r.id
+          LIMIT ${String(Math.max(1, input.limit))}`,
+        [toPgVectorLiteral(input.embedding), input.modelId, input.excludeWorkId, input.excludeRefIds],
+      );
+      return result.rows.map(
+        (row): RefProfileHitRecord => ({
+          refId: row.id,
+          title: row.title,
+          format: row.format,
+          wordCount: row.word_count,
+          chapterCount: row.chapter_count,
+          workCount: Number(row.work_count),
+          score: Number(row.score),
+        }),
+      );
+    },
+
+    async getRefProfileCounts(modelId) {
+      const result = await pool.query<{
+        total_refs: number;
+        ready_refs: number;
+        profiled_refs: number;
+        missing_refs: number;
+        parsing_refs: number;
+      }>(
+        `SELECT count(*)::int AS total_refs,
+                count(*) FILTER (WHERE r.status = 'ready')::int AS ready_refs,
+                count(*) FILTER (WHERE r.status = 'ready' AND rp.ref_id IS NOT NULL)::int AS profiled_refs,
+                count(*) FILTER (WHERE r.status = 'ready' AND rp.ref_id IS NULL)::int AS missing_refs,
+                count(*) FILTER (WHERE r.status IN ('pending', 'parsing'))::int AS parsing_refs
+           FROM refs r
+           LEFT JOIN ref_profiles rp ON rp.ref_id = r.id AND rp.model_id IS NOT DISTINCT FROM $1::uuid`,
+        [modelId],
+      );
+      const row = result.rows[0];
+      return {
+        totalRefs: row?.total_refs ?? 0,
+        readyRefs: row?.ready_refs ?? 0,
+        profiledRefs: row?.profiled_refs ?? 0,
+        missingRefs: row?.missing_refs ?? 0,
+        parsingRefs: row?.parsing_refs ?? 0,
+      } satisfies RefProfileCountsRecord;
     },
 
     async getLatestArchive(workId, refId) {
@@ -1704,6 +2506,43 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
 
     async getArchive(id) {
       return readArchive(pool, id);
+    },
+
+    async setArchiveStatus(archiveId, status) {
+      const result = await pool.query<{ id: string }>(
+        `UPDATE archives SET status = $2, updated_at = now() WHERE id = $1 RETURNING id`,
+        [archiveId, status],
+      );
+      return result.rows[0] === undefined ? null : readArchive(pool, archiveId);
+    },
+
+    async getWorkStateFacts(workId) {
+      const result = await pool.query<{
+        archive_confirmed: boolean;
+        l2_confirmed: boolean;
+        active_task_count: number;
+      }>(
+        `SELECT EXISTS (
+                 SELECT 1 FROM archives a WHERE a.work_id = $1 AND a.status = 'confirmed'
+               ) AS archive_confirmed,
+               EXISTS (
+                 SELECT 1 FROM outlines o
+                  WHERE o.work_id = $1 AND o.level = 'L2' AND o.status = 'confirmed'
+               ) AS l2_confirmed,
+               (SELECT count(*)::int FROM tasks t
+                 WHERE t.work_id = $1 AND t.status IN ('queued', 'running', 'paused')) AS active_task_count`,
+        [workId],
+      );
+      const row = result.rows[0] as {
+        archive_confirmed: boolean;
+        l2_confirmed: boolean;
+        active_task_count: number;
+      };
+      return {
+        archiveConfirmed: row.archive_confirmed,
+        l2Confirmed: row.l2_confirmed,
+        activeTaskCount: row.active_task_count,
+      };
     },
 
     async createArchive(workId, input: ArchiveInput) {
@@ -2154,6 +2993,98 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
       });
     },
 
+    async createBibleForeshadowDrafts(workId, items: readonly ForeshadowDraftInput[]) {
+      // label 的比较键：去空白 + 小写。模型两次扫同一坑通常只差一个空格或全角标点位置。
+      const keyOf = (value: string): string => value.replace(/\s+/gu, '').toLocaleLowerCase('zh-CN');
+      // 先去重再动库：同一批里模型可能把同一句坑写成两条。
+      const wanted: { label: string; setChapterNo: number | null; plannedPayoffChapterNo: number | null; notes: string | null; origin: 'manual' | 'sequel' }[] = [];
+      const seen = new Set<string>();
+      for (const item of items) {
+        const label = (item.label ?? '').trim();
+        if (label === '') continue;
+        const key = keyOf(label);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        wanted.push({
+          label,
+          setChapterNo: Number.isInteger(item.setChapterNo) ? (item.setChapterNo as number) : null,
+          plannedPayoffChapterNo: Number.isInteger(item.plannedPayoffChapterNo)
+            ? (item.plannedPayoffChapterNo as number)
+            : null,
+          notes: typeof item.notes === 'string' && item.notes.trim() !== '' ? item.notes.trim() : null,
+          origin: item.origin === 'manual' ? 'manual' : 'sequel',
+        });
+      }
+
+      return inTransaction(pool, async (client) => {
+        const oldBible = await client.query<BibleRow>(
+          'SELECT * FROM story_bible WHERE work_id = $1 ORDER BY version DESC LIMIT 1',
+          [workId],
+        );
+        const current = oldBible.rows[0];
+        if (wanted.length === 0) {
+          // 一条都没有也直接返回：续写分析可能整本扫完没找到坑，这不是错误
+          if (current === undefined) throw new StateConflictError('story_bible', `作品 ${workId} 尚无设定圣经`);
+          return { bible: await readBible(client, current.id), created: 0, skipped: items.length };
+        }
+        const taken = new Set<string>();
+        if (current !== undefined) {
+          const existing = await client.query<{ label: string }>(
+            'SELECT label FROM bible_foreshadows WHERE bible_id = $1',
+            [current.id],
+          );
+          for (const row of existing.rows) taken.add(keyOf(String(row.label)));
+        }
+        const fresh = wanted.filter((item) => !taken.has(keyOf(item.label)));
+        // 口径 = 「给了几条 - 真正新增几条」，同批重复与库里已有都算 skipped
+        const skipped = items.length - fresh.length;
+        if (fresh.length === 0 && current !== undefined) {
+          return { bible: await readBible(client, current.id), created: 0, skipped };
+        }
+        // 全部重复也不该留一个空版本：那会让圣经版本号白白 +1，历史列表里全是没内容的版
+        const newId = await insertNextBible(client, workId, (current?.version ?? 0) + 1);
+        if (current !== undefined) await cloneBibleChildren(client, current.id, newId);
+        for (const item of fresh) {
+          await client.query(
+            `INSERT INTO bible_foreshadows (bible_id, label, set_chapter_no, planned_payoff_chapter_no, status, notes, origin, confirmed)
+             VALUES ($1, $2, $3, $4, 'open', $5, $6, false)`,
+            [newId, item.label, item.setChapterNo, item.plannedPayoffChapterNo, item.notes, item.origin],
+          );
+        }
+        return { bible: await readBible(client, newId), created: fresh.length, skipped };
+      });
+    },
+
+    async confirmBibleForeshadows(workId, input) {
+      return inTransaction(pool, async (client) => {
+        const latest = await client.query<BibleRow>(
+          'SELECT * FROM story_bible WHERE work_id = $1 ORDER BY version DESC LIMIT 1',
+          [workId],
+        );
+        const current = latest.rows[0];
+        if (current === undefined) throw new StateConflictError('story_bible', `作品 ${workId} 尚无设定圣经`);
+        const rows = await client.query<{ id: string; label: string; confirmed: boolean }>(
+          'SELECT id, label, confirmed FROM bible_foreshadows WHERE bible_id = $1',
+          [current.id],
+        );
+        const wantedIds =
+          input?.ids === undefined || input?.ids === null || input.ids.length === 0
+            ? null
+            : new Set(input.ids);
+        const targets = rows.rows.filter((row) => !row.confirmed && (wantedIds === null || wantedIds.has(row.id)));
+        if (targets.length === 0) return { bible: await readBible(client, current.id), confirmed: 0 };
+        const newId = await insertNextBible(client, workId, current.version + 1);
+        await cloneBibleChildren(client, current.id, newId);
+        // 克隆出来的行是**新 id**，所以只能按 label 定位；这也是"逐条点确认"必炸的原因。
+        await client.query(
+          `UPDATE bible_foreshadows SET confirmed = true, updated_at = now()
+            WHERE bible_id = $1 AND confirmed = false AND label = ANY($2::text[])`,
+          [newId, targets.map((row) => row.label)],
+        );
+        return { bible: await readBible(client, newId), confirmed: targets.length };
+      });
+    },
+
     async deleteBibleEntity(workId, entity, entityId) {
       return inTransaction(pool, async (client) => {
         const oldBible = await latestBibleRow(client, workId);
@@ -2317,6 +3248,240 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
         }
         return toOutline(updated.rows[0] as OutlineRow);
       });
+    },
+
+    async materializeChaptersFromOutline(outlineId): Promise<MaterializeChaptersResult> {
+      return inTransaction(pool, async (client) => {
+        const outlineResult = await client.query<OutlineRow>(
+          'SELECT * FROM outlines WHERE id = $1',
+          [outlineId],
+        );
+        const outline = outlineResult.rows[0];
+        if (outline === undefined) {
+          throw new StateConflictError('outlines', `大纲 ${outlineId} 不存在，无法落成章节`);
+        }
+        if (outline.level !== 'L2') {
+          throw new StateConflictError(
+            'outlines',
+            `大纲 ${outlineId} 是 ${outline.level}，只有 L2 章纲能落成章节`,
+          );
+        }
+        if (outline.status !== 'confirmed') {
+          throw new StateConflictError('outlines', `L2 章纲 ${outlineId} 尚未确认，不能落成章节`);
+        }
+        const workId = outline.work_id;
+
+        // 卷号来自已确认 L1 的区间；没有 L1 或区间对不上时一律第 1 卷，不因此拒绝建章。
+        const l1Result = await client.query<OutlineRow>(
+          `SELECT * FROM outlines
+            WHERE work_id = $1 AND level = 'L1' AND status = 'confirmed'
+            ORDER BY version DESC LIMIT 1`,
+          [workId],
+        );
+        const volumes = parseOutlineVolumes(l1Result.rows[0]?.payload_json ?? null);
+
+        const chapterResult = await client.query<OutlineChapterMirrorRow>(
+          `SELECT oc.id, oc.chapter_no, oc.title,
+                  EXISTS (
+                    SELECT 1 FROM chapters c
+                     WHERE c.work_id = $2 AND c.chapter_no = oc.chapter_no
+                  ) AS has_chapter
+             FROM outline_chapters oc
+            WHERE oc.outline_id = $1
+            ORDER BY oc.chapter_no`,
+          [outlineId, workId],
+        );
+        const rows = chapterResult.rows;
+        const missing = rows.filter((row) => row.has_chapter === false);
+        if (missing.length === 0) {
+          return { workId, outlineId, outlineChapterCount: rows.length, created: [] };
+        }
+        const inserted = await client.query<MaterializedChapterRow>(
+          `INSERT INTO chapters (work_id, chapter_no, title, volume_no, order_index, status, outline_chapter_id)
+           SELECT $1::uuid, item.chapter_no, item.title, item.volume_no, item.chapter_no, 'planned',
+                  item.outline_chapter_id
+             FROM jsonb_to_recordset($2::jsonb) AS item(
+               chapter_no int, title text, volume_no int, outline_chapter_id uuid)
+           ON CONFLICT (work_id, chapter_no) DO NOTHING
+           RETURNING id, chapter_no, title, volume_no, order_index`,
+          [
+            workId,
+            JSON.stringify(
+              missing.map((row) => ({
+                chapter_no: row.chapter_no,
+                title: row.title,
+                volume_no: resolveVolumeNo(row.chapter_no, volumes),
+                outline_chapter_id: row.id,
+              })),
+            ),
+          ],
+        );
+        return {
+          workId,
+          outlineId,
+          outlineChapterCount: rows.length,
+          created: inserted.rows.map((row) => ({
+            id: row.id,
+            chapterNo: Number(row.chapter_no),
+            title: row.title ?? null,
+            volumeNo: Number(row.volume_no),
+            orderIndex: Number(row.order_index),
+          })),
+        };
+      });
+    },
+
+    async appendOutlineChapters(outlineId, chapters): Promise<number> {
+      if (chapters.length === 0) return 0;
+      return inTransaction(pool, async (client) => {
+        const outlineResult = await client.query<OutlineRow>('SELECT * FROM outlines WHERE id = $1', [outlineId]);
+        const outline = outlineResult.rows[0];
+        if (outline === undefined) {
+          throw new StateConflictError('outlines', `大纲 ${outlineId} 不存在，无法补章纲`);
+        }
+        if (outline.level !== 'L2') {
+          throw new StateConflictError('outlines', `大纲 ${outlineId} 是 ${outline.level}，只有 L2 章纲能补章`);
+        }
+        if (outline.status !== 'confirmed') {
+          throw new StateConflictError('outlines', `L2 章纲 ${outlineId} 尚未确认，不能补章`);
+        }
+        // 幂等：已存在的章号跳过（DO NOTHING）。事件字段直接放原值（嵌套 JSON），
+        // 不能先 stringify 再放进 recordset——那会 double-encode 成 jsonb 字符串。
+        const inserted = await client.query<{ id: string }>(
+          `INSERT INTO outline_chapters
+             (outline_id, chapter_no, title, events_json, characters_json, info_gain, hook, word_target, "function", status)
+           SELECT $1::uuid, item.chapter_no, item.title, item.events_json, item.characters_json,
+                  item.info_gain, item.hook, item.word_target, item.function, 'confirmed'
+             FROM jsonb_to_recordset($2::jsonb) AS item(
+               chapter_no int, title text, events_json jsonb, characters_json jsonb,
+               info_gain text, hook text, word_target int, "function" text)
+           ON CONFLICT (outline_id, chapter_no) DO NOTHING
+           RETURNING id`,
+          [
+            outlineId,
+            JSON.stringify(
+              chapters.map((chapter) => ({
+                chapter_no: chapter.chapterNo,
+                title: chapter.title ?? null,
+                events_json: chapter.events ?? null,
+                characters_json: chapter.characters ?? null,
+                info_gain: chapter.infoGain ?? null,
+                hook: chapter.hook ?? null,
+                word_target: chapter.wordTarget ?? null,
+                function: chapter.function ?? null,
+              })),
+            ),
+          ],
+        );
+        return inserted.rows.length;
+      });
+    },
+
+    async syncChaptersWithConfirmedOutline(workId): Promise<OutlineCascadeResult> {      return inTransaction(pool, async (client) => {
+        const confirmed = await client.query<{ id: string }>(
+          `SELECT o.id FROM outlines o
+            WHERE o.work_id = $1 AND o.level = 'L2' AND o.status = 'confirmed'
+            ORDER BY o.version DESC LIMIT 1`,
+          [workId],
+        );
+        const confirmedId = confirmed.rows[0]?.id;
+        // 没有已确认 L2 就没什么可对照的：一次都不动，绝不把全部章节集体标脏。
+        if (confirmedId === undefined) return { markedStale: 0, unbound: 0, rebound: 0 };
+
+        /**
+         * 章纲条目的内容指纹：主笔从一条章纲里读到的就是这六个字段，任一变动都意味着
+         * 已写的正文要重看。`word_target` 也计入是刻意的——章号没动、要求从 2000 字改成
+         * 4000 字，同样属于「这一章得重写」。
+         */
+        const fingerprint = (alias: string): string =>
+          `md5(concat_ws('#', coalesce(${alias}.title, ''), coalesce(${alias}.events_json::text, ''),
+               coalesce(${alias}.characters_json::text, ''), coalesce(${alias}.info_gain, ''),
+               coalesce(${alias}.hook, ''), coalesce(${alias}.word_target::text, '')))`;
+
+        // ① 标脏：必须先于改绑。绑定一旦换到新版，就没有「作者当初是按哪一版章纲写的」这个对照物了。
+        //    只动「已有正文」的章——planned 章本来就还没写，重写它不叫返工。
+        //    已经绑在当前已确认 L2 上的章跳过（bound_entries 明确排除该 outline 的条目），
+        //    所以同一版重复执行是 0 行（幂等）。
+        //    注意：PG 不允许在 UPDATE ... FROM 的 JOIN 条件里引用被更新表 ch，
+        //    所以「哪几章中招」先在 victims 里算完，外层只负责写。
+        const stale = await client.query<{ id: string }>(
+          `WITH new_entries AS (
+             SELECT oc.id, oc.chapter_no, ${fingerprint('oc')} AS fp
+               FROM outline_chapters oc
+              WHERE oc.outline_id = $2
+           ),
+           bound_entries AS (
+             SELECT oc.id, oc.chapter_no, ${fingerprint('oc')} AS fp
+               FROM outline_chapters oc
+              WHERE oc.outline_id <> $2
+           ),
+           victims AS (
+             SELECT ch.id AS chapter_id
+               FROM chapters ch
+               LEFT JOIN new_entries n ON n.chapter_no = ch.chapter_no
+               LEFT JOIN bound_entries b ON b.id = ch.outline_chapter_id
+              WHERE ch.work_id = $1
+                AND ch.deleted_at IS NULL
+                AND ch.current_version_id IS NOT NULL
+                -- 两种都得重看：① 最新章纲已经不覆盖这一章（区间缩短或整段替换后它成了孤儿）；
+                -- ② 作者当初绑的那一版章纲与新版内容不一致。
+                AND (n.id IS NULL OR (b.id IS NOT NULL AND b.fp <> n.fp))
+           )
+           UPDATE chapters ch
+              SET stale_at = COALESCE(ch.stale_at, now()),
+                  stale_reason = 'outline_changed',
+                  updated_at = now()
+             FROM victims v
+            WHERE ch.id = v.chapter_id
+            RETURNING ch.id`,
+          [workId, confirmedId],
+        );
+
+        // ② 解绑：新版章纲里已经没有这一章（区间缩短或整段替换），留着旧绑定会假装章纲还在。
+        const unbound = await client.query<{ id: string }>(
+          `UPDATE chapters ch
+              SET outline_chapter_id = NULL, updated_at = now()
+            WHERE ch.work_id = $1
+              AND ch.deleted_at IS NULL
+              AND ch.outline_chapter_id IS NOT NULL
+              AND ch.current_version_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM outline_chapters oc WHERE oc.id = ch.outline_chapter_id AND oc.outline_id = $2)
+              AND NOT EXISTS (SELECT 1 FROM outline_chapters oc WHERE oc.outline_id = $2 AND oc.chapter_no = ch.chapter_no)
+            RETURNING ch.id`,
+          [workId, confirmedId],
+        );
+
+        // ③ 改绑：按章号对上新版章纲条目的全部章节（含 planned），内容没变的只换版本指针。
+        const rebound = await client.query<{ id: string }>(
+          `UPDATE chapters ch
+              SET outline_chapter_id = oc.id, updated_at = now()
+             FROM outline_chapters oc
+            WHERE oc.outline_id = $2
+              AND ch.work_id = $1
+              AND ch.deleted_at IS NULL
+              AND ch.chapter_no = oc.chapter_no
+              AND ch.outline_chapter_id IS DISTINCT FROM oc.id
+            RETURNING ch.id`,
+          [workId, confirmedId],
+        );
+
+        return {
+          markedStale: stale.rows.length,
+          unbound: unbound.rows.length,
+          rebound: rebound.rows.length,
+        };
+      });
+    },
+
+    async expirePendingEntityProposals(workId) {
+      const result = await pool.query<{ id: string }>(
+        `UPDATE entity_proposals
+            SET status = 'expired', decided_at = now()
+          WHERE work_id = $1 AND status = 'pending'
+          RETURNING id`,
+        [workId],
+      );
+      return { expired: result.rows.length };
     },
 
     async regenerateOutline(id) {
@@ -2545,6 +3710,388 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
         );
       }
       return toOutlineCandidateBatch(row);
+    },
+
+    async createFusionPlan(input: CreateFusionPlanInput) {
+      const result = await pool.query<FusionPlanRow>(
+        `INSERT INTO fusion_plans (work_id, prompt_text, source_json, plans_json)
+         VALUES ($1, $2, COALESCE($3::jsonb, '{}'::jsonb), '[]'::jsonb)
+         RETURNING *`,
+        [input.workId, input.prompt, JSON.stringify(input.source ?? {})],
+      );
+      return toFusionPlan(result.rows[0] as FusionPlanRow);
+    },
+
+    async getFusionPlan(id) {
+      const result = await pool.query<FusionPlanRow>('SELECT * FROM fusion_plans WHERE id = $1', [id]);
+      const row = result.rows[0];
+      return row === undefined ? null : toFusionPlan(row);
+    },
+
+    async getLatestFusionPlan(workId) {
+      const result = await pool.query<FusionPlanRow>(
+        'SELECT * FROM fusion_plans WHERE work_id = $1 ORDER BY created_at DESC LIMIT 1',
+        [workId],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toFusionPlan(row);
+    },
+
+    async getAdoptedFusionPlan(workId) {
+      const result = await pool.query<FusionPlanRow>(
+        `SELECT fp.* FROM fusion_plans fp
+           JOIN work_settings ws ON ws.work_id = fp.work_id
+          WHERE ws.work_id = $1 AND ws.fusion_plan_id = fp.id
+          LIMIT 1`,
+        [workId],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toFusionPlan(row);
+    },
+
+    async updateFusionPlan(id, input: UpdateFusionPlanInput) {
+      const hasPlans = Object.prototype.hasOwnProperty.call(input, 'plans');
+      const hasSource = Object.prototype.hasOwnProperty.call(input, 'source');
+      const hasTask = Object.prototype.hasOwnProperty.call(input, 'taskId');
+      const result = await pool.query<FusionPlanRow>(
+        `UPDATE fusion_plans
+            SET plans_json = CASE WHEN $2::boolean THEN $3::jsonb ELSE plans_json END,
+                source_json = CASE WHEN $4::boolean THEN $5::jsonb ELSE source_json END,
+                task_id = CASE WHEN $6::boolean THEN $7::uuid ELSE task_id END,
+                updated_at = now()
+          WHERE id = $1
+          RETURNING *`,
+        [
+          id,
+          hasPlans,
+          JSON.stringify(input.plans ?? []),
+          hasSource,
+          JSON.stringify(input.source ?? {}),
+          hasTask,
+          input.taskId ?? null,
+        ],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('fusion_plans', `融合方案 ${id} 不存在`);
+      return toFusionPlan(row);
+    },
+
+    async expireFusionPlans(workId, exceptId) {
+      const result = await pool.query<{ id: string }>(
+        `UPDATE fusion_plans SET status = 'expired', updated_at = now()
+          WHERE work_id = $1 AND status = 'proposed' AND id <> $2
+          RETURNING id`,
+        [workId, exceptId],
+      );
+      return result.rows.length;
+    },
+
+    async adoptFusionPlan(id, ordinal, patch) {
+      if (!Number.isInteger(ordinal) || ordinal <= 0) {
+        throw new StateConflictError('fusion_plans', 'ordinal 必须是正整数');
+      }
+      return inTransaction(pool, async (client) => {
+        const found = await client.query<FusionPlanRow>(
+          'SELECT * FROM fusion_plans WHERE id = $1 FOR UPDATE',
+          [id],
+        );
+        const row = found.rows[0];
+        if (row === undefined) throw new StateConflictError('fusion_plans', `融合方案 ${id} 不存在`);
+        if (row.status !== 'proposed') {
+          throw new StateConflictError(
+            'fusion_plans',
+            `这批方案已${row.status === 'adopted' ? '生效' : '失效'}，不能重复采用`,
+          );
+        }
+        const plan = toFusionPlan(row);
+        const chosen = plan.plans.find((item) => item.ordinal === ordinal);
+        if (chosen === undefined) throw new StateConflictError('fusion_plans', `方案 ${String(ordinal)} 不存在`);
+
+        const settings = await client.query<SettingsRow>(
+          'SELECT * FROM work_settings WHERE work_id = $1 FOR UPDATE',
+          [plan.workId],
+        );
+        const current = settings.rows[0];
+        const previousPlanId = current?.fusion_plan_id ?? null;
+
+        const adopted = await client.query<FusionPlanRow>(
+          `UPDATE fusion_plans
+              SET status = 'adopted', selected_ordinal = $2, adopted_at = now(), updated_at = now()
+            WHERE id = $1
+            RETURNING *`,
+          [id, ordinal],
+        );
+        // 同作品其它待选方案一次作废：留两批「待选」在库里，界面就无法回答"现在生效的是哪份"
+        await client.query(
+          `UPDATE fusion_plans SET status = 'expired', updated_at = now()
+            WHERE work_id = $1 AND status = 'proposed' AND id <> $2`,
+          [plan.workId, id],
+        );
+        if (current === undefined) {
+          throw new StateConflictError('work_settings', `作品 ${plan.workId} 缺少设置行`);
+        }
+        const nextSettings = await client.query<SettingsRow>(
+          `UPDATE work_settings
+              SET fusion_plan_id = $2,
+                  imitation_strength = COALESCE($3, imitation_strength),
+                  updated_at = now()
+            WHERE work_id = $1
+            RETURNING *`,
+          [plan.workId, id, patch.imitationStrength ?? null],
+        );
+        return {
+          plan: toFusionPlan(adopted.rows[0] as FusionPlanRow),
+          previousPlanId,
+          settings: toSettings(nextSettings.rows[0] as SettingsRow),
+        };
+      });
+    },
+
+    async discardFusionPlan(id) {
+      const result = await pool.query<FusionPlanRow>(
+        `UPDATE fusion_plans SET status = 'expired', updated_at = now()
+          WHERE id = $1 AND status = 'proposed'
+          RETURNING *`,
+        [id],
+      );
+      const row = result.rows[0];
+      if (row === undefined) {
+        const current = await pool.query<FusionPlanRow>('SELECT * FROM fusion_plans WHERE id = $1', [id]);
+        const existing = current.rows[0];
+        if (existing === undefined) throw new StateConflictError('fusion_plans', `融合方案 ${id} 不存在`);
+        throw new StateConflictError(
+          'fusion_plans',
+          `这批方案已${existing.status === 'adopted' ? '生效' : '失效'}，不能放弃`,
+        );
+      }
+      return toFusionPlan(row);
+    },
+
+    async createResearchBatch(input: CreateResearchBatchInput) {
+      const result = await pool.query<ResearchBatchRow>(
+        `INSERT INTO research_batches (work_id, provider, queries_json, fingerprint, task_id)
+         VALUES ($1, $2, $3::jsonb, $4, $5::uuid)
+         RETURNING *`,
+        [
+          input.workId,
+          input.provider,
+          JSON.stringify(input.queries),
+          input.fingerprint ?? null,
+          input.taskId ?? null,
+        ],
+      );
+      return toResearchBatch(result.rows[0] as ResearchBatchRow);
+    },
+
+    async getResearchBatch(id) {
+      const result = await pool.query<ResearchBatchRow>('SELECT * FROM research_batches WHERE id = $1', [id]);
+      const row = result.rows[0];
+      return row === undefined ? null : toResearchBatch(row);
+    },
+
+    async getLatestResearchBatch(workId) {
+      const result = await pool.query<ResearchBatchRow>(
+        'SELECT * FROM research_batches WHERE work_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1',
+        [workId],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toResearchBatch(row);
+    },
+
+    async getAdoptedResearchBatch(workId) {
+      const result = await pool.query<ResearchBatchRow>(
+        `SELECT * FROM research_batches
+          WHERE work_id = $1 AND status = 'adopted'
+          ORDER BY adopted_at DESC NULLS LAST, created_at DESC LIMIT 1`,
+        [workId],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toResearchBatch(row);
+    },
+
+    async getAdoptedResearchBatchByFingerprint(workId, fingerprint) {
+      const result = await pool.query<ResearchBatchRow>(
+        `SELECT * FROM research_batches
+          WHERE work_id = $1 AND fingerprint = $2 AND status = 'adopted'
+          ORDER BY created_at DESC LIMIT 1`,
+        [workId, fingerprint],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toResearchBatch(row);
+    },
+
+    async updateResearchBatch(id, input: UpdateResearchBatchInput) {
+      const hasBrief = Object.prototype.hasOwnProperty.call(input, 'brief');
+      const hasQueries = Object.prototype.hasOwnProperty.call(input, 'queries');
+      const hasFingerprint = Object.prototype.hasOwnProperty.call(input, 'fingerprint');
+      const hasTask = Object.prototype.hasOwnProperty.call(input, 'taskId');
+      const result = await pool.query<ResearchBatchRow>(
+        `UPDATE research_batches
+            SET brief_json = CASE WHEN $2::boolean THEN $3::jsonb ELSE brief_json END,
+                queries_json = CASE WHEN $4::boolean THEN $5::jsonb ELSE queries_json END,
+                fingerprint = CASE WHEN $6::boolean THEN $7 ELSE fingerprint END,
+                task_id = CASE WHEN $8::boolean THEN $9::uuid ELSE task_id END,
+                updated_at = now()
+          WHERE id = $1
+          RETURNING *`,
+        [
+          id,
+          hasBrief,
+          JSON.stringify(input.brief ?? null),
+          hasQueries,
+          JSON.stringify(input.queries ?? []),
+          hasFingerprint,
+          input.fingerprint ?? null,
+          hasTask,
+          input.taskId ?? null,
+        ],
+      );
+      const row = result.rows[0];
+      if (row === undefined) throw new StateConflictError('research_batches', `查资料批 ${id} 不存在`);
+      return toResearchBatch(row);
+    },
+
+    async expireResearchBatches(workId, exceptId) {
+      const result = await pool.query<{ id: string }>(
+        `UPDATE research_batches SET status = 'expired', updated_at = now()
+          WHERE work_id = $1 AND status = 'pending' AND id <> $2
+          RETURNING id`,
+        [workId, exceptId],
+      );
+      return result.rows.length;
+    },
+
+    async addResearchItems(batchId, items: readonly ResearchItemInput[]) {
+      return inTransaction(pool, async (client) => {
+        const batch = await client.query<{ id: string }>(
+          'SELECT id FROM research_batches WHERE id = $1 FOR UPDATE',
+          [batchId],
+        );
+        if (batch.rows[0] === undefined) {
+          throw new StateConflictError('research_batches', `查资料批 ${batchId} 不存在`);
+        }
+        for (const item of items) {
+          await client.query(
+            `INSERT INTO research_items (batch_id, idx, query, title, url, snippet)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [batchId, item.idx, item.query, item.title, item.url, item.snippet],
+          );
+        }
+        const result = await client.query<ResearchItemRow>(
+          'SELECT * FROM research_items WHERE batch_id = $1 ORDER BY idx',
+          [batchId],
+        );
+        return result.rows.map(toResearchItem);
+      });
+    },
+
+    async listResearchItems(batchId) {
+      const result = await pool.query<ResearchItemRow>(
+        'SELECT * FROM research_items WHERE batch_id = $1 ORDER BY idx',
+        [batchId],
+      );
+      return result.rows.map(toResearchItem);
+    },
+
+    async decideResearchItems(batchId, decisions) {
+      return inTransaction(pool, async (client) => {
+        const batch = await client.query<{ id: string }>(
+          'SELECT id FROM research_batches WHERE id = $1 FOR UPDATE',
+          [batchId],
+        );
+        if (batch.rows[0] === undefined) {
+          throw new StateConflictError('research_batches', `查资料批 ${batchId} 不存在`);
+        }
+        const existing = await client.query<{ idx: number }>(
+          'SELECT idx FROM research_items WHERE batch_id = $1',
+          [batchId],
+        );
+        const valid = new Set(existing.rows.map((row) => row.idx));
+        // 全有或全无：任一 idx 不存在就整批拒绝，避免"改了一半"的脏裁决。
+        for (const decision of decisions) {
+          if (!valid.has(decision.idx)) {
+            throw new StateConflictError('research_items', `来源 ${String(decision.idx)} 不属于本批`);
+          }
+        }
+        for (const decision of decisions) {
+          await client.query(
+            'UPDATE research_items SET kept = $3 WHERE batch_id = $1 AND idx = $2',
+            [batchId, decision.idx, decision.kept],
+          );
+        }
+        const result = await client.query<ResearchItemRow>(
+          'SELECT * FROM research_items WHERE batch_id = $1 ORDER BY idx',
+          [batchId],
+        );
+        return result.rows.map(toResearchItem);
+      });
+    },
+
+    async adoptResearchBatch(id) {
+      return inTransaction(pool, async (client) => {
+        const found = await client.query<ResearchBatchRow>(
+          'SELECT * FROM research_batches WHERE id = $1 FOR UPDATE',
+          [id],
+        );
+        const row = found.rows[0];
+        if (row === undefined) throw new StateConflictError('research_batches', `查资料批 ${id} 不存在`);
+        if (row.status !== 'pending') {
+          throw new StateConflictError(
+            'research_batches',
+            `这批简报已${row.status === 'adopted' ? '采纳' : '失效'}，不能重复采纳`,
+          );
+        }
+        const adopted = await client.query<ResearchBatchRow>(
+          `UPDATE research_batches
+              SET status = 'adopted', adopted_at = now(), updated_at = now()
+            WHERE id = $1
+            RETURNING *`,
+          [id],
+        );
+        // 同作品其它待裁决批一次作废：注入只认最新采纳批，留两批 pending 界面无法回答"现在生效哪份"。
+        await client.query(
+          `UPDATE research_batches SET status = 'expired', updated_at = now()
+            WHERE work_id = $1 AND status = 'pending' AND id <> $2`,
+          [row.work_id, id],
+        );
+        return toResearchBatch(adopted.rows[0] as ResearchBatchRow);
+      });
+    },
+
+    async getResearchProvider(provider) {
+      const result = await pool.query<ResearchProviderRow>(
+        'SELECT * FROM research_providers WHERE provider = $1',
+        [provider],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toResearchProvider(row);
+    },
+
+    async listResearchProviders() {
+      const result = await pool.query<ResearchProviderRow>(
+        'SELECT * FROM research_providers ORDER BY provider',
+      );
+      return result.rows.map(toResearchProvider);
+    },
+
+    async upsertResearchProvider(input) {
+      const result = await pool.query<ResearchProviderRow>(
+        `INSERT INTO research_providers (provider, key_cipher, key_last4, config_json)
+         VALUES ($1, $2, $3, COALESCE($4::jsonb, '{}'::jsonb))
+         ON CONFLICT (provider) DO UPDATE
+           SET key_cipher = EXCLUDED.key_cipher,
+               key_last4 = EXCLUDED.key_last4,
+               config_json = COALESCE($4::jsonb, research_providers.config_json),
+               updated_at = now()
+         RETURNING *`,
+        [
+          input.provider,
+          input.keyCipher ?? null,
+          input.keyLast4 ?? null,
+          input.config === undefined ? null : JSON.stringify(input.config),
+        ],
+      );
+      return toResearchProvider(result.rows[0] as ResearchProviderRow);
     },
 
     async createOutlineChange(input: CreateOutlineChangeInput) {

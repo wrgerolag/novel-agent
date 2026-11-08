@@ -13,16 +13,8 @@ import { Button, Panel, Skeleton, StatStrip } from '../components';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
 import { daysBetween, etaOf, heatOf, rangeToDays } from '../lib/process-metrics';
-
-function yuan(micro: string | undefined): string {
-  if (micro === undefined) return '¥ 0.0000';
-  return `¥ ${(Number(micro) / 1_000_000).toFixed(4)}`;
-}
-
-function wan(value: number): string {
-  if (value >= 10_000) return `${(value / 10_000).toFixed(1)} 万`;
-  return String(value);
-}
+import { yuan } from '../lib/money';
+import { formatWords } from '../lib/word-count';
 
 function seconds(ms: number | null): string {
   if (ms === null) return '—';
@@ -189,12 +181,12 @@ export function StatsPage(): ReactElement {
         <>
           <StatStrip
             items={[
-              { label: '总字数', value: wan(stats.content.wordCount), hint: `${String(stats.content.chapterCount)} 章（当前版本）` },
+              { label: '总字数', value: formatWords(stats.content.wordCount), hint: `${String(stats.content.chapterCount)} 章（当前版本）` },
               { label: '章节数', value: String(stats.content.chapterCount), hint: '按筛选范围' },
-              { label: 'AI 生成字数', value: wan(stats.content.aiCharCount), hint: 'AI 血统字符' },
+              { label: 'AI 生成字数', value: formatWords(stats.content.aiCharCount), hint: 'AI 血统字符' },
               {
                 label: '人工修改',
-                value: `${wan(stats.content.humanEditChars)}（${(stats.content.humanEditRatio * 100).toFixed(1)}%）`,
+                value: `${formatWords(stats.content.humanEditChars)}（${(stats.content.humanEditRatio * 100).toFixed(1)}%）`,
                 hint: '与 FR-09 diff 统计一致',
               },
               { label: '单章平均耗时', value: seconds(stats.duration.avgDurationMs), hint: `${String(stats.duration.generations)} 次生成` },
@@ -298,7 +290,7 @@ export function StatsPage(): ReactElement {
                   <p data-testid="eta-text"><strong>{eta.text}</strong></p>
                   <p className="muted">{eta.hint}</p>
                   {process?.targetLength === null || process?.targetLength === undefined ? null : (
-                    <p className="muted">已写 {wan(process.writtenWords)} 字 / 目标 {wan(process.targetLength)} 字</p>
+                    <p className="muted">已写 {formatWords(process.writtenWords)} 字 / 目标 {formatWords(process.targetLength)} 字</p>
                   )}
                 </>
               )}
@@ -343,7 +335,7 @@ export function StatsPage(): ReactElement {
               {stats.byVolume.map((volume) => (
                 <li key={volume.volumeNo}>
                   <span>第 {volume.volumeNo} 卷</span>
-                  <span className="mono">{String(volume.chapterCount)} 章 · {wan(volume.wordCount)} 字</span>
+                  <span className="mono">{String(volume.chapterCount)} 章 · {formatWords(volume.wordCount)} 字</span>
                 </li>
               ))}
             </ul>

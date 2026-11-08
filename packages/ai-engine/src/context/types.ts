@@ -65,11 +65,19 @@ export interface ContextSources {
   readonly outputReserveTokens?: number;
   /** 段级来源标识（版本 id / chunk id 等），写进 manifest。 */
   readonly sourceIds?: Partial<Record<ContextSegmentKind, string>>;
+  /**
+   * 段级来源的**人读名字**（书名 / 档案版本 `第 3 版` 等）。
+   * 与 `sourceIds` 并存而不是替换：`sourceIds` 是可核对的机器事实，
+   * 这一份只给界面读——把 uuid 直接摆给作者，等于让他自己去猜「这 8 位是哪个」。
+   */
+  readonly sourceLabels?: Partial<Record<ContextSegmentKind, string>>;
 }
 
 export interface ContextSegment {
   readonly kind: ContextSegmentKind;
   readonly sourceId: string | null;
+  /** 人读来源名（书名等）；老 manifest 没有该字段，界面需回落到 `sourceId`。 */
+  readonly sourceLabel?: string | null;
   readonly tokens: number;
   /** 裁剪前该段全部候选的 token（含被 max-count 丢弃的条目）。 */
   readonly originalTokens: number;

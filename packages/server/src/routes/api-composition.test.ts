@@ -92,6 +92,56 @@ describe('API 插件组合', () => {
     }
   });
 
+  it('#77–#80 大纲查资料路由与提供商配置路由已注册（FR-24 / ADR-25）', () => {
+    for (const [method, url] of [
+      ['POST', '/api/v1/works/:id/research'],
+      ['GET', '/api/v1/works/:id/research'],
+      ['POST', '/api/v1/research-batches/:id/items-decide'],
+      ['POST', '/api/v1/research-batches/:id/adopt'],
+      ['GET', '/api/v1/settings/research-providers'],
+      ['PUT', '/api/v1/settings/research-providers'],
+      ['POST', '/api/v1/settings/research-providers/test'],
+    ] as const) {
+      expect(app.hasRoute({ method: method as 'GET', url })).toBe(true);
+    }
+  });
+
+  it('批量生成、批量定稿与章纲补齐路由已注册（FR-06.8 + FR-04.11）', () => {
+    for (const [method, url] of [
+      ['POST', '/api/v1/works/:id/chapters/batch-generations'],
+      ['POST', '/api/v1/chapters/adopt-batch'],
+      ['POST', '/api/v1/works/:id/chapters/materialize'],
+    ] as const) {
+      expect(app.hasRoute({ method: method as 'GET', url })).toBe(true);
+    }
+  });
+
+  it('本章发送清单路由已注册（#68，架构 §8.1 manifest 即发送清单）', () => {
+    expect(app.hasRoute({ method: 'GET', url: '/api/v1/chapters/:id/context' })).toBe(true);
+  });
+
+  it('作品状态机的动作端点已注册（PRD §9.2：确认档案 / 标记完成 / 重新打开）', () => {
+    for (const [method, url] of [
+      ['POST', '/api/v1/archives/:id/confirm'],
+      ['POST', '/api/v1/works/:id/complete'],
+      ['POST', '/api/v1/works/:id/reopen'],
+      ['POST', '/api/v1/works/:id/archive'],
+      ['POST', '/api/v1/works/:id/restore'],
+    ] as const) {
+      expect(app.hasRoute({ method: method as 'GET', url })).toBe(true);
+    }
+  });
+
+  it('FR-09 版本清单 / 单版本正文 / 回退三条路由已注册（后端早就有，这轮补的是界面）', () => {
+    for (const [method, url] of [
+      ['GET', '/api/v1/chapters/:id/versions'],
+      ['GET', '/api/v1/versions/:id'],
+      ['POST', '/api/v1/chapters/:id/rollback'],
+    ] as const) {
+      expect(app.hasRoute({ method: method as 'GET', url })).toBe(true);
+    }
+  });
+
   it('素材池路由已注册（作品侧清单与挂载 + 全库总览 GET /refs）', () => {
     for (const [method, url] of [
       ['GET', '/api/v1/works/:id/ref-library'],
@@ -99,6 +149,15 @@ describe('API 插件组合', () => {
       ['POST', '/api/v1/works/:id/refs/:refId/detach'],
       ['GET', '/api/v1/refs'],
       ['GET', '/api/v1/refs/:id/chapters'],
+    ] as const) {
+      expect(app.hasRoute({ method: method as 'GET', url })).toBe(true);
+    }
+  });
+
+  it('参考书推荐与画像进度路由已注册（0052 书籍画像推荐层）', () => {
+    for (const [method, url] of [
+      ['POST', '/api/v1/works/:id/refs/recommend'],
+      ['GET', '/api/v1/refs/profile-status'],
     ] as const) {
       expect(app.hasRoute({ method: method as 'GET', url })).toBe(true);
     }

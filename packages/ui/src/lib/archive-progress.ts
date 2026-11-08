@@ -17,12 +17,30 @@ export const ARCHIVE_WATCH_MS = 90_000;
 
 const DONE_STATUSES = new Set(['completed']);
 const FAILED_STATUSES = new Set(['failed']);
+/**
+ * 取消是 `cancelled`（双 l，tasks.status_check 的口径）。
+ * 早先这里写成 `canceled`（单 l），分支永远不命中：作者点了取消，向导会当成
+ * 「还在跑」一直等到 90s 再交还，看起来像任务卡住了。
+ */
+const CANCELLED_STATUSES = new Set(['cancelled', 'canceled']);
 
-/** 「3/200 批 · 正在 ch4」这样的一行进度；没有分母时只报已完成批数。 */
-export function archiveProgressText(task: Pick<TaskView, 'doneUnits' | 'totalUnits' | 'currentUnit'>): string {
+/**
+ * 任务是否已取消。库里的唯一口径是 `cancelled`（双 l，`tasks_status_check`），
+ * 历史上界面多处按 `canceled`（单 l）判断，分支永远不命中：
+ * 作者点了取消，进度条会当成「还在跑」继续转，直到观察窗口结束。
+ */
+export function isTaskCancelledStatus(status: string): boolean {
+  return CANCELLED_STATUSES.has(status);
+}
+
+/** 「3/200 批 · 正在 ch4」这样的一行进度；抽样建档按「本」计，不报批。 */
+export function archiveProgressText(
+  task: Pick<TaskView, 'doneUnits' | 'totalUnits' | 'currentUnit'> & { readonly type?: string },
+): string {
   const done = Number.isFinite(task.doneUnits) ? task.doneUnits : 0;
   const total = Number.isFinite(task.totalUnits) ? task.totalUnits : 0;
-  const base = total > 0 ? `${String(done)}/${String(total)} 批` : `${String(done)} 批`;
+  const unitWord = task.type === 'archive_quick_extract' ? '本' : '批';
+  const base = total > 0 ? `${String(done)}/${String(total)} ${unitWord}` : `${String(done)} ${unitWord}`;
   const unit = typeof task.currentUnit === 'string' && task.currentUnit !== '' ? ` · 正在 ${task.currentUnit}` : '';
   return `${base}${unit}`;
 }
@@ -43,7 +61,9 @@ export async function watchArchiveTask(input: {
   readonly deadlineAt: number;
   readonly now: () => number;
   readonly sleep: (ms: number) => Promise<void>;
-  readonly poll: () => Promise<Pick<TaskView, 'status' | 'doneUnits' | 'totalUnits' | 'currentUnit' | 'errorCode'>>;
+  readonly poll: () => Promise<
+    Pick<TaskView, 'status' | 'type' | 'doneUnits' | 'totalUnits' | 'currentUnit' | 'errorCode'>
+  >;
   readonly onProgress?: (text: string) => void;
 }): Promise<ArchiveWatchResult> {
   for (;;) {
@@ -51,7 +71,7 @@ export async function watchArchiveTask(input: {
     const progress = archiveProgressText(task);
     input.onProgress?.(progress);
     if (DONE_STATUSES.has(task.status)) return { kind: 'completed', progress };
-    if (task.status === 'canceled') return { kind: 'canceled', progress };
+    if (isTaskCancelledStatus(task.status)) return { kind: 'canceled', progress };
     if (FAILED_STATUSES.has(task.status)) {
       return { kind: 'failed', reason: task.errorCode ?? `档案抽取未完成（${task.status}）`, progress };
     }

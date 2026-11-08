@@ -82,15 +82,18 @@ async function setWriterRouteParams(params: Record<string, unknown> | null): Pro
   });
 }
 
-/** 走一次真实生成，返回那次请求与生成记录 id。 */
-async function generateOnce(key: string): Promise<{ request: ChatRequest; generationId: string }> {
+/** 走一次真实生成，返回那次请求与生成记录 id。`wordTarget` 用来模拟章纲里作者/AI 写的目标字数。 */
+async function generateOnce(
+  key: string,
+  wordTarget?: number,
+): Promise<{ request: ChatRequest; generationId: string }> {
   chapterNo += 1;
   const chapter = await chapters.createChapter({ workId, chapterNo, title: `采样章 ${String(chapterNo)}` });
   const outline = await authoring.createOutline({
     workId,
     level: 'L2',
     parentId: null,
-    chapters: [{ chapterNo, title: chapter.title ?? '' }],
+    chapters: [{ chapterNo, title: chapter.title ?? '', ...(wordTarget === undefined ? {} : { wordTarget }) }],
   });
   await authoring.confirmOutline(outline.id);
   const before = sent.length;
@@ -193,14 +196,14 @@ describe('主笔路由参数透传到网关请求', () => {
     await setWriterRouteParams(null);
     try {
       const { request, generationId } = await generateOnce('window-24k');
-      // 3000 字目标 → ceil(3000/1.7*1.2)=2118；窗口 24K 下 9% 只有 1769，必须被保底抬到 2118
-      expect(request.maxTokens).toBe(2118);
+      // 单章统一 4000 字 → ceil(4000/1.7*1.2)=2824；窗口 24K 下 9% 只有 1769，必须被保底抬到 2824
+      expect(request.maxTokens).toBe(2824);
       const generation = await chapters.getGeneration(generationId);
       const manifest = generation?.contextManifest as
         | { modelWindow?: number; reservedOutputTokens?: number; ratio?: number; calibratedK?: number }
         | null;
       expect(manifest?.modelWindow, '窗口必须按模型配置读，不能再用写死的 128K').toBe(24_576);
-      expect(manifest?.reservedOutputTokens).toBe(2118);
+      expect(manifest?.reservedOutputTokens).toBe(2824);
       expect(manifest?.ratio ?? 0).toBeLessThan(0.8);
       expect(manifest?.calibratedK, 'k 必须来自 capabilities.token_ratio').toBe(1.4);
     } finally {
@@ -226,5 +229,17 @@ describe('主笔路由参数透传到网关请求', () => {
     } finally {
       finishOverride = null;
     }
+  });
+
+  it('本章目标字数以章纲为准：写 5000 就按 5000 要输出预算，没写才用统一口径 4000', async () => {
+    await setWriterRouteParams(null);
+    const withTarget = await generateOnce('target-from-outline', 5000);
+    // 此前这里写死 3000：章纲填多少都不生效，输出预留也跟着错
+    expect(withTarget.request.maxTokens).toBe(3530);
+    expect(JSON.stringify(withTarget.request.messages)).toContain('目标 5000 字');
+
+    const withoutTarget = await generateOnce('target-default', undefined);
+    expect(withoutTarget.request.maxTokens).toBe(2824);
+    expect(JSON.stringify(withoutTarget.request.messages)).toContain('目标 4000 字');
   });
 });

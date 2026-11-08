@@ -7,6 +7,7 @@
 'use strict';
 
 import type { ModelSlotSelection } from '@novel/shared-types';
+import { isLiveTaskStatus } from '@novel/shared-types';
 import { isWorkMissingResponse, reportWorkMissing } from '../lib/work-lifetime';
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? '/api/v1';
@@ -35,16 +36,32 @@ async function request<T>(
   path: string,
   body?: unknown,
   headers: Record<string, string> = {},
+  signal?: AbortSignal,
 ): Promise<T> {
   const isForm = typeof FormData !== 'undefined' && body instanceof FormData;
-  const response = await fetch(`${API_BASE}${path}`, {
-    method,
-    headers: {
-      ...(isForm || body === undefined ? {} : { 'content-type': 'application/json' }),
-      ...headers,
-    },
-    ...(body === undefined ? {} : { body: isForm ? body : JSON.stringify(body) }),
-  });
+  // 本地服务没起来 / 网络断开时 fetch 抛 TypeError（不是 ApiError），
+  // 19 处页面 catch 只认 ApiError，会把断网当成「XX 加载失败」误导排查。
+  // 统一在此折算成 E_OFFLINE（B1-11，1 处覆盖全部调用点）。
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      method,
+      headers: {
+        ...(isForm || body === undefined ? {} : { 'content-type': 'application/json' }),
+        ...headers,
+      },
+      ...(body === undefined ? {} : { body: isForm ? body : JSON.stringify(body) }),
+      ...(signal === undefined ? {} : { signal }),
+    });
+  } catch (networkError) {
+    if (signal?.aborted === true) throw networkError;
+    throw new ApiError(
+      'E_OFFLINE',
+      '本地服务未响应：请确认应用已启动（托盘图标），或稍后重试',
+      0,
+      networkError instanceof Error ? networkError.message : String(networkError),
+    );
+  }
   const envelope = (await response.json().catch(() => ({}))) as Partial<Envelope<T>>;
   if (!response.ok || envelope.code !== 0) {
     const message =
@@ -73,8 +90,8 @@ export interface WorkItem {
   readonly genre: string | null;
   readonly status: string;
   readonly targetLength: number | null;
-  readonly wordCountCached: number;
-  readonly chapterCountCached: number;
+  readonly wordCount: number;
+  readonly chapterCount: number;
   readonly rowVersion: number;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -92,6 +109,8 @@ export interface WorkSettingsView {
   readonly autonomyMode: 'step' | 'auto_after_outline' | 'checkpoint';
   readonly autoRevise: boolean;
   readonly embeddingMode: 'local' | 'remote';
+  /** 查资料辅助（FR-24）：默认 false；开着时大纲页才出现「查资料」入口。 */
+  readonly researchEnabled: boolean;
 }
 
 export interface RefItem {
@@ -142,6 +161,47 @@ export interface PoolRefItem {
   readonly filePath: string;
 }
 
+/** 推荐档位：按排名定的相对档（1–3 优先看 / 4–7 相关 / 8+ 可参考），不是精确相关度。 */
+export type RefRecommendTier = 'primary' | 'related' | 'reference';
+
+/** 推荐清单里的一本：不给「相关度 57.8%」这类伪精确数字，只给档位。 */
+export interface RefRecommendItem {
+  readonly id: string;
+  readonly title: string;
+  readonly format: string;
+  readonly wordCount: number;
+  readonly chapterCount: number;
+  /** 全库共有几部作品挂着这本书。 */
+  readonly workCount: number;
+  readonly tier: RefRecommendTier;
+}
+
+/** 推荐响应：items 之外带进度口径与降级原因（面板据此渲染进度/提示）。 */
+export interface RefRecommendationView {
+  readonly items: readonly RefRecommendItem[];
+  readonly remainingSlots: number;
+  readonly limit: number;
+  /** 已有当前模型画像的书数。 */
+  readonly profiled: number;
+  /** ready 但还没画像的书数（后台补齐中）。 */
+  readonly profileable: number;
+  /** 还在解析中的书数。 */
+  readonly profiling: number;
+  readonly degraded: boolean;
+  /** work_full / no_embedding / embedding_failed / null。 */
+  readonly reason: string | null;
+}
+
+/** 画像建设进度（GET /refs/profile-status；只有计数，没有书名与正文）。 */
+export interface RefProfileStatusView {
+  readonly totalRefs: number;
+  readonly readyRefs: number;
+  readonly profiledRefs: number;
+  readonly missingRefs: number;
+  readonly parsingRefs: number;
+  readonly embeddingReady: boolean;
+}
+
 export interface ArchiveStyle {
   readonly avgSentenceLen: number | null;
   readonly sentenceCv: number | null;
@@ -173,6 +233,8 @@ export interface ArchiveView {
   readonly version: number;
   readonly rowVersion: number;
   readonly sourceKind: 'reference' | 'own_manuscript';
+  /** 用户是否已校正过这一版档案；`confirmed` 是作品进入「规划中」的守卫条件（PRD §9.2）。 */
+  readonly status: 'draft' | 'confirmed';
   readonly plotSummary: string | null;
   readonly characters: readonly ArchiveCharacter[];
   readonly world: readonly ArchiveWorld[];
@@ -211,6 +273,19 @@ export interface ChapterItem {
   readonly staleReason?: string | null;
   /** 绑定的章纲条目（批次 6.3 章纲对照）。 */
   readonly outlineChapterId?: string | null;
+}
+
+/** 版本清单里的一条（不带正文；正文按需 `getChapterVersion` 再取，避免一次拉十几万字）。 */
+export interface ChapterVersionSummary {
+  readonly id: string;
+  readonly versionNo: number;
+  readonly wordCount: number;
+  readonly wordCountUnit?: string;
+  readonly state?: string;
+  readonly origin: string;
+  readonly createdAt: string;
+  readonly isCurrent: boolean;
+  readonly isAdopted: boolean;
 }
 
 export interface ChapterVersionItem {
@@ -259,6 +334,30 @@ export interface GenerationView {
   readonly errorCode: string | null;
   readonly usage: { tokensIn: number; tokensOut: number; costMicro: string; calls: number };
   readonly version: { id: string; versionNo: number; wordCount: number } | null;
+}
+
+/** #68 的生成侧元数据（时间、实际模型链路留下的三个哈希、真实用量）。 */
+export interface ChapterGenerationMeta {
+  readonly id: string;
+  readonly status: string;
+  readonly createdAt: string;
+  readonly promptBundleHash: string | null;
+  readonly cachePrefixHash: string | null;
+  readonly constraintBundleHash: string | null;
+  readonly tokensIn: number;
+  readonly tokensOut: number;
+  readonly costMicro: string;
+}
+
+/**
+ * 本章最近一次生成的发送清单。
+ *
+ * `manifest` 是 `generations.context_manifest_json` 原样透出（历史 jsonb，字段随版本增减），
+ * 结构与容错解析都在 `lib/context-manifest.ts`，不在这里假装它是强类型。
+ */
+export interface ChapterContextView {
+  readonly generation: ChapterGenerationMeta | null;
+  readonly manifest: Record<string, unknown> | null;
 }
 
 export interface GenerationStreamHandlers {
@@ -353,6 +452,8 @@ export interface PipelineView {
     readonly auditEvery: number;
     readonly postAudit: boolean;
     readonly memoryCostCapMicro: string;
+    /** 生成前检索规划（A+B 的 B 层）。 */
+    readonly referencePlanning: 'off' | 'auto' | 'always';
   };
   readonly roles: Record<'memory' | 'writer' | 'auditor', PipelineRoleView>;
   readonly warnings: readonly string[];
@@ -514,6 +615,13 @@ export interface BibleForeshadowView {
   readonly plannedPayoffChapterNo: number | null;
   readonly status: 'open' | 'settled' | 'abandoned';
   readonly notes: string | null;
+  /**
+   * `'sequel'` = 续写分析从原文推断出来的草稿（需要作者确认才算数）；
+   * 服务端还没升级时该字段缺失，按 `'manual'` 处理。
+   */
+  readonly origin?: 'manual' | 'sequel';
+  /** 未确认的草稿不参与注入与提醒。缺字段按已确认（存量都是人工记的）。 */
+  readonly confirmed?: boolean;
 }
 
 export interface BibleView {
@@ -597,6 +705,26 @@ export interface OutlineDetailView extends OutlineView {
   readonly chapters: readonly OutlineChapterView[];
 }
 
+/** 章纲落成章节的收据：created 是本次新增的待写章节，重复补齐时为空。 */
+/** 确认 L2 的级联后果：改纲之后到底有几章需要重看、几章只是换了版本指针。 */
+export interface OutlineCascadeView {
+  readonly markedStale: number;
+  readonly unbound: number;
+  readonly rebound: number;
+}
+
+export interface MaterializeChaptersView {
+  readonly workId: string;
+  readonly outlineId: string;
+  readonly outlineChapterCount: number;
+  readonly created: readonly {
+    readonly id: string;
+    readonly chapterNo: number;
+    readonly title: string | null;
+    readonly volumeNo: number;
+  }[];
+}
+
 export interface OutlineCandidateChapterView {
   readonly chapterNo: number;
   readonly title?: string | null;
@@ -638,8 +766,172 @@ export interface OutlineCandidateBatchView {
   readonly updatedAt: string;
 }
 
+// ── 续写（FR-12 增强） ──
+/** 续写来源事实：源是库内参考书还是某次导入。 */
+export interface SequelSourceView {
+  readonly kind: 'ref' | 'import';
+  readonly refId: string | null;
+  readonly importId: string | null;
+  readonly sourceTitle: string;
+  readonly chapterCount: number;
+  readonly maxChapterNo: number;
+  readonly totalWords: number;
+  readonly materializedAt: string;
+}
+
+export interface SequelRecapFactView {
+  readonly chapterNo: number | null;
+  readonly event: string;
+}
+
+export interface SequelRecapCharacterView {
+  readonly name: string;
+  readonly role: string | null;
+  readonly state: string;
+  readonly lastChapterNo: number | null;
+}
+
+/** 前情账本快照（合并后的），界面上「模型记住了哪些既成事实」。 */
+export interface SequelRecapView {
+  readonly summary: string;
+  readonly facts: readonly SequelRecapFactView[];
+  readonly characters: readonly SequelRecapCharacterView[];
+  readonly openQuestions: readonly string[];
+  readonly throughChapterNo: number;
+}
+
+export interface SequelProgressView {
+  readonly originKind: 'new' | 'sequel';
+  readonly source: SequelSourceView | null;
+  readonly chapterCount: number;
+  readonly maxChapterNo: number;
+  readonly nextChapterNo: number;
+  readonly analyzedThroughChapterNo: number;
+  readonly summarizedChapters: number;
+  /** >0 就还能再跑一轮（单次运行有章数上限，一本长书必然分轮）。 */
+  readonly pendingSummaryChapters: number;
+  readonly recap: SequelRecapView | null;
+  readonly threads: { readonly total: number; readonly pending: number };
+  /**
+   * 上一轮分析的真实结果（没跑过就是 null）。
+   *
+   * 失败章与失败批数必须能摆到面板上：任务绿了、提示说「已更新」，
+   * 而账本其实没生成，是作者最没法自查的一种状态。
+   */
+  readonly lastRun: SequelLastRunView | null;
+}
+
+export interface SequelLastRunView {
+  readonly taskId: string;
+  readonly status: string;
+  readonly errorCode: string | null;
+  readonly result: {
+    readonly summarized?: number;
+    readonly summaryFailed?: number;
+    readonly summaryFailures?: readonly { readonly chapterNo: number; readonly code: string }[];
+    readonly recapBatches?: number;
+    readonly recapFailedBatches?: number;
+    readonly threadsBatches?: number;
+    readonly threadsFailedBatches?: number;
+    readonly ledgerWindowFull?: boolean;
+    readonly recapThroughChapterNo?: number;
+    readonly threadsCreated?: number;
+    readonly aborted?: boolean;
+  } | null;
+}
+
+/** 参考书正文落地成作品章节的结果。 */
+export interface MaterializeManuscriptView {
+  readonly workId: string;
+  readonly refId: string;
+  readonly sourceTitle: string;
+  readonly created: number;
+  readonly skipped: number;
+  readonly emptyChapters: number;
+  readonly maxChapterNo: number;
+  readonly totalWords: number;
+  readonly consistency: { readonly taskId: string; readonly issues: number };
+  readonly requiresOwnArchive: true;
+  /**
+   * 源书原本挂在本作品上且参与注入：落地时服务端把它退出参与集合——
+   * 同一本书不该既逐章进「上一章正文」又进「参考书片段」。没挂载过就是 false。
+   */
+  readonly sourceStoppedParticipating: boolean;
+}
+
+// ── 仿写：融合方案 ──
+export type FusionRoleView = 'style' | 'structure' | 'world' | 'character' | 'tone' | 'avoid';
+
+export interface FusionPlanRoleView {
+  readonly refId: string;
+  readonly refTitle: string;
+  readonly role: FusionRoleView;
+  readonly weight: number;
+}
+
+export interface FusionPlanItemView {
+  readonly ordinal: number;
+  readonly orientation: 'style' | 'structure' | 'world';
+  readonly name: string;
+  readonly oneLiner: string;
+  readonly roles: readonly FusionPlanRoleView[];
+  readonly keep: readonly string[];
+  readonly avoid: readonly string[];
+  readonly transplant: {
+    readonly genre: string | null;
+    readonly worldRules: readonly string[];
+    readonly characterFunctions: readonly string[];
+  };
+  readonly readerPromise: string;
+  readonly differentiators: readonly string[];
+  readonly recommendedStrength: 'light' | 'medium' | 'heavy';
+  readonly riskNotes: readonly string[];
+}
+
+export interface FusionPlanBatchView {
+  readonly id: string;
+  readonly workId: string;
+  readonly prompt: string;
+  readonly source: Record<string, unknown>;
+  readonly plans: readonly FusionPlanItemView[];
+  readonly status: 'proposed' | 'adopted' | 'expired';
+  readonly selectedOrdinal: number | null;
+  readonly taskId: string | null;
+  readonly adoptedAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+/** 被排除的书：仿写最容易误导人的地方就是「我明明选了 5 本」。 */
+export interface FusionExclusionView {
+  readonly refId: string;
+  readonly title: string;
+  readonly reason: 'not_ready' | 'not_participating' | 'over_ref_count';
+  readonly hint: string;
+}
+
+export interface FusionPlansView {
+  readonly latest: FusionPlanBatchView | null;
+  readonly adopted: FusionPlanBatchView | null;
+  readonly effectiveRefIds: readonly string[];
+  readonly excluded: readonly FusionExclusionView[];
+  readonly refCount: number;
+  readonly imitationStrength: 'light' | 'medium' | 'heavy';
+  readonly attachedCount: number;
+}
+
+export interface StartFusionPlansView {
+  readonly planId: string;
+  readonly taskId: string;
+  readonly effectiveRefIds: readonly string[];
+  readonly excluded: readonly FusionExclusionView[];
+}
+
 export interface TaskView {
   readonly id: string;
+  /** 所属作品（任务中心跨作品列出时用来按作品过滤/标注）。 */
+  readonly workId?: string;
+  readonly workTitle?: string | null;
   readonly type: string;
   readonly status: string;
   readonly doneUnits: number;
@@ -787,6 +1079,14 @@ export interface SuggestView {
   readonly mode: 'next_beats' | 'rewrite_dialogue' | 'add_action';
   readonly items: readonly string[];
   readonly durationMs: number;
+}
+
+/** 文风修订（FR-08）：产物是待合并修订稿，逐段确认后才替换正文。 */
+export interface StyleRevisionView {
+  readonly mode: string;
+  readonly revisionId: string;
+  readonly pendingVersionId: string;
+  readonly pendingVersionNo: number;
 }
 
 /** 确定性校对（批次 6.1）：零 token，结果落 style_findings。 */
@@ -1046,6 +1346,53 @@ export interface ClarifyResult {
   readonly proposal?: Record<string, unknown>;
 }
 
+/** 查资料简报视图（FR-24）：与 shared-types ResearchBrief 同构，UI 只读渲染。 */
+export interface ResearchBriefView {
+  readonly topics: readonly {
+    readonly topic: string;
+    readonly facts: readonly {
+      readonly fact: string;
+      readonly sourceIdx: readonly number[];
+      readonly contested?: boolean;
+    }[];
+  }[];
+}
+
+export interface ResearchItemView {
+  readonly idx: number;
+  readonly query: string;
+  readonly title: string;
+  readonly url: string;
+  readonly snippet: string;
+  readonly kept: boolean;
+}
+
+export interface ResearchBatchView {
+  readonly batchId: string;
+  readonly status: 'pending' | 'adopted' | 'expired';
+  readonly taskId: string | null;
+  readonly provider: string;
+  readonly queries: readonly string[];
+  readonly fingerprint: string | null;
+  readonly brief: ResearchBriefView | null;
+  readonly adoptedAt: string | null;
+  readonly createdAt: string;
+  readonly items: readonly ResearchItemView[];
+}
+
+/** 设置页提供商卡片视图：永不回 Key 明文，只有 last4 与 hasKey。 */
+export interface ResearchProvidersView {
+  readonly selected: string;
+  readonly defaultProvider: string;
+  readonly items: readonly {
+    readonly provider: string;
+    readonly label: string;
+    readonly requiresKey: boolean;
+    readonly hasKey: boolean;
+    readonly keyLast4: string | null;
+  }[];
+}
+
 function query(params: Record<string, string | number | boolean | undefined>): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -1069,6 +1416,23 @@ export const api = {
   getWork(id: string): Promise<WorkItem> {
     return request('GET', `/works/${id}`);
   },
+  /**
+   * 改作品基本信息（#PATCH /works/{id}）。
+   *
+   * `rowVersion` 是必填的乐观锁：界面拿到的是列表里的旧版本号时，服务端判 409 而不是静默覆盖。
+   */
+  updateWork(
+    workId: string,
+    input: { title?: string; genre?: string; targetLength?: number; status?: string; rowVersion: number },
+  ): Promise<WorkItem> {
+    return request('PATCH', `/works/${workId}`, {
+      ...(input.title === undefined ? {} : { title: input.title }),
+      ...(input.genre === undefined ? {} : { genre: input.genre }),
+      ...(input.targetLength === undefined ? {} : { target_length: input.targetLength }),
+      ...(input.status === undefined ? {} : { status: input.status }),
+      row_version: input.rowVersion,
+    });
+  },
   async listAllChapters(workId: string): Promise<readonly ChapterItem[]> {
     const items: ChapterItem[] = [];
     let cursor: string | null = null;
@@ -1088,6 +1452,26 @@ export const api = {
   saveChapterVersion(chapterId: string, body: string): Promise<{ version: ChapterVersionItem; chapter: ChapterItem }> {
     return request('POST', `/chapters/${chapterId}/versions`, { body, origin: 'human' });
   },
+  /**
+   * 本章历史版本清单（FR-09）。
+   *
+   * 后端 #29–#31 三条路由与存储层一直齐全，但界面此前**连方法都没有**，
+   * 作者改坏了正文只能靠可读导出里的 JSON 翻旧稿——所以这里补的是「有接口无入口」那条。
+   */
+  listChapterVersions(chapterId: string): Promise<{ items: readonly ChapterVersionSummary[] }> {
+    return request('GET', `/chapters/${chapterId}/versions`);
+  },
+  /** 单个版本的完整记录（含正文），用来在回退前先看一眼当时写的是什么。 */
+  getChapterVersion(versionId: string): Promise<ChapterVersionItem> {
+    return request('GET', `/versions/${versionId}`);
+  },
+  /** 回退到指定版本；服务端同时把后续有正文的章标待复核，回 `staleCount`。 */
+  rollbackChapter(
+    chapterId: string,
+    versionId: string,
+  ): Promise<{ version: ChapterVersionItem; chapter: ChapterItem; staleCount: number }> {
+    return request('POST', `/chapters/${chapterId}/rollback`, { versionId });
+  },
   startGeneration(chapterId: string, idempotencyKey: string): Promise<{
     generationId: string;
     taskId: string;
@@ -1106,6 +1490,10 @@ export const api = {
   getGeneration(id: string): Promise<GenerationView> {
     return request('GET', `/generations/${id}`);
   },
+  /** #68 本章最近一次主笔生成的发送清单（manifest 即发送清单，架构 §8.1）。 */
+  getChapterContext(chapterId: string): Promise<ChapterContextView> {
+    return request('GET', `/chapters/${chapterId}/context`);
+  },
   pauseTask(id: string): Promise<Record<string, unknown>> {
     return request('POST', `/tasks/${id}/pause`);
   },
@@ -1115,8 +1503,15 @@ export const api = {
   controlTask(id: string, action: 'pause' | 'resume' | 'cancel' | 'retry' | 'rollback', body: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
     return request('POST', `/tasks/${id}/${action}`, body);
   },
-  listTasks(workId: string): Promise<{ items: readonly TaskView[]; nextCursor: string | null }> {
-    return request('GET', `/tasks?workId=${encodeURIComponent(workId)}&limit=20`);
+  /**
+   * 任务列表。传 workId 只看某一本；不传 = 全库所有作品（任务中心默认口径）。
+   *
+   * 只按作品过滤是有代价的：抽屉打开时若解析不到当前作品（在作品库/首页、或
+   * lastWorkId 指向别的书），就会显示「本作品暂无任务」，而别的书正跑着任务。
+   */
+  listTasks(workId?: string, limit = 30): Promise<{ items: readonly TaskView[]; nextCursor: string | null }> {
+    const query = `limit=${String(limit)}${workId === undefined || workId === '' ? '' : `&workId=${encodeURIComponent(workId)}`}`;
+    return request('GET', `/tasks?${query}`);
   },
   cancelTask(id: string): Promise<Record<string, unknown>> {
     return request('POST', `/tasks/${id}/cancel`);
@@ -1206,14 +1601,27 @@ export const api = {
   suggestSegment(
     chapterId: string,
     input: { mode: SuggestView['mode']; selection: string; context?: string },
+    options: { signal?: AbortSignal } = {},
   ): Promise<SuggestView> {
-    return request('POST', `/chapters/${chapterId}/suggestions`, input);
+    return request('POST', `/chapters/${chapterId}/suggestions`, input, {}, options.signal);
+  },
+  /**
+   * 文风修订（FR-08）：产出「待合并修订稿」，必须逐段确认才替换正文。
+   * 未配置修订模型时 503 `E_KEY_MISSING`，detail 带 `actionUrl=/settings/models`。
+   */
+  reviseChapterStyle(
+    chapterId: string,
+    input: { mode?: 'auto' | 'imitation'; styleHints?: readonly string[] } = {},
+    options: { signal?: AbortSignal } = {},
+  ): Promise<StyleRevisionView> {
+    return request('POST', `/chapters/${chapterId}/style-revisions`, input, {}, options.signal);
   },
   continueScene(
     chapterId: string,
     input: { tail?: string; summary?: string; sceneChange?: string; nextBeat?: string; wordTarget?: number },
+    options: { signal?: AbortSignal } = {},
   ): Promise<ContinuationView> {
-    return request('POST', `/chapters/${chapterId}/continuation`, input);
+    return request('POST', `/chapters/${chapterId}/continuation`, input, {}, options.signal);
   },
   proofreadChapter(chapterId: string): Promise<ProofreadView> {
     return request('POST', `/chapters/${chapterId}/proofread`);
@@ -1290,6 +1698,7 @@ export const api = {
       auditEvery?: number;
       postAudit?: boolean;
       memoryCostCapYuan?: number;
+      referencePlanning?: 'off' | 'auto' | 'always';
     },
   ): Promise<PipelineView> {
     return request('PUT', `/works/${workId}/pipeline`, input);
@@ -1349,6 +1758,20 @@ export const api = {
   },
   setArchived(id: string, archived: boolean): Promise<WorkItem> {
     return request('POST', `/works/${id}/${archived ? 'archive' : 'restore'}`);
+  },
+  /** 作品状态机的用户动作（PRD §9.2）：创作中 ⇄ 已完成。状态没有直接 PATCH 这条路。 */
+  completeWork(id: string): Promise<WorkItem> {
+    return request('POST', `/works/${id}/complete`);
+  },
+  reopenWork(id: string): Promise<WorkItem> {
+    return request('POST', `/works/${id}/reopen`);
+  },
+  /** 确认某一版档案；服务端顺带把作品从「草稿」推进到「规划中」。 */
+  confirmArchive(archiveId: string, confirmed = true): Promise<{
+    archive: { id: string; workId: string; version: number; status: 'draft' | 'confirmed' };
+    workStatusTransitioned: boolean;
+  }> {
+    return request('POST', `/archives/${archiveId}/confirm`, { confirmed });
   },
 
   deleteWork(id: string, rowVersion: number): Promise<{ deleted: true }> {
@@ -1431,6 +1854,20 @@ export const api = {
   ): Promise<{ refId: string; detached: boolean; otherWorks: number }> {
     return request('POST', `/works/${workId}/refs/${refId}/detach`);
   },
+  /**
+   * 参考书推荐（新建向导第 2 步）：书籍画像向量一次精确扫描，毫秒级。
+   * 画像没建齐时后台补齐，`profileable` 是待补数——面板轮询 profile-status 看进度。
+   */
+  recommendRefs(
+    workId: string,
+    input: { query: string; genre?: string; limit?: number },
+  ): Promise<RefRecommendationView> {
+    return request('POST', `/works/${workId}/refs/recommend`, input);
+  },
+  /** 画像建设进度（不触发嵌入；轮询用）。 */
+  getRefProfileStatus(): Promise<RefProfileStatusView> {
+    return request('GET', '/refs/profile-status');
+  },
   async waitForRefs(workId: string, options: { intervalMs?: number; timeoutMs?: number } = {}): Promise<readonly RefItem[]> {
     const interval = options.intervalMs ?? 700;
     const deadline = Date.now() + (options.timeoutMs ?? 60_000);
@@ -1442,19 +1879,88 @@ export const api = {
     }
   },
 
+  // ── 续写（FR-12 增强） ──
+  /**
+   * 把库内参考书的正文落地成本作品章节。
+   *
+   * 慢动作（几百章要逐章写库 + 跑规则体检），但不调模型，秒级到十几秒；
+   * 幂等：同一本书重复调用只补没落成的章，不会产出第二个版本。
+   */
+  materializeManuscript(workId: string, refId: string): Promise<MaterializeManuscriptView> {
+    return request('POST', `/works/${workId}/refs/${refId}/materialize-manuscript`, {});
+  },
+  getSequelProgress(workId: string): Promise<SequelProgressView> {
+    return request('GET', `/works/${workId}/sequel`);
+  },
+  /** 续写分析（异步）：梗概 → 前情账本 → 未回收线索。一次最多处理 summaryBudget 章。 */
+  startSequelAnalyze(
+    workId: string,
+    input: { summaryBudget?: number } = {},
+  ): Promise<{
+    taskId: string;
+    pendingChapters: number;
+    chapterCount: number;
+    nextChapterNo: number;
+    analyzedThroughChapterNo: number;
+    /** 本轮梗概上限（服务端硬顶）：提示必须用它，不能用全部待办数。 */
+    summaryBudget: number;
+  }> {
+    return request('POST', `/works/${workId}/sequel/analyze`, input);
+  },
+  /** 确认线索草稿（一个请求只产一个圣经版本）；不给 ids = 确认全部未确认的。 */
+  confirmSequelThreads(
+    workId: string,
+    ids?: readonly string[],
+  ): Promise<{ confirmed: number; bibleVersion: number; remaining: number }> {
+    return request('POST', `/works/${workId}/sequel/threads/confirm`, ids === undefined ? {} : { ids });
+  },
+
+  // ── 仿写：融合方案 ──
+  getFusionPlans(workId: string): Promise<FusionPlansView> {
+    return request('GET', `/works/${workId}/fusion-plans`);
+  },
+  startFusionPlans(
+    workId: string,
+    input: { prompt: string; refIds?: readonly string[] },
+  ): Promise<StartFusionPlansView> {
+    return request('POST', `/works/${workId}/fusion-plans`, input);
+  },
+  adoptFusionPlan(
+    planId: string,
+    ordinal: number,
+  ): Promise<{
+    plan: FusionPlanBatchView;
+    previousPlanId: string | null;
+    settings: WorkSettingsView;
+  }> {
+    return request('POST', `/fusion-plans/${planId}/adopt`, { ordinal });
+  },
+  discardFusionPlan(planId: string): Promise<FusionPlanBatchView> {
+    return request('POST', `/fusion-plans/${planId}/discard`, {});
+  },
+
+  /**
+   * 建档案。`mode='quick'` = 抽样快速建档（只读画像原料，每本书一次调用，分钟级）；
+   * 缺省 = 逐章精抽（每章一次调用，小时级，证据齐全）。
+   */
   startArchive(
     workId: string,
     source: 'reference' | 'own' = 'reference',
     resumeRunId?: string,
+    mode: 'quick' | 'full' = 'full',
   ): Promise<{
     taskId: string;
-    runId: string;
-    totalChapters: number;
-    batchChapters: number;
-    source: 'reference' | 'own';
-    resumed: boolean;
+    runId?: string;
+    totalChapters?: number;
+    batchChapters?: number;
+    source?: 'reference' | 'own';
+    resumed?: boolean;
+    mode?: 'quick';
+    books?: number;
+    skippedBooks?: number;
   }> {
     return request('POST', `/works/${workId}/archives`, {
+      ...(mode === 'quick' ? { mode: 'quick' } : {}),
       ...(source === 'own' ? { source } : {}),
       ...(resumeRunId === undefined ? {} : { resume_run_id: resumeRunId }),
     });
@@ -1571,8 +2077,61 @@ export const api = {
   updateOutline(id: string, payload: Record<string, unknown>): Promise<OutlineView> {
     return request('PATCH', `/outlines/${id}`, { payload });
   },
-  confirmOutline(id: string): Promise<OutlineView> {
+  confirmOutline(id: string): Promise<
+    OutlineView & {
+      readonly materialized?: MaterializeChaptersView;
+      readonly cascade?: OutlineCascadeView;
+    }
+  > {
     return request('POST', `/outlines/${id}/confirm`);
+  },
+  /** 按当前生效的 L2 章纲补齐待写章节（幂等）：工作台没有章节时用它。 */
+  materializeChapters(workId: string): Promise<MaterializeChaptersView> {
+    return request('POST', `/works/${workId}/chapters/materialize`, {});
+  },
+  /**
+   * 章纲补缺（2026-11-08）：把 L2 缺号区间按全书大纲补齐，完成后自动物化成章节。
+   * `adjustNeighbors` 允许同时微调缺口前后各 1 章（只限还没有正文的章，走新版本 + 级联）。
+   * 返回任务号——补缺是后台任务（每段一次模型调用），完成后刷新章节树即可见。
+   */
+  fillOutlineGaps(workId: string, adjustNeighbors = true): Promise<{
+    readonly taskId: string;
+    readonly ranges: readonly { readonly startNo: number; readonly count: number }[];
+    readonly totalChapters: number;
+    readonly totalGapChapters: number;
+    readonly neighborCandidates: readonly number[];
+  }> {
+    return request('POST', `/works/${workId}/outlines/fill-gaps`, { adjustNeighbors });
+  },
+  /** 批量串行生成（FR-06.8）：连续或断档处已有正文的章号一次发起，落到**一条**任务上。 */
+  startBatchGeneration(
+    workId: string,
+    chapterNos: readonly number[],
+    idempotencyKey: string,
+    options?: {
+      /** true=批量每 5 章自动巡检并对问题章出待合并修订稿；false=批量期间不巡检；缺省=服务端按频率自动巡检。 */
+      readonly autoAudit?: boolean;
+    },
+  ): Promise<{
+    readonly taskId: string;
+    readonly queued: readonly { chapterNo: number; generationId: string }[];
+    readonly deduped: boolean;
+  }> {
+    return request(
+      'POST',
+      `/works/${workId}/chapters/batch-generations`,
+      { chapterNos, ...(options?.autoAudit === undefined ? {} : { autoAudit: options.autoAudit }) },
+      { 'idempotency-key': idempotencyKey },
+    );
+  },
+  /** 一键把所选草稿定稿；服务端一个事务，任一章不行就整批不动。 */
+  adoptChapters(workId: string, chapterIds: readonly string[]): Promise<{
+    readonly adoptedCount: number;
+    readonly skippedCount: number;
+    readonly adopted: readonly { id: string; chapterNo: number; status: string; wordCount: number }[];
+    readonly skipped: readonly { id: string; chapterNo: number }[];
+  }> {
+    return request('POST', '/chapters/adopt-batch', { workId, chapterIds });
   },
   startOutlineCandidates(
     workId: string,
@@ -1648,7 +2207,7 @@ export const api = {
     const deadline = Date.now() + (options.timeoutMs ?? 60_000);
     while (true) {
       const detail = await api.getTask(id);
-      if (!['queued', 'running', 'paused'].includes(detail.task.status) || Date.now() >= deadline) {
+      if (!isLiveTaskStatus(detail.task.status) || Date.now() >= deadline) {
         return detail.task;
       }
       await new Promise((resolve) => setTimeout(resolve, interval));
@@ -1712,6 +2271,40 @@ export const api = {
   },
   updateSettings(patch: Record<string, unknown>): Promise<Record<string, unknown>> {
     return request('PUT', '/settings', patch);
+  },
+
+  // ── 大纲查资料（FR-24；#77–#80 + 设置卡片） ─────────────────────────────
+  /** 触发一次查资料批（202）：手动触发不自动烧配额；queries 是作者手写查询词。 */
+  startResearch(workId: string, input: { queries?: readonly string[]; prompt?: string } = {}): Promise<{ batchId: string; taskId: string }> {
+    return request('POST', `/works/${workId}/research`, {
+      ...(input.queries === undefined || input.queries.length === 0 ? {} : { queries: input.queries }),
+      ...(input.prompt === undefined ? {} : { prompt: input.prompt }),
+    });
+  },
+  getResearch(workId: string): Promise<{ batch: ResearchBatchView | null }> {
+    return request('GET', `/works/${workId}/research`);
+  },
+  /** 逐条 keep/discard；idx 不属于本批时服务端整批 409 零副作用。 */
+  decideResearchItems(batchId: string, decisions: readonly { idx: number; kept: boolean }[]): Promise<{ items: readonly { idx: number; kept: boolean }[] }> {
+    return request('POST', `/research-batches/${batchId}/items-decide`, { decisions });
+  },
+  adoptResearch(batchId: string): Promise<{ batch: { batchId: string; status: string; brief: ResearchBriefView | null; adoptedAt: string | null } }> {
+    return request('POST', `/research-batches/${batchId}/adopt`, {});
+  },
+  getResearchProviders(): Promise<ResearchProvidersView> {
+    return request('GET', '/settings/research-providers');
+  },
+  saveResearchProvider(input: { provider: string; key?: string }): Promise<{ provider: string; hasKey: boolean; keyLast4: string | null }> {
+    return request('PUT', '/settings/research-providers', {
+      provider: input.provider,
+      ...(input.key === undefined || input.key === '' ? {} : { key: input.key }),
+    });
+  },
+  testResearchProvider(input: { provider: string; key?: string }): Promise<{ ok: boolean; provider: string; hits: number; latencyMs: number }> {
+    return request('POST', '/settings/research-providers/test', {
+      provider: input.provider,
+      ...(input.key === undefined || input.key === '' ? {} : { key: input.key }),
+    });
   },
 
   /** 备份账本列表（含 daily / manual / pre_upgrade / pre_delete）。 */

@@ -7,11 +7,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   attachableTaskId,
+  clearSettled,
   forgetInflight,
   forgetInflightIfMatches,
   getInflight,
   inflightKey,
+  markSettled,
   rememberInflight,
+  settledTaskId,
   taskFailureText,
   taskOutcome,
   taskProgressLine,
@@ -34,6 +37,21 @@ describe('① 接回哪个任务', () => {
     expect(attachableTaskId({ ...emptyBatch, status: 'selected' }, null)).toBeNull();
     expect(attachableTaskId({ ...emptyBatch, taskId: null }, null)).toBeNull();
     expect(attachableTaskId(null, null)).toBeNull();
+  });
+
+  it('已判过结束的任务不再点亮（批次仍挂着它的 task_id 也不会「生成中」）', () => {
+    const key = inflightKey('outline-candidates', 'w2', 'L0');
+    clearSettled(key);
+    expect(attachableTaskId(emptyBatch, null, null)).toBe('t9');
+    markSettled(key, 't9');
+    expect(settledTaskId(key)).toBe('t9');
+    expect(attachableTaskId(emptyBatch, null, settledTaskId(key))).toBeNull();
+    // 只挡自己那一个：别的任务（重新生成后的新 id）照常接
+    expect(attachableTaskId({ ...emptyBatch, taskId: 't10' }, null, settledTaskId(key))).toBe('t10');
+    // 重新发起生成时清账
+    clearSettled(key);
+    expect(settledTaskId(key)).toBeNull();
+    expect(attachableTaskId(emptyBatch, null, settledTaskId(key))).toBe('t9');
   });
 
   it('清理只清自己那一格：不同层级互不影响', () => {

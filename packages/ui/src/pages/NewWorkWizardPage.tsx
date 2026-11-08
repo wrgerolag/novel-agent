@@ -1,9 +1,12 @@
 /**
  * 5 步新建向导（S1-UI-02 + 作家视角批次 6）：
- * 1 基本信息 → 2 参考书（素材池挂载 / 上传新文件）→ 3 档案确认 → 4 需求澄清 → 5 生成大纲。
+ * 1 基本信息 → 2 参考书（素材池挂载 / 上传新文件）→ 3 档案（可选增强）→ 4 需求澄清 → 5 生成大纲。
+ * 第 3 步是**可选增强**：不抽档案也能直接写正文与出大纲（参考书片段与 L3 文风样本直接从原文取）。
  *
  * 第 2 步必须同时看到「素材池」和「本作品参考书」：库里的书是全库共享的，
  * 只列本作品挂载的那几本，老用户的存量参考书就会显示成「无参考书」。
+ * 续写模式在第 1 步就选源书并定书名（沿用原名 / 原名 + 续写 / 自己起），建完作品顺手把
+ * 那本挂上——书名要跟着源书走，而源书在第 1 步之前还不属于任何作品，只能在这里问。
  * 第 5 步复用大纲页的候选/修订面板：生成→采用→对话式改→（去大纲页）手动改。
  */
 'use strict';
@@ -21,15 +24,48 @@ import {
   type ArchiveView,
   type LibraryRefItem,
   type OutlineView,
+  type PoolRefItem,
   type RefItem,
+  type RefProfileStatusView,
+  type RefRecommendationView,
+  type RefRecommendTier,
 } from '../api/client';
-import { Button, Chip, Panel, Skeleton } from '../components';
+import { Button, Panel, Skeleton , Badge } from '../components';
 import { useToast } from '../context';
-import { ARCHIVE_WATCH_MS, archiveProgressText, watchArchiveTask } from '../lib/archive-progress';
+import {
+  ARCHIVE_WATCH_MS,
+  archiveProgressText,
+  isTaskCancelledStatus,
+  watchArchiveTask,
+} from '../lib/archive-progress';
+import {
+  SEQUEL_TITLE_MODES,
+  resolveSequelTitle,
+  sequelTitleLabel,
+  sequelTitleNeedsSource,
+  type SequelTitleMode,
+} from '../lib/sequel-title';
+import {
+  clearWizardDraft,
+  loadWizardDraft,
+  saveWizardDraft,
+  takeSequelSeed,
+  takeWizardMode,
+} from '../lib/wizard-draft';
 import { OutlineCandidatesPanel } from '../features/OutlineCandidatesPanel';
 import { OutlineRefinePanel } from '../features/OutlineRefinePanel';
+import { FusionPlansPanel } from '../features/FusionPlansPanel';
+import { SequelPanel } from '../features/SequelPanel';
 
-const STEPS = ['基本信息', '参考书', '档案确认', '需求澄清', '生成大纲'] as const;
+const STEPS = ['基本信息', '参考书', '档案（可选）', '需求澄清', '生成大纲'] as const;
+
+type WizardMode = 'new' | 'sequel' | 'imitation';
+
+const MODE_LABELS: Readonly<Record<WizardMode, readonly [string, string]>> = {
+  new: ['从零创作', '按你的想法建世界、定大纲、开写'],
+  sequel: ['续写一本现成的书', '把它的正文落地成本作品章节，接着往下写'],
+  imitation: ['仿写（多本融合）', '先定「向哪本仿哪一维」的方案，再从零写新书'],
+};
 
 /** 素材池一次拉多少本：库里可能有几百本，靠搜索而不是全量渲染。 */
 const POOL_PAGE_SIZE = 30;
@@ -44,6 +80,24 @@ const L5_LABEL: Record<GenreTemplate['imitationStrength'], string> = {
   heavy: '强化版',
 };
 
+/** 推荐档位文案：按排名的相对档，不给「相关度 57.8%」这类伪精确数字。 */
+const TIER_LABELS: Readonly<Record<RefRecommendTier, readonly [string, 'green' | 'accent' | 'neutral']>> = {
+  primary: ['优先看', 'green'],
+  related: ['相关', 'accent'],
+  reference: ['可参考', 'neutral'],
+};
+
+function recommendReasonHint(reason: string | null): string {
+  if (reason === 'work_full') return '本作品的参考书已挂满（10 本）：先摘除一本，再来看推荐。';
+  if (reason === 'no_embedding') {
+    return '没有可用的嵌入模型，无法推荐：到「设置 → 模型」配置后重试，或直接在下面搜索挂载。';
+  }
+  if (reason === 'embedding_failed') {
+    return '推荐查询没有成功（嵌入服务未响应）：可以重试，或直接在下面搜索挂载。';
+  }
+  return '';
+}
+
 function messageOf(error: unknown, fallback: string): string {
   return error instanceof ApiError ? error.message : fallback;
 }
@@ -56,8 +110,10 @@ export function NewWorkWizardPage(): ReactElement {
   const [error, setError] = useState('');
 
   const [title, setTitle] = useState('');
-  const [genre, setGenre] = useState('悬疑');
-  const [targetLength, setTargetLength] = useState('800000');
+  // 题材与篇幅不预填：续写作品的题材得从源书事实来，随手给个「悬疑 / 80 万字」
+  // 等于把假事实写进作品库（源书的字数往往就在同一屏上）。
+  const [genre, setGenre] = useState('');
+  const [targetLength, setTargetLength] = useState('');
   const [templateId, setTemplateId] = useState('');
   const [templateSkipped, setTemplateSkipped] = useState(false);
 
@@ -66,6 +122,36 @@ export function NewWorkWizardPage(): ReactElement {
   const [refError, setRefError] = useState('');
   const [refNotice, setRefNotice] = useState('');
   const [refSkipped, setRefSkipped] = useState(false);
+  /**
+   * 创作模式：`new` 从零、`sequel` 续写（前文落地成作品正文）、`imitation` 仿写（先定融合方案）。
+   * 只影响第 2 步多挂哪块面板与文案，第 5 步的大纲链路三者共用
+   * （续写约束块与融合方案块都由服务端在候选生成时注入，界面不需要再造一条链）。
+   */
+  const [mode, setMode] = useState<WizardMode>('new');
+  /**
+   * 续写第 1 步就选定的源书（全库素材池里已解析完成的一本）。
+   *
+   * 为什么把它提到第 1 步：书名要跟源书走（沿用原名 / 原名 + 续写），而源书只有在这一刻
+   * 还没被任何作品上下文绑住——建作品之后才挂载就得让作者再跑一趟第 2 步，
+   * 而且「挂载」和「选续写来源」本质上是同一个动作被拆成两处点。
+   */
+  const [sourceRefId, setSourceRefId] = useState('');
+  const [sourceTitle, setSourceTitle] = useState('');
+  const [sequelTitleMode, setSequelTitleMode] = useState<SequelTitleMode>('origin');
+  /** 建完的作品在库里到底叫什么：续写模式下它不等于作者敲进框里的那个串。 */
+  const [createdTitle, setCreatedTitle] = useState('');
+  /** 第 1 步选定的源书，传给第 2 步的续写面板预选（只给事实，不挂载）。 */
+  const [sourcePrefill, setSourcePrefill] = useState<{
+    refId: string;
+    title: string;
+    chapterCount: number;
+    wordCount: number;
+  } | null>(null);
+  const [seqPool, setSeqPool] = useState<readonly PoolRefItem[]>([]);
+  const [seqQuery, setSeqQuery] = useState('');
+  const [seqBusy, setSeqBusy] = useState(false);
+  const [seqError, setSeqError] = useState('');
+  const [seqLoaded, setSeqLoaded] = useState(false);
   const [pool, setPool] = useState<readonly LibraryRefItem[]>([]);
   const [poolTotal, setPoolTotal] = useState(0);
   const [poolLimit, setPoolLimit] = useState(10);
@@ -83,6 +169,10 @@ export function NewWorkWizardPage(): ReactElement {
   const [archiveProgress, setArchiveProgress] = useState('');
   const [archivePending, setArchivePending] = useState(false);
   const [archiveCanceled, setArchiveCanceled] = useState(false);
+  /** 本次建档口径：抽样（默认，分钟级）还是逐章精抽（小时级、证据齐全）。 */
+  const [archiveVariant, setArchiveVariant] = useState<'quick' | 'full'>('quick');
+  /** 抽样每次最多 3 本，剩下的本数（0 = 全建完了）。 */
+  const [archiveSkippedBooks, setArchiveSkippedBooks] = useState(0);
   const [ackChecked, setAckChecked] = useState(false);
   const [archiveSkipped, setArchiveSkipped] = useState(false);
 
@@ -93,6 +183,22 @@ export function NewWorkWizardPage(): ReactElement {
   const [proposal, setProposal] = useState<Record<string, unknown> | null>(null);
   const [clarifySkipped, setClarifySkipped] = useState(false);
 
+  // ── 第 1 步想法 → 第 2 步推荐（书籍画像推荐层） ─────────────────────────
+  /** 「根据这段想法自动推荐参考书」开关：默认开；关掉就完全走手动挑书路径。 */
+  const [recommendEnabled, setRecommendEnabled] = useState(true);
+  const [recommend, setRecommend] = useState<RefRecommendationView | null>(null);
+  const [recommendBusy, setRecommendBusy] = useState(false);
+  const [recommendError, setRecommendError] = useState('');
+  /** 「不用推荐，我自己挑」：本次会话隐藏面板，原有路径完全不变。 */
+  const [recommendHidden, setRecommendHidden] = useState(false);
+  const [recommendPicked, setRecommendPicked] = useState<ReadonlySet<string>>(new Set());
+  const [recommendQuery, setRecommendQuery] = useState('');
+  /** 画像后台补齐的进度（轮询 profile-status；不触发嵌入）。 */
+  const [profileStatus, setProfileStatus] = useState<RefProfileStatusView | null>(null);
+  /** 上次推荐用的想法：想法被修改才重新请求；画像补齐后自动刷新也用它。 */
+  const lastRecommendQueryRef = useRef('');
+  const profileStatusRef = useRef<RefProfileStatusView | null>(null);
+
   const [outlines, setOutlines] = useState<readonly OutlineView[]>([]);
   const [outlineAdopted, setOutlineAdopted] = useState(false);
 
@@ -100,6 +206,59 @@ export function NewWorkWizardPage(): ReactElement {
     (): GenreTemplate | null => GENRE_TEMPLATES.find((item) => item.id === templateId) ?? null,
     [templateId],
   );
+
+  /**
+   * 打开向导时接回两种「上一次的意图」：
+   * - 作品库/素材池点「续写这本」留下的种子（读一次就删）；
+   * - 本标签页刷新前的半成品草稿（有作品 id 就直接回到第 2 步）。
+   * 不接回来的后果是重走一遍并建出第二本同名书——这正是本轮要修的。
+   */
+  useEffect(() => {
+    const seed = takeSequelSeed();
+    const intent = takeWizardMode();
+    const draft = loadWizardDraft();
+    // 「续写一本」只带意图；「续写这本」带具体某本书，后者覆盖前者。
+    if (intent !== null) setMode(intent);
+    if (seed !== null) {
+      setMode('sequel');
+      setSourceRefId(seed.refId);
+      setSourceTitle(seed.title);
+      setSourcePrefill(seed);
+      setTitle((current) => (current === '' ? seed.title : current));
+    }
+    if (draft !== null) {
+      setWorkId(draft.workId);
+      setMode(draft.mode);
+      setSequelTitleMode(draft.sequelTitleMode);
+      setTitle(draft.title);
+      setGenre(draft.genre);
+      setTargetLength(draft.targetLength);
+      if (draft.message !== '') setMessage(draft.message);
+      setRecommendEnabled(draft.recommendEnabled);
+      if (draft.source !== null) {
+        setSourceRefId(draft.source.refId);
+        setSourceTitle(draft.source.title);
+        setSourcePrefill(draft.source);
+      }
+      setStep(2);
+    }
+  }, []);
+
+  // 每改一项就记一次草稿：刷新后能原地接着走，作品 id 与源书都不丢。
+  useEffect(() => {
+    if (workId === '') return;
+    saveWizardDraft({
+      workId,
+      mode,
+      source: sourcePrefill,
+      sequelTitleMode,
+      title,
+      genre,
+      targetLength,
+      message,
+      recommendEnabled,
+    });
+  }, [workId, mode, sourcePrefill, sequelTitleMode, title, genre, targetLength, message, recommendEnabled]);
 
   /** 选模板只做预填，用户之后改任何字段都不受影响；不选就是跳过（不强制）。 */
   const applyTemplate = (id: string): void => {
@@ -117,10 +276,59 @@ export function NewWorkWizardPage(): ReactElement {
     setTemplateSkipped(true);
   };
 
+  /**
+   * 第 1 步选源书的检索：只列**已解析完成**的书。
+   *
+   * 未解析完的本落地不出章（`ref_chapters` 还是空的），向量也没建好；
+   * 让它们出现在候选里，作者点了才报错，不如一开始就不给选。
+   */
+  const searchSequelSource = useCallback(async (): Promise<void> => {
+    setSeqBusy(true);
+    setSeqError('');
+    try {
+      const result = await api.listRefPool({ q: seqQuery.trim(), limit: POOL_PAGE_SIZE });
+      setSeqPool(result.items.filter((item) => item.status === 'ready'));
+      setSeqLoaded(true);
+    } catch (catchError) {
+      setSeqError(messageOf(catchError, '素材池加载失败'));
+      setSeqLoaded(true);
+    } finally {
+      setSeqBusy(false);
+    }
+  }, [seqQuery]);
+
+  // 一进续写模式就把池子里现成的书摆出来：否则作者要先自己想出「原来还得点一次搜索」。
+  useEffect(() => {
+    if (mode !== 'sequel' || step !== 1 || seqLoaded || seqBusy) return;
+    void searchSequelSource();
+  }, [mode, step, seqLoaded, seqBusy, searchSequelSource]);
+
+  const pickSequelSource = (item: PoolRefItem): void => {
+    setSourceRefId(item.id);
+    setSourceTitle(item.title);
+    setSourcePrefill({
+      refId: item.id,
+      title: item.title,
+      chapterCount: item.chapterCount,
+      wordCount: item.wordCount,
+    });
+    // 已经自己起名的作者不因「换一本源书」被改掉标题；想跟书名走就点上面两种定法。
+    if (title.trim() === '') setTitle(item.title);
+  };
+
   const goStep1 = async (): Promise<void> => {
     setError('');
-    if (title.trim() === '') {
-      setError('请填写作品标题');
+    // 续写的书名跟着源书走；其余模式照旧用作者填的标题。
+    const resolvedTitle =
+      mode === 'sequel'
+        ? resolveSequelTitle({ mode: sequelTitleMode, sourceTitle, custom: title.trim() })
+        : title.trim();
+    if (resolvedTitle === '') {
+      setError(
+        mode === 'sequel' && sequelTitleNeedsSource(sequelTitleMode)
+          ? '还没选要续写的那本书：到下面挑一本已解析完成的，或改成「自己起」'
+          : '请填写作品标题',
+      );
       return;
     }
     const parsedLength = targetLength.trim() === '' ? undefined : Number(targetLength);
@@ -128,18 +336,28 @@ export function NewWorkWizardPage(): ReactElement {
       setError('目标篇幅必须是正整数');
       return;
     }
+    // 幂等守卫（B0-3）：作品已建过就不再 createWork，否则「上一步→下一步」会重复建书。
+    if (workId !== '') {
+      setStep(2);
+      return;
+    }
     setBusy(true);
     try {
       const created = await api.createWork({
-        title: title.trim(),
-        genre,
+        title: resolvedTitle,
+        // 题材留空就不发：空串会被存成「有题材但为空」，比没有更误导
+        ...(genre.trim() === '' ? {} : { genre: genre.trim() }),
         ...(parsedLength === undefined ? {} : { targetLength: parsedLength }),
       });
       setWorkId(created.work.id);
+      setCreatedTitle(resolvedTitle);
       // 模板决定的 L5 版本要落到作品设置里，生成时才会按强度取对应负面清单档。
       if (template !== null) {
         await api.updateWorkSettings(created.work.id, { imitationStrength: template.imitationStrength });
       }
+      // 源书**不挂载**：PRD FR-12 规则 7 要求续写的源书只当正文来源，不当参考书，
+      // 否则同一本书既逐章进 `previous_chapter`，又进 `reference`/`sample` 检索段，还占掉 10 本名额之一。
+      // 选中的那本已在 `sourcePrefill` 里，第 2 步的面板拿它预选，落地时按 refId 从库里取。
       setStep(2);
     } catch (catchError) {
       setError(messageOf(catchError, '创建作品失败'));
@@ -216,6 +434,107 @@ export function NewWorkWizardPage(): ReactElement {
     }
   };
 
+  // ── 推荐请求与画像进度 ──────────────────────────────────────────────────
+  /** 手动/自动共用的推荐请求：`lastRecommendQueryRef` 记住本次想法，想法不变就不重复请求。 */
+  const requestRecommend = useCallback(
+    async (queryText: string): Promise<void> => {
+      const trimmed = queryText.trim();
+      if (workId === '' || trimmed === '') return;
+      setRecommendBusy(true);
+      setRecommendError('');
+      try {
+        const result = await api.recommendRefs(workId, {
+          query: trimmed,
+          ...(genre.trim() === '' ? {} : { genre: genre.trim() }),
+        });
+        setRecommend(result);
+        setRecommendPicked(new Set());
+        lastRecommendQueryRef.current = trimmed;
+      } catch (catchError) {
+        setRecommendError(messageOf(catchError, '推荐请求失败'));
+      } finally {
+        setRecommendBusy(false);
+      }
+    },
+    [workId, genre],
+  );
+
+  // 勾选了想法且未隐藏面板时，进入第 2 步自动请求一次；想法被修改后才重新请求。
+  const recommendKey = recommendEnabled && !recommendHidden ? message.trim() : '';
+  useEffect(() => {
+    if (step !== 2 || workId === '' || recommendKey === '') return;
+    if (lastRecommendQueryRef.current === recommendKey) return;
+    void requestRecommend(recommendKey);
+  }, [step, workId, recommendKey, requestRecommend]);
+
+  // 画像在后台补齐时这一页自己盯进度；补齐完成后自动刷一次推荐（用上次的想法）。
+  const recommendInProgress =
+    !recommendHidden && recommend !== null && (recommend.profileable > 0 || recommend.profiling > 0);
+  useEffect(() => {
+    if (step !== 2 || workId === '' || !recommendInProgress) return undefined;
+    const timer = setInterval(() => {
+      void api
+        .getRefProfileStatus()
+        .then((status) => {
+          const prev = profileStatusRef.current;
+          profileStatusRef.current = status;
+          setProfileStatus(status);
+          if (
+            prev !== null &&
+            prev.missingRefs + prev.parsingRefs > 0 &&
+            status.missingRefs + status.parsingRefs === 0 &&
+            lastRecommendQueryRef.current !== ''
+          ) {
+            void requestRecommend(lastRecommendQueryRef.current);
+          }
+        })
+        .catch(() => undefined);
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [step, workId, recommendInProgress, requestRecommend]);
+
+  /** 推荐里的勾选项批量挂载：逐本走现有 attachRef，挂完刷新两处清单并重算推荐。 */
+  const joinPickedRefs = async (): Promise<void> => {
+    const ids = [...recommendPicked];
+    if (ids.length === 0 || workId === '') return;
+    setRecommendBusy(true);
+    setRecommendError('');
+    let joined = 0;
+    let failed = 0;
+    try {
+      for (const refId of ids) {
+        try {
+          await api.attachRef(workId, refId);
+          joined += 1;
+        } catch {
+          failed += 1;
+        }
+      }
+      await refreshRefs();
+      await refreshPool(poolQuery);
+      if (failed === 0) {
+        notify('已加入所选', `${String(joined)} 本参考书已挂到本作品`);
+      } else {
+        setRecommendError(`${String(joined)} 本已挂载，${String(failed)} 本失败（可能名额已满或重复）`);
+      }
+      setRecommendPicked(new Set());
+      // 挂完重算：刚挂的书从推荐里消失，剩余名额也变了
+      if (lastRecommendQueryRef.current !== '') void requestRecommend(lastRecommendQueryRef.current);
+    } finally {
+      setRecommendBusy(false);
+    }
+  };
+
+  /** 推荐清单的勾选切换（Set 重建触发渲染）。 */
+  const toggleRecommendPick = (refId: string): void => {
+    setRecommendPicked((current) => {
+      const next = new Set(current);
+      if (next.has(refId)) next.delete(refId);
+      else next.add(refId);
+      return next;
+    });
+  };
+
   const upload = async (files: FileList | null): Promise<void> => {
     if (files === null || files.length === 0) return;
     setRefBusy(true);
@@ -262,6 +581,12 @@ export function NewWorkWizardPage(): ReactElement {
 
   const goStep2 = (): void => {
     setRefError('');
+    // 续写不需要把源书挂成参考书：第 1 步挑中的那本就是正文来源，
+    // 落地在下面这个面板里做。这里再拿「必须挂一本参考书」拦人就是自相矛盾。
+    if (mode === 'sequel' && sourceRefId !== '') {
+      setStep(3);
+      return;
+    }
     const ready = refs.filter((ref) => ref.status === 'ready').length;
     if (ready === 0 && !refSkipped) {
       setRefError(
@@ -320,8 +645,9 @@ export function NewWorkWizardPage(): ReactElement {
     }
   };
 
-  const extractArchive = useCallback(async (): Promise<void> => {
+  const extractArchive = useCallback(async (variant: 'quick' | 'full' = mode === 'sequel' ? 'full' : 'quick'): Promise<void> => {
     if (workId === '') return;
+    setArchiveVariant(variant);
     setArchiveBusy(true);
     setArchiveError('');
     setArchiveErrorCode('');
@@ -330,16 +656,26 @@ export function NewWorkWizardPage(): ReactElement {
     setArchiveCanceled(false);
     setArchiveProgress('排队中…');
     try {
-      const { taskId } = await api.startArchive(workId);
-      archiveTaskId.current = taskId;
-      await watchArchive(taskId);
+      // 续写作品抽的是「自有正文」：梗概与文风基准要取自本作品落地的那几十章，
+      // 抽参考书那侧等于继续用别人整本书的均值当基准（设计 §6.4 判为致命的那个坑）。
+      // 参考书默认走**抽样快速建档**：只读画像原料（书名+章名+节选），一本一次调用，
+      // 分钟级就能拿到草案；要逐章证据再点「逐章精抽」。
+      const started = await api.startArchive(
+        workId,
+        mode === 'sequel' ? 'own' : 'reference',
+        undefined,
+        variant,
+      );
+      archiveTaskId.current = started.taskId;
+      setArchiveSkippedBooks(started.skippedBooks ?? 0);
+      await watchArchive(started.taskId);
     } catch (catchError) {
       setArchiveError(messageOf(catchError, '档案抽取失败'));
       setArchiveErrorCode(catchError instanceof ApiError ? catchError.code : '');
     } finally {
       setArchiveBusy(false);
     }
-  }, [workId, watchArchive]);
+  }, [workId, watchArchive, mode]);
 
   const confirmExfiltration = async (): Promise<void> => {
     if (!ackChecked) {
@@ -384,7 +720,7 @@ export function NewWorkWizardPage(): ReactElement {
           setArchiveBusy(false);
           return;
         }
-        if (task.status === 'canceled') {
+        if (isTaskCancelledStatus(task.status)) {
           setArchivePending(false);
           setArchiveBusy(false);
           setArchiveCanceled(true);
@@ -405,6 +741,10 @@ export function NewWorkWizardPage(): ReactElement {
     if (archive === null && !archiveSkipped) {
       setArchiveError('档案尚未生成，可重试或选择跳过');
       return;
+    }
+    // 续写的需求不用从零想：源书就是前情。空着进第 4 步时给一句可改的起点。
+    if (mode === 'sequel' && message.trim() === '') {
+      setMessage(`接着《${createdTitle === '' ? '原书' : createdTitle}》往下写，保持既有的人物关系与未回收的线索。`);
     }
     setStep(4);
   };
@@ -444,7 +784,8 @@ export function NewWorkWizardPage(): ReactElement {
 
   const goStep4 = (): void => {
     setClarifyError('');
-    if (message.trim() === '') {
+    // 续写的「需求」可以空着走：前情与约束由服务端注入，这里只是补充口径。
+    if (message.trim() === '' && mode !== 'sequel') {
       setClarifyError('先写一句创作需求，再澄清或生成大纲');
       return;
     }
@@ -457,15 +798,19 @@ export function NewWorkWizardPage(): ReactElement {
 
   const finish = (): void => {
     setClarifyError('');
+    // 通知里的书名必须是库里真实那一个：续写模式的《X · 续写》不是作者敲进标题框的串。
+    const shownTitle = createdTitle !== '' ? createdTitle : title.trim();
     if (!outlineAdopted && outlines.length === 0) {
       notify(
         '作品已创建',
-        `《${title.trim()}》已建好；还没采用大纲，随时可在「大纲」页用参考书生成`,
+        `《${shownTitle}》已建好；还没采用大纲，正在带你去「大纲」页生成`,
       );
     } else {
-      notify('作品已创建', `《${title.trim()}》初始化完成，可进入工作台`);
+      notify('作品已创建', `《${shownTitle}》初始化完成；确认 L2 后即可进工作台`);
     }
-    window.location.hash = '#/works';
+    // 建完作品的下一步几乎总是大纲（确认 L2 → 进台），落回作品库要多走一跳。
+    clearWizardDraft();
+    window.location.hash = `#/works/${workId}/outline`;
   };
 
   return (
@@ -474,9 +819,9 @@ export function NewWorkWizardPage(): ReactElement {
         <div>
           <div className="kicker">NEW WORK</div>
           <h1>新建作品</h1>
-          <p>五步完成：基本信息 → 参考书（素材池可复用）→ 档案确认 → 需求澄清 → 生成大纲。</p>
+          <p>五步完成：基本信息 → 参考书（素材池可复用）→ 档案（可选）→ 需求澄清 → 生成大纲。</p>
         </div>
-        <Button variant="ghost" onClick={() => { window.location.hash = '#/works'; }}>退出向导</Button>
+        <Button variant="ghost" onClick={() => { clearWizardDraft(); window.location.hash = '#/works'; }}>退出向导</Button>
       </header>
 
       <Panel title="进度">
@@ -484,9 +829,9 @@ export function NewWorkWizardPage(): ReactElement {
           {STEPS.map((label, index) => (
             <li key={label} aria-current={step === index + 1 ? 'step' : undefined}>
               <span>{index + 1}. {label}</span>
-              <Chip selected={step === index + 1} tone={step > index + 1 ? 'green' : 'accent'}>
+              <Badge tone={step > index + 1 ? 'green' : 'accent'}>
                 {step > index + 1 ? '已完成' : step === index + 1 ? '进行中' : '待开始'}
-              </Chip>
+              </Badge>
             </li>
           ))}
         </ol>
@@ -495,7 +840,7 @@ export function NewWorkWizardPage(): ReactElement {
       {error !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p> : null}
 
       {step === 1 ? (
-        <Panel title="1. 基本信息" actions={<Button variant="primary" onClick={() => void goStep1()} disabled={busy}>{busy ? '创建中…' : '下一步'}</Button>}>
+        <Panel title="1. 基本信息" actions={<Button variant="primary" onClick={() => void goStep1()} disabled={busy} loading={busy}>{busy ? '创建中…' : '下一步'}</Button>}>
           <div className="field">
             <label htmlFor="wizard-template">题材模板（可跳过，只作预填）</label>
             <div className="row">
@@ -522,11 +867,119 @@ export function NewWorkWizardPage(): ReactElement {
               </p>
             )}
           </div>
-          <div className="form-grid">
-            <div className="field">
-              <label htmlFor="wizard-title">作品标题</label>
-              <input id="wizard-title" value={title} onChange={(event) => setTitle(event.target.value)} placeholder="例如：记忆档案馆" />
+          <div className="field">
+            <label htmlFor="wizard-mode">这本作品从哪儿来</label>
+            <div className="row" role="radiogroup" aria-label="创作模式" id="wizard-mode" data-testid="wizard-mode">
+              {(['new', 'sequel', 'imitation'] as const).map((item) => (
+                <label key={item} className="chip" data-testid={`wizard-mode-${item}`}>
+                  <input
+                    type="radio"
+                    name="wizard-mode"
+                    value={item}
+                    checked={mode === item}
+                    onChange={() => setMode(item)}
+                  />
+                  <span>{MODE_LABELS[item][0]}</span>
+                  <span className="muted">{MODE_LABELS[item][1]}</span>
+                </label>
+              ))}
             </div>
+            {mode === 'sequel' ? (
+              <p className="muted" data-testid="mode-hint">
+                续写要求前文成为**本作品自己的章节**（生成器读的前情/摘要/召回只看作品正文）。
+                上面选的那本在**第 2 步**落地成正文并标出「从第几章接着写」，之后的大纲与写作流程与新建作品完全相同。
+                书名默认沿用原名，不用另起；这本源书只当正文来源，**不占参考书名额、也不会被再当范本注入一遍**。
+              </p>
+            ) : null}
+            {mode === 'imitation' ? (
+              <p className="muted" data-testid="mode-hint">
+                仿写先出三份融合方案（文风锚定 / 结构复刻 / 设定移植），采用一份后再走正常大纲流程。
+                方案决定「向哪本仿哪一维」，设置页的仿写强度决定「仿多深」，两者互不覆盖。
+              </p>
+            ) : null}
+          </div>
+          <div className="form-grid">
+            {mode === 'sequel' ? (
+              <div className="field" data-testid="sequel-source-step1">
+                <label htmlFor="sequel-source-search">要续写哪本书（素材池里已解析完成的）</label>
+                <div className="row">
+                  <input
+                    id="sequel-source-search"
+                    value={seqQuery}
+                    placeholder="书名关键词，留空列最近的"
+                    onChange={(event) => setSeqQuery(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') void searchSequelSource();
+                    }}
+                  />
+                  <Button size="sm" onClick={() => void searchSequelSource()} loading={seqBusy}>
+                    搜索
+                  </Button>
+                </div>
+                {seqBusy ? <Skeleton lines={3} height={22} label="正在加载素材池" /> : null}
+                {seqError !== '' ? <p role="alert" data-testid="sequel-source-error">{seqError}</p> : null}
+                {!seqBusy && seqLoaded && seqPool.length === 0 && seqError === '' ? (
+                  <p className="muted" data-testid="sequel-source-empty">
+                    素材池里没有匹配又已解析完成的书：要续写还没入库的那本，这里先放着，到第 2 步上传，书名改「自己起」。
+                  </p>
+                ) : null}
+                {seqPool.length > 0 ? (
+                  <ul className="list-plain" data-testid="sequel-source-list">
+                    {seqPool.map((item) => (
+                      <li key={item.id} data-testid={`sequel-source-${item.id}`}>
+                        <label className="chip">
+                          <input
+                            type="radio"
+                            name="sequel-source"
+                            checked={sourceRefId === item.id}
+                            onChange={() => pickSequelSource(item)}
+                          />
+                          <span>{`${item.title}（${String(item.chapterCount)} 章 / ${String(item.wordCount)} 字）`}</span>
+                        </label>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            {mode === 'sequel' ? (
+              <div className="field">
+                <label htmlFor="wizard-title">书名</label>
+                <div className="row" role="radiogroup" aria-label="续写书名怎么定" data-testid="sequel-title-mode">
+                  {SEQUEL_TITLE_MODES.map((item) => (
+                    <label key={item} className="chip" data-testid={`sequel-title-${item}`}>
+                      <input
+                        type="radio"
+                        name="sequel-title-mode"
+                        checked={sequelTitleMode === item}
+                        onChange={() => setSequelTitleMode(item)}
+                      />
+                      <span>{sequelTitleLabel(item)}</span>
+                    </label>
+                  ))}
+                </div>
+                {sequelTitleMode === 'custom' ? (
+                  <input
+                    id="wizard-title"
+                    data-testid="sequel-title-input"
+                    value={title}
+                    onChange={(event) => setTitle(event.target.value)}
+                    placeholder="例如：记忆档案馆 · 第二部"
+                  />
+                ) : (
+                  <p className="muted" data-testid="sequel-title-preview">
+                    {sourceTitle.trim() === ''
+                      ? '还没选源书：上面挑一本已解析完成的，或改「自己起」'
+                      : `书名将为《${resolveSequelTitle({ mode: sequelTitleMode, sourceTitle })}》`}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="field">
+                <label htmlFor="wizard-title">作品标题</label>
+                <input id="wizard-title" value={title} onChange={(event) => setTitle(event.target.value)} placeholder="例如：记忆档案馆" />
+              </div>
+            )}
             <div className="field">
               <label htmlFor="wizard-genre">类型</label>
               <input
@@ -547,10 +1000,144 @@ export function NewWorkWizardPage(): ReactElement {
               <input id="wizard-length" inputMode="numeric" value={targetLength} onChange={(event) => setTargetLength(event.target.value)} />
             </div>
           </div>
+          <div className="field">
+            <label htmlFor="wizard-idea">创作想法（可选：写一句你想写什么）</label>
+            <textarea
+              id="wizard-idea"
+              rows={3}
+              value={message}
+              onChange={(event) => setMessage(event.target.value)}
+              placeholder="例如：末世里普通人靠囤货和交易活下去的爽文，节奏快。"
+              data-testid="wizard-idea"
+            />
+            <label htmlFor="wizard-recommend-enabled" className="muted">
+              <input
+                id="wizard-recommend-enabled"
+                type="checkbox"
+                checked={recommendEnabled}
+                onChange={(event) => setRecommendEnabled(event.target.checked)}
+                data-testid="wizard-recommend-enabled"
+              />{' '}
+              根据这段想法，在第 2 步自动推荐参考书（也可自己挑）
+            </label>
+            <p className="muted">这段想法会预填第 4 步的「描述你想写的故事」，到时仍可修改。</p>
+          </div>
         </Panel>
       ) : null}
 
       {step === 2 ? (
+        <>
+        {recommendEnabled && !recommendHidden ? (
+          <Panel title="猜你可能想用这些参考书">
+            <div className="stack" data-testid="ref-recommend-panel">
+              <p className="muted">
+                {message.trim() === ''
+                  ? '按你写的想法，从素材池里挑几本题材相近的书。'
+                  : '按你在第 1 步写的想法，从素材池里挑几本题材相近的书。'}
+                {' '}勾选后「加入所选」，也可以完全不用推荐——下面原有路径都不变。
+              </p>
+              {recommendError !== '' ? (
+                <p role="alert" style={{ color: 'var(--accent-ink)' }} data-testid="ref-recommend-error">{recommendError}</p>
+              ) : null}
+              {recommendBusy ? <Skeleton lines={3} height={22} label="正在找相关参考书" /> : null}
+
+              {!recommendBusy && recommend === null && message.trim() === '' ? (
+                <div className="field">
+                  <label htmlFor="wizard-recommend-q">想写什么？写一句，我帮你从素材池里找</label>
+                  <div className="row">
+                    <input
+                      id="wizard-recommend-q"
+                      value={recommendQuery}
+                      onChange={(event) => setRecommendQuery(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' && recommendQuery.trim() !== '') void requestRecommend(recommendQuery);
+                      }}
+                      placeholder="例如：末世 囤货 种田"
+                    />
+                    <Button
+                      size="sm"
+                      onClick={() => void requestRecommend(recommendQuery)}
+                      disabled={recommendQuery.trim() === '' || recommendBusy}
+                    >
+                      找相关参考书
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+
+              {recommend !== null && !recommendBusy ? (
+                <>
+                  {(() => {
+                    const hint = recommendReasonHint(recommend.reason);
+                    return hint === '' ? null : <p role="status" data-testid="ref-recommend-hint">{hint}</p>;
+                  })()}
+                  {(() => {
+                    const counts =
+                      profileStatus !== null
+                        ? { profiled: profileStatus.profiledRefs, missing: profileStatus.missingRefs, parsing: profileStatus.parsingRefs }
+                        : { profiled: recommend.profiled, missing: recommend.profileable, parsing: recommend.profiling };
+                    if (counts.missing + counts.parsing === 0) return null;
+                    return (
+                      <p role="status" data-testid="ref-recommend-progress">
+                        {`画像建立中：已建 ${String(counts.profiled)} 本，待补 ${String(counts.missing)} 本，解析中 ${String(counts.parsing)} 本。已建好的书已列在下面，补齐后自动刷新。`}
+                      </p>
+                    );
+                  })()}
+                  {recommend.items.length === 0 && recommend.reason === null ? (
+                    <p className="muted" data-testid="ref-recommend-empty">
+                      {recommend.profiled === 0 && recommend.profileable === 0 && recommend.profiling === 0
+                        ? '素材池里还没有解析完成的书：先在下面上传或解析一本，再来推荐。'
+                        : '这次没找到合适的书：换几个关键词，或直接在下面搜索挂载。'}
+                    </p>
+                  ) : null}
+                  {recommend.items.length > 0 ? (
+                    <>
+                      <ul className="list-plain" data-testid="ref-recommend-list">
+                        {recommend.items.map((item) => (
+                          <li key={item.id} data-testid={`ref-recommend-${item.id}`}>
+                            <label className="chip">
+                              <input
+                                type="checkbox"
+                                checked={recommendPicked.has(item.id)}
+                                onChange={() => toggleRecommendPick(item.id)}
+                              />
+                              <span>
+                                {item.title}
+                                <span className="book-meta">
+                                  {` · ${item.format.toUpperCase()} · ${String(item.chapterCount)} 章 · ${String(item.wordCount)} 字 · 已被 ${String(item.workCount)} 部作品挂载`}
+                                </span>
+                              </span>
+                              <Badge tone={TIER_LABELS[item.tier][1]}>{TIER_LABELS[item.tier][0]}</Badge>
+                            </label>
+                          </li>
+                        ))}
+                      </ul>
+                      <div className="row">
+                        <Button
+                          variant="primary"
+                          onClick={() => void joinPickedRefs()}
+                          disabled={recommendPicked.size === 0 || recommendBusy}
+                          data-testid="ref-recommend-join"
+                        >
+                          {`加入所选（${String(recommendPicked.size)}）`}
+                        </Button>
+                        <span className="muted">
+                          {`本作品最多挂 ${String(recommend.limit)} 本，还可挂 ${String(recommend.remainingSlots)} 本；档位只表示「先看哪几本」，不是精确相关度。`}
+                        </span>
+                      </div>
+                    </>
+                  ) : null}
+                </>
+              ) : null}
+
+              <div className="row">
+                <Button variant="ghost" onClick={() => setRecommendHidden(true)} data-testid="ref-recommend-dismiss">
+                  不用推荐，我自己挑
+                </Button>
+              </div>
+            </div>
+          </Panel>
+        ) : null}
         <Panel
           title="2. 参考书：从素材池挂载，或上传新书"
           actions={<Button variant="primary" onClick={goStep2} disabled={refBusy || refs.some((ref) => ref.status === 'parsing')}>下一步</Button>}
@@ -590,9 +1177,9 @@ export function NewWorkWizardPage(): ReactElement {
                       {ref.errorCode === null ? null : <span className="muted"> · {ref.errorCode}</span>}
                     </span>
                     <span className="row">
-                      <Chip selected tone={ref.status === 'ready' ? 'green' : ref.status === 'failed' ? 'amber' : 'accent'}>
+                      <Badge tone={ref.status === 'ready' ? 'green' : ref.status === 'failed' ? 'amber' : 'accent'}>
                         {ref.status === 'ready' ? '解析完成' : ref.status === 'failed' ? '解析失败' : ref.status === 'parsing' ? '解析中' : '排队中'}
-                      </Chip>
+                      </Badge>
                       {ref.status === 'failed' ? (
                         <Button size="sm" onClick={() => void retryFailed()} disabled={refBusy}>重试</Button>
                       ) : null}
@@ -657,9 +1244,9 @@ export function NewWorkWizardPage(): ReactElement {
                       </span>
                       <span className="row">
                         {item.attached ? (
-                          <Chip selected tone="green">已在本作品</Chip>
+                          <Badge tone="green">已在本作品</Badge>
                         ) : (
-                          <Chip tone={usable ? 'accent' : 'amber'}>{usable ? '可直接挂载' : '还没解析完，暂不可挂'}</Chip>
+                          <Badge tone={usable ? 'accent' : 'amber'}>{usable ? '可直接挂载' : '还没解析完，暂不可挂'}</Badge>
                         )}
                         <Button
                           size="sm"
@@ -691,23 +1278,50 @@ export function NewWorkWizardPage(): ReactElement {
             ) : null}
           </div>
         </Panel>
+        {/*
+          模式面板：续写要先「落地正文 + 分析前情」，仿写要先「定融合方案」。
+          两者都不改变第 5 步的大纲链路——续写约束块与方案块由服务端在候选生成时注入，
+          界面再造一条平行链路只会让两套口径漂移。
+        */}
+        {mode === 'sequel' ? (
+          <SequelPanel
+            workId={workId}
+            refs={refs}
+            preselected={sourcePrefill}
+            onTitleChanged={setCreatedTitle}
+            onChanged={() => void refreshRefs()}
+          />
+        ) : null}
+        {mode === 'imitation' ? <FusionPlansPanel workId={workId} /> : null}
+        </>
       ) : null}
 
       {step === 3 ? (
         <Panel
-          title="3. 档案确认"
+          title="3. 档案（可选增强）"
           actions={<Button variant="primary" onClick={goStep3} disabled={archiveInFlight}>下一步</Button>}
         >
           <div className="stack">
+            {mode === 'sequel' ? (
+              <p className="muted" data-testid="archive-own-hint">
+                续写作品要抽的是**本作品自己的档案**（已经落地成章节的那几十章正文），不是源书那侧的参考书档案：
+                逐章梗概与文风基准都取自你接着写的正文，源书只在检索里当参考。
+              </p>
+            ) : null}
             <p className="muted">
-              两条路，由你选：等抽取完再点「下一步」；或者「跳过抽取档案，去下一步」。
-              抽取会把参与的参考书原文发给当前配置的模型服务商（按字数计费），跳过后仍能写正文与出大纲，档案随时能在档案页补做。
+              这一步是可选增强，不是必经关卡：跳过也能写正文、也能出大纲。
+              默认走**抽样快速建档**：只读参与参考书的书名、章节标题与几段节选，每本一次调用，
+              几分钟就能拿到人物/世界观草案（没有逐章证据）；要更完整可以点「逐章精抽」，
+              每章一次调用、本机约 1 分钟/章起。两种口径的档案会按版本叠加，待确认提案按名字合并。
+              草案随时能在档案页补做或重抽。
             </p>
             {archiveInFlight ? (
               <div className="stack">
                 <Skeleton lines={3} height={22} label="正在抽取档案" />
                 <p role="status" data-testid="archive-progress">
-                  {`正在抽取档案 · ${archiveProgress}。跑完这一页会自动更新，不用守着。`}
+                  {archiveVariant === 'quick'
+                    ? `正在抽样建档 · ${archiveProgress}。每本书一次调用，跑完这一页会自动更新。`
+                    : `正在逐章抽取档案 · ${archiveProgress}。跑完这一页会自动更新，不用守着。`}
                 </p>
               </div>
             ) : archiveCanceled ? (
@@ -753,8 +1367,8 @@ export function NewWorkWizardPage(): ReactElement {
             {archive !== null ? (
               <div className="stack">
                 <div className="row">
-                  <Chip selected tone="green">档案 v{archive.version}</Chip>
-                  <Chip selected>{archive.sourceKind === 'own_manuscript' ? '自有稿件' : '参考书'}</Chip>
+                  <Badge tone="green">档案 v{archive.version}</Badge>
+                  <Badge>{archive.sourceKind === 'own_manuscript' ? '自有稿件' : '参考书'}</Badge>
                   <span className="muted">{archive.characters.length} 人物 · {archive.world.length} 条世界观</span>
                 </div>
                 <p>{archive.plotSummary ?? '暂无剧情摘要'}</p>
@@ -765,8 +1379,24 @@ export function NewWorkWizardPage(): ReactElement {
                 </ul>
               </div>
             ) : null}
+            {archiveSkippedBooks > 0 && !archiveInFlight ? (
+              <p className="muted" data-testid="archive-more-books">
+                {`还有 ${String(archiveSkippedBooks)} 本参与参考书没建（抽样每次最多 3 本）：`}
+                再点一次「重新抽取」会接着建剩下的，或改走「逐章精抽」。
+              </p>
+            ) : null}
             <div className="row">
               <Button variant="ghost" onClick={() => setStep(2)}>上一步</Button>
+              {mode !== 'sequel' && (archive !== null || archiveCanceled) ? (
+                // 抽样够用的话这里是「再加深一层」；没抽过档案时也允许直接精抽
+                <Button
+                  variant="ghost"
+                  data-testid="archive-full"
+                  onClick={() => { archiveStarted.current = true; void extractArchive('full'); }}
+                >
+                  逐章精抽
+                </Button>
+              ) : null}
               {archive !== null || archiveCanceled ? (
                 <Button variant="ghost" onClick={() => { archiveStarted.current = true; void extractArchive(); }}>重新抽取</Button>
               ) : null}
@@ -788,7 +1418,7 @@ export function NewWorkWizardPage(): ReactElement {
         <Panel title="4. 需求澄清" actions={<Button variant="primary" onClick={goStep4}>下一步</Button>}>
           <div className="stack">
             <div className="field">
-              <label htmlFor="wizard-message">描述你想写的故事</label>
+              <label htmlFor="wizard-message">{mode === 'sequel' ? '续写方向（前情由系统注入，可留空）' : '描述你想写的故事'}</label>
               <textarea
                 id="wizard-message"
                 rows={4}

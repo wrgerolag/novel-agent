@@ -97,6 +97,59 @@ describe('大纲候选纯函数', () => {
     expect(normalizeOutlineChapters([{ chapterNo: 3 }, { chapterNo: 'x' }])).toHaveLength(1);
   });
 
+  it('模型给的字数不守口径时按项目统一值落库（实测出现过 250）', () => {
+    expect(normalizeOutlineChapters([{ chapterNo: 1, wordTarget: 250 }])[0]?.wordTarget).toBe(4000);
+    // 缺失也补统一口径，好让界面、正文生成与输出预留拿到同一个数
+    expect(normalizeOutlineChapters([{ chapterNo: 1 }])[0]?.wordTarget).toBe(4000);
+    // 合理区间内不覆盖：作者/模型写的 2500 字保留
+    expect(normalizeOutlineChapters([{ chapterNo: 1, wordTarget: 2500 }])[0]?.wordTarget).toBe(2500);
+    // 荒谬的大值同样回落，避免一章 90 万字把预算吃光
+    expect(normalizeOutlineChapters([{ chapterNo: 1, wordTarget: 900000 }])[0]?.wordTarget).toBe(4000);
+  });
+
+  it('英文候选判无效（实测 L0 出过整份英文：theme/ending/worldHook 全英文）', () => {
+    const englishPayload = {
+      genre: 'Xianxia / Cultivation',
+      theme: 'The Fragility of Strength: A weak body meets the infinite abyss',
+      centralConflict: 'The protagonist accepts a dangerous legacy rather than surrender autonomy',
+      ending: 'Open-ended mid-point cliffhanger',
+      pov: 'Third person limited',
+      pacing: 'Slow burn with sudden escalation',
+      lengthTarget: '800000 characters',
+      mainCharacters: ['Li Ming', 'Su Qingxue'],
+      worldHook: 'A world where women are naturally stronger and hold political power',
+      sellingPoint: 'Underdog cultivation with a matriarchal twist',
+    };
+    const reason = validateOutlineCandidate('L0', englishPayload, []);
+    expect(reason).toContain('英文输出');
+    expect(reason).toContain('只做中文写作');
+  });
+
+  it('中英混排不误杀：出现汉字就通过（人名/术语用拉丁是正常写法）', () => {
+    const mixed = {
+      genre: '玄幻',
+      theme: '力量与代价的拉扯',
+      centralConflict: 'Li Ming 必须在失去 autonomy 与失去记忆之间选一个',
+      ending: '开放式收尾',
+      pov: '第三人称限知',
+      pacing: '慢热但每章有钩子',
+      lengthTarget: '80 万字',
+      mainCharacters: ['Li Ming', '林晚'],
+      worldHook: '记忆可以实体化存档',
+      sellingPoint: '档案员视角的悬疑',
+    };
+    expect(validateOutlineCandidate('L0', mixed, [])).toBeNull();
+  });
+
+  it('字数不守口径的候选不会污染库：normalizeOutlineChapters 已归一，validate 只管结构', () => {
+    const chapters = normalizeOutlineChapters([
+      { chapterNo: 1, title: '雨停之后', wordTarget: 250 },
+      { chapterNo: 2, title: '匿名档案', wordTarget: 5000 },
+    ]);
+    expect(chapters[0]?.wordTarget).toBe(4000);
+    expect(chapters[1]?.wordTarget).toBe(5000);
+  });
+
   it('L0 缺字段、L1 缺 volumes、L2 章数过少/重复都判无效', () => {
     expect(validateOutlineCandidate('L0', L0, [])).toBeNull();
     expect(validateOutlineCandidate('L0', { genre: '悬疑' }, [])).toContain('theme');
@@ -111,7 +164,7 @@ describe('大纲候选纯函数', () => {
     ).toContain('重复');
   });
 
-  it('L2 章数按 L1 卷界求和，缺数据回落到 20 并封顶 30', () => {
+  it('L2 章数按 L1 卷界求和，缺数据回落到 20；全书章数不再截到 30（分批生成）', () => {
     const parent = {
       id: 'l1',
       workId: 'w1',
@@ -130,7 +183,40 @@ describe('大纲候选纯函数', () => {
     expect(resolveCandidateChapterCount('L2', parent)).toBe(24);
     expect(resolveCandidateChapterCount('L2', null)).toBe(20);
     expect(resolveCandidateChapterCount('L1', parent)).toBe(0);
-    expect(candidateMaxTokens('L2', 32_000)).toBe(8_000);
+    // 200 章的全书章纲：以前被截成 30 章，后面的进度只能靠正文即兴发挥
+    expect(
+      resolveCandidateChapterCount('L2', {
+        ...parent,
+        payload: { volumes: [{ chapterFrom: 1, chapterTo: 200 }] },
+      }),
+    ).toBe(200);
+    expect(candidateMaxTokens('L2', 32_000)).toBe(9_000);
+    expect(candidateMaxTokens('L1', 32_000)).toBe(5_000);
+    // L0 十段 + 角色/世界观，1800 实测会被截断（2026-11-03），这里钉住放宽后的值
+    expect(candidateMaxTokens('L0', 32_000)).toBe(3_200);
     expect(candidateMaxTokens('L0', 1_000)).toBeGreaterThanOrEqual(600);
+  });
+
+  it('finish_reason=length 时把「截断」说清楚，不冒充 JSON 语法错', () => {
+    // 与真实截断一致：最后一个 `}` 关的是内层对象，外层数组没闭合
+    const truncated = '{"payload":{"genre":"悬疑"},"chapters":[{"chapterNo":1}';
+    let caught: unknown;
+    try {
+      parseOutlineCandidateOutput(truncated, { finishReason: 'length', maxTokens: 3_200 });
+    } catch (error) {
+      caught = error;
+    }
+    expect((caught as Error).message).toContain('被截断');
+    expect((caught as Error).message).toContain('max_tokens=3200');
+  });
+
+  it('真的语法错（未截断）仍然报「不是合法 JSON」', () => {
+    let caught: unknown;
+    try {
+      parseOutlineCandidateOutput('{"payload":{"genre":悬疑}}', { finishReason: 'stop', maxTokens: 3_200 });
+    } catch (error) {
+      caught = error;
+    }
+    expect((caught as Error).message).toContain('不是合法 JSON');
   });
 });

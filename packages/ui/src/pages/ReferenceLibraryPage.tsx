@@ -12,9 +12,10 @@
 
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
 import { api, ApiError, type PoolRefItem, type RefItem } from '../api/client';
-import { Button, Chip, Panel, Skeleton, StatStrip } from '../components';
+import { Button, Panel, Skeleton, StatStrip , Badge } from '../components';
 import { useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
+import { putSequelSeed } from '../lib/wizard-draft';
 
 /** 服务端把 limit 截到 100，这里按上限翻页取全量再汇总。 */
 const PAGE_SIZE = 100;
@@ -307,6 +308,28 @@ export function ReferenceLibraryPage(): ReactElement {
                       >
                         {copied === item.id ? '已复制' : '复制路径'}
                       </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={item.status !== 'ready'}
+                        data-testid={`ref-sequel-${item.id}`}
+                        title={
+                          item.status === 'ready'
+                            ? '以这本书开一本续写作品：它的正文会被复制成本作品章节'
+                            : '还没解析完成：先解析，才能把正文落地成章节'
+                        }
+                        onClick={() => {
+                          putSequelSeed({
+                            refId: item.id,
+                            title: item.title,
+                            chapterCount: item.chapterCount,
+                            wordCount: item.wordCount,
+                          });
+                          window.location.hash = '#/works/new';
+                        }}
+                      >
+                        续写这本
+                      </Button>
                       {reveal === null ? null : (
                         <Button
                           size="sm"
@@ -317,12 +340,12 @@ export function ReferenceLibraryPage(): ReactElement {
                           在文件夹中显示
                         </Button>
                       )}
-                      <Chip selected={item.status === 'ready'} tone={item.status === 'ready' ? 'green' : item.status === 'failed' ? 'amber' : 'accent'}>
+                      <Badge tone={item.status === 'ready' ? 'green' : item.status === 'failed' ? 'amber' : 'accent'}>
                         {STATUS_LABEL[item.status]}
-                      </Chip>
+                      </Badge>
                       {attached ? (
                         <>
-                          <Chip selected tone="green">当前作品已挂</Chip>
+                          <Badge tone="green">当前作品已挂</Badge>
                           <Button
                             size="sm"
                             variant="ghost"

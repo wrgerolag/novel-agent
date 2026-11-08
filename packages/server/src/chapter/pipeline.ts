@@ -20,6 +20,7 @@ import {
   computeCostMicro,
   estimateMemoryTokens,
   priceRuleFromRow,
+  pickCapableRoleModel,
   memoryInterval,
   normalizePipelineConfig,
   resolveAuditTimeoutMs,
@@ -83,6 +84,8 @@ export interface PipelineView {
     readonly auditEvery: number;
     readonly postAudit: boolean;
     readonly memoryCostCapMicro: string;
+    /** 生成前检索规划（A+B 的 B 层）：off / auto（仅重仿写档）/ always。 */
+    readonly referencePlanning: PipelineConfig['referencePlanning'];
   };
   readonly roles: Readonly<Record<PipelineRole, PipelineRoleView>>;
   readonly warnings: readonly string[];
@@ -332,14 +335,22 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
             baseUrl: null,
           };
     }
-    if (modelId === null) return null;
     const repos = requireRepos();
     const taskType = role === 'memory' ? 'memory_extract' : 'fullbook_audit';
     const candidates = await resolveChatCandidates(repos, options.vault ?? null, {
       taskType,
       platformKeys: config.platformKeys,
     });
-    const chosen = candidates.find((candidate) => candidate.config.id === modelId) ?? candidates[0];
+    // 没显式绑定角色不等于不想跑：路由里有能力齐全的模型就自动触发（作者在本机配好模型
+    // 不该再去流水线面板逐个绑一遍）。已经绑定过就尊重选择，能力不足由 getPipeline 的
+    // warnings 说明，不擅自换掉作者点名的模型。
+    let chosen;
+    if (modelId === null) {
+      const capable = pickCapableRoleModel(candidates.map((candidate) => candidate.config), role);
+      chosen = capable === null ? undefined : candidates.find((candidate) => candidate.config.id === capable.id);
+    } else {
+      chosen = candidates.find((candidate) => candidate.config.id === modelId) ?? candidates[0];
+    }
     if (chosen === undefined) return null;
     const priceRow = await repos.prices.resolve(chosen.config.modelName, new Date()).catch(() => null);
     return {
@@ -435,6 +446,7 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
         auditEvery: cfg.auditEvery,
         postAudit: cfg.postAudit,
         memoryCostCapMicro: cfg.memoryCostCapMicro.toString(),
+        referencePlanning: cfg.referencePlanning,
       },
       roles: views,
       warnings,
@@ -459,6 +471,14 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
         throw new ApiError(400, 'E_VALIDATION', `${field} 必须是 ${String(min)}–${String(max)} 的整数`);
       }
     }
+    if (
+      body.referencePlanning !== undefined &&
+      body.referencePlanning !== 'off' &&
+      body.referencePlanning !== 'auto' &&
+      body.referencePlanning !== 'always'
+    ) {
+      throw new ApiError(400, 'E_VALIDATION', 'referencePlanning 只能是 off / auto / always');
+    }
     const rolesBody = asRecord(body.roles);
     if (rolesBody !== null) {
       for (const key of Object.keys(rolesBody)) {
@@ -479,6 +499,8 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
       auditEvery: numOr(body.auditEvery, current.auditEvery),
       postAudit: typeof body.postAudit === 'boolean' ? body.postAudit : current.postAudit,
       memoryCostCapMicro: bigintOr(capFromYuan ?? body.memoryCostCapMicro, current.memoryCostCapMicro),
+      referencePlanning:
+        typeof body.referencePlanning === 'string' ? body.referencePlanning : current.referencePlanning,
     };
     const parsed = normalizePipelineConfig(merged);
     // 能力位先行校验：不通过直接 409，**绝不部分落库**（S2-API-03）。
@@ -884,13 +906,14 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
       jsonRetried: false,
       interval,
     };
-    if (cfg.roles.memory === null) return empty;
-
     const resolved = await gatewayForRole('memory', cfg.roles.memory).catch((error: unknown) => {
       logger.warn('记忆官网关解析失败，降级', { err: errorMessage(error) });
       return null;
     });
     if (resolved === null) {
+      // 没绑定、路由里也没有能力齐全的候选 → 静默不跑（不发警告，避免每章刷噪音）；
+      // 绑定过却解析不到 → 才是真降级，必须让作者看见。
+      if (cfg.roles.memory === null) return empty;
       return {
         ...empty,
         enabled: true,
@@ -1059,7 +1082,8 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
       crossChapterRefs: [],
     });
 
-    if (cfg.roles.auditor === null) return skip('not_configured');
+    // 未绑定巡检官不再在这里直接判死：路由里有 json_schema 能力的模型就自动接管，
+    // 解析不到时由下面 `skip('not_configured')` 统一收口（与记忆官同一口径）。
     const decision = shouldAudit({
       chapterNo: input.chapterNo,
       lastAuditChapterNo: await lastAuditChapterNo(input.workId),

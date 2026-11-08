@@ -222,10 +222,13 @@ export const CONTEXT_WINDOW_MAX = 2_000_000;
  * 上游会直接报错或截断。非法/缺失一律回落到 128K，保持远端模型行为不变。
  */
 export function resolveContextWindow(capabilities: unknown): number {
-  const raw =
+  const fields =
     typeof capabilities === 'object' && capabilities !== null
-      ? (capabilities as Record<string, unknown>)['context_window']
-      : undefined;
+      ? (capabilities as Record<string, unknown>)
+      : {};
+  // 设置页历史版本把窗口写成 context_len；老库里的这一批配置不能直接作废，
+  // 否则保存一次模型就把真实窗口悄悄改回 128K。新键优先。
+  const raw = fields['context_window'] ?? fields['context_len'];
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_CONTEXT_WINDOW;
   const value = Math.floor(raw);
   if (value < CONTEXT_WINDOW_MIN || value > CONTEXT_WINDOW_MAX) return DEFAULT_CONTEXT_WINDOW;
@@ -234,6 +237,112 @@ export function resolveContextWindow(capabilities: unknown): number {
 
 /** 中文 token 估算系数（PRD 口径：1 token ≈ 1.7 字），与 ai-engine 的 DEFAULT_TOKEN_RATIO 一致。 */
 export const CHARS_PER_TOKEN = 1.7;
+
+/**
+ * 单章目标字数的唯一口径（作者定的项目规则：一章 4000 字）。
+ *
+ * 为什么要在代码里兜底而不只写进提示词：模型会自己发挥——实测章纲里出现过
+ * `wordTarget: 250`，提示词只能提高服从率，不能保证。落库前归一，
+ * 界面显示、正文生成字数与输出 token 预留才不会各拿各的数。
+ * 区间外的值（比如 250 或 5 万）一律按统一口径回落。
+ */
+export const CHAPTER_WORD_TARGET_DEFAULT = 4000;
+export const CHAPTER_WORD_TARGET_MIN = 1000;
+export const CHAPTER_WORD_TARGET_MAX = 20000;
+
+/** 章纲/模型输出的目标字数 → 项目口径的整数；缺失或越界回落 4000。 */
+export function normalizeChapterWordTarget(raw: unknown): number {
+  const value = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(value) || value < CHAPTER_WORD_TARGET_MIN || value > CHAPTER_WORD_TARGET_MAX) {
+    return CHAPTER_WORD_TARGET_DEFAULT;
+  }
+  return Math.round(value);
+}
+
+// ── 跨层唯一口径的数量闸门 ────────────────────────────────────────────────
+//
+// 这些数字此前是「服务端定义、界面各抄一份字面量」：批量上限、参考书上限、
+// 候选数默认值一共四处分裂，改服务端必漏界面（UI 显示「一次最多 10 章」而服务端已改数即为此）。
+// 与 RERANK_CANDIDATE_LIMIT_DEFAULT 同一个先例：ui 只允许依赖 shared-types，所以放这里。
+
+/** 一部作品最多挂载的参考书本数（超出的仍可挂载但不参与生成）。 */
+export const MAX_REFS_PER_WORK = 10;
+
+/** 一次批量创作的章节数上下限：上限对齐 L2 章纲的 600 章规模，全书可一次串行生成。
+ *  一条 `chapter_write_batch` 任务挂全部章，逐章门禁/停手判据都在章边界生效，不因 N 变大而失效。 */
+export const BATCH_CHAPTER_MIN = 1;
+export const BATCH_CHAPTER_MAX = 600;
+
+/** 一次批量裁决（批准/驳回实体提案）的条数上限。 */
+export const BATCH_ADOPT_MAX = 200;
+
+/** 大纲候选份数的下限/上限/默认值。 */
+export const OUTLINE_CANDIDATE_COUNT_MIN = 2;
+export const OUTLINE_CANDIDATE_COUNT_MAX = 5;
+export const OUTLINE_CANDIDATE_COUNT_DEFAULT = 3;
+
+/**
+ * 「还活着的」任务状态：界面轮询、角标计数、完成通知、服务端 prepareTask 互斥
+ * 与存储层活跃任务守卫共用同一个集合。加一个状态只需要改这里。
+ */
+export const LIVE_TASK_STATUSES = ['queued', 'running', 'paused'] as const;
+export type LiveTaskStatus = (typeof LIVE_TASK_STATUSES)[number];
+
+/** 是否「还会自己往前走」的状态；界面角标、轮询、通知、客户端等待循环统一用这个判定。 */
+export function isLiveTaskStatus(status: string): boolean {
+  return (LIVE_TASK_STATUSES as readonly string[]).includes(status);
+}
+
+/** 供 SQL 拼接用的字面量段（PG 不接受绑定数组的 `IN` 写法，这里集中一处生成，别在业务里散拼）。 */
+export const LIVE_TASK_STATUSES_SQL = LIVE_TASK_STATUSES.map((status) => `'${status}'`).join(', ');
+
+// ── 任务类型能力表 ────────────────────────────────────────────────────────
+//
+// 任务中心此前按「状态」猜按钮：只要 running 就给「暂停」，但 ref_parse / 大纲 / 巡检
+// 的执行体根本不看 pause_requested——点了没反应，作者会以为产品坏了。
+// 能力必须由「执行体真的实现了什么」决定，而不是由状态推断。
+// 新增任务类型时在这里登记；漏登记按「只能取消、不能暂停」的最保守默认处理。
+
+export interface TaskCapability {
+  /** 执行体会在章/单元边界检查 pause_requested。 */
+  readonly pause: boolean;
+  /** 执行体支持取消（在途单元可能跑完，但不会再起下一个）。 */
+  readonly cancel: boolean;
+  /** 支持从检查点续跑（不是重新开始）。 */
+  readonly resume: boolean;
+  /** 进度单位的中文说法（「N/M 章」「N/M 个单元」）。 */
+  readonly unitLabel: string;
+}
+
+export const TASK_CAPABILITIES: Readonly<Record<string, TaskCapability>> = {
+  // 单章生成的执行体也只在发起它的进程里。resume 只会把状态改回 running、没人接手，
+  // 60 秒后对账按 E_QUEUE_LOST 暂停（作者看到「继续后又自动暂停」）——所以不提供「继续」，
+  // 由界面引导「接着写/重新生成」发起新任务（2026-11-08）。
+  chapter_write: { pause: false, cancel: true, resume: false, unitLabel: '章' },
+  // 批量：续跑 = 重新发起剩余章（服务端 controlTask resume 会转成新批，见 batch resumeBatchTask）
+  chapter_write_batch: { pause: true, cancel: true, resume: true, unitLabel: '章' },
+  ref_parse: { pause: false, cancel: false, resume: false, unitLabel: '本' },
+  archive_extract: { pause: false, cancel: true, resume: true, unitLabel: '章' },
+  // 抽样快速建档：每本书一次调用，取消在「书与书之间」生效；没有检查点，不能续跑
+  archive_quick_extract: { pause: false, cancel: true, resume: false, unitLabel: '本' },
+  outline_candidates_generate: { pause: false, cancel: false, resume: false, unitLabel: '份' },
+  outline_refine_generate: { pause: false, cancel: false, resume: false, unitLabel: '份' },
+  outline_expand_generate: { pause: false, cancel: false, resume: false, unitLabel: '份' },
+  // 章纲补缺：按缺口区间串行补，取消在区间之间生效；完成后自动物化成章节
+  outline_fill_gaps: { pause: false, cancel: true, resume: false, unitLabel: '段' },
+  sequel_analyze: { pause: false, cancel: true, resume: true, unitLabel: '章' },
+  fusion_plan_generate: { pause: false, cancel: true, resume: false, unitLabel: '份' },
+  // 大纲查资料（FR-24）：逐条查询串行跑，取消在查询之间生效；无检查点，不能续跑
+  outline_research: { pause: false, cancel: true, resume: false, unitLabel: '条查询' },
+  memory_refresh: { pause: false, cancel: false, resume: false, unitLabel: '次' },
+  fullbook_audit: { pause: false, cancel: false, resume: false, unitLabel: '章' },
+  consistency_check: { pause: false, cancel: false, resume: false, unitLabel: '章' },
+};
+
+/** 未登记的类型按最保守口径：能取消、不能暂停、不能续跑。 */
+export function taskCapability(type: string): TaskCapability {
+  return TASK_CAPABILITIES[type] ?? { pause: false, cancel: true, resume: false, unitLabel: '个单元' };
+}
 
 /**
  * 一章正文需要多少输出 token（给 `output_reserve` 与请求 `max_tokens` 同一口径用）。
@@ -376,6 +485,7 @@ export const CONTEXT_SEGMENT_KINDS = [
   'prompt',
   'sample',
   'material',
+  'research',
   'output_reserve',
 ] as const;
 
@@ -600,6 +710,7 @@ export const MODEL_TASK_TYPES = [
   'memory_extract',
   'writer',
   'fullbook_audit',
+  'research',
   'rerank',
 ] as const;
 
@@ -615,11 +726,12 @@ export const MODEL_TASK_LABELS: Readonly<Record<ModelTaskType, string>> = {
   memory_extract: '记忆',
   writer: '主笔',
   fullbook_audit: '巡检',
+  research: '查资料',
   rerank: '重排',
 };
 
-/** 任务类型 → 计量角色（usage_ledger.role 只有三值，PRD §9.4；rerank 不记账）。 */
-export const MODEL_TASK_ROLE: Readonly<Record<ModelTaskType, 'memory' | 'writer' | 'auditor'>> = {
+/** 任务类型 → 计量角色（usage_ledger.role；rerank 不记账）。查资料独立记 research，成本看板可单列。 */
+export const MODEL_TASK_ROLE: Readonly<Record<ModelTaskType, 'memory' | 'writer' | 'auditor' | 'research'>> = {
   outline: 'writer',
   chapter_write: 'writer',
   consistency_check: 'auditor',
@@ -629,6 +741,7 @@ export const MODEL_TASK_ROLE: Readonly<Record<ModelTaskType, 'memory' | 'writer'
   memory_extract: 'memory',
   writer: 'writer',
   fullbook_audit: 'auditor',
+  research: 'research',
   rerank: 'writer',
 };
 
@@ -643,8 +756,70 @@ export const MODEL_TASK_ALIASES: Readonly<Record<ModelTaskType, readonly ModelTa
   memory_extract: [],
   writer: ['chapter_write'],
   fullbook_audit: ['consistency_check'],
+  // 查资料不单设模型：没配 research 路由就用大纲（outline）那条，口径与大纲族一致
+  research: ['outline'],
   rerank: [],
 };
+
+/* ------------------------------------------------------------------ *
+ * 大纲查资料（FR-24 / ADR-25）：可选联网事实补充
+ * ------------------------------------------------------------------ */
+
+/**
+ * 搜索提供方。前两个无 Key、抓公开搜索结果页（只取摘要，不抓正文页）；
+ * `tavily` 需 Key，是可选增强。**除百度广告位过滤外不做任何内容审查**（用户裁决）。
+ */
+export const RESEARCH_PROVIDERS = ['bing-html', 'baidu-html', 'tavily'] as const;
+
+export type ResearchProvider = (typeof RESEARCH_PROVIDERS)[number];
+
+/** 默认提供方：无 Key、本机实测可达（设计 §1）。 */
+export const RESEARCH_DEFAULT_PROVIDER: ResearchProvider = 'bing-html';
+
+export const RESEARCH_PROVIDER_LABELS: Readonly<Record<ResearchProvider, string>> = {
+  'bing-html': 'Bing（免费，无需 Key）',
+  'baidu-html': '百度（免费，无需 Key）',
+  tavily: 'Tavily（需 Key）',
+};
+
+/** 哪些提供方必须配 Key；无 Key 的两个在设置里可直接连通测试。 */
+export const RESEARCH_PROVIDER_REQUIRES_KEY: Readonly<Record<ResearchProvider, boolean>> = {
+  'bing-html': false,
+  'baidu-html': false,
+  tavily: true,
+};
+
+/** 合并后的查询条数上限（模型推导 + 手写去重后截断到这里）。 */
+export const RESEARCH_QUERY_MAX = 5;
+/** 模型一次推导最多产几条关键词查询（再与手写合并）。 */
+export const RESEARCH_DERIVED_QUERIES_MAX = 4;
+/** 单条查询的最大字符数（超出截断，避免把整段需求塞进搜索框）。 */
+export const RESEARCH_QUERY_MAX_CHARS = 60;
+/** 每条查询最多取几条结果（摘要）。 */
+export const RESEARCH_RESULTS_PER_QUERY = 5;
+/** 注入大纲 system 的简报 token 上限（独立段，不进章级冻结预算表）。 */
+export const RESEARCH_BRIEF_TOKEN_CAP = 1800;
+/** 单条查询的网络超时（毫秒）；到点降级为该条失败，不拖垮整批。 */
+export const RESEARCH_QUERY_TIMEOUT_MS = 10_000;
+
+/** 简报里的一条事实：必须引用至少一条真实检索结果（sourceIdx 指向 items 下标）。 */
+export interface ResearchFact {
+  readonly fact: string;
+  /** 支撑这条事实的检索结果下标（0 基，指向 research_items 的顺序）。 */
+  readonly sourceIdx: readonly number[];
+  /** 多来源说法冲突时标记；采用简报时显式提示作者。 */
+  readonly contested?: boolean;
+}
+
+export interface ResearchTopic {
+  readonly topic: string;
+  readonly facts: readonly ResearchFact[];
+}
+
+/** 蒸馏后的查资料简报（存 research_batches.brief_json）。 */
+export interface ResearchBrief {
+  readonly topics: readonly ResearchTopic[];
+}
 
 /**
  * 用户可见的“模型编制”槽位。

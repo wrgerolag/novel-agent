@@ -104,6 +104,11 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     return send(reply, request, await runtime.getChapter(params(request).id ?? ''));
   });
 
+  // #68 本章最近一次主笔生成的发送清单（manifest 即发送清单，架构 §8.1；只读、不重算）
+  app.get('/chapters/:id/context', async (request, reply) => {
+    return send(reply, request, await runtime.getChapterContext(params(request).id ?? ''));
+  });
+
   app.patch('/chapters/:id', async (request, reply) => {
     const body = bodyOf(request);
     const rowVersion = rowVersionOf(body);
@@ -219,6 +224,40 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
   }
 
   // ── 生成（#33、#36） ───────────────────────────────────────────────────
+  // 批量串行生成（PRD FR-06.8）：一条任务挂 N 章，进度看 GET /tasks/{id}。
+  app.post('/works/:id/chapters/batch-generations', async (request, reply) => {
+    const body = bodyOf(request);
+    const chapterNos = Array.isArray(body.chapterNos)
+      ? body.chapterNos.filter((item): item is number => typeof item === 'number' && Number.isInteger(item))
+      : [];
+    const headerKey = request.headers['idempotency-key'];
+    const auditEveryRaw = Number(body.auditEvery);
+    const result = await runtime.startBatchGeneration(params(request).id ?? '', {
+      chapterNos,
+      ...(typeof body.autonomy === 'string' ? { autonomy: body.autonomy } : {}),
+      ...(typeof body.autoAudit === 'boolean' ? { autoAudit: body.autoAudit } : {}),
+      ...(Number.isFinite(auditEveryRaw) && auditEveryRaw > 0 ? { auditEvery: auditEveryRaw } : {}),
+      ...(typeof headerKey === 'string' && headerKey !== '' ? { idempotencyKey: headerKey } : {}),
+    });
+    return send(reply, request, result, result.deduped ? 200 : 202);
+  });
+
+  // 批量采纳草稿定稿：一个事务，任一章不可采纳就整批 409。
+  app.post('/chapters/adopt-batch', async (request, reply) => {
+    const body = bodyOf(request);
+    const workId = String(body.workId ?? body.work_id ?? '');
+    if (workId === '') throw validationError('workId 必传');
+    if (!Array.isArray(body.chapterIds)) throw validationError('chapterIds 必须是数组');
+    return send(
+      reply,
+      request,
+      await runtime.adoptChapters(
+        workId,
+        body.chapterIds.filter((item): item is string => typeof item === 'string'),
+      ),
+    );
+  });
+
   app.post('/chapters/:id/generations', async (request, reply) => {
     const body = bodyOf(request);
     if (body.kind !== undefined && body.kind !== 'chapter') {

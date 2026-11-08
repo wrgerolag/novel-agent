@@ -373,18 +373,25 @@ export function buildMigrationsItem(input: MigrationsCheckInput): DoctorItem {
     };
   }
   const pending = input.expected.filter((e) => !appliedMap.has(e.id));
-  const status: CheckStatus = pending.length > 0 ? 'degraded' : 'ok';
+  // 反向差集：账本里有、仓库里已无文件的孤儿行。启动时的 runMigrations 会直接
+  // 抛 MigrationLedgerError，这里让 /doctor 也能独立看到原因（不再只报 ok）。
+  const expectedIds = new Set(input.expected.map((e) => e.id));
+  const orphans = input.applied.filter((a) => !expectedIds.has(a.id)).map((a) => a.id);
+  const status: CheckStatus = pending.length > 0 || orphans.length > 0 ? 'degraded' : 'ok';
   return {
     name: 'migrations_checksum',
     status,
     message:
-      pending.length > 0
-        ? `有 ${pending.length} 个迁移待应用：${pending.map((p) => p.id).join(', ')}`
-        : `已应用 ${input.applied.length} 个迁移，checksum 全部一致`,
+      orphans.length > 0
+        ? `账本有 ${orphans.length} 条仓库里已不存在的迁移：${orphans.join(', ')}（迁移文件可能未提交或被误删）`
+        : pending.length > 0
+          ? `有 ${pending.length} 个迁移待应用：${pending.map((p) => p.id).join(', ')}`
+          : `已应用 ${input.applied.length} 个迁移，checksum 全部一致`,
     detail: {
       applied: input.applied.length,
       expected: input.expected.length,
       pending: pending.map((p) => p.id),
+      orphans,
     },
   };
 }

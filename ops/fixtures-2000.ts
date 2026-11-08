@@ -78,9 +78,10 @@ async function main(): Promise<void> {
           WHERE v.chapter_id = c.id AND c.work_id = $1`,
         [workId],
       );
+      // 字数真源在 chapters.word_count（作品统计由存储层现算，迁移 0050 删了 works 缓存列）
       await pool.query(
-        `UPDATE works SET word_count_cached = $2, chapter_count_cached = $3 WHERE id = $1`,
-        [workId, CHAPTERS * CHARS_PER_CHAPTER, CHAPTERS],
+        `UPDATE chapters SET word_count = $2 WHERE work_id = $1`,
+        [workId, CHARS_PER_CHAPTER],
       );
       // 生成门禁（0008 确认层）要求「已确认的 L2 章纲」，否则 ops:ui-perf 点「生成当前章」
       // 会被 E_STATE_CONFLICT 挡下，量不到流式生成期间的长任务。

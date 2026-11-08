@@ -6,6 +6,7 @@
 'use strict';
 
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -85,7 +86,6 @@ describe('S1-API-01 /api/v1（真库）', () => {
   let db: TestDb;
   let dataDir = '';
   let runtime: ReturnType<typeof createAuthoringRuntime>;
-  let backupCalls = 0;
 
   let workId = '';
   let refWithChaptersId = '';
@@ -136,9 +136,6 @@ describe('S1-API-01 /api/v1（真库）', () => {
       pool: db.pool,
       gatewayFactory,
       embedding: createHashEmbeddingProvider(),
-      backup: async () => {
-        backupCalls += 1;
-      },
     });
     app = Fastify({ logger: false });
     await app.register(apiRoutes, { prefix: '/api/v1', runtime, logger });
@@ -199,7 +196,7 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(errorCode(missingVersion)).toBe('E_VALIDATION');
   });
 
-  it('作品：#5 归档/恢复（默认列表不可见）与 #6 删除（自动备份）', async () => {
+  it('作品：#5 归档/恢复（默认列表不可见）与 #6 删除（软删，不整库备份、不删参考书）', async () => {
     const created = await app.inject({
       method: 'POST',
       url: '/api/v1/works',
@@ -237,16 +234,76 @@ describe('S1-API-01 /api/v1（真库）', () => {
     });
     expect(badVersion.statusCode).toBe(409);
 
-    const before = backupCalls;
+    // 只挂在这部作品上的参考书：删作品不能把它一起删掉（删书是 DELETE /works/:id/refs 的语义）
+    const soloForm = multipartFile({
+      filename: 'solo.txt',
+      content: '第一章 只挂载一本\n\n她把手腕系在床柱上，钥匙放进抽屉最深处。',
+    });
+    const soloUpload = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${archivedWorkId}/refs`,
+      payload: soloForm.payload,
+      headers: soloForm.headers,
+    });
+    expect(soloUpload.statusCode).toBe(201);
+    const soloRefId = (dataOf(soloUpload) as { refId: string }).refId;
+    expect(
+      (await app.inject({ method: 'POST', url: `/api/v1/works/${archivedWorkId}/refs/${soloRefId}/parse` }))
+        .statusCode,
+    ).toBe(202);
+    await runtime.drain();
+    const soloFile = (
+      await db.pool.query<{ file_path: string }>('SELECT file_path FROM refs WHERE id = $1', [soloRefId])
+    ).rows[0]?.file_path;
+    const rowVersion = (
+      await db.pool.query<{ row_version: number }>('SELECT row_version FROM works WHERE id = $1', [archivedWorkId])
+    ).rows[0]?.row_version ?? 2;
+
     const deleted = await app.inject({
       method: 'DELETE',
       url: `/api/v1/works/${archivedWorkId}`,
-      payload: { confirm: '删除', row_version: 2 },
+      payload: { confirm: '删除', row_version: rowVersion },
     });
     expect(deleted.statusCode).toBe(200);
-    expect(backupCalls).toBe(before + 1);
+
+    // 软删：works 行仍在（deleted_at 有值）→ 可恢复，因此删除前整库备份没有意义
+    const workRow = await db.pool.query<{ deleted_at: Date | null }>(
+      'SELECT deleted_at FROM works WHERE id = $1',
+      [archivedWorkId],
+    );
+    expect(workRow.rows[0]?.deleted_at).not.toBeNull();
+    expect(existsSync(join(dataDir, 'backups'))).toBe(false);
+
+    // 书、向量、文件留在素材池，只有挂载关系被清掉
+    expect(
+      (await db.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM refs WHERE id = $1', [soloRefId])).rows[0]?.n,
+    ).toBe(1);
+    expect(
+      (
+        await db.pool.query<{ n: number }>(
+          "SELECT count(*)::int AS n FROM chunk_vec WHERE scope = 'ref' AND scope_id = $1",
+          [soloRefId],
+        )
+      ).rows[0]?.n,
+    ).toBeGreaterThan(0);
+    expect(soloFile !== undefined && existsSync(soloFile)).toBe(true);
+    expect(
+      (
+        await db.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM work_refs WHERE work_id = $1', [
+          archivedWorkId,
+        ])
+      ).rows[0]?.n,
+    ).toBe(0);
+
     const afterDelete = await app.inject({ method: 'GET', url: `/api/v1/works/${archivedWorkId}` });
     expect(afterDelete.statusCode).toBe(404);
+
+    // 还原素材池，避免这本多出来的书影响后续列表断言
+    await db.pool.query("DELETE FROM chunk_vec WHERE scope = 'ref' AND scope_id = $1", [soloRefId]);
+    await db.pool.query('DELETE FROM ref_chunks WHERE ref_id = $1', [soloRefId]);
+    await db.pool.query('DELETE FROM ref_chapters WHERE ref_id = $1', [soloRefId]);
+    await db.pool.query('DELETE FROM refs WHERE id = $1', [soloRefId]);
+    if (soloFile !== undefined) await rm(soloFile, { force: true });
   });
 
   it('作品设置：#7 读取 → #8 更新；参数越界 422', async () => {
@@ -1046,6 +1103,23 @@ describe('S1-API-01 /api/v1（真库）', () => {
     l2Id = (dataOf(l2) as { outlineId: string }).outlineId;
     const confirmL2 = await app.inject({ method: 'POST', url: `/api/v1/outlines/${l2Id}/confirm` });
     expect(confirmL2.statusCode).toBe(200);
+    // 「章纲确认 → 创作中」（PRD 9.2）：确认要顺手把章纲落成待写章节，否则工作台是空的。
+    const confirmedBody = dataOf(confirmL2) as {
+      materialized?: { outlineChapterCount: number; created: { chapterNo: number; title: string | null }[] };
+    };
+    expect(confirmedBody.materialized?.outlineChapterCount).toBe(1);
+    expect(confirmedBody.materialized?.created.map((item) => [item.chapterNo, item.title])).toEqual([
+      [1, '雨停之后'],
+    ]);
+    // 补齐端点幂等：重跑不再新增，作者手抖或历史作品都能反复点。
+    const materializeAgain = await app.inject({
+      method: 'POST',
+      url: `/api/v1/works/${workId}/chapters/materialize`,
+    });
+    expect(materializeAgain.statusCode).toBe(200);
+    const againBody = dataOf(materializeAgain) as { created: unknown[]; outlineChapterCount: number };
+    expect(againBody.created).toEqual([]);
+    expect(againBody.outlineChapterCount).toBe(1);
 
     const draftParent = await app.inject({
       method: 'POST',

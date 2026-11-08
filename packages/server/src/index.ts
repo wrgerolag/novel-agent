@@ -31,6 +31,8 @@ export { dbUnavailableError } from './errors';
 export { createOpsRuntime, OpsDbUnavailableError } from './ops/runtime';
 export { hashFile, tidyRefFiles } from './authoring/ref-files';
 export type { RefTidyReport, RefTidyStore } from './authoring/ref-files';
+export { backfillRefProfiles, buildRefProfile, buildRefProfileText, refProfileSourceHash } from './authoring/ref-profile';
+export type { RefProfileBackfillResult, RefProfileBuildOutcome, RefProfileStore } from './authoring/ref-profile';
 export { resolveEmbeddingProvider, VECTOR_COLUMN_DIM } from './models/embedding-factory';
 export type { OpsRuntime, ReconcileRequest } from './ops/runtime';
 export type { ApiErrorBody } from './errors';

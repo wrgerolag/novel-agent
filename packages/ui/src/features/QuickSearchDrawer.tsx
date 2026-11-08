@@ -16,7 +16,7 @@ import {
   type RefItem,
   type SearchItemView,
 } from '../api/client';
-import { Button, Chip, Drawer, Skeleton } from '../components';
+import { Button, Drawer, Skeleton , Badge } from '../components';
 import { useToast } from '../context';
 
 const KIND_LABEL: Record<string, string> = {
@@ -198,7 +198,7 @@ export function QuickSearchDrawer({
               return (
                 <li key={`${item.kind}-${item.id}`} data-testid="search-item" style={{ display: 'block' }}>
                   <div className="row">
-                    <Chip selected tone={KIND_TONE[item.kind] ?? 'accent'}>{KIND_LABEL[item.kind] ?? item.kind}</Chip>
+                    <Badge tone={KIND_TONE[item.kind] ?? 'accent'}>{KIND_LABEL[item.kind] ?? item.kind}</Badge>
                     <strong>{item.title}</strong>
                     {item.score === null ? null : <span className="muted mono">{String(Math.round(item.score * 100) / 100)}</span>}
                   </div>
