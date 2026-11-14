@@ -11,6 +11,18 @@
 
 import type { ResearchBrief, VerificationAssertion, VerificationFinding, VerifyDecision } from '@novel/shared-types';
 
+import type { MemoryFileState } from '../repository/ports';
+
+/**
+ * 真删除作品前在同一事务里取出的快照。
+ * `memoryFile` 登记了远端文件 id；`memoryModelId` 是流水线里记忆官的型号，
+ * 删掉 work_settings 后仍要用它解析文件适配器，否则远端文件会漏删。
+ */
+export interface WorkDeleteSnapshot {
+  readonly memoryFile: MemoryFileState | null;
+  readonly memoryModelId: string | null;
+}
+
 export interface WorkDetailRecord {
   readonly id: string;
   readonly title: string;
@@ -1147,10 +1159,13 @@ export interface AuthoringStore {
   ): Promise<{ bible: BibleRecord; created: number; skipped: number }>;
   setWorkArchived(id: string, archived: boolean): Promise<WorkDetailRecord>;
   /**
-   * 软删作品：只清挂载关系（work_refs）并打 deleted_at。
-   * 参考书是库级共享资产，书/向量/文件一律保留——删书走 DELETE /refs/:id。
+   * 真删除作品：物理删 works 行，关联数据由外键 ON DELETE CASCADE 级联清除（不可恢复）。
+   * 参考书是库级共享资产（refs 不带 work_id），只有 work_refs 挂载关系随之删除，
+   * 书 / 向量 / 文件一律保留——删书走 DELETE /refs/:id。
+   * events / usage_ledger 的 work_id 由 SET NULL 保留审计与用量痕迹。
+   * 返回的快照让调用方在作品行消失后仍能清理远端记忆文件。
    */
-  softDeleteWork(id: string, expectedRowVersion: number): Promise<void>;
+  deleteWork(id: string, expectedRowVersion: number): Promise<WorkDeleteSnapshot>;
 
   getWorkSettings(workId: string): Promise<WorkSettingsRecord | null>;
   /** 流水线配置（S2-AI-06）：原样存取 JSON，结构校验在 ai-engine。 */

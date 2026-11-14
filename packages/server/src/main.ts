@@ -212,8 +212,8 @@ async function main(): Promise<void> {
     logger,
     pool: doctor.pool,
     vault,
-    // S2-API-03 ④：删除作品时尽力清理远端记忆文件（失败登记 orphan，不阻断删除）。
-    onWorkDeleted: (workId) => chapter.cleanupWorkMemory(workId),
+    // S2-API-03 ④：真删除作品后按删除事务给出的快照清理远端记忆文件（失败不阻断删除）。
+    onWorkDeleted: (workId, snapshot) => chapter.cleanupWorkMemory(workId, snapshot),
   });
   const transfer = createTransferRuntime({ config, logger, pool: doctor.pool });
   const backup = createBackupRuntime({ config, logger, pool: doctor.pool });

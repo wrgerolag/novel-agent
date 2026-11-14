@@ -58,4 +58,4 @@
 2. **每日备份没有内置调度器**：`POST /backup {kind:'daily'}` 由外部 cron/启动任务触发（保留策略在每次 daily 备份后执行）。桌面端打包时应在启动序注册。
 3. 恢复是**整库维护操作**：会踢掉本服务连接（含连接池），恢复期间服务短暂不可用；多实例部署需先停写。
 4. 加密使用 scrypt 默认参数 + AES-256-GCM；口令强度由用户负责，未做口令强度校验。
-5. 删除作品是软删（`works.deleted_at`），**不做 `pre_delete` 整库备份**（作者反馈：只想删作品，不要备份拖慢）；`pre_delete` 只保留给全库级清空（`POST /data/purge`），走既有 `dumpDatabase`，未强制加密；如需加密删除前备份，后续接 `encrypt/passphrase` 参数。
+5. 删除作品是**真删除**（物理删 `works` 行，关联数据由外键级联清除，不可恢复），**不做 `pre_delete` 整库备份**（作者反馈：不想被备份拖慢）；不可恢复由界面二次确认与「先导出留底」提示承担。`pre_delete` 只保留给全库级清空（`POST /data/purge`），走既有 `dumpDatabase`，未强制加密；如需加密删除前备份，后续接 `encrypt/passphrase` 参数。

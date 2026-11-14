@@ -245,7 +245,7 @@ beforeAll(async () => {
     logger,
     pool: db.pool as never,
     vault,
-    onWorkDeleted: (workId) => runtime.cleanupWorkMemory(workId),
+    onWorkDeleted: (workId, snapshot) => runtime.cleanupWorkMemory(workId, snapshot),
   });
 });
 

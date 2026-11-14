@@ -129,6 +129,7 @@ import {
   type OutlineDetailRecord,
   type OutlineRecord,
   type ModelConfigRecord,
+  type WorkDeleteSnapshot,
   type Page,
   type PgPool,
   type FusionRefExclusion,
@@ -321,8 +322,11 @@ export interface AuthoringRuntimeOptions {
   /** 按用途取网关；返回 null = 未配置（调用方返回 E_KEY_MISSING）。 */
   readonly gatewayFactory?: (kind: GatewayKind) => ChatGateway | null;
   readonly embedding?: EmbeddingProvider;
-  /** 删除作品后清理外部资源（S2-API-03：远端记忆文件）；失败不阻断删除。 */
-  readonly onWorkDeleted?: (workId: string) => Promise<void>;
+  /**
+   * 真删除作品后清理外部资源（S2-API-03：远端记忆文件）；失败不阻断删除。
+   * 第二个参数是删除事务里取出的快照——作品行与设置行已物理删除，钩子不能再回库读配置。
+   */
+  readonly onWorkDeleted?: (workId: string, snapshot: WorkDeleteSnapshot) => Promise<void>;
   readonly store?: AuthoringStore;
   /** KeyVault（S2-API-01）：无 gatewayFactory 时按 model_configs 选模型并解 Key。 */
   readonly vault?: KeyVault;
@@ -2270,11 +2274,12 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const store = requireStore();
       const work = await store.getWork(id);
       if (work === null) throw notFoundError(`作品 ${id} 不存在`);
-      // 删作品只是软删（works.deleted_at），章节与挂载关系都还在库里可恢复，
-      // 所以既不做删除前整库备份，也不连带删共享素材池的书——删书是 DELETE /refs 的语义。
-      await store.softDeleteWork(id, rowVersion);
+      // 真删除：works 行与关联数据一并物理清除、不可恢复。UI 已在删除前明确二次确认。
+      // 参考书属于库级共享资产，只随作品删掉 work_refs 挂载关系——删书是 DELETE /refs 的语义。
+      // 删除事务返回快照（远端文件登记 + 记忆官型号），供钩子在行消失后仍能清理远端文件。
+      const snapshot = await store.deleteWork(id, rowVersion);
       if (options.onWorkDeleted !== undefined) {
-        await options.onWorkDeleted(id).catch((error: unknown) => {
+        await options.onWorkDeleted(id, snapshot).catch((error: unknown) => {
           logger.warn('删除作品后的外部资源清理失败（已登记待重试）', {
             workId: id,
             err: errorMessageOf(error),

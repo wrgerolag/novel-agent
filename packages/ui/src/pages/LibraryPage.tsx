@@ -135,13 +135,25 @@ export function LibraryPage(): ReactElement {
   };
 
   const removeWork = async (work: WorkItem): Promise<void> => {
-    if (!window.confirm(`确定删除《${work.title}》？作品库不再显示，已挂载的参考书仍留在素材池。`)) return;
+    if (
+      !window.confirm(
+        `永久删除《${work.title}》？\n\n` +
+          '作品及其全部章节、大纲、档案、任务记录将从数据库彻底删除，无法恢复。\n' +
+          '已挂载的参考书仍留在素材池。\n\n' +
+          '删除前请先导出或备份留底。',
+      )
+    ) {
+      return;
+    }
     setBusyId(work.id);
     try {
       await api.deleteWork(work.id, work.rowVersion);
       // 其他页面按 lastWorkId 解析当前作品，留着已删 id 会让它们报「作品不存在」。
       if (localStorage.getItem('novel:lastWorkId') === work.id) localStorage.removeItem('novel:lastWorkId');
-      notify('作品已删除', `《${work.title}》已从作品库移除；挂载的参考书保留在素材池`);
+      notify(
+        '作品已永久删除',
+        `《${work.title}》及其全部关联数据已从数据库清除、无法恢复；挂载的参考书保留在素材池`,
+      );
       await load();
     } catch (catchError) {
       notify('删除失败', catchError instanceof ApiError ? catchError.message : '请稍后重试', 'error');

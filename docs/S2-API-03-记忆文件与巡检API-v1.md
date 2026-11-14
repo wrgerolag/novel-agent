@@ -27,7 +27,7 @@
 5. **删除失败的「清空」语义**：`fileId` 置空（UI 视为未绑定），失败 id 全部进 `orphanFileIds`；再次 DELETE 只重试 orphan，成功后登记整体清空。
 6. **巡检只追加问题**：`consistency_issues(audit_run_id=...)`，从不 UPDATE `chapters`；`GET /audits/{id}` 的 `crossChapterRefs` = 问题 `chapterNo` 去重升序。
 7. **约束包追溯**：显式 `chapterId` 优先；否则按 `toChapter` 反查该章 `chapter_meta.constraint_bundle_hash`。
-8. **删除作品钩子**：`onWorkDeleted` 尽力清远端；失败只 warn（登记 orphan），**不阻断软删除**。
+8. **删除作品钩子**：`onWorkDeleted` 尽力清远端；失败只 warn，**不阻断真删除**。作品行与设置行都已被物理删除，钩子改用删除事务给出的快照（`memory_file_json` + 记忆官型号）解析文件适配器；真删路径无法回写 orphan 登记，失败项只写日志留痕。
 
 ## 4. 落库
 

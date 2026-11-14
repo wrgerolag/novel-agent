@@ -196,7 +196,7 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(errorCode(missingVersion)).toBe('E_VALIDATION');
   });
 
-  it('作品：#5 归档/恢复（默认列表不可见）与 #6 删除（软删，不整库备份、不删参考书）', async () => {
+  it('作品：#5 归档/恢复（默认列表不可见）与 #6 删除（真删，级联清库、不删参考书）', async () => {
     const created = await app.inject({
       method: 'POST',
       url: '/api/v1/works',
@@ -266,12 +266,15 @@ describe('S1-API-01 /api/v1（真库）', () => {
     });
     expect(deleted.statusCode).toBe(200);
 
-    // 软删：works 行仍在（deleted_at 有值）→ 可恢复，因此删除前整库备份没有意义
-    const workRow = await db.pool.query<{ deleted_at: Date | null }>(
-      'SELECT deleted_at FROM works WHERE id = $1',
+    // 真删：works 行已物理消失，章节等关联数据由外键级联清除，不可恢复
+    const workRow = await db.pool.query<{ id: string }>('SELECT id FROM works WHERE id = $1', [archivedWorkId]);
+    expect(workRow.rows).toHaveLength(0);
+    const chaptersLeft = await db.pool.query<{ n: number }>(
+      'SELECT count(*)::int AS n FROM chapters WHERE work_id = $1',
       [archivedWorkId],
     );
-    expect(workRow.rows[0]?.deleted_at).not.toBeNull();
+    expect(chaptersLeft.rows[0]?.n).toBe(0);
+    // 当前没有「删除前自动整库备份」；不可恢复由 UI 二次确认承担
     expect(existsSync(join(dataDir, 'backups'))).toBe(false);
 
     // 书、向量、文件留在素材池，只有挂载关系被清掉

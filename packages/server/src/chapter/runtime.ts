@@ -67,6 +67,7 @@ import {
   type GenerationDetailRecord,
   type KeyVault,
   type PgPool,
+  type WorkDeleteSnapshot,
   type PromptLayerCode,
   type PromptStore,
   type PromptVersionRecord,
@@ -369,8 +370,11 @@ export interface ChapterRuntime {
   refreshMemoryFile(workId: string): Promise<Record<string, unknown>>;
   /** 删除记忆文件：失败 502 E_MEMORY_FILE_FAILED（本地 active 登记仍清空）。 */
   deleteMemoryFile(workId: string): Promise<Record<string, unknown>>;
-  /** 删除作品钩子：尽力清远端，失败登记 orphan（不抛）。 */
-  cleanupWorkMemory(workId: string): Promise<void>;
+  /**
+   * 删除作品钩子：尽力清远端，失败不抛。
+   * 传入 snapshot 表示作品已真删（库行不存在），钩子只用快照、不回库读写。
+   */
+  cleanupWorkMemory(workId: string, snapshot?: WorkDeleteSnapshot): Promise<void>;
   /** 手动触发全书巡检（force=true 忽略频率；同步返回结果，保留给内部调用）。 */
   runAudit(workId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
   /** 创建巡检任务（S2-API-03；异步）。 */
@@ -4291,8 +4295,8 @@ export function createChapterRuntime(options: ChapterRuntimeOptions): ChapterRun
       return asRecord(requirePipeline().deleteMemoryFile(workId));
     },
 
-    async cleanupWorkMemory(workId) {
-      await requirePipeline().cleanupWorkMemory(workId);
+    async cleanupWorkMemory(workId, snapshot) {
+      await requirePipeline().cleanupWorkMemory(workId, snapshot);
     },
 
     async startAudit(workId, input) {

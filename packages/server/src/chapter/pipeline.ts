@@ -46,6 +46,7 @@ import {
   type MemoryFileState,
   type PgPool,
   type RepositorySet,
+  type WorkDeleteSnapshot,
 } from '@novel/storage';
 
 import { resolveAuditFileId } from './audit-file';
@@ -803,26 +804,38 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
   }
 
   /**
-   * 删除作品钩子：尽力清远端；失败不抛出（orphan 已登记，可重试）。
-   * 注意：作品此时已被软删，`works.getMemoryFile` 会过滤 deleted_at——
-   * 因此这里直接读 `memory_file_json`，否则会「看不到文件」而漏删远端。
+   * 删除作品钩子：尽力清远端；失败不抛出，不阻断删除。
+   * 真删除后 works 与 work_settings 行都已消失，`snapshot` 带出远端文件登记
+   * 和记忆官型号（没有型号就解析不出文件适配器，会漏删远端文件）：
+   * 这时既不回库读（读不到），也不回写 orphan 登记（行不存在），只能把待清理的
+   * file-id 记进日志。不传 snapshot 时回落到读库路径，兼容单独调用与老数据。
    */
-  async function cleanupWorkMemory(workId: string): Promise<void> {
+  async function cleanupWorkMemory(workId: string, snapshot?: WorkDeleteSnapshot): Promise<void> {
     try {
       const repos = requireRepos();
-      let state = await repos.works.getMemoryFile(workId).catch(() => null);
-      if (state === null && options.pool !== null) {
-        const raw = await options.pool
-          .query<{ memory_file_json: MemoryFileState | null }>(
-            'SELECT memory_file_json FROM works WHERE id = $1',
-            [workId],
-          )
-          .catch(() => null);
-        state = raw?.rows[0]?.memory_file_json ?? null;
+      const canPersist = snapshot === undefined;
+      let state: MemoryFileState | null = snapshot?.memoryFile ?? null;
+      if (canPersist) {
+        state = await repos.works.getMemoryFile(workId).catch(() => null);
+        if (state === null && options.pool !== null) {
+          const raw = await options.pool
+            .query<{ memory_file_json: MemoryFileState | null }>(
+              'SELECT memory_file_json FROM works WHERE id = $1',
+              [workId],
+            )
+            .catch(() => null);
+          state = raw?.rows[0]?.memory_file_json ?? null;
+        }
       }
       if (state === null) return;
-      const cfg = await loadConfig(workId).catch(() => null);
-      const owner = await resolveFileAdapter(cfg?.roles.memory ?? null).catch(() => null);
+      // 真删后 loadConfig 会因设置行消失回落到 memory=null，适配器解析不出来；型号走快照。
+      let memoryModelId: string | null;
+      if (snapshot !== undefined) {
+        memoryModelId = snapshot.memoryModelId;
+      } else {
+        memoryModelId = (await loadConfig(workId).catch(() => null))?.roles.memory ?? null;
+      }
+      const owner = await resolveFileAdapter(memoryModelId).catch(() => null);
       const ids = [...new Set([state.fileId, ...(state.orphanFileIds ?? [])])].filter(
         (fileId) => fileId.trim() !== '',
       );
@@ -836,22 +849,35 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
           }
         }
         if (failed.length > 0) {
-          await repos.works
-            .updateMemoryFile(workId, { ...state, fileId: '', status: 'stale', lastError: 'delete_failed', orphanFileIds: failed })
-            .catch(() => undefined);
-          logger.warn('删除作品时远端记忆文件清理失败（已登记 orphan）', { workId, failed: failed.length });
+          if (canPersist) {
+            await repos.works
+              .updateMemoryFile(workId, { ...state, fileId: '', status: 'stale', lastError: 'delete_failed', orphanFileIds: failed })
+              .catch(() => undefined);
+          }
+          logger.warn(
+            canPersist
+              ? '删除作品时远端记忆文件清理失败（已登记 orphan）'
+              : '真删作品后远端记忆文件清理失败（作品行已不存在，file-id 仅日志留痕）',
+            { workId, failed: failed.length, fileIds: failed },
+          );
           return;
         }
       } else if (ids.length > 0) {
-        await repos.works
-          .updateMemoryFile(workId, { ...state, fileId: '', status: 'stale', lastError: 'adapter_unavailable', orphanFileIds: ids })
-          .catch(() => undefined);
-        logger.warn('删除作品时无文件适配器，已登记 orphan 待重试', { workId, orphans: ids.length });
+        if (canPersist) {
+          await repos.works
+            .updateMemoryFile(workId, { ...state, fileId: '', status: 'stale', lastError: 'adapter_unavailable', orphanFileIds: ids })
+            .catch(() => undefined);
+        }
+        logger.warn('删除作品时无文件适配器（真删路径仅日志留痕）', {
+          workId,
+          orphans: ids.length,
+          fileIds: ids,
+        });
         return;
       }
-      await repos.works.updateMemoryFile(workId, null);
+      if (canPersist) await repos.works.updateMemoryFile(workId, null);
     } catch (error) {
-      logger.warn('删除作品时远端记忆文件清理失败（已登记 orphan）', {
+      logger.warn('删除作品时远端记忆文件清理失败', {
         workId,
         err: errorMessage(error),
       });

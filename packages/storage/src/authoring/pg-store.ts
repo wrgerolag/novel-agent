@@ -10,6 +10,7 @@ import {
   RowVersionConflictError,
   StateConflictError,
 } from '../repository/errors';
+import type { MemoryFileState } from '../repository/ports';
 import type {
   ArchiveInput,
   ArchiveRecord,
@@ -1114,19 +1115,35 @@ export function createAuthoringStore(pool: Pool): AuthoringStore {
       });
     },
 
-    async softDeleteWork(id, expectedRowVersion) {
-      await inTransaction(pool, async (client) => {
-        // 参考书是库级共享资产：删作品只解挂载，书/向量/文件全部保留。
-        // 连带删书是 DELETE /refs/:id 的语义（见「参考书多本融合」⑧：detach 保留库中书）。
-        await client.query('DELETE FROM work_refs WHERE work_id = $1', [id]);
-        const result = await client.query<{ id: string }>(
-          `UPDATE works SET deleted_at = now(), row_version = row_version + 1, updated_at = now()
-            WHERE id = $1 AND row_version = $2 AND deleted_at IS NULL RETURNING id`,
+    async deleteWork(id, expectedRowVersion) {
+      return inTransaction(pool, async (client) => {
+        // 先在同一事务里锁行并取出远端记忆文件登记：物理删除后 works 行不再存在，
+        // 外部资源清理只能靠这份快照，否则会漏删远端文件。
+        const locked = await client.query<{
+          memory_file_json: MemoryFileState | null;
+          memory_model_id: string | null;
+        }>(
+          `SELECT w.memory_file_json,
+                  ws.pipeline_json -> 'roles' ->> 'memory' AS memory_model_id
+             FROM works w
+             LEFT JOIN work_settings ws ON ws.work_id = w.id
+            WHERE w.id = $1 AND w.row_version = $2 AND w.deleted_at IS NULL
+            FOR UPDATE OF w`,
           [id, expectedRowVersion],
         );
-        if ((result.rowCount ?? 0) === 0) {
+        const row = locked.rows[0];
+        if (row === undefined) {
           throw new RowVersionConflictError('works', id, expectedRowVersion);
         }
+        /**
+         * 真删除。关联数据由库内外键处理，不在这里逐表枚举：
+         * - ON DELETE CASCADE：chapters / chapter_versions / outlines / archives /
+         *   story_bible / tasks / qa_ratings / work_refs / work_settings / chunk_vec(work 段) 等；
+         * - ON DELETE SET NULL：events / usage_ledger 保留审计与用量痕迹。
+         * 参考书（refs）与 scope='ref' 的向量不带 work_id，属于库级共享资产，不受影响。
+         */
+        await client.query('DELETE FROM works WHERE id = $1', [id]);
+        return { memoryFile: row.memory_file_json, memoryModelId: row.memory_model_id };
       });
     },
 

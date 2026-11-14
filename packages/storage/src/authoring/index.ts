@@ -74,6 +74,7 @@ export type {
   UpdateOutlineInput,
   UpdateWorkPatch,
   UpdateWorkSettingsPatch,
+  WorkDeleteSnapshot,
   WorkDetailRecord,
   WorkListRecord,
   WorkSettingsRecord,
