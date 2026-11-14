@@ -47,6 +47,32 @@ export async function backupRoutes(app: FastifyInstance, options: BackupRoutesOp
     return reply.send(success(await runtime.list(), request.id));
   });
 
+  /**
+   * 备份健康度（S-11）：首页据此显示「已经 N 天没备份」。
+   * 只读账本，轮询代价可以忽略。
+   */
+  app.get('/backups/health', async (request, reply) => {
+    return reply.send(success(await runtime.health(), request.id));
+  });
+
+  /**
+   * 恢复演练（S-11）：恢复到一次性演练库 → 跑核心断言 → 删库。
+   * 不接收 backupId 时演练最近一份；**不覆盖正式库**。
+   */
+  app.post('/backups/drill', async (request, reply) => {
+    const body = bodyOf(request);
+    const backupId = body.backupId ?? body.backup_id;
+    return reply.send(
+      success(
+        await runtime.drill({
+          ...(typeof backupId === 'string' && backupId !== '' ? { backupId } : {}),
+          ...(typeof body.passphrase === 'string' ? { passphrase: body.passphrase } : {}),
+        }),
+        request.id,
+      ),
+    );
+  });
+
   app.post('/restore', async (request, reply) => {
     const body = bodyOf(request);
     const backupId = body.backupId ?? body.backup_id;

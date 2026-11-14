@@ -53,7 +53,7 @@ const CHAPTER_LAYERS = (chapterNo: number) =>
     L1: { versionId: 'builtin-l1-v1', content: '你是小说主笔，只写当前章节。' },
     L2: { versionId: 'builtin-l2-v1', content: '风格：短句为主，少用抽象词。' },
     L5: { versionId: 'builtin-l5-v1', content: '负面清单：避免套话、总结句与模板比喻。' },
-    L3: { versionId: 'sample-v1', content: '样本：雨落在瓦上，他把信收进袖中。' },
+    // S-06：样本已退出提示词层（改由上下文 sample 段承载），夹具按生产形状装配
     L4: {
       versionId: 'builtin-l4-chapter-v1',
       content: `任务：写第 ${String(chapterNo)} 章，目标 3000 字。`,

@@ -19,6 +19,9 @@ const now = new Date().toISOString();
 let root: Root | null = null;
 let workStatus = 'writing';
 let workWordCount = 95459;
+/** 创作口径（作品卡徽标）：文风预设与生成档位，用例按需改写。 */
+let workStylePreset: string | null = null;
+let workBeatMode: 'direct' | 'refined' = 'direct';
 const stageCalls: string[] = [];
 
 function json(data: unknown, status = 200): Response {
@@ -38,6 +41,9 @@ function workItem(): Record<string, unknown> {
     wordCount: workWordCount,
     chapterCount: 30,
     rowVersion: 4,
+    // 创作口径（作品卡徽标）：列表 API 现在带出每本的文风预设与生成档位
+    stylePreset: workStylePreset,
+    beatMode: workBeatMode,
     createdAt: now,
     updatedAt: now,
   };
@@ -103,6 +109,8 @@ beforeEach(() => {
   localStorage.setItem('novel:lastWorkId', 'w1');
   workStatus = 'writing';
   workWordCount = 95459;
+  workStylePreset = null;
+  workBeatMode = 'direct';
   stageCalls.length = 0;
   vi.stubGlobal('fetch', fetchMock);
   fetchMock.mockClear();
@@ -118,6 +126,29 @@ afterEach(() => {
 });
 
 describe('作品库状态动作', () => {
+  it('作品卡直接显示创作口径徽标：直出档 + 未配文风（amber 提示）', async () => {
+    await act(async () => {
+      root = createRoot(document.querySelector('#root') as HTMLElement);
+      root.render(<App />);
+    });
+    await waitFor(() => document.querySelector('[data-testid="page-library"]') !== null);
+    await waitFor(() => document.body.textContent?.includes('直出档') === true);
+    expect(document.body.textContent).toContain('未配文风');
+  });
+
+  it('配了文风预设的作品卡显示预设名；精修档徽标', async () => {
+    workStylePreset = 'fanqie';
+    workBeatMode = 'refined';
+    await act(async () => {
+      root = createRoot(document.querySelector('#root') as HTMLElement);
+      root.render(<App />);
+    });
+    await waitFor(() => document.querySelector('[data-testid="page-library"]') !== null);
+    await waitFor(() => document.body.textContent?.includes('精修档') === true);
+    expect(document.body.textContent).toContain('番茄短句流');
+    expect(document.body.textContent).not.toContain('未配文风');
+  });
+
   it('创作中的作品显示「创作中」并给「标记完成」；点完变成「已完成」并给「重新打开」', async () => {
     await act(async () => {
       root = createRoot(document.querySelector('#root') as HTMLElement);

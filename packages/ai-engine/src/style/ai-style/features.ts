@@ -10,6 +10,7 @@ import { AI_STYLE_FEATURE_VERSION, AI_STYLE_LEXICON_VERSION } from './types';
 import type { AiStyleFeatureSpec, AiStyleRawFeatures } from './types';
 import { AI_STYLE_LEXICON } from './lexicon';
 import { computeStyleMetrics, countCjk } from '../metrics';
+import { dialogueVoiceSeparation } from '../voice';
 
 const CJK_ONE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u;
 const QUOTE = /“([^”]*)”|「([^」]*)」/gu;
@@ -40,11 +41,24 @@ export const AI_STYLE_FEATURE_SPECS = [
   { id: 'dialogue_tag_diversity', label: '对话标签多样性', dimension: 'narrative', direction: 'low' },
   { id: 'sensory_nonvisual_share', label: '非视觉感官占比', dimension: 'narrative', direction: 'low' },
   { id: 'model_fingerprint_density', label: '模型指纹密度', dimension: 'fingerprint', direction: 'high' },
+  // ── D8 度量分轨（2026-11-09，只增不改；旧字段与黄金值口径不变） ──
+  /** 叙述句（引号外）句长 CV：节奏判据真正该看的那条。 */
+  { id: 'narrative_sentence_cv', label: '叙述句长变异', dimension: 'rhythm', direction: 'low' },
+  /** 对话句（引号内）句长 CV：只说「对话是否过于齐整」，不混进节奏分。 */
+  { id: 'dialogue_sentence_cv', label: '对话句长变异', dimension: 'narrative', direction: 'low' },
+  // ── D4 角色声音（2026-11-11）：需要人物名才能算，没有名单时不出值 ──
+  /** 两两人物台词的分布距离；低 = 谁说的读者分不出。 */
+  { id: 'dialogue_voice_separation', label: '角色声音区分度', dimension: 'narrative', direction: 'low' },
 ] as const satisfies readonly AiStyleFeatureSpec[];
 
 export interface AiStyleFeatureOptions {
   readonly negativePhrases?: readonly string[];
   readonly modelPhrases?: readonly string[];
+  /**
+   * 主要人物名（D4）：给了才算 `dialogue_voice_separation`。
+   * 没给不算 0——「没名单」与「声音扁平」是两件事，混起来会凭空判罚。
+   */
+  readonly characterNames?: readonly string[];
 }
 
 interface ParagraphSpan {
@@ -249,6 +263,15 @@ export function computeAiStyleRawFeatures(text: string, options: AiStyleFeatureO
       chars === 0 || modelPhrases.length === 0
         ? undefined
         : densityPer1000(countPhrases(text, modelPhrases), chars),
+    // 分轨句长：句数不足 3 时 CV 没有意义（与 sentence_cv 的 sentenceCount<2 同口径，这里更严）
+    narrative_sentence_cv:
+      base.metrics.narrativeSentenceCount < 3 ? undefined : base.metrics.narrativeCv,
+    dialogue_sentence_cv:
+      base.metrics.dialogueSentenceCount < 3 ? undefined : base.metrics.dialogueCv,
+    dialogue_voice_separation:
+      options.characterNames === undefined || options.characterNames.length < 2
+        ? undefined
+        : dialogueVoiceSeparation(text, options.characterNames).value,
   };
 
   return {

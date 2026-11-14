@@ -1,3 +1,4 @@
+import { asRecord } from '../lib/as-record';
 /**
  * 续写分析（批次 C）：把"已完成的正文"变成续写能用的三本账。
  *
@@ -310,7 +311,7 @@ export async function runSequelAnalyze(
         }
         await deps.store.setSequelProgress(input.workId, {
           analyzedChapterNo: receipt.chapterTo,
-          recap: next as unknown as Record<string, unknown>,
+          recap: asRecord(next),
         });
         await deps.recordUsage({ tokensIn: receipt.tokensIn, tokensOut: receipt.tokensOut });
         // 进度 = 梗概章数 + 已跑的账本批数：任务总数在建任务时按同一口径估（见 runtime）。

@@ -80,6 +80,27 @@ ALTER TABLE ... ;
   `-- migrate:no-transaction`（`CONCURRENTLY` 不能在事务里；迁移器识别该标记后不包 BEGIN）。
 - 加列带 `NOT NULL DEFAULT`（PG 11+ 是元数据操作，不重写表）；删列直接 `DROP COLUMN`。
 
+| `0055_l5_tiered_list.sql` | L5 分级词表 + 正向配额（strong 全量播种；运行时主链路仍按强度动态渲染，表数不变） | 是 |
+| `0056_l2_uniformity.sql` | L2 节奏多样性回落（模板版本指针，表数不变） | 是 |
+| `0057_work_style_preset.sql` | `work_settings.style_preset`（流派预设卡；id 集合由 prompt-kit 定义，表数不变） | 是 |
+| `0058_bible_character_voice.sql` | `bible_characters.voice_json`（D4 角色声音指纹；结构由 TS 校验，表数不变） | 是 |
+| `0059_prompt_style_revision.sql` | 播种 `L4.style_revision` / `L4.chapter_beat`（D9/C1；与 prompt-kit 常量逐字一致，parity 测试守，表数不变） | 是 |
+| `0060_work_style_baseline.sql` | `work_settings.style_baseline`（D2 作品自身分位；派生缓存，可重建，表数不变） | 是 |
+| `0061_task_runner_lease.sql` | `tasks.runner_id/lease_until/requeue_count` + queued 领取索引（S-01；表数不变） | 是 |
+| `0062_qa_ratings.sql` | `qa_ratings`（S-04 盲评采集，**表数 +1**） | 是 |
+| `0063_work_experiments.sql` | `work_settings.experiments`（S-12 实验开关白名单，表数不变） | 是 |
+| `0064_generation_stage_timings.sql` | `generations.stage_timings_json`（S-13 阶段耗时归因，表数不变） | 是 |
+| `0065_style_personal_lexicon.sql` | `style_personal_lexicon`（D3 个人词表回炼：候选/确认/豁免，**表数 +1**） | 是 |
+| `0066_work_beat_mode.sql` | `work_settings.beat_mode`（C1 两段式生成档位 direct/refined，表数不变） | 是 |
+| `0067_archive_steps_provenance.sql` | `archive_extraction_steps.content_hash/version_id`（C6 增量抽取判重，表数不变） | 是 |
+| `0068_prompt_l1_v2.sql` | P0-2：`L1.system` 增 v2（内置 5 条硬规则，含 `{{genre}}/{{pov}}`）；**只插版本不切 current**，按作品灰度用 `ops/prompt-l1-rollout.ts`，表数不变 | 是 |
+| `0069_prompt_l2_v2.sql` | P1-1：`L2.style` 增 v2（口径按行拆开，供风格卡只摘被接管的项）；同样只插版本不切 current，表数不变 | 是 |
+| `0070_prompt_task_prompts.sql` | P2-3a：6 条任务提示词（`T.memory_extract` / `T.fullbook_audit` / `T.archive_extract` / `T.archive_quick_extract` / `T.retrieval_plan` / `T.llm_checker`）入库，内容与代码常量逐字一致；带 `-- +down` 可回滚块；表数不变 | 是 |
+
+> **表数与迁移条数只有一处真数字**：`packages/storage/src/schema-meta.ts` 的
+> `EXPECTED_BUSINESS_TABLE_COUNT` / `EXPECTED_TABLE_COUNT`。本文件不再手写累计表数
+> （历史上这里停在 60，而 `verify-schema` 写 65、提示文案写 62，三个数字都被当真）。
+
 ## 两条已定稿口径（架构 §5.4-0 / §5.4-3，不再作为「待裁决差异」）
 
 1. **手写 SQL 是唯一执行事实源，不引入 drizzle-kit**：drizzle-kit 需要一份 48 张表的 TS schema
@@ -88,8 +109,8 @@ ALTER TABLE ... ;
    （逐条事务、checksum 账本、篡改/降级拒启动、升级前备份、`no-transaction` 逃生口）。
    **若 S2 需要类型推导**：只允许 introspect 反向生成 `src/schema/*.ts`，**禁止**用 TS 反向生成 SQL；
    生成物与迁移文件不一致视为 CI 失败。
-2. **迁移粒度 = 一条文件一件事**：`schema_migrations` 行数 = 迁移文件数（当前 54 个 SQL，
-   0000~0053，随迁移增长），不是恒等于 1。粒度越细，失败回滚边界越小、账本定位越快、
+2. **迁移粒度 = 一条文件一件事**：`schema_migrations` 行数 = 迁移文件数（0000~0064 起随迁移增长），
+   不是恒等于 1。粒度越细，失败回滚边界越小、账本定位越快、
    checksum 变更范围越小。`runMigrations` 与 `/doctor` 都做**双向差集**：除了「文件有、账本无」，
    也检查「账本有、文件已无」的孤儿行（从只含部分迁移的提交克隆、迁移文件未提交/误删）。
    **迁移只追加，绝不插入已存在编号之前**——0039~0042 都用绝对赋值切模板指针，插队会静默回退修复。

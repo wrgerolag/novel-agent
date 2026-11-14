@@ -18,9 +18,15 @@ import { join } from 'node:path';
 
 import {
   createBackupStore,
+  createDatabaseFrom,
+  drillDatabaseName,
+  dropDatabaseFrom,
   dumpDatabase,
+  EXPECTED_TABLE_COUNT,
+  inspectDrillDatabase,
   restoreDump,
   sha256File,
+  withDatabaseName,
   type BackupKind,
   type BackupRecord,
   type BackupStore,
@@ -28,6 +34,19 @@ import {
 } from '@novel/storage';
 
 import { ApiError, notFoundError, validationError } from '../api/errors';
+
+/** 超过这么多天没备份就提示（daily 保留 7 份，同口径）。 */
+export const BACKUP_DUE_DAYS = 7;
+
+/** 演练要验的核心表：缺一张就说明这份备份「能恢复但不能用」。 */
+const DRILL_REQUIRED_TABLES = [
+  'works',
+  'chapters',
+  'chapter_versions',
+  'tasks',
+  'work_settings',
+  'story_bible',
+] as const;
 import type { AppConfig } from '../config';
 import type { Logger } from '../logger';
 
@@ -67,6 +86,45 @@ export interface BackupRuntime {
   restore(input: { backupId?: string; passphrase?: string }): Promise<Record<string, unknown>>;
   purgeAll(input: { confirm?: unknown }): Promise<Record<string, unknown>>;
   pruneDaily(keep?: number): Promise<{ removed: number; remaining: number }>;
+  /**
+   * 备份健康度（S-11）：首页据此提示「已经 N 天没备份了」。
+   * 只读账本、不碰文件，可以随首页轮询。
+   */
+  health(input?: { readonly now?: Date }): Promise<BackupHealth>;
+  /**
+   * 恢复演练（S-11）：把备份恢复到一次性 `novel_agent_drill_*` 库，跑核心断言后删库。
+   * **绝不动正式库** —— 这是它能做成一个按钮的前提。
+   */
+  drill(input?: { readonly backupId?: string; readonly passphrase?: string }): Promise<DrillReport>;
+}
+
+/** 备份健康度（首页提示用）。 */
+export interface BackupHealth {
+  readonly lastBackupAt: string | null;
+  readonly lastBackupKind: string | null;
+  readonly ageHours: number | null;
+  /** 超过这个天数就该提示（默认 7，与 daily 保留 7 份同口径）。 */
+  readonly dueAfterDays: number;
+  readonly due: boolean;
+  /** 最近一次演练结论；没演练过为 null。 */
+  readonly lastDrill: { readonly at: string; readonly ok: boolean } | null;
+}
+
+/** 演练报告。 */
+export interface DrillReport {
+  readonly ok: boolean;
+  readonly backupId: string;
+  readonly drillDatabase: string;
+  readonly durationMs: number;
+  readonly tables: number;
+  readonly expectedTables: number;
+  readonly missingTables: readonly string[];
+  readonly works: number;
+  readonly chapters: number;
+  /** 失败时的可读原因（ok=false 才有）。 */
+  readonly failureReason: string | null;
+  /** 演练库是否已删除（残留时给出名字，便于人工清理）。 */
+  readonly cleanedUp: boolean;
 }
 
 function view(record: BackupRecord): Record<string, unknown> {
@@ -233,5 +291,135 @@ export function createBackupRuntime(options: BackupRuntimeOptions): BackupRuntim
     },
 
     pruneDaily,
+
+    async health(input) {
+      const now = input?.now ?? new Date();
+      const items = await requireStore().list(1);
+      const latest = items[0];
+      const lastDrill =
+        pool === null
+          ? null
+          : await pool
+              .query<{ created_at: Date; detail_json: Record<string, unknown> | null }>(
+                `SELECT created_at, detail_json FROM audit_log
+                  WHERE action = 'backup_drill' ORDER BY created_at DESC LIMIT 1`,
+              )
+              .then((result) => {
+                const row = result.rows[0];
+                if (row === undefined) return null;
+                return {
+                  at: row.created_at.toISOString(),
+                  ok: row.detail_json?.['ok'] === true,
+                };
+              })
+              .catch(() => null);
+      if (latest === undefined) {
+        return {
+          lastBackupAt: null,
+          lastBackupKind: null,
+          ageHours: null,
+          dueAfterDays: BACKUP_DUE_DAYS,
+          // 一次都没备份过：这不是「到期」，是「还没开始」，提示文案要区分
+          due: false,
+          lastDrill,
+        };
+      }
+      const ageHours = Math.max(0, (now.getTime() - latest.createdAt.getTime()) / 3_600_000);
+      return {
+        lastBackupAt: latest.createdAt.toISOString(),
+        lastBackupKind: latest.kind,
+        ageHours: Math.round(ageHours * 10) / 10,
+        dueAfterDays: BACKUP_DUE_DAYS,
+        due: ageHours / 24 >= BACKUP_DUE_DAYS,
+        lastDrill,
+      };
+    },
+
+    async drill(input) {
+      if (pool === null) throw new ApiError(503, 'E_DB_UNAVAILABLE', '数据库未连接：无法演练');
+      const backupId = input?.backupId ?? null;
+      const record =
+        backupId === null
+          ? (await requireStore().list(1))[0]
+          : await requireStore().get(backupId);
+      if (record === undefined || record === null) {
+        throw notFoundError(backupId === null ? '还没有任何备份可演练' : `备份 ${backupId} 不存在`);
+      }
+      if (record.sha256 !== null) {
+        const actual = await sha256File(record.path).catch(() => null);
+        if (actual === null) throw new ApiError(409, 'E_BACKUP_MISSING', '备份文件不存在或不可读');
+        if (actual !== record.sha256) {
+          throw new ApiError(409, 'E_BACKUP_CHECKSUM', '备份文件校验失败（sha256 不一致），演练中止');
+        }
+      }
+
+      const drillDb = drillDatabaseName();
+      const drillUrl = withDatabaseName(config.databaseUrl, drillDb);
+      const startedAt = Date.now();
+      let failureReason: string | null = null;
+      let inspection: Awaited<ReturnType<typeof inspectDrillDatabase>> | null = null;
+      let cleanedUp = false;
+      try {
+        await createDatabaseFrom(config.databaseUrl, drillDb);
+        await restore({
+          dumpPath: record.path,
+          targetUrl: drillUrl,
+          // 演练库是新建的空库：不需要 --clean，更不能踢正式库的连接
+          clean: false,
+          terminateConnections: false,
+          ...(record.encrypted ? { passphrase: input?.passphrase ?? '' } : {}),
+        });
+        inspection = await inspectDrillDatabase({
+          drillUrl,
+          expectedTables: EXPECTED_TABLE_COUNT,
+          requiredTables: DRILL_REQUIRED_TABLES,
+        });
+        if (inspection.missingTables.length > 0) {
+          failureReason = `缺少核心表：${inspection.missingTables.join(',')}`;
+        } else if (!inspection.tableCountMatches) {
+          failureReason = `表数不符：恢复出 ${String(inspection.tables)} 张，期望 ${String(EXPECTED_TABLE_COUNT)} 张（备份可能来自旧版本，升级后属正常）`;
+        }
+      } catch (error) {
+        failureReason = error instanceof Error ? error.message : String(error);
+      } finally {
+        try {
+          await dropDatabaseFrom(config.databaseUrl, drillDb);
+          cleanedUp = true;
+        } catch (error) {
+          logger.warn('演练库删除失败（请手动清理）', {
+            database: drillDb,
+            err: (error as Error).message,
+          });
+        }
+      }
+
+      const report = {
+        ok: failureReason === null,
+        backupId: record.id,
+        drillDatabase: drillDb,
+        durationMs: Date.now() - startedAt,
+        tables: inspection?.tables ?? 0,
+        expectedTables: EXPECTED_TABLE_COUNT,
+        missingTables: inspection?.missingTables ?? [],
+        works: inspection?.works ?? 0,
+        chapters: inspection?.chapters ?? 0,
+        failureReason,
+        cleanedUp,
+      };
+      // 演练结论落审计：首页提示要能区分「上次演练失败」与「从没演练过」
+      await pool
+        .query(
+          `INSERT INTO audit_log (actor, action, target, detail_json)
+           VALUES ('user', 'backup_drill', $1, $2::jsonb)`,
+          [record.id, JSON.stringify(report)],
+        )
+        .catch(() => undefined);
+      if (report.ok) {
+        logger.info('恢复演练通过', { backupId: record.id, durationMs: report.durationMs });
+      } else {
+        logger.warn('恢复演练失败', { backupId: record.id, reason: failureReason });
+      }
+      return report;
+    },
   };
 }

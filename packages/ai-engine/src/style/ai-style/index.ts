@@ -8,6 +8,7 @@
 export { AI_STYLE_FEATURE_SPECS, computeAiStyleRawFeatures, splitParagraphs } from './features';
 export {
   AI_STYLE_F1_FEATURE_IDS,
+  PROVISIONAL_BASELINE_SAMPLE_COUNT,
   buildAiStyleBaseline,
   computeAiStyleReport,
   f1FeatureVector,
@@ -17,7 +18,13 @@ export {
   thresholdsFromIndices,
 } from './band';
 export type { AiStyleComputeOptions, RawRiskResult } from './band';
-export { buildAiStyleCalibration, fitNonNegativeLogistic, rankAuc } from './calibrate';
+export {
+  WORK_BASELINE_MIN_SAMPLES,
+  buildAiStyleCalibration,
+  buildWorkBaseline,
+  fitNonNegativeLogistic,
+  rankAuc,
+} from './calibrate';
 export type { AiStyleCalibrateOptions } from './calibrate';
 export { scoreAiStyleSamples } from './evaluate';
 export type { AiStyleScoreInput } from './evaluate';
@@ -54,4 +61,5 @@ export type {
   AiStyleScoreThresholds,
   AiStyleScoredSample,
   AiStyleScoringMethod,
+  AiStyleWorkBaseline,
 } from './types';

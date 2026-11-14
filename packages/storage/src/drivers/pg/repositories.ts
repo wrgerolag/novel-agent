@@ -194,7 +194,7 @@ const WORK_STATS_COLUMNS = `(SELECT count(*)::int FROM chapters c
 const CHAPTER_COLUMNS =
   'id, work_id, chapter_no, status, row_version, current_version_id, word_count, deleted_at';
 const TASK_COLUMNS =
-  'id, work_id, type, status, done_units, total_units, current_unit, row_version, pause_requested, autonomy_mode, payload_json, resume_cursor_json, error_code, error_message_json, heartbeat_at, started_at, paused_at, finished_at';
+  'id, work_id, type, status, done_units, total_units, current_unit, row_version, pause_requested, autonomy_mode, payload_json, resume_cursor_json, error_code, error_message_json, heartbeat_at, started_at, paused_at, finished_at, runner_id, lease_until, requeue_count';
 const STEP_COLUMNS =
   'id, task_id, unit_key, status, attempt, result_version_id, checkpoint_json, started_at, finished_at';
 const GENERATION_COLUMNS = 'id, work_id, chapter_id, kind, role, status';
@@ -251,6 +251,9 @@ interface TaskRow extends Record<string, unknown> {
   started_at: Date | null;
   paused_at: Date | null;
   finished_at: Date | null;
+  runner_id: string | null;
+  lease_until: Date | null;
+  requeue_count: number;
 }
 interface StepRow extends Record<string, unknown> {
   id: string;
@@ -320,6 +323,9 @@ const toTask = (row: TaskRow): TaskRecord => ({
   startedAt: row.started_at,
   pausedAt: row.paused_at,
   finishedAt: row.finished_at,
+  runnerId: row.runner_id ?? null,
+  leaseUntil: row.lease_until ?? null,
+  requeueCount: row.requeue_count ?? 0,
 });
 const toStep = (row: StepRow): TaskStepRecord => ({
   id: row.id,
@@ -734,25 +740,73 @@ export function createPgRepositories(pool: Pool): {
       return result.rows.map(toTask);
     },
 
-    async start(id) {
+    async start(id, claim) {
+      // S-01：执行器领取时同时写 runner_id + lease_until；不传则只改状态（历史行为）。
+      const leaseMs = claim?.leaseMs ?? 120_000;
       const result = await db.query<TaskRow>(
         `UPDATE tasks
             SET status = 'running', pause_requested = false,
                 started_at = COALESCE(started_at, now()),
-                heartbeat_at = now(), row_version = row_version + 1, updated_at = now()
+                heartbeat_at = now(),
+                runner_id = COALESCE($2, runner_id),
+                lease_until = CASE WHEN $2::text IS NULL THEN lease_until
+                                   ELSE now() + ($3::int * interval '1 millisecond') END,
+                row_version = row_version + 1, updated_at = now()
           WHERE id = $1 AND status IN ('queued', 'running')
           RETURNING ${TASK_COLUMNS}`,
-        [id],
+        [id, claim?.runnerId ?? null, leaseMs],
       );
       const row = result.rows[0];
       if (row === undefined) throw new StateConflictError('tasks', `任务 ${id} 不在 queued/running，无法启动`);
       return toTask(row);
     },
 
+    async claim(id, input) {
+      // 原子领取：只有 queued 能领到。两个执行体同时扫到同一行时只有一个拿到行。
+      const leaseMs = input.leaseMs ?? 120_000;
+      const result = await db.query<TaskRow>(
+        `UPDATE tasks
+            SET status = 'running', pause_requested = false,
+                started_at = COALESCE(started_at, now()),
+                heartbeat_at = now(),
+                runner_id = $2,
+                lease_until = now() + ($3::int * interval '1 millisecond'),
+                row_version = row_version + 1, updated_at = now()
+          WHERE id = $1 AND status = 'queued'
+          RETURNING ${TASK_COLUMNS}`,
+        [id, input.runnerId, leaseMs],
+      );
+      const row = result.rows[0];
+      return row === undefined ? null : toTask(row);
+    },
+
+    async listRequeued(limit) {
+      const result = await db.query<TaskRow>(
+        `SELECT ${TASK_COLUMNS} FROM tasks
+          WHERE status = 'queued' AND requeue_count > 0
+          ORDER BY updated_at, id
+          LIMIT $1`,
+        [limit ?? 20],
+      );
+      return result.rows.map(toTask);
+    },
+
+    async release(id) {
+      await db.query(
+        `UPDATE tasks SET runner_id = NULL, lease_until = NULL, updated_at = now()
+          WHERE id = $1 AND status <> 'running'`,
+        [id],
+      );
+    },
+
     async heartbeat(id) {
       // 心跳只更新时间戳，不 bump row_version：否则每 10s 都会与用户操作抢乐观锁。
+      // S-01：心跳同时续租（lease 120s，心跳 20s 一次，留 6 倍余量）。
       await db.query(
-        `UPDATE tasks SET heartbeat_at = now(), updated_at = now()
+        `UPDATE tasks
+            SET heartbeat_at = now(),
+                lease_until = now() + interval '120 seconds',
+                updated_at = now()
           WHERE id = $1 AND status = 'running'`,
         [id],
       );
@@ -764,7 +818,8 @@ export function createPgRepositories(pool: Pool): {
             SET status = 'paused', pause_requested = false,
                 paused_at = COALESCE(paused_at, now()),
                 error_code = $2, error_message_json = $3::jsonb,
-                heartbeat_at = now(), row_version = row_version + 1, updated_at = now()
+                heartbeat_at = now(), runner_id = NULL, lease_until = NULL,
+                row_version = row_version + 1, updated_at = now()
           WHERE id = $1 AND status IN ('running', 'paused')
           RETURNING ${TASK_COLUMNS}`,
         [id, input.errorCode, JSON.stringify(input.errorMessageJson)],
@@ -794,20 +849,24 @@ export function createPgRepositories(pool: Pool): {
     },
 
     async resume(id) {
+      // S-01：resume = **重新入队**。置 running 但没有执行体是假动作（60s 后被对账暂停），
+      // 只有 queued 才会被执行器领取。requeue_count 记录自动重试次数。
       const result = await db.query<TaskRow>(
         `WITH resumed AS (
            UPDATE tasks
-              SET status = 'running', pause_requested = false,
+              SET status = 'queued', pause_requested = false,
                   paused_at = NULL, error_code = NULL,
-                  error_message_json = NULL, heartbeat_at = now(),
+                  error_message_json = NULL, heartbeat_at = NULL,
+                  runner_id = NULL, lease_until = NULL,
+                  requeue_count = requeue_count + 1,
                   row_version = row_version + 1, updated_at = now()
-            WHERE id = $1 AND status IN ('paused', 'failed')
+            WHERE id = $1 AND status IN ('paused', 'failed', 'queued')
             RETURNING ${TASK_COLUMNS}
          ), reset_failed_steps AS (
            UPDATE task_steps
               SET status = 'pending', attempt = 0, checkpoint_json = NULL,
                   finished_at = NULL, updated_at = now()
-            WHERE task_id = $1 AND status = 'failed'
+            WHERE task_id = $1 AND status IN ('failed', 'running')
          )
          SELECT * FROM resumed`,
         [id],
@@ -822,7 +881,8 @@ export function createPgRepositories(pool: Pool): {
         `UPDATE tasks
             SET status = 'completed', pause_requested = false,
                 finished_at = COALESCE(finished_at, now()),
-                heartbeat_at = now(), row_version = row_version + 1, updated_at = now()
+                heartbeat_at = now(), runner_id = NULL, lease_until = NULL,
+                row_version = row_version + 1, updated_at = now()
           WHERE id = $1 AND status IN ('running', 'completed')
           RETURNING ${TASK_COLUMNS}`,
         [id],
@@ -830,6 +890,32 @@ export function createPgRepositories(pool: Pool): {
       const row = result.rows[0];
       if (row === undefined) throw new StateConflictError('tasks', `任务 ${id} 不在 running/completed，无法完成`);
       return toTask(row);
+    },
+
+    /**
+     * 作废任务（续跑接替用）。已 cancelled/completed 时直接返回现状，不抛错——
+     * 派发器与人工操作可能同时到达，幂等比报错有用。
+     */
+    async cancel(id) {
+      const result = await db.query<TaskRow>(
+        `UPDATE tasks
+            SET status = 'cancelled', pause_requested = false,
+                finished_at = COALESCE(finished_at, now()),
+                heartbeat_at = now(), runner_id = NULL, lease_until = NULL,
+                row_version = row_version + 1, updated_at = now()
+          WHERE id = $1 AND status IN ('queued', 'running', 'paused', 'failed')
+          RETURNING ${TASK_COLUMNS}`,
+        [id],
+      );
+      const row = result.rows[0];
+      if (row !== undefined) return toTask(row);
+      const current = await db.query<TaskRow>(
+        `SELECT ${TASK_COLUMNS} FROM tasks WHERE id = $1`,
+        [id],
+      );
+      const existing = current.rows[0];
+      if (existing === undefined) throw new StateConflictError('tasks', `任务 ${id} 不存在`);
+      return toTask(existing);
     },
 
     async addStep(input) {

@@ -1,0 +1,122 @@
+{
+  "title": "S2 测量汇总（QA-04/05/06）",
+  "metricVersion": "H-v1",
+  "seed": 20261022,
+  "generatedAt": "2026-11-14",
+  "items": [
+    {
+      "id": "blind-review",
+      "label": "真人感盲评通过率",
+      "threshold": 0.6,
+      "ciFloor": 0.5,
+      "minN": 50,
+      "direction": "min",
+      "value": null,
+      "successes": 0,
+      "n": 0,
+      "note": "通过率 = AI 段被判「是本人所写」的比例；本人段作对照；盲评工作表或答案键缺失，未执行 → observe"
+    },
+    {
+      "id": "retest-kappa",
+      "label": "重测 κ（间隔 ≥14 天）",
+      "threshold": 0.6,
+      "direction": "min",
+      "minN": 30,
+      "maxCiWidth": 0.2,
+      "value": null,
+      "n": 0,
+      "note": "复判工作表或首轮工作表缺失，未执行 → observe"
+    },
+    {
+      "id": "consistency-density",
+      "label": "一致性密度（处/万字）",
+      "threshold": 1,
+      "direction": "max",
+      "minN": 30,
+      "value": null,
+      "n": 0,
+      "note": "一致性工作表只有表头，未执行 → observe"
+    },
+    {
+      "id": "consistency-slope",
+      "label": "一致性斜率（第50章÷第10章）",
+      "threshold": 2,
+      "direction": "max",
+      "n": 0,
+      "minN": 2,
+      "requireCi": false,
+      "value": null,
+      "note": "一致性工作表只有表头，未执行 → observe"
+    },
+    {
+      "id": "validator-agreement",
+      "label": "校验器与人工一致率",
+      "threshold": 0.7,
+      "ciFloor": 0.55,
+      "direction": "min",
+      "minN": 100,
+      "value": null,
+      "successes": 0,
+      "n": 0,
+      "note": "校准工作表缺失，未执行 → observe"
+    },
+    {
+      "id": "validator-kappa",
+      "label": "校验器校准 κ（总体）",
+      "threshold": 0.6,
+      "direction": "min",
+      "minN": 100,
+      "maxCiWidth": 0.2,
+      "value": null,
+      "n": 0,
+      "note": "校准工作表缺失，未执行 → observe"
+    },
+    {
+      "id": "validator-kappa-min-category",
+      "label": "校验器校准 κ（最低类别）",
+      "threshold": 0.4,
+      "direction": "min",
+      "minN": 100,
+      "requireCi": false,
+      "value": null,
+      "n": 0,
+      "note": "校准工作表缺失，未执行 → observe"
+    },
+    {
+      "id": "archive-accuracy",
+      "label": "档案实体准确率（主要人物）",
+      "threshold": 0.9,
+      "ciFloor": 0.75,
+      "direction": "min",
+      "minN": 30,
+      "value": null,
+      "successes": 0,
+      "n": 0,
+      "note": "三项全对才计对；已评 0 人"
+    },
+    {
+      "id": "relation-accuracy",
+      "label": "关系抽取准确率",
+      "threshold": 0.85,
+      "ciFloor": 0.7,
+      "direction": "min",
+      "minN": 50,
+      "value": null,
+      "successes": 0,
+      "n": 0,
+      "note": "方向与称谓都正确才计对；已评 0 条"
+    },
+    {
+      "id": "outline-usability",
+      "label": "大纲一次可用率（L2 章纲）",
+      "threshold": 0.6,
+      "ciFloor": 0.45,
+      "direction": "min",
+      "minN": 30,
+      "value": null,
+      "successes": 0,
+      "n": 0,
+      "note": "可用 = 无需改纲即可进入创作；已评 0 章"
+    }
+  ]
+}

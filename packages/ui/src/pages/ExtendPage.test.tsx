@@ -112,6 +112,9 @@ describe('作品级续写与仿写页', () => {
     expect(document.body.textContent).toContain('《夜航船续写》');
     expect(document.body.textContent).toContain('续写：把这本书接着写下去');
     expect(document.body.textContent).toContain('仿写：先定融合方案，再生成大纲');
+    // P2-6：两个入口不能再是一个按钮两种语义，各自要说清「落地正文」还是「写新故事」。
+    expect(container.querySelector('[data-testid="extend-flow-sequel-hint"]')?.textContent).toContain('落地成本书的前文章节');
+    expect(container.querySelector('[data-testid="extend-flow-imitation-hint"]')?.textContent).toContain('不落地原书正文');
     expect(paths).toContain('/works/w1/sequel');
     expect(paths).toContain('/works/w1/fusion-plans');
   });

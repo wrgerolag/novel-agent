@@ -6,6 +6,8 @@
  */
 'use strict';
 
+import { JsonPayloadError, extractJsonSlice, parseJsonPayload } from '../util/json-payload';
+
 import type {
   ArchiveExtraction,
   ExtractedCharacter,
@@ -127,24 +129,31 @@ export function repairElisions(text: string): string {
 
 /** 从模型输出中提取 JSON 并归一化；失败返回 reason（供重试与 skipped 收据判定）。 */
 export function parseArchiveJson(text: string, chapterNo: number): ParseArchiveResult {
-  const withoutFence = text
-    .replace(/^\s*```(?:json)?\s*/iu, '')
-    .replace(/\s*```\s*$/u, '')
-    .trim();
-  const start = withoutFence.indexOf('{');
-  const end = withoutFence.lastIndexOf('}');
-  if (start < 0 || end <= start) return { ok: false, reason: 'no-json-object' };
-  const candidate = withoutFence.slice(start, end + 1);
+  // P1-3：围栏与括号配对走统一实现；本模块只保留「省略行」这条领域修补。
+  // 只有「真的没有 JSON」才判 no-json-object；括号不配对 / 语法错仍带原始原因，
+  // 否则收据上看不出是模型写坏了还是压根没照格式回。
+  let candidate: string;
+  try {
+    candidate = extractJsonSlice(text, { expect: 'object' });
+  } catch (error) {
+    if (error instanceof JsonPayloadError && error.code === 'E_JSON_MISSING') {
+      return { ok: false, reason: 'no-json-object' };
+    }
+    return {
+      ok: false,
+      reason: `json:${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
 
   let raw: unknown;
   try {
-    raw = JSON.parse(candidate);
+    raw = parseJsonPayload(candidate, { expect: 'object' });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const repaired = repairElisions(candidate);
     if (repaired === candidate) return { ok: false, reason: `json:${message}` };
     try {
-      raw = JSON.parse(repaired);
+      raw = parseJsonPayload(repaired, { expect: 'object' });
     } catch {
       return { ok: false, reason: `json:${message}` };
     }

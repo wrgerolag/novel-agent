@@ -308,9 +308,17 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
       autoRevise: 'auto_revise',
       embeddingMode: 'embedding_mode',
       researchEnabled: 'research_enabled',
+      // 风格预设 / 生成档位 / 实验开关（2026-11-11 实测翻车：这张表漏了 stylePreset，
+      // UI 保存请求 200 但预设字段被静默丢弃，作品库「未配文风」永远不消失——
+      // 之前的集成测试只测 runtime 层，路由层这层映射没有任何用例覆盖）。
+      stylePreset: 'style_preset',
+      beatMode: 'beat_mode',
+      experiments: 'experiments',
     } as const;
     for (const [camel, snake] of Object.entries(keys)) {
-      const value = body[camel] ?? body[snake];
+      // null 必须能通过（stylePreset: null = 清掉预设）：?? 会把 null 吃成 snake 侧的
+      // undefined，导致「不使用预设」这个合法操作也被丢弃，所以先判 !== undefined。
+      const value = body[camel] !== undefined ? body[camel] : body[snake];
       if (value !== undefined) mapped[camel] = value;
     }
     return send(reply, request, await runtime.updateWorkSettings(params(request).id ?? '', mapped));
@@ -493,6 +501,11 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
   app.get('/works/:id/fusion-plans', async (request, reply) => {    return send(reply, request, await runtime.getFusionPlans(params(request).id ?? ''));
   });
 
+  // 文风仪表盘（P0-1 / P1-4 / P1-5）：四套文风旋钮的聚合态 + 冲突/兜底告警
+  app.get('/works/:id/style-dashboard', async (request, reply) => {
+    return send(reply, request, await runtime.resolveStyleDashboard(params(request).id ?? ''));
+  });
+
   /** 一次生成三份融合方案（异步）。`refIds` 不给 = 用当前参与集合。 */
   app.post('/works/:id/fusion-plans', async (request, reply) => {
     const body = optionalBodyOf(request);
@@ -595,12 +608,15 @@ export async function apiRoutes(app: FastifyInstance, options: ApiRoutesOptions)
       typeof body.resume_run_id === 'string' && body.resume_run_id.trim() !== ''
         ? body.resume_run_id
         : undefined;
+    // C6 增量：`incremental=true` 时只抽新增章与改动 >20% 的章（仅 own 来源生效）
+    const incremental = body.incremental === true;
     return send(
       reply,
       request,
       await runtime.startArchiveExtraction(params(request).id ?? '', {
         source,
         ...(resumeRunId === undefined ? {} : { resumeRunId }),
+        ...(incremental ? { incremental: true } : {}),
       }),
       202,
     );

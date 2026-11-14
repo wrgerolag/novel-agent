@@ -47,6 +47,7 @@ export type {
   OutlineChangeRecord,
   OutlineDetailRecord,
   OutlineRecord,
+  OutlineVolumeRange,
   Page,
   PoolRefRecord,
   RecordExtractionStepInput,
@@ -76,6 +77,11 @@ export type {
   WorkDetailRecord,
   WorkListRecord,
   WorkSettingsRecord,
+  WorkStyleBaselineRecord,
+  QaRatingRecord,
+  SaveQaRatingInput,
+  PersonalLexiconRecord,
+  UpsertPersonalLexiconInput,
 } from './types';
 
 // 画像取样口径常量（存储取样 SQL 与画像文本拼装共用，见 types.ts 注释）。

@@ -93,6 +93,9 @@ export interface WorkItem {
   readonly wordCount: number;
   readonly chapterCount: number;
   readonly rowVersion: number;
+  /** 作品库列表直接可见的创作口径（与设置页同源；join work_settings 带出）。 */
+  readonly stylePreset: string | null;
+  readonly beatMode: 'direct' | 'refined';
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -111,6 +114,10 @@ export interface WorkSettingsView {
   readonly embeddingMode: 'local' | 'remote';
   /** 查资料辅助（FR-24）：默认 false；开着时大纲页才出现「查资料」入口。 */
   readonly researchEnabled: boolean;
+  /** 风格预设 id（fanqie/literary/suspense/gufeng/humor）；null = 不使用（默认链路）。 */
+  readonly stylePreset: string | null;
+  /** C1 两段式生成档位：direct = 单次直出（默认）；refined = 先规划拍点再写正文（+1 次轻量调用）。 */
+  readonly beatMode: 'direct' | 'refined';
 }
 
 export interface RefItem {
@@ -347,6 +354,12 @@ export interface ChapterGenerationMeta {
   readonly tokensIn: number;
   readonly tokensOut: number;
   readonly costMicro: string;
+  /** P0-C：各阶段耗时（毫秒），键见 `STAGE_LABELS`。 */
+  readonly durationMs?: number | null;
+  readonly ttftMs?: number | null;
+  readonly stageTimings?: Readonly<Record<string, number>> | null;
+  /** P0-C：本次生成实际用到的各层模板版本 id。 */
+  readonly promptVersions?: Readonly<Record<string, string>> | null;
 }
 
 /**
@@ -358,6 +371,52 @@ export interface ChapterGenerationMeta {
 export interface ChapterContextView {
   readonly generation: ChapterGenerationMeta | null;
   readonly manifest: Record<string, unknown> | null;
+}
+
+/** 文风仪表盘聚合态（P0-1 / P1-4 / P1-5；镜像 server 的 `StyleDashboard`）。 */
+export interface StyleDashboardFusionPlanView {
+  readonly orientation: string;
+  readonly hasStyleRole: boolean;
+  readonly styleAnchorTitle: string | null;
+  readonly avoidCollapsed: boolean;
+  readonly avoidedRefTitles: readonly string[];
+}
+
+export interface StyleDashboardConflictView {
+  readonly presetId: string;
+  readonly presetName: string;
+  readonly dimensions: readonly string[];
+  readonly message: string;
+}
+
+/** P0-3 贴合度（observe）：生成章 vs 文风锚参考书声线，镜像 server `StyleClosenessReport`。 */
+export interface StyleClosenessDimensionView {
+  readonly key: string;
+  readonly label: string;
+  readonly reference: number;
+  readonly chapter: number;
+  readonly bandLow: number;
+  readonly bandHigh: number;
+  readonly inBand: boolean;
+  readonly closeness: number;
+}
+
+export interface StyleClosenessView {
+  readonly targetRefId: string | null;
+  readonly targetRefTitle: string;
+  readonly sampleCount: number;
+  readonly score: number | null;
+  readonly verdict: 'close' | 'drift' | 'far' | 'insufficient' | 'no_anchor';
+  readonly dimensions: readonly StyleClosenessDimensionView[];
+  readonly note: string;
+}
+
+export interface StyleDashboardView {
+  readonly stylePreset: { readonly id: string; readonly name: string; readonly overriddenSlots: readonly string[] } | null;
+  readonly imitationStrength: 'light' | 'medium' | 'heavy';
+  readonly referencePlanning: 'off' | 'auto' | 'always';
+  readonly fusionPlan: StyleDashboardFusionPlanView | null;
+  readonly styleConflicts: readonly StyleDashboardConflictView[];
 }
 
 export interface GenerationStreamHandlers {
@@ -402,6 +461,16 @@ export interface PromptTemplateView {
   readonly currentVersionId: string | null;
   readonly currentVersion: PromptVersionView | null;
   readonly versions: readonly PromptVersionView[];
+  /** P0-3：由服务端按 key 给出的槽位元数据（旧版服务端可能缺字段，故可选）。 */
+  readonly taskKind?: string;
+  readonly participates?: boolean;
+  readonly role?: 'assembled' | 'task' | 'fallback' | 'retired';
+  readonly editable?: boolean;
+  /** P0-4：变量契约；未登记模板为 null。 */
+  readonly variables?: {
+    readonly requiredVars: readonly string[];
+    readonly allowedVars: readonly string[];
+  } | null;
 }
 
 export interface AbTestView {
@@ -589,6 +658,127 @@ export interface BibleCharacterView {
   readonly notes: string | null;
 }
 
+/** 角色声音卡（D4）：一人一条，`ready=false` 表示台词还够不上建卡。 */
+export interface VoicePrintView {
+  readonly characterId: string;
+  readonly name: string;
+  readonly speech: string | null;
+  readonly sampleCount: number;
+  readonly avgSentenceLen: number | null;
+  readonly catchphrases: readonly string[];
+  readonly builtAt: string | null;
+  readonly fromChapterTo: number | null;
+  readonly ready: boolean;
+}
+
+export interface VoicePrintsView {
+  readonly workId: string;
+  readonly bibleId: string | null;
+  readonly minSamples: number;
+  readonly characters: readonly VoicePrintView[];
+  readonly ready: number;
+  readonly card: string;
+}
+
+export interface VoicePrintsRebuildView {
+  readonly workId: string;
+  readonly scannedChapters: number;
+  readonly characters: readonly {
+    readonly characterId: string;
+    readonly name: string;
+    readonly sampleCount: number;
+    readonly catchphrases: readonly string[];
+    readonly avgSentenceLen: number;
+  }[];
+  readonly cleared: number;
+  readonly reason: 'ok' | 'no_chapters' | 'insufficient_samples';
+}
+
+/** 盲评配对（S-04）：只带正文与 ref，**不含来源**。 */
+export interface BlindPairView {
+  readonly pairId: string;
+  readonly chapterNo: number;
+  readonly leftRef: string;
+  readonly rightRef: string;
+  readonly leftText: string;
+  readonly rightText: string;
+  readonly leftChars: number;
+  readonly rightChars: number;
+  readonly rated: boolean;
+}
+
+export interface BlindReviewView {
+  readonly workId: string;
+  readonly total: number;
+  readonly skippedShort: number;
+  readonly ratedTotal: number;
+  readonly ratingCount: number;
+  readonly pairs: readonly BlindPairView[];
+}
+
+export interface BlindReviewReportView {
+  readonly workId: string;
+  readonly n: number;
+  readonly humanWins: number;
+  readonly aiWins: number;
+  readonly ties: number;
+  readonly point: number;
+  readonly wilsonLower: number;
+  readonly kappa: number | null;
+  readonly retestPairs: number;
+  readonly aiScoreCorrelation: number | null;
+  readonly scoredRatings: number;
+  readonly ignored: number;
+  readonly byConfidence: readonly { readonly confidence: string; readonly n: number; readonly humanRate: number }[];
+  readonly targets: { readonly n: number; readonly point: number; readonly wilsonLower: number; readonly kappa: number };
+  readonly passes: {
+    readonly n: boolean;
+    readonly point: boolean;
+    readonly wilsonLower: boolean;
+    readonly kappa: boolean | null;
+  };
+  readonly verdict: string;
+}
+
+export interface NarrativeDiversityView {
+  readonly workId: string;
+  readonly chapters: number;
+  readonly openingEntropy: number;
+  readonly hookEntropy: number;
+  readonly imageryOverlap: number;
+  readonly openings: Readonly<Record<string, number>>;
+  readonly hooks: Readonly<Record<string, number>>;
+  readonly warnings: readonly string[];
+  readonly chapterRange: { readonly from: number; readonly to: number } | null;
+}
+
+export interface PersonalLexiconItemView {
+  readonly id: string;
+  readonly phrase: string;
+  readonly tier: 'zero' | 'density' | 'exempt';
+  readonly status: 'proposed' | 'confirmed' | 'dismissed';
+  readonly deletedCount: number;
+  readonly keptCount: number;
+  readonly samples: readonly { readonly chapterNo: number | null; readonly excerpt: string }[];
+  readonly createdAt: string;
+}
+
+export interface PersonalLexiconView {
+  readonly workId: string;
+  readonly items: readonly PersonalLexiconItemView[];
+  readonly counts: { readonly proposed: number; readonly confirmed: number; readonly dismissed: number };
+}
+
+export interface PersonalLexiconProposeView {
+  readonly workId: string;
+  readonly scannedChapters: number;
+  readonly comparedPairs: number;
+  readonly proposed: number;
+  readonly exempt: number;
+  readonly inserted: number;
+  readonly updated: number;
+}
+
 export interface BibleWorldView {
   readonly id: string;
   readonly name: string;
@@ -635,6 +825,9 @@ export interface BibleView {
 }
 
 export type BibleEntityKind = 'characters' | 'world' | 'timeline' | 'foreshadows';
+
+/** 圣经版本复制后的「旧 id → 新 id」（S-07）：四类恒存在，没有时是空对象。 */
+export type BibleIdMapView = Record<BibleEntityKind, Record<string, string>>;
 
 /** 灵感素材（#48；S3-UI-02 / FR-20）。 */
 export interface MaterialView {
@@ -1153,6 +1346,31 @@ export interface ContinuationView {
 }
 
 /** 备份账本（批次 7 补漏：设置页可见可操作）。 */
+/** 备份健康度（S-11）：首页据此提示「该备份了 / 上次演练失败」。 */
+export interface BackupHealthView {
+  readonly lastBackupAt: string | null;
+  readonly lastBackupKind: string | null;
+  readonly ageHours: number | null;
+  readonly dueAfterDays: number;
+  readonly due: boolean;
+  readonly lastDrill: { readonly at: string; readonly ok: boolean } | null;
+}
+
+/** 恢复演练报告（S-11）：恢复到临时库校验后即删，不动正式库。 */
+export interface DrillReportView {
+  readonly ok: boolean;
+  readonly backupId: string;
+  readonly drillDatabase: string;
+  readonly durationMs: number;
+  readonly tables: number;
+  readonly expectedTables: number;
+  readonly missingTables: readonly string[];
+  readonly works: number;
+  readonly chapters: number;
+  readonly failureReason: string | null;
+  readonly cleanedUp: boolean;
+}
+
 export interface BackupView {
   readonly id: string;
   readonly kind: 'manual' | 'daily' | 'pre_upgrade' | 'pre_delete' | string;
@@ -1515,6 +1733,14 @@ export const api = {
   /** #68 本章最近一次主笔生成的发送清单（manifest 即发送清单，架构 §8.1）。 */
   getChapterContext(chapterId: string): Promise<ChapterContextView> {
     return request('GET', `/chapters/${chapterId}/context`);
+  },
+  /** 文风仪表盘（P0-1 / P1-4 / P1-5）：四套文风旋钮聚合态 + 冲突/兜底告警。 */
+  getStyleDashboard(workId: string): Promise<StyleDashboardView> {
+    return request('GET', `/works/${workId}/style-dashboard`);
+  },
+  /** P0-3 贴合度（observe）：本章正文与文风锚参考书声线的逐维对比，可随时重算。 */
+  getStyleCloseness(chapterId: string): Promise<StyleClosenessView> {
+    return request('GET', `/chapters/${chapterId}/style-closeness`);
   },
   pauseTask(id: string): Promise<Record<string, unknown>> {
     return request('POST', `/tasks/${id}/pause`);
@@ -1970,6 +2196,7 @@ export const api = {
     source: 'reference' | 'own' = 'reference',
     resumeRunId?: string,
     mode: 'quick' | 'full' = 'full',
+    incremental?: boolean,
   ): Promise<{
     taskId: string;
     runId?: string;
@@ -1980,11 +2207,14 @@ export const api = {
     mode?: 'quick';
     books?: number;
     skippedBooks?: number;
+    /** C6 增量：本轮复用旧档案的章数（0 = 非增量轮 / 全是新章）。 */
+    reusedChapters?: number;
   }> {
     return request('POST', `/works/${workId}/archives`, {
       ...(mode === 'quick' ? { mode: 'quick' } : {}),
       ...(source === 'own' ? { source } : {}),
       ...(resumeRunId === undefined ? {} : { resume_run_id: resumeRunId }),
+      ...(incremental === true ? { incremental: true } : {}),
     });
   },
   getExtractionRun(workId: string, runId: string): Promise<{ run: ExtractionRunView; steps: readonly ExtractionStepView[] }> {
@@ -2192,7 +2422,12 @@ export const api = {
       mode: 'complete' | 'revise' | 'elaborate';
       refIds?: readonly string[];
     },
-  ): Promise<{ batchId: string; taskId: string }> {
+  ): Promise<{
+    batchId: string;
+    taskId: string;
+    /** 长篇分批改纲（S-05）：本次会逐批改动的章号区间。 */
+    batches?: readonly { readonly startNo: number; readonly endNo: number }[];
+  }> {
     return request('POST', `/outlines/${outlineId}/refine`, {
       feedback: input.feedback,
       mode: input.mode,
@@ -2365,6 +2600,17 @@ export const api = {
   restoreBackup(input: { backupId: string; passphrase?: string }): Promise<Record<string, unknown>> {
     return request('POST', '/restore', input);
   },
+  /** 备份健康度（S-11）：只读账本，首页可以放心轮询。 */
+  getBackupHealth(): Promise<BackupHealthView> {
+    return request('GET', '/backups/health');
+  },
+  /**
+   * 恢复演练（S-11）：恢复到临时库 → 校验表数/核心表 → 删库。
+   * 不传 backupId 时演练最近一份；**不会覆盖正式数据**。
+   */
+  drillBackup(input: { backupId?: string; passphrase?: string } = {}): Promise<DrillReportView> {
+    return request('POST', '/backups/drill', input);
+  },
 
   createImport(file: File, title?: string): Promise<{ importId: string; workId: string; status: string }> {
     const form = new FormData();
@@ -2417,13 +2663,18 @@ export const api = {
       throw error;
     }
   },
-  /** #18 编辑设定条目：服务端复制新圣经版本，只对后续生成生效。 */
+  /**
+   * #18 编辑设定条目：服务端复制新圣经版本，只对后续生成生效。
+   *
+   * 复制意味着**四张子表所有行的 id 都变了**（S-07）。`idMap` 是「旧 id → 新 id」，
+   * 手里还握着旧 id 的地方（例如连续改同一行）要用它原地换掉，否则下一次写就是 409。
+   */
   updateBibleEntity(
     workId: string,
     entity: BibleEntityKind,
     entityId: string,
     patch: Record<string, unknown>,
-  ): Promise<{ bible: BibleView; entity: Record<string, unknown> }> {
+  ): Promise<{ bible: BibleView; entity: Record<string, unknown>; idMap?: BibleIdMapView }> {
     return request('PATCH', `/works/${workId}/bible/${entity}/${entityId}`, patch);
   },
   /**
@@ -2434,12 +2685,62 @@ export const api = {
     workId: string,
     entity: BibleEntityKind,
     input: Record<string, unknown>,
-  ): Promise<{ bible: BibleView; entity: Record<string, unknown> }> {
+  ): Promise<{ bible: BibleView; entity: Record<string, unknown>; idMap?: BibleIdMapView }> {
     return request('POST', `/works/${workId}/bible/${entity}`, input);
   },
   /** 删除设定条目：复制出新版本时跳过该行。 */
   deleteBibleEntity(workId: string, entity: BibleEntityKind, entityId: string): Promise<BibleView> {
     return request('DELETE', `/works/${workId}/bible/${entity}/${entityId}`);
+  },
+  /**
+   * 角色声音卡（D4）：读当前状态 / 从最近 40 章正文重建。
+   * 重建是派生缓存重建，不复制圣经版本，人物 id 不变。
+   */
+  getVoicePrints(workId: string): Promise<VoicePrintsView> {
+    return request('GET', `/works/${workId}/voice-prints`);
+  },
+  rebuildVoicePrints(workId: string): Promise<VoicePrintsRebuildView> {
+    return request('POST', `/works/${workId}/voice-prints/rebuild`, {});
+  },
+  /** 盲评（S-04）：配对隐藏来源；评分只提交左右选择，标签由服务端判定。 */
+  listBlindReview(workId: string, input: { readonly limit?: number; readonly offset?: number } = {}): Promise<BlindReviewView> {
+    const params = new URLSearchParams();
+    params.set('limit', String(input.limit ?? 20));
+    params.set('offset', String(input.offset ?? 0));
+    return request('GET', `/works/${workId}/blind-review?${params.toString()}`);
+  },
+  saveBlindRating(
+    workId: string,
+    input: {
+      readonly pairId: string;
+      readonly leftRef: string;
+      readonly rightRef: string;
+      readonly winner: 'left' | 'right' | 'tie';
+      readonly confidence?: 'low' | 'medium' | 'high';
+      readonly durationMs?: number;
+    },
+  ): Promise<{ id: string; pairId: string; winner: string; createdAt: string }> {
+    return request('POST', `/works/${workId}/blind-review/ratings`, input);
+  },
+  getBlindReviewReport(workId: string): Promise<BlindReviewReportView> {
+    return request('GET', `/works/${workId}/blind-review/report`);
+  },
+  /** 叙事多样性（D7）：最近 10 章的开场/钩子分布与意象重合度。 */
+  getNarrativeDiversity(workId: string): Promise<NarrativeDiversityView> {
+    return request('GET', `/works/${workId}/narrative-diversity`);
+  },
+  /** D3 个人词表：回炼（扫最近章节的删除行为）/ 列表 / 裁决。 */
+  proposePersonalLexicon(workId: string): Promise<PersonalLexiconProposeView> {
+    return request('POST', `/works/${workId}/style-lexicon/propose`, {});
+  },
+  getPersonalLexicon(workId: string): Promise<PersonalLexiconView> {
+    return request('GET', `/works/${workId}/style-lexicon`);
+  },
+  decidePersonalLexicon(
+    workId: string,
+    input: { readonly phrases: readonly string[]; readonly status: 'confirmed' | 'dismissed' },
+  ): Promise<{ workId: string; updated: number; status: string }> {
+    return request('POST', `/works/${workId}/style-lexicon/confirm`, input);
   },
   /** #48 素材库：按标签检索（tags 逗号分隔由服务端解析）。 */
   listMaterials(workId: string, input: { readonly tags?: readonly string[]; readonly kind?: string } = {}): Promise<{ items: readonly MaterialView[]; nextCursor: string | null }> {
@@ -2467,7 +2768,12 @@ export const api = {
 export async function streamGeneration(
   generationId: string,
   handlers: GenerationStreamHandlers,
-  options: { readonly lastEventId?: string; readonly signal?: AbortSignal } = {},
+  options: {
+    readonly lastEventId?: string;
+    readonly signal?: AbortSignal;
+    /** 每收到一个带 id 的帧回调一次：断线时调用方靠它拿到续传点（返回值只在正常结束时可用）。 */
+    readonly onEventId?: (id: string) => void;
+  } = {},
 ): Promise<string | undefined> {
   const response = await fetch(`${API_BASE}/generations/${generationId}/stream`, {
     headers: {
@@ -2504,7 +2810,10 @@ export async function streamGeneration(
           else if (line.startsWith('event:')) event = line.slice(6).trim();
           else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
         }
-        if (id !== '') lastId = id;
+        if (id !== '') {
+          lastId = id;
+          options.onEventId?.(id);
+        }
         if (dataLines.length > 0) {
           const data = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
           if (event === 'meta') handlers.onMeta?.(data);

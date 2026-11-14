@@ -9,6 +9,7 @@ import {
   buildReferenceExcerpts,
   candidateMaxTokens,
   normalizeOutlineChapters,
+  outlineCandidateDiversity,
   parseOutlineCandidateOutput,
   pickOutlineAngles,
   resolveCandidateChapterCount,
@@ -190,16 +191,31 @@ describe('大纲候选纯函数', () => {
         payload: { volumes: [{ chapterFrom: 1, chapterTo: 200 }] },
       }),
     ).toBe(200);
-    expect(candidateMaxTokens('L2', 32_000)).toBe(9_000);
-    expect(candidateMaxTokens('L1', 32_000)).toBe(5_000);
-    // L0 十段 + 角色/世界观，1800 实测会被截断（2026-11-03），这里钉住放宽后的值
-    expect(candidateMaxTokens('L0', 32_000)).toBe(3_200);
+    // L2 的 16000 被「窗口 45%」上限压到 14400（32k 窗口）——大窗口模型才能拿满
+    expect(candidateMaxTokens('L2', 32_000)).toBe(14_400);
+    expect(candidateMaxTokens('L2', 64_000)).toBe(16_000);
+    expect(candidateMaxTokens('L1', 32_000)).toBe(12_000);
+    // L0 十段 + 角色/世界观：1800（2026-11-03）、3200（2026-11-09 作者 90 万字再踩）实测都会截断
+    expect(candidateMaxTokens('L0', 32_000)).toBe(8_000);
     expect(candidateMaxTokens('L0', 1_000)).toBeGreaterThanOrEqual(600);
   });
 
-  it('finish_reason=length 时把「截断」说清楚，不冒充 JSON 语法错', () => {
-    // 与真实截断一致：最后一个 `}` 关的是内层对象，外层数组没闭合
-    const truncated = '{"payload":{"genre":"悬疑"},"chapters":[{"chapterNo":1}';
+  it('finish_reason=length 时先截断自救：保留完整的部分并给出截断 warning', () => {
+    // 与真实截断一致：chapters 元素写到一半撞上限（最后一个条目 title 被切断）
+    const truncated =
+      '{"payload":{"genre":"悬疑"},"chapters":[{"chapterNo":1,"title":"完整章","hook":"钩"},{"chapterNo":2,"title":"半截章","func';
+    const parsed = parseOutlineCandidateOutput(truncated, { finishReason: 'length', maxTokens: 3_200 });
+    // 自救成功：payload 与前一个完整条目保留，截断提示进 warnings
+    expect(parsed.payload).not.toBeNull();
+    expect(parsed.payload?.['genre']).toBe('悬疑');
+    expect(parsed.chapters).toHaveLength(1);
+    expect(parsed.chapters[0]?.chapterNo).toBe(1);
+    expect(parsed.warnings.some((item) => item.includes('截断'))).toBe(true);
+  });
+
+  it('截断自救救不回来（连一个完整对象都没有）才抛「被截断」', () => {
+    // 只有一个悬空键，没有任何可闭合的完整对象
+    const truncated = '{"payload":{"genre';
     let caught: unknown;
     try {
       parseOutlineCandidateOutput(truncated, { finishReason: 'length', maxTokens: 3_200 });
@@ -218,5 +234,90 @@ describe('大纲候选纯函数', () => {
       caught = error;
     }
     expect((caught as Error).message).toContain('不是合法 JSON');
+  });
+});
+describe('C5：候选多样性闸门', () => {
+  const chapter = (no: number, events: string[], characters: string[]) => ({
+    chapterNo: no,
+    events,
+    characters,
+  });
+
+  it('三案讲同一个故事 → 相似度超阈并出警告', () => {
+    const candidates = [
+      {
+        ordinal: 1,
+        angle: '稳健商业向',
+        angleDirective: '',
+        payload: null,
+        chapters: [
+          chapter(1, ['林晚进入档案馆，发现被篡改的记忆', '林晚决定追查真相'], ['林晚', '周沉']),
+          chapter(2, ['林晚遭遇袭击，反击成功突破封锁'], ['林晚', '周沉']),
+        ],
+      },
+      {
+        ordinal: 2,
+        angle: '冲突前置',
+        angleDirective: '',
+        payload: null,
+        chapters: [
+          chapter(1, ['林晚进入档案馆，发现被篡改的记忆', '林晚决定追查真相'], ['林晚', '周沉']),
+          chapter(2, ['林晚遭遇袭击，反击成功突破封锁'], ['林晚', '周沉']),
+        ],
+      },
+      {
+        ordinal: 3,
+        angle: '悬疑反转',
+        angleDirective: '',
+        payload: null,
+        chapters: [
+          chapter(1, ['海城码头深夜起火，货轮上一箱文物失踪', '海关缉私科介入调查'], ['程野', '苏芮']),
+          chapter(2, ['程野潜入仓库，拿到运输记录', '对方杀人灭口未遂'], ['程野', '苏芮']),
+        ],
+      },
+    ];
+    const report = outlineCandidateDiversity(candidates);
+    expect(report.max).toBeGreaterThan(0.6);
+    expect(report.warnings.length).toBeGreaterThan(0);
+    expect(report.warnings[0]).toContain('结构相似度');
+  });
+
+  it('三案各讲各的 → 无警告', () => {
+    const candidates = [
+      {
+        ordinal: 1,
+        angle: '稳健商业向',
+        angleDirective: '',
+        payload: null,
+        chapters: [chapter(1, ['林晚进入档案馆，发现被篡改的记忆'], ['林晚', '周沉'])],
+      },
+      {
+        ordinal: 2,
+        angle: '冲突前置',
+        angleDirective: '',
+        payload: null,
+        chapters: [chapter(1, ['程野押送囚车遇伏，囚犯半途逃脱'], ['程野', '老鬼'])],
+      },
+      {
+        ordinal: 3,
+        angle: '悬疑反转',
+        angleDirective: '',
+        payload: null,
+        chapters: [chapter(1, ['苏芮在拍卖会上举牌，标的竟是赝品'], ['苏芮', '买家'])],
+      },
+    ];
+    const report = outlineCandidateDiversity(candidates);
+    expect(report.max).toBeLessThanOrEqual(0.6);
+    expect(report.warnings).toHaveLength(0);
+  });
+
+  it('L0/L1 候选没有章表 → 不下判断、不出警告', () => {
+    const candidates = [
+      { ordinal: 1, angle: 'A', angleDirective: '', payload: null, chapters: [] },
+      { ordinal: 2, angle: 'B', angleDirective: '', payload: null, chapters: [] },
+    ];
+    const report = outlineCandidateDiversity(candidates);
+    expect(report.max).toBe(0);
+    expect(report.warnings).toHaveLength(0);
   });
 });

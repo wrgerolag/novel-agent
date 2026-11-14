@@ -74,7 +74,17 @@ export interface AiStyleProfile {
   readonly structure: number;
   readonly narrative: number;
   readonly fingerprint: number;
+  /**
+   * 声音偏离（D2）：**相对作者自己的作品基线**——「像不像你」。
+   * 没建作品基线时退化为全局基线口径（与改动前一致）。
+   */
   readonly voiceDrift: number;
+  /**
+   * 模型偏离（D2）：**相对全局人类基线**——「像不像模型」。
+   * 与 voiceDrift 分开，是因为「换了模型导致整体漂移」和「作者本人换了笔法」
+   * 在混算时会互相抵消，两个分数都变得没信息量。
+   */
+  readonly modelDrift?: number;
 }
 
 export interface AiStyleReport {
@@ -92,6 +102,33 @@ export interface AiStyleReport {
   readonly profile: AiStyleProfile;
   readonly evidence: readonly AiStyleEvidence[];
   readonly warnings: readonly string[];
+  /**
+   * 本次判级用的作品基线状态（D2）。没有作品基线时为 null——UI 据此显示
+   * 「还没建本书基线，voiceDrift 暂用全局口径」。
+   */
+  readonly workBaseline?: {
+    readonly sampleCount: number;
+    readonly builtAt: string;
+    readonly corpusHash: string;
+  } | null;
+}
+
+/**
+ * 每作品文风基线（D2）：只用作者**自己写过的章**算分位。
+ *
+ * 用途只有一个：把 voiceDrift 从「像不像人类」改成「像不像你」。
+ * 污染防护：`origin='ai'` 的章一律不进（否则基线会向模型收敛，这是最隐蔽的失败模式）。
+ */
+export interface AiStyleWorkBaseline {
+  readonly version: typeof AI_STYLE_BAND_VERSION;
+  readonly method: 'percentile-band-v1';
+  readonly workId: string;
+  readonly corpusHash: string;
+  readonly sampleCount: number;
+  readonly builtAt: string;
+  readonly featureQuantiles: Readonly<Record<string, readonly number[]>>;
+  /** 建基线时各来源章的分布（作者手写 / 导入 / 高改动混合），供 UI 说明「用了哪些章」。 */
+  readonly sources?: Readonly<Record<string, number>>;
 }
 
 export interface AiStyleBaseline {

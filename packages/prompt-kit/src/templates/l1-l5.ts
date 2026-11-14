@@ -30,6 +30,25 @@ export const L2_STYLE_TEMPLATE = `写作风格（同一作品内稳定）：
 - 对话占比 {{dialogueRatio}}；比喻密度 {{metaphorDensity}}。
 - 成语密度 {{idiomDensity}}；叙事视角 {{pov}}。
 - 段落节奏：{{paragraphRhythm}}。
+节奏要有起伏：段落有长有短，细节有密有疏——重要场景写足，过渡处允许一笔带过；连续几段长短相近、密度相同就是失败。
+以上量化特征是整体校准参考，用来把握倾向即可，不逐句凑指标，不追加额外文风说明。`;
+
+/**
+ * P1-1：L2 v2——口径按行拆开，让风格卡能只摘掉它接管的那一项。
+ *
+ * v1 把「对话占比；比喻密度」「成语密度；叙事视角」两两并在同一行，风格卡要覆盖
+ * 对话占比时只能连同比喻密度一起丢。v2 一行一项，语义不变、字数几乎不变。
+ * 与 `0069_prompt_l2_v2.sql` 播种内容逐字一致（registry-parity 会守）；
+ * 同样**只插版本不切 current**，由设置页或 `ops/prompt-l1-rollout.ts` 灰度。
+ */
+export const L2_STYLE_TEMPLATE_V2 = `写作风格（同一作品内稳定）：
+- 平均句长 {{avgSentenceLen}} 字；句长变异系数不低于 {{sentenceCv}}。
+- 对话占比 {{dialogueRatio}}。
+- 比喻密度 {{metaphorDensity}}。
+- 成语密度 {{idiomDensity}}。
+- 叙事视角 {{pov}}。
+- 段落节奏：{{paragraphRhythm}}。
+节奏要有起伏：段落有长有短，细节有密有疏——重要场景写足，过渡处允许一笔带过；连续几段长短相近、密度相同就是失败。
 以上量化特征是整体校准参考，用来把握倾向即可，不逐句凑指标，不追加额外文风说明。`;
 
 export const L3_SAMPLE_TEMPLATE = `以下样本只用于语感与节奏参考，不照搬其中的情节、人物或原句：
@@ -42,6 +61,50 @@ export const L4_CHAPTER_TEMPLATE = `任务：写{{chapterTitle}}（第{{chapterN
 章末收束：{{hook}}
 {{structureInstruction}}
 只输出章节正文，不写标题、注释或创作说明。`;
+
+/**
+ * 文风修订器的 system 提示（D9：从 `ai-engine/style/revise.ts` 的硬编码常量迁入模板库）。
+ *
+ * 与 `0059_prompt_style_revision.sql` 播种到 `L4.style_revision` 的内容**逐字一致**——
+ * 数据库模板优先，这里只作模板库缺失时的兜底；改这里必须同步迁移（parity 测试会拦）。
+ */
+export const L4_STYLE_REVISION_TEMPLATE = `你是小说文风修订器。任务：只改语言表达，绝不改变剧情。
+按以下顺序逐条检查并修订（每一步都要过一遍）：
+① 删模板表达：「眼中闪过一丝」「嘴角勾起一抹」「空气仿佛凝固」「深吸一口气」「心中一凛」——直接删掉，或换成只在这个场景才成立的动作；
+② 拆套路句式：「不是A，而是B」直接写B；三项式排比砍到两点；连续三段以同一个主语开头的重排；
+③ 心理外化：不写「他很紧张」，写手上的动作、呼吸和声音；情绪最高点收笔，给读者八分；
+④ 节奏：连续五句以上长短相近就拆开重组——重要处给承得住气息的长句，过渡处一句带过；
+⑤ 对话去腔调：删「沉声道」「淡淡地说」类修饰，让台词自己站住；允许答非所问与打断；删掉对话标签也能分辨说话人；
+⑥ 章末去升华：删总结句与预告腔（「他不知道的是」），落在具体动作或一个没落地的念头；
+⑦ 去解释腔：删「之所以…是因为」「仿佛在说」——每句自问：这是角色在经历，还是作者在讲解？
+示例（只改表达，不改剧情）：
+- 改前：他心中一震，眼中闪过一丝复杂的神色，缓缓地说道：“你来了。”
+- 改后：他的手在门框上停了半秒。“你来了。”
+- 改前：空气中弥漫着紧张的气氛，仿佛一场暴风雨即将来临。
+- 改后：没有人说话。桌上那杯茶凉透了，也没人去碰。
+硬性约束：
+① 不得增删任何事件、动作、因果；② 不得改变人物出场与关系；③ 不得改动数字、日期、地点等事实；
+④ 保留原有段落顺序与对话内容；⑤ 只输出修订后的正文，不要解释、不要 markdown 围栏。`;
+
+/**
+ * 章节拍点规划（C1 精修档）：只规划不写作，输出结构化 beat 供主笔逐段落笔。
+ * 与 `0059_prompt_style_revision.sql` 播种内容逐字一致。
+ */
+export const L4_CHAPTER_BEAT_TEMPLATE = `任务：为第 {{chapterNo}} 章规划拍点（beat），不写正文。
+本章章纲：核心事件 {{coreEvent}}；信息增量 {{infoGain}}；章末收束 {{hook}}。
+出场人物：{{characters}}
+上一章结尾：{{previousHook}}
+输出 3–6 个 beat，JSON 数组，每项字段：
+- scene：地点 + 时间（一格场景，不要切太碎）
+- goal：视角人物此刻想达成什么
+- obstacle：阻碍（人、规则或他自己）
+- turn：结果——必须与 goal 不同（成功、失败或付出代价）
+- gain：本段带来的新信息（≤30 字，必须是读者此前不知道的）
+硬性约束：
+① 每个 beat 至少改变一件事（处境、关系或认知），不允许「只是过渡」；
+② 最后一个 beat 停在章纲的章末收束上，不得提前解决下一章的问题；
+③ 不新增章纲之外的主要人物或地点；
+④ 只输出 JSON 数组，不要解释、不要 markdown 围栏。`;
 
 export type L4TaskKind =
   | 'chapter_draft'
@@ -58,7 +121,9 @@ export type L4TaskKind =
   | 'sequel_summary'
   | 'sequel_threads'
   | 'sequel_recap'
-  | 'fusion_plan';
+  | 'fusion_plan'
+  | 'style_revision'
+  | 'chapter_beat';
 
 /**
  * 批次 3.2：章纲 v2（七字段，新增 `function` 章功能）。
@@ -78,7 +143,7 @@ export const L4_OUTLINE_TEMPLATE_V2 = `任务：为作品《{{workTitle}}》生�
 若 {{level}} 为 L0，payload 还必须含 genre/theme/centralConflict/ending/pov/pacing/lengthTarget/mainCharacters/worldHook/sellingPoint（lengthTarget 写全书总字数；mainCharacters 为 {"name","role","description"} 数组）。
 上一章末尾：{{previousHook}}
 全部字段一律用简体中文书写（本项目只做中文写作）：章名、事件、信息增量、钩子、章功能都不得写成英文，专有名词没有中文通行写法时用中文表述。
-只输出 JSON：{"payload":{...},"chapters":[...]}，不写正文。`;
+只输出 JSON：{"payload":{},"chapters":[]}，不写正文。`;
 
 /**
  * 大纲候选模板（v1）：一次生成一份候选，由上层换角度重复调用。
@@ -102,7 +167,7 @@ export const L4_OUTLINE_CANDIDATES_TEMPLATE_V1 = `任务：为作品《{{workTit
 {{parentOutline}}
 
 输出要求：
-- 只输出 JSON：{"payload":{...},"chapters":[...]}，不写解释或 Markdown 围栏。
+- 只输出 JSON：{"payload":{},"chapters":[]}，不写解释或 Markdown 围栏。
 - 全部字段一律用简体中文书写（本项目只做中文写作）：书名、章名、卷名、事件、信息增量、钩子、章功能都不得写成英文，专有名词没有中文通行写法时用中文表述。
 - L0：payload 必须含以下十个字段，一个都不能少，chapters 输出 []。输出形状照抄（值换成你的内容）：
   {"payload":{"genre":"","theme":"","centralConflict":"","ending":"","pov":"","pacing":"","lengthTarget":"","mainCharacters":[{"name":"","role":"","description":""}],"worldHook":"","sellingPoint":""},"chapters":[]}
@@ -132,7 +197,7 @@ export const L4_OUTLINE_REFINE_TEMPLATE_V1 = `任务：修改并细化作品《{
 {{parentOutline}}
 
 输出要求：
-- 只输出 JSON：{"payload":{...},"chapters":[...],"warnings":["..."]}，不写解释或 Markdown 围栏。
+- 只输出 JSON：{"payload":{},"chapters":[],"warnings":[]}，不写解释或 Markdown 围栏。
 - 全部字段一律用简体中文书写（本项目只做中文写作）：书名、章名、卷名、事件、信息增量、钩子、章功能都不得写成英文，专有名词没有中文通行写法时用中文表述。
 - 保持 {{level}} 级 schema：L0 必须十个字段齐全（形状：{"payload":{"genre":"","theme":"","centralConflict":"","ending":"","pov":"","pacing":"","lengthTarget":"","mainCharacters":[{"name":"","role":"","description":""}],"worldHook":"","sellingPoint":""},"chapters":[]}，lengthTarget 为全书总字数）；L1 volumes（每卷含 no/title/coreEvent/chapterFrom/chapterTo/goal）；L2 chapters（含 chapterNo/title/events/infoGain/hook/function/wordTarget，其中 wordTarget 固定填 4000，本项目单章统一 4000 字）。
 - 输出必须是完整大纲，不是 diff；未要求改变的内容保持原样。
@@ -156,7 +221,7 @@ export const L4_OUTLINE_EXPAND_TEMPLATE_V1 = `任务：把作品《{{workTitle}}
 {{referenceExcerpts}}
 
 输出要求：
-- 只输出 JSON：{"payload":{...},"chapters":[...],"warnings":["..."]}，不写解释或 Markdown 围栏。
+- 只输出 JSON：{"payload":{},"chapters":[],"warnings":[]}，不写解释或 Markdown 围栏。
 - 全部字段一律用简体中文书写（本项目只做中文写作）：书名、章名、卷名、事件、信息增量、钩子、章功能都不得写成英文，专有名词没有中文通行写法时用中文表述。
 - 若 targetLevel 为 L1：payload 必须含 volumes（数组，每卷含 no/title/coreEvent/chapterFrom/chapterTo/goal）；chapters 输出 []。
 - 若 targetLevel 为 L2：chapters 输出 {{chapterCount}} 章，每章含 chapterNo/title/events/infoGain/hook/function/wordTarget；wordTarget 固定填 4000（本项目单章统一 4000 字）；payload 输出 {}。
@@ -368,6 +433,22 @@ export const BUILT_IN_L4_TASK_TEMPLATES: Readonly<Record<L4TaskKind, L4TaskTempl
     taskKind: 'fusion_plan',
     versionId: 'builtin-l4-fusion-plan-v1',
     content: L4_FUSION_PLAN_TEMPLATE_V1,
+    cacheable: false,
+    jsonSchemaBound: false,
+  },
+  // D9：修订指令进版本库（此前是 revise.ts 的硬编码常量，改它等于发版）
+  style_revision: {
+    taskKind: 'style_revision',
+    versionId: 'builtin-l4-style-revision-v1',
+    content: L4_STYLE_REVISION_TEMPLATE,
+    cacheable: false,
+    jsonSchemaBound: false,
+  },
+  // C1：拍点规划（精修档）；纯文本 JSON 输出，由调用方解析为 beat 数组
+  chapter_beat: {
+    taskKind: 'chapter_beat',
+    versionId: 'builtin-l4-chapter-beat-v1',
+    content: L4_CHAPTER_BEAT_TEMPLATE,
     cacheable: false,
     jsonSchemaBound: false,
   },

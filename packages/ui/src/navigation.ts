@@ -53,6 +53,7 @@ export function titleFor(route: AppRoute): string {
   if (route.page === 'works' && route.segments[1] === 'workspace') return '工作台';
   if (route.page === 'works' && route.segments[1] === 'read') return '通读';
   if (route.page === 'works' && route.segments[1] === 'extend') return '续写与仿写';
+  if (route.page === 'works' && route.segments[1] === 'blind-review') return '盲评';
   if (route.page === 'import') return '导入旧稿';
   if (route.page === 'components' && route.segments[0] !== undefined) {
     const name = COMPONENT_NAMES.find((item) => componentSlug(item) === route.segments[0]);

@@ -13,11 +13,14 @@
 import { isLocalBaseUrl, resolveChatTimeoutMs } from '@novel/shared-types';
 import type { ModelConfigRecord } from '@novel/storage';
 import { ModelGatewayError } from './errors';
+import { withLocalCallLease } from './lease-hook';
 import { createOpenAiCompatibleGateway } from './openai-compatible';
 import type { ChatGateway } from './types';
 
 export interface FromConfigOptions {
   readonly timeoutMs?: number;
+  /** 资源租约的场景名（诊断用，例如「单章生成」「档案抽取」）。 */
+  readonly scene?: string;
   /** 注入 fetch（测试固定用 ScriptedFetch，生产走 seam 默认）。 */
   readonly fetchStub?: Parameters<typeof createOpenAiCompatibleGateway>[0]['fetchStub'];
 }
@@ -54,7 +57,7 @@ export function createGatewayFromConfig(
     );
   }
 
-  return createOpenAiCompatibleGateway({
+  const inner = createOpenAiCompatibleGateway({
     baseUrl: config.baseUrl,
     apiKey,
     model: config.modelName,
@@ -64,4 +67,14 @@ export function createGatewayFromConfig(
     timeoutMs: resolveGatewayTimeoutMs(config, options.timeoutMs),
     ...(options.fetchStub === undefined ? {} : { fetchStub: options.fetchStub }),
   });
+  // S-02：本机端点每次调用都过一次资源租约（云端端点由钩子自行放行）。
+  // 租约持有期 = 单次模型调用，而不是整个任务；流中断/异常同样在 finally 释放。
+  const baseUrl = config.baseUrl;
+  return {
+    ...inner,
+    streamChat: (request, onToken) =>
+      withLocalCallLease(baseUrl, options.scene ?? '本地模型调用', config.modelName, () =>
+        inner.streamChat(request, onToken),
+      ),
+  };
 }

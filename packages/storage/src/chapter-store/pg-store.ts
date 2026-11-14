@@ -8,6 +8,7 @@
 'use strict';
 
 import { computeDiffStats, originForRatio } from '@novel/core-domain';
+import { isNumberRecord, isPlainObject, isStringRecord, parseJsonColumn } from '../lib/json-column';
 import type { Pool, PoolClient } from 'pg';
 import {
   ActiveConflictError,
@@ -478,7 +479,8 @@ const toAuditRun = (row: AuditRunRow): AuditRunRecord => ({
 });
 
 interface TaskRow extends Record<string, unknown> {
-  payload_json?: Record<string, unknown> | null;
+  // jsonb 列统一走 parseJsonColumn 守卫（P1-D）：类型标 unknown，形状不符回落 null
+  payload_json?: unknown;
   id: string;
   work_id: string;
   /** `listTasks` 联查的作品标题；其它查询不带这一列。 */
@@ -491,7 +493,7 @@ interface TaskRow extends Record<string, unknown> {
   current_unit: string | null;
   row_version: number;
   error_code: string | null;
-  error_message_json: Record<string, unknown> | null;
+  error_message_json: unknown;
   heartbeat_at: Date | null;
   started_at: Date | null;
   paused_at: Date | null;
@@ -501,7 +503,7 @@ interface TaskRow extends Record<string, unknown> {
 }
 
 const TASK_COLUMNS =
-  'id, work_id, type, status, autonomy_mode, done_units, total_units, current_unit, payload_json, row_version, error_code, error_message_json, heartbeat_at, started_at, paused_at, finished_at, created_at, updated_at';
+  'id, work_id, type, status, autonomy_mode, done_units, total_units, current_unit, payload_json, row_version, error_code, error_message_json, heartbeat_at, started_at, paused_at, finished_at, created_at, updated_at, requeue_count';
 
 const toTask = (row: TaskRow): TaskSummaryRecord => ({
   id: row.id,
@@ -514,20 +516,30 @@ const toTask = (row: TaskRow): TaskSummaryRecord => ({
   doneUnits: row.done_units,
   totalUnits: row.total_units,
   currentUnit: row.current_unit,
-  payload: row.payload_json ?? null,
+  payload: parseJsonColumn(row.payload_json, {
+    label: 'tasks.payload_json',
+    guard: isPlainObject,
+    fallback: null,
+  }),
   rowVersion: row.row_version,
   errorCode: row.error_code,
-  errorMessageJson: row.error_message_json,
+  errorMessageJson: parseJsonColumn(row.error_message_json, {
+    label: 'tasks.error_message_json',
+    guard: isPlainObject,
+    fallback: null,
+  }),
   heartbeatAt: row.heartbeat_at,
   startedAt: row.started_at,
   pausedAt: row.paused_at,
   finishedAt: row.finished_at,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
+  requeueCount: (row as TaskRow & { requeue_count?: number }).requeue_count ?? 0,
 });
 
 interface GenerationRow extends Record<string, unknown> {
-  prompt_versions_json?: Record<string, unknown> | null;
+  // jsonb 列统一走 parseJsonColumn 守卫（P1-D）：类型标 unknown，形状不符回落 null
+  prompt_versions_json?: unknown;
   id: string;
   work_id: string;
   chapter_id: string | null;
@@ -541,12 +553,14 @@ interface GenerationRow extends Record<string, unknown> {
   cache_prefix_hash: string | null;
   /** S2-AI-06；部分查询不带此列（列表接口为 undefined → 归一成 null）。 */
   constraint_bundle_hash?: string | null;
-  context_manifest_json: Record<string, unknown> | null;
+  context_manifest_json: unknown;
   tokens_in: number;
   tokens_out: number;
   cost_micro: string;
   duration_ms: number | null;
   ttft_ms: number | null;
+  /** S-13；部分查询不带此列（undefined → 归一成 null）。 */
+  stage_timings_json?: unknown;
   error_code: string | null;
   created_at: Date;
   updated_at: Date;
@@ -565,13 +579,26 @@ const toGeneration = (row: GenerationRow): Omit<GenerationDetailRecord, 'usage' 
   promptBundleHash: row.prompt_bundle_hash,
   cachePrefixHash: row.cache_prefix_hash,
   constraintBundleHash: row.constraint_bundle_hash ?? null,
-  contextManifest: row.context_manifest_json,
-  promptVersions: row.prompt_versions_json ?? null,
+  contextManifest: parseJsonColumn(row.context_manifest_json, {
+    label: 'generations.context_manifest_json',
+    guard: isPlainObject,
+    fallback: null,
+  }),
+  promptVersions: parseJsonColumn(row.prompt_versions_json, {
+    label: 'generations.prompt_versions_json',
+    guard: isStringRecord,
+    fallback: null,
+  }),
   tokensIn: row.tokens_in,
   tokensOut: row.tokens_out,
   costMicro: row.cost_micro,
   durationMs: row.duration_ms,
   ttftMs: row.ttft_ms,
+  stageTimings: parseJsonColumn(row.stage_timings_json, {
+    label: 'generations.stage_timings_json',
+    guard: isNumberRecord,
+    fallback: null,
+  }),
   errorCode: row.error_code,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
@@ -1208,6 +1235,30 @@ export function createChapterStore(pool: Pool): ChapterStore {
       return row === undefined ? null : toStyleReport(row);
     },
 
+    async listRecentWorkStyleReports(workId, input) {
+      const result = await pool.query<StyleReportRow>(
+        `SELECT * FROM (
+           SELECT DISTINCT ON (sr.chapter_id) sr.*
+             FROM style_reports sr
+             JOIN chapters c ON c.id = sr.chapter_id
+            WHERE c.work_id = $1
+              AND c.deleted_at IS NULL
+              AND sr.chapter_id <> $2::uuid
+              AND ($3::int IS NULL OR c.chapter_no < $3::int)
+            ORDER BY sr.chapter_id, sr.created_at DESC
+         ) latest
+         ORDER BY latest.chapter_no DESC
+         LIMIT $4`,
+        [
+          workId,
+          input.excludeChapterId,
+          input.beforeChapterNo ?? null,
+          Math.min(Math.max(input.limit, 1), 50),
+        ],
+      );
+      return result.rows.map(toStyleReport);
+    },
+
     async saveStyleFindings(inputs) {
       if (inputs.length === 0) return 0;
       const params: unknown[] = [];
@@ -1340,6 +1391,44 @@ export function createChapterStore(pool: Pool): ChapterStore {
         [workId, detectorVersion],
       );
       return result.rows.map((row) => row.issue_key);
+    },
+
+    async listStyleBaselineSamples(workId, input = {}) {
+      const maxChapters = Math.max(1, Math.trunc(input.maxChapters ?? 600));
+      const minBodyChars = Math.max(0, Math.trunc(input.minBodyChars ?? 200));
+      const result = await pool.query<{
+        chapter_no: number;
+        version_id: string;
+        body: string;
+        origin: 'ai' | 'human' | 'mixed' | 'import';
+        ratio: string | null;
+      }>(
+        // 每章只取最新一版：旧版本是历史稿，混进来会稀释「作者现在的笔法」
+        `SELECT c.chapter_no, v.id AS version_id, v.body, v.origin,
+                v.human_edit_ratio::text AS ratio
+           FROM chapters c
+           JOIN LATERAL (
+             SELECT id, body, origin, human_edit_ratio
+               FROM chapter_versions
+              WHERE chapter_id = c.id
+              ORDER BY version_no DESC
+              LIMIT 1
+           ) v ON true
+          WHERE c.work_id = $1 AND c.deleted_at IS NULL
+            AND (v.origin IN ('human','import')
+                 OR (v.origin = 'mixed' AND v.human_edit_ratio >= 0.3))
+            AND length(v.body) >= $2
+          ORDER BY c.chapter_no
+          LIMIT $3`,
+        [workId, minBodyChars, maxChapters],
+      );
+      return result.rows.map((row) => ({
+        chapterNo: row.chapter_no,
+        versionId: row.version_id,
+        body: row.body,
+        origin: row.origin,
+        humanEditRatio: row.ratio === null ? null : Number(row.ratio),
+      }));
     },
 
     async getStyleFindingTrend(workId, detectorVersion) {
@@ -2518,8 +2607,14 @@ export function createChapterStore(pool: Pool): ChapterStore {
     },
 
     async markGenerationRunning(id) {
+      // S-13：入队→开跑的等待在这里落一次，运行期就不用再猜（批量连写时这段能到几十秒）。
       await pool.query(
-        `UPDATE generations SET status = 'running', updated_at = now()
+        `UPDATE generations
+            SET status = 'running',
+                stage_timings_json = COALESCE(stage_timings_json, '{}'::jsonb) || jsonb_build_object(
+                  'queueMs', GREATEST(0, (EXTRACT(EPOCH FROM (now() - created_at)) * 1000))::int
+                ),
+                updated_at = now()
           WHERE id = $1 AND status IN ('queued', 'running')`,
         [id],
       );
@@ -2552,9 +2647,18 @@ export function createChapterStore(pool: Pool): ChapterStore {
                 tokens_in = (SELECT COALESCE(SUM(tokens_in), 0)::int FROM usage_ledger WHERE generation_id = $1),
                 tokens_out = (SELECT COALESCE(SUM(tokens_out), 0)::int FROM usage_ledger WHERE generation_id = $1),
                 cost_micro = (SELECT COALESCE(SUM(cost_micro), 0) FROM usage_ledger WHERE generation_id = $1),
+                stage_timings_json = COALESCE(stage_timings_json, '{}'::jsonb)
+                                     || COALESCE($4::jsonb, '{}'::jsonb),
                 updated_at = now()
           WHERE id = $1`,
-        [id, input.durationMs, input.ttftMs],
+        [
+          id,
+          input.durationMs,
+          input.ttftMs,
+          input.stageTimings === undefined || input.stageTimings === null
+            ? null
+            : JSON.stringify(input.stageTimings),
+        ],
       );
     },
 
@@ -2589,7 +2693,7 @@ export function createChapterStore(pool: Pool): ChapterStore {
                 prompt_bundle_hash, cache_prefix_hash, constraint_bundle_hash, context_manifest_json,
                 prompt_versions_json,
                 tokens_in, tokens_out, cost_micro::text AS cost_micro, duration_ms, ttft_ms,
-                error_code, created_at, updated_at
+                stage_timings_json, error_code, created_at, updated_at
            FROM generations WHERE id = $1`,
         [id],
       );
@@ -2646,7 +2750,7 @@ export function createChapterStore(pool: Pool): ChapterStore {
                 prompt_bundle_hash, cache_prefix_hash, constraint_bundle_hash, context_manifest_json,
                 prompt_versions_json,
                 tokens_in, tokens_out, cost_micro::text AS cost_micro, duration_ms, ttft_ms,
-                error_code, created_at, updated_at
+                stage_timings_json, error_code, created_at, updated_at
            FROM generations
           WHERE chapter_id = $1 AND kind = 'chapter'
           ORDER BY created_at DESC
@@ -2736,12 +2840,15 @@ export function createChapterStore(pool: Pool): ChapterStore {
             return { task: toTask(task) };
           }
           const updated = await client.query<TaskRow>(
+            // S-01：resume = 重新入队（queued），由执行器领取；直接置 running 没有执行体会被对账暂停。
             `WITH resumed AS (
                UPDATE tasks
-                  SET status = 'running', pause_requested = false, paused_at = NULL,
-                      error_code = NULL, error_message_json = NULL, heartbeat_at = now(),
+                  SET status = 'queued', pause_requested = false, paused_at = NULL,
+                      error_code = NULL, error_message_json = NULL, heartbeat_at = NULL,
+                      runner_id = NULL, lease_until = NULL,
+                      requeue_count = requeue_count + 1,
                       row_version = row_version + 1, updated_at = now()
-                WHERE id = $1 AND status IN ('paused', 'failed')
+                WHERE id = $1 AND status IN ('paused', 'failed', 'queued')
                 RETURNING ${TASK_COLUMNS}
              ), reset_steps AS (
                UPDATE task_steps SET status = 'pending', attempt = 0, checkpoint_json = NULL,

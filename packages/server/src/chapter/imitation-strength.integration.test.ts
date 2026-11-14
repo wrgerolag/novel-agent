@@ -30,7 +30,7 @@ import { loadConfig } from '../config';
 import { createLogger } from '../logger';
 
 const logger = createLogger('imitation-strength-it', 'error');
-const WRITER_TEXT = '灯芯爆了一声，她把信折回原处。'.repeat(40);
+const WRITER_TEXT = '灯芯爆了一声，她把信折回原处。'.repeat(270);
 
 /** 档案里放 6 段样本：轻(2)/中(3)/重(5) 都能观察截断，且第 6 段永不该出现。 */
 const SAMPLES = Array.from({ length: 6 }, (_, index) => `样本${String(index + 1)}：河风掀开半页稿纸。`);

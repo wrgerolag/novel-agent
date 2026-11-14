@@ -15,6 +15,8 @@ import { createHash } from 'node:crypto';
 
 import { z } from 'zod';
 
+import { parseJsonPayload } from '../util/json-payload';
+
 export const CONSTRAINT_BUNDLE_VERSION = 1 as const;
 export const DEFAULT_MAX_BUNDLE_TOKENS = 3_000;
 
@@ -117,32 +119,16 @@ export function constraintBundleTokens(bundle: ConstraintBundle): number {
   return Math.max(1, Math.ceil(canonicalJson(bundle).length / 1.7));
 }
 
-/** 宽松取 JSON：去 markdown 围栏、取首个平衡的 `{...}`。 */
+/** 宽松取 JSON：去围栏、取首个平衡对象（P1-3 统一实现，语义不变，错误码映射到本模块）。 */
 export function extractJsonObject(text: string): unknown {
-  let body = text.trim();
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/iu.exec(body);
-  if (fenced !== null && fenced[1] !== undefined) body = fenced[1].trim();
-  const start = body.indexOf('{');
-  if (start === -1) throw new ConstraintBundleError('E_CONSTRAINT_INVALID', '输出中没有 JSON 对象');
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let index = start; index < body.length; index += 1) {
-    const char = body[index]!;
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (char === '\\') escaped = true;
-      else if (char === '"') inString = false;
-      continue;
-    }
-    if (char === '"') inString = true;
-    else if (char === '{') depth += 1;
-    else if (char === '}') {
-      depth -= 1;
-      if (depth === 0) return JSON.parse(body.slice(start, index + 1)) as unknown;
-    }
+  try {
+    return parseJsonPayload(text, { expect: 'object' });
+  } catch (error) {
+    throw new ConstraintBundleError(
+      'E_CONSTRAINT_INVALID',
+      error instanceof Error ? error.message : '输出中没有 JSON 对象',
+    );
   }
-  throw new ConstraintBundleError('E_CONSTRAINT_INVALID', 'JSON 对象不完整（括号未闭合）');
 }
 
 function allEvidenceChapters(bundle: ConstraintBundle): readonly number[] {

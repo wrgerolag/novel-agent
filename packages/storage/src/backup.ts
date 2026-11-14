@@ -271,3 +271,109 @@ export async function restoreDump(options: RestoreOptions): Promise<{ database: 
   }
   return { database, terminated };
 }
+
+/**
+ * ── 恢复演练（S-11）────────────────────────────────────────────────────
+ *
+ * 演练的要求是「在不触碰正式库的前提下给出可用/不可用结论」。做法：把备份恢复到一个
+ * 一次性的 `novel_agent_drill_*` 库，跑核心断言，然后删掉这个库。
+ *
+ * 三个函数都只做一件小事，编排（建库 → 恢复 → 校验 → 删库）留在 server 的备份运行时里：
+ * 这样「什么时候演练、失败怎么提示」是产品决定，而「怎么开库、怎么删库」是 DB 细节。
+ */
+
+/** 演练库名（时间戳后缀，便于残留时人工识别）。 */
+export function drillDatabaseName(now: Date = new Date()): string {
+  const stamp = now.toISOString().replace(/[-:TZ.]/gu, '').slice(0, 14);
+  return `novel_agent_drill_${stamp}`;
+}
+
+/** 把 `databaseUrl` 的库名换成 `name`（其余参数原样保留，包括 host/port/口令）。 */
+export function withDatabaseName(databaseUrl: string, name: string): string {
+  assertBackupableDatabase(`${databaseUrl}`.replace(/\/[^/?]+(\?|$)/u, `/${name}$1`));
+  const parsed = new URL(databaseUrl);
+  parsed.pathname = `/${name}`;
+  return parsed.toString();
+}
+
+/** 建一个空库（从 `databaseUrl` 所在的实例上建，不能在事务里执行）。 */
+export async function createDatabaseFrom(databaseUrl: string, name: string): Promise<void> {
+  assertBackupableDatabase(withDatabaseName(databaseUrl, name));
+  const client = new Client({ connectionString: databaseUrl });
+  await client.connect();
+  try {
+    // 库名来自我们自己生成的时间戳，仍按标识符转义，避免拼串
+    await client.query(`CREATE DATABASE "${name.replace(/"/gu, '""')}"`);
+  } finally {
+    await client.end().catch(() => undefined);
+  }
+}
+
+/** 删演练库（先踢连接，库不存在也算成功）。 */
+export async function dropDatabaseFrom(databaseUrl: string, name: string): Promise<void> {
+  assertBackupableDatabase(withDatabaseName(databaseUrl, name));
+  const drillUrl = withDatabaseName(databaseUrl, name);
+  await terminateDatabaseConnections(drillUrl).catch(() => 0);
+  const client = new Client({ connectionString: databaseUrl });
+  await client.connect();
+  try {
+    await client.query(`DROP DATABASE IF EXISTS "${name.replace(/"/gu, '""')}"`);
+  } finally {
+    await client.end().catch(() => undefined);
+  }
+}
+
+export interface DrillInspection {
+  /** public 下 BASE TABLE 的数量。 */
+  readonly tables: number;
+  /** 期望值与实际值是否一致。 */
+  readonly tableCountMatches: boolean;
+  /** 缺失的核心表（空数组 = 都在）。 */
+  readonly missingTables: readonly string[];
+  /** 抽样读到的工作数（能查到数就说明数据真的进来了，不只是 schema 在）。 */
+  readonly works: number;
+  readonly chapters: number;
+}
+
+/**
+ * 检查演练库：表数、核心表、以及两张主表能不能读出数。
+ *
+ * 只读，不写。核心表清单由调用方给（storage 不替产品决定「什么算核心」）。
+ */
+export async function inspectDrillDatabase(input: {
+  readonly drillUrl: string;
+  readonly expectedTables: number;
+  readonly requiredTables: readonly string[];
+}): Promise<DrillInspection> {
+  assertBackupableDatabase(input.drillUrl);
+  const client = new Client({ connectionString: input.drillUrl });
+  await client.connect();
+  try {
+    const tables = await client.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`,
+    );
+    const present = await client.query<{ table_name: string }>(
+      `SELECT table_name FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`,
+    );
+    const names = new Set(present.rows.map((row) => row.table_name));
+    const missingTables = input.requiredTables.filter((table) => !names.has(table));
+    const countOf = async (table: string): Promise<number> => {
+      // 表可能不存在（missingTables 已经报过），这里只做抽样，失败按 0
+      if (!names.has(table)) return 0;
+      const result = await client.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${table}`);
+      return result.rows[0]?.n ?? 0;
+    };
+    const actual = tables.rows[0]?.n ?? 0;
+    return {
+      tables: actual,
+      tableCountMatches: actual === input.expectedTables,
+      missingTables,
+      works: await countOf('works'),
+      chapters: await countOf('chapters'),
+    };
+  } finally {
+    await client.end().catch(() => undefined);
+  }
+}

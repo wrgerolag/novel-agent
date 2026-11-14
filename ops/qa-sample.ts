@@ -51,6 +51,7 @@ function csv(rows: readonly (readonly (string | number | null)[])[]): string {
 interface WorkRow {
   id: string;
   title: string;
+  active: boolean;
 }
 
 interface ChapterRow {
@@ -123,12 +124,18 @@ async function main(): Promise<void> {
 
   try {
     const wanted = argOf(argv, 'work');
+    /**
+     * 显式给 uuid 时允许抽「历史软删作品」：质量抽查测的是已经生成的正文与档案，
+     * 作品是否在架不影响文本质量；不指定时仍只列在架作品，保持原来的默认语义。
+     * 走标题匹配时不放宽——同名历史版本很多，按标题选会挑错。
+     */
+    const explicitId = wanted !== null && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(wanted);
     const works = await pool.query<WorkRow>(
-      `SELECT id, title FROM works
-        WHERE deleted_at IS NULL
+      `SELECT id, title, deleted_at IS NULL AS active FROM works
+        WHERE (deleted_at IS NULL OR $2::boolean)
           AND ($1::text IS NULL OR id::text = $1 OR title = $1)
         ORDER BY created_at`,
-      [wanted],
+      [wanted, explicitId],
     );
     const work = works.rows[0];
     if (work === undefined) throw new Error(`找不到作品（--work=${wanted ?? '（未指定）'}）`);
@@ -276,7 +283,7 @@ async function main(): Promise<void> {
 
     const plan = `# QA-04/05/06 抽样清单 · 《${work.title}》
 
-> 生成于 ${new Date().toISOString()}｜作品 \`${work.id}\`｜目标库 \`${target}\`
+> 生成于 ${new Date().toISOString()}｜作品 \`${work.id}\`｜目标库 \`${target}\`｜${work.active ? '在架作品' : '历史软删作品（离线抽样用，不参与在架业务）'}
 > 口径见 \`docs/S2-QA-04-06-执行工具-v1.md\`；判定规则见 \`docs/S2-QA-02-测量计划-v1.md\`
 > **本清单只列抽样与缺口，不含任何结论**；未填写的工作表在报告里只会是 \`observe\`。
 

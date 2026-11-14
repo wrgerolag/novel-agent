@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto';
 
 import type { ChatGateway, ChatMessage, ChatRequest } from '../gateway/types';
+import { resolveTaskPrompt } from '../prompts/task-prompt';
 import { shouldCallMemory } from './frequency';
 import {
   CONSTRAINT_BUNDLE_VERSION,
@@ -89,7 +90,8 @@ export interface MemoryStageResult {
   readonly orphanFileIds: readonly string[];
 }
 
-const MEMORY_SYSTEM_PROMPT = [
+/** 记忆官 system 提示词的内置兜底（模板库缺失时用它；与迁移 0070 的播种内容逐字一致）。 */
+export const MEMORY_SYSTEM_PROMPT = [
   '你是长篇小说的记忆官。阅读提供的全书文件与本地摘要，为本章输出一份**交接约束包**，供主笔写作时遵守。',
   '只输出一个 JSON 对象，不要 markdown 围栏、不要解释。结构：',
   '{"schemaVersion":1,"chapterNo":N,"mustKeep":[{"kind":"character|world|timeline|relation","subject":"","fact":"","evidence":{"chapterNo":N,"quote":"原文短句"}}],',
@@ -116,9 +118,9 @@ function buildUserPrompt(input: MemoryStageInput): string {
   ].join('\n');
 }
 
-function requestOf(input: MemoryStageInput, fileId: string | null): ChatRequest {
+function requestOf(input: MemoryStageInput, fileId: string | null, systemContent: string): ChatRequest {
   const messages: ChatMessage[] = [
-    { role: 'system', content: MEMORY_SYSTEM_PROMPT },
+    { role: 'system', content: systemContent },
     { role: 'user', content: buildUserPrompt(input) },
   ];
   return {
@@ -254,12 +256,14 @@ export async function runMemoryStage(input: MemoryStageInput): Promise<MemorySta
 
   const file = ensured.file;
   const fileId = file === null ? null : file.fileId;
+  // P1-5：先取库里的当前版本（可回滚/可 A/B），库缺失才用模块内常量。
+  const memorySystem = (await resolveTaskPrompt('T.memory_extract', MEMORY_SYSTEM_PROMPT)).content;
   let tokensIn = 0;
   let tokensOut = 0;
   let text = '';
   let jsonRetried = false;
   try {
-    const first = await input.gateway.streamChat(requestOf(input, fileId));
+    const first = await input.gateway.streamChat(requestOf(input, fileId, memorySystem));
     text = first.text;
     tokensIn += first.usage.tokensIn;
     tokensOut += first.usage.tokensOut;
@@ -292,7 +296,7 @@ export async function runMemoryStage(input: MemoryStageInput): Promise<MemorySta
     try {
       const repair = await input.gateway.streamChat({
         messages: [
-          { role: 'system', content: MEMORY_SYSTEM_PROMPT },
+          { role: 'system', content: memorySystem },
           { role: 'user', content: buildUserPrompt(input) },
           { role: 'assistant', content: text.slice(0, 6_000) },
           {

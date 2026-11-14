@@ -18,6 +18,7 @@ import { promptRoutes } from './routes/prompt.route';
 import { backupRoutes } from './routes/backup.route';
 import { registerUi } from './ui/static';
 import { createOpsRuntime, type OpsRuntime } from './ops/runtime';
+import { installTaskPromptResolver } from './prompts/task-prompt-resolver';
 import type { DoctorRuntime } from './doctor/runtime';
 import type { AuthoringRuntime } from './authoring/runtime';
 import type { ChapterRuntime } from './chapter/runtime';
@@ -88,6 +89,8 @@ export async function createApp(options: AppOptions): Promise<FastifyInstance> {
   });
 
   const ops = options.ops ?? createOpsRuntime(options.config, { logger, pool: options.doctor.pool });
+  // P1-5：任务提示词接版本库（注入一次；pool 为空则保持「回落内置常量」）。
+  installTaskPromptResolver(options.doctor.pool, logger);
 
   await app.register(healthRoutes, {
     doctor: options.doctor,

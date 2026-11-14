@@ -131,6 +131,8 @@ export interface TaskSummaryRecord {
   readonly finishedAt: Date | null;
   readonly createdAt: Date;
   readonly updatedAt: Date;
+  /** 已自动退回队列的次数（S-01）；>0 表示这条任务是「继续」后被重新排队的。 */
+  readonly requeueCount?: number;
 }
 
 export interface TaskStepSummaryRecord {
@@ -169,6 +171,12 @@ export interface GenerationSummaryRecord {
   readonly costMicro: string;
   readonly durationMs: number | null;
   readonly ttftMs: number | null;
+  /**
+   * 阶段耗时（S-13，毫秒）：`queueMs`（入队→开跑，存储层写）+ 运行期补的
+   * `writerMs` / `styleCheckMs` / `reviseMs` / `auditMs` / `totalMs`。
+   * 老记录为 null（迁移前没有这项），界面按「未采集」显示，不要当 0 处理。
+   */
+  readonly stageTimings?: Readonly<Record<string, number>> | null;
   readonly errorCode: string | null;
   readonly createdAt: Date;
   readonly updatedAt: Date;
@@ -645,6 +653,15 @@ export interface StyleReportRecord {
   readonly createdAt: Date;
 }
 
+export interface StyleBaselineSampleRecord {
+  readonly chapterNo: number;
+  readonly versionId: string;
+  readonly body: string;
+  readonly origin: 'ai' | 'human' | 'mixed' | 'import';
+  /** 人改占比（0–1）；origin=ai 时为 0，读不到时为 null。 */
+  readonly humanEditRatio: number | null;
+}
+
 export interface SaveStyleReportInput {
   readonly chapterId: string;
   readonly versionId?: string | null;
@@ -758,6 +775,29 @@ export interface ChapterStore {
   ): Promise<StyleReportRecord | null>;
 
   /**
+   * 章族基线（2026-11-08 反AI味闭环）：按作品取「当前章之前 N 章」各章最新的
+   * 文风报告（每章一条），供新章生成后的文风漂移对比。
+   */
+  listRecentWorkStyleReports(
+    workId: string,
+    input: { excludeChapterId: string; beforeChapterNo: number | null; limit: number },
+  ): Promise<StyleReportRecord[]>;
+
+  /**
+   * 作品自身的文风基线样本（D2）：每章取最新一版正文，只保留「作者写的」。
+   *
+   * 判定口径（与迁移 0060 的注释同源）：
+   * - `origin IN ('human','import')` → 作者手写 / 导入的旧稿；
+   * - `origin='mixed'` 且 `human_edit_ratio >= 0.3` → 作者实质改过的 AI 稿；
+   * - `origin='ai'` **一律不进**：基线一旦吃进模型自己的产出，就会向模型收敛，
+   *   越写越"自己像自己"，这是最隐蔽的失败模式。
+   */
+  listStyleBaselineSamples(
+    workId: string,
+    input?: { readonly maxChapters?: number; readonly minBodyChars?: number },
+  ): Promise<readonly StyleBaselineSampleRecord[]>;
+
+  /**
    * AI 文风风险审查项（S3-AI-03；#63）。
    * 同 `work_id + detector_version + issue_key` 重复写入只刷新内容快照，
    * 人工决定（status / ignore_reason / feedback_label）保持不变。
@@ -835,8 +875,21 @@ export interface ChapterStore {
   }[]>;
   markGenerationRunning(id: string): Promise<void>;
   updateGenerationMeta(id: string, input: UpdateGenerationMetaInput): Promise<void>;
-  /** 回填耗时并**从 usage_ledger 重算** token/成本（入参 usage 仅保留兼容，不参与计算）。 */
-  updateGenerationUsage(id: string, input: { durationMs: number; ttftMs: number | null; usage?: { tokensIn: number; tokensOut: number; costMicro: bigint } }): Promise<void>;
+  /**
+   * 回填耗时并**从 usage_ledger 重算** token/成本（入参 usage 仅保留兼容，不参与计算）。
+   *
+   * `stageTimings`（S-13）与 stage_timings_json **合并**而非覆盖：
+   * queueMs 在 queued→running 时由存储层写好，运行期只补 writer/styleCheck/revise/audit。
+   */
+  updateGenerationUsage(
+    id: string,
+    input: {
+      durationMs: number;
+      ttftMs: number | null;
+      usage?: { tokensIn: number; tokensOut: number; costMicro: bigint };
+      stageTimings?: Readonly<Record<string, number>> | null;
+    },
+  ): Promise<void>;
   finishGeneration(id: string, status: 'completed' | 'failed' | 'aborted', errorCode?: string | null): Promise<void>;
   /** 回写生成结果版本与 stale 原因（PRD FR-09）。 */
   setGenerationResult(id: string, input: { resultVersionId?: string | null; staleReason?: string | null }): Promise<void>;

@@ -20,7 +20,7 @@
 
 import type { ChatGateway, ChatResult } from '@novel/ai-engine';
 import type { ChatSampling } from '@novel/shared-types';
-import { renderTemplate } from '@novel/prompt-kit';
+import { renderDataBlock, renderTemplate, wrapDataVars } from '@novel/prompt-kit';
 import {
   candidateMaxTokens,
   parseOutlineCandidateOutput,
@@ -111,16 +111,25 @@ export function forbidFinaleOf(
   return endNo < total;
 }
 
-/** system 正文 = 模板渲染 + 续写块 + 仿写块 + 范围硬约束块。`strict:false` 的语义是「缺的变量原样留着」。 */
+/**
+ * system 正文 = 模板渲染 + 续写块 + 仿写块 + 范围硬约束块。`strict:false` 的语义是「缺的变量原样留着」。
+ *
+ * P1-4：模板变量里的数据类变量（用户提示词 / 参考书档案 / 片段 / 上级大纲）先套围栏再渲染——
+ * 大纲链是**唯一**把参考资料放进 system 的路径，参考书原句里的祈使句在这里最容易被当规则执行。
+ * `rangeBlock` 不打围栏：它是范围硬约束（规则），不是资料。
+ */
 export function renderOutlineSystem(  templateContent: string,
   vars: Readonly<Record<string, string | number | boolean | null>>,
   context: OutlineContextParts,
 ): string {
+  // 空简报不产出任何字符（连空行都不加）：缺省时追加序列必须与改动前逐字一致。
+  const researchBlock =
+    context.researchBrief === undefined ? '' : renderDataBlock('研究简报', context.researchBrief);
   return (
-    renderTemplate(templateContent, vars, { strict: false }) +
+    renderTemplate(templateContent, wrapDataVars(vars), { strict: false }) +
     context.sequelBlock +
     context.fusionBlock +
-    (context.researchBrief ?? '') +
+    (researchBlock === '' ? '' : `\n\n${researchBlock}`) +
     // 范围硬约束保持在最末尾：它是「本批是全书哪一段」的边界，不能被其他块挤开
     (context.rangeBlock ?? '')
   );
@@ -141,6 +150,15 @@ export interface GenerateOutlineInput {
   readonly minL2Chapters?: number;
   /** L2 分批的章号上界：越界说明模型在提前写下一批（分批生成时由调用方给）。 */
   readonly maxChapterNo?: number;
+  /**
+   * 明确指定本批是否禁止写结局。
+   *
+   * 默认由 `forbidFinaleOf(level, context)` 推：`context.minChapterNo + chapterCount - 1` 是不是全书末章。
+   * 分批改纲（S-05）不能这么推——它把**整段基线**当上下文（`minChapterNo` 仍是全书起点），
+   * 按「起点+章数」算出来的末尾永远是全书末尾，每一批都会被放行写结局。
+   * 所以分批时由调用方按本批的 endNo 直接判定。
+   */
+  readonly forbidFinale?: boolean;
   /** 最多尝试次数（默认 2：一次正常 + 一次重问）。 */
   readonly attempts?: number;
   /**
@@ -168,11 +186,13 @@ export interface GenerateOutlineInput {
  * 全部尝试都失败时抛出最后一次的失败原因（由调用方决定是整批失败还是记进 failures）。
  */
 export async function generateOutline(input: GenerateOutlineInput): Promise<GeneratedOutline> {
-  const maxTokens = candidateMaxTokens(input.level, input.maxTokensCeiling ?? 32_000);
+  const baseTokens = candidateMaxTokens(input.level, input.maxTokensCeiling ?? 32_000);
   const attempts = input.attempts ?? 2;
   let lastFailure = '';
 
   for (let attempt = 0; attempt < attempts; attempt += 1) {
+    // 截断后重试自动加预算（×2，硬顶 24k）：同参数重试必然在同一处截断（2026-11-09）。
+    const maxTokens = attempt === 0 ? baseTokens : Math.min(baseTokens * 2, 24_000);
     try {
       const result: ChatResult = await callModel(
         input.gateway,
@@ -202,7 +222,7 @@ export async function generateOutline(input: GenerateOutlineInput): Promise<Gene
         ...(input.minL2Chapters === undefined ? {} : { minL2Chapters: input.minL2Chapters }),
         minChapterNo: input.context.minChapterNo,
         // 只有「这一批不是全书最后一段」时才禁止结局；最后一批当然要收得干净。
-        forbidFinale: forbidFinaleOf(input.level, input.context),
+        forbidFinale: input.forbidFinale ?? forbidFinaleOf(input.level, input.context),
         lengthTarget: input.context.lengthTarget ?? null,
         ...(input.maxChapterNo === undefined ? {} : { maxChapterNo: input.maxChapterNo }),
       });

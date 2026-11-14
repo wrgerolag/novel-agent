@@ -202,6 +202,18 @@ export function OutlineCandidatesPanel({
       : [];
 
   /**
+   * C5 多样性闸门：服务端生成完候选后会算两两相似度，太像的两案把警告写进 source.diversity。
+   * 只是提示不是阻断——作者仍可以采用其中一份，但至少知道「角度指令没拉开差距」。
+   */
+  const diversityWarnings =
+    batch !== null && typeof batch.source['diversity'] === 'object' && batch.source['diversity'] !== null
+      ? ((batch.source['diversity'] as Record<string, unknown>)['warnings'] as unknown)
+      : null;
+  const diversityList = Array.isArray(diversityWarnings)
+    ? diversityWarnings.filter((item): item is string => typeof item === 'string')
+    : [];
+
+  /**
    * 批次被「新的一轮」重写（taskId 非空且已有候选）时，上一轮的失败提示就该作废——
    * 重试很可能是在任务中心点的，本面板没走 attach，旧红字会一直留着
    * （2026-11-03 实际踩到：明明已生成 3 份还显示「上次生成没有完成」）。
@@ -380,6 +392,13 @@ export function OutlineCandidatesPanel({
           <p role="status" className="muted" data-testid="outline-candidate-partial">
             {`本批成功 ${String(batch?.candidates.length ?? 0)} 份，另有 ${String(partialFailures.length)} 份失败：${partialFailures.join('；')}`}
           </p>
+        ) : null}
+        {diversityList.length > 0 ? (
+          <ul className="muted" data-testid="outline-candidate-diversity" style={{ margin: 0, paddingLeft: 18 }}>
+            {diversityList.map((warning) => (
+              <li key={warning}>{warning}</li>
+            ))}
+          </ul>
         ) : null}
         {error !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p> : null}
         {notice !== '' ? <p role="status" style={{ color: 'var(--green)' }}>{notice}</p> : null}

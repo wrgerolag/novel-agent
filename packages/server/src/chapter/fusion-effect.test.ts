@@ -277,6 +277,49 @@ describe('④ 样本取用顺序', () => {
   });
 });
 
+describe('P1-5 avoid 全 avoid 显式标记（不再静默兜底）', () => {
+  it('全部参与书都被标成 avoid → avoidCollapsed=true，但仍退回完整集合（不剔除）', () => {
+    const effect = computeFusionEffect(
+      {
+        plans: [
+          planOf([
+            { refId: A, refTitle: '甲', role: 'avoid', weight: 10 },
+            { refId: B, refTitle: '乙', role: 'avoid', weight: 10 },
+          ]),
+        ],
+        selectedOrdinal: 1,
+      },
+      [A, B],
+    );
+    expect(effect.avoidCollapsed).toBe(true);
+    expect(effect.referenceRefIds).toEqual([A, B]);
+    expect(effect.avoidedRefIds).toEqual([A, B]);
+  });
+
+  it('只有部分 avoid → avoidCollapsed=false，被标书退出检索集合', () => {
+    const effect = computeFusionEffect(
+      {
+        plans: [
+          planOf([
+            { refId: A, refTitle: '甲', role: 'style', weight: 90 },
+            { refId: C, refTitle: '丙', role: 'avoid', weight: 20 },
+          ]),
+        ],
+        selectedOrdinal: 1,
+      },
+      [A, B, C],
+    );
+    expect(effect.avoidCollapsed).toBe(false);
+    expect(effect.referenceRefIds).toEqual([A, B]);
+    expect(effect.avoidedRefIds).toEqual([C]);
+  });
+
+  it('无方案 → avoidCollapsed=false', () => {
+    const effect = computeFusionEffect(null, [A, B]);
+    expect(effect.avoidCollapsed).toBe(false);
+  });
+});
+
 describe('⑤ 说明文字', () => {
   it('角色按权重降序，空方案给"未启用"', () => {
     expect(describeRoles(null)).toContain('未启用');

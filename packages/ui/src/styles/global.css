@@ -663,3 +663,39 @@ p{color:var(--ink-2)}
 .task-section--settled > summary::after{content:'展开';margin-left:auto;color:var(--ink-4)}
 .task-section--settled[open] > summary::after{content:'收起'}
 .task-section--settled[open] > summary{margin-bottom:2px}
+
+/* 非阻断提示条（S-11：备份过期、演练失败等「该知道但不该拦住你」的事） */
+.notice{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:10px 14px;border:1px solid var(--rule-strong);background:var(--paper-3);
+  color:var(--ink-2);font-size:13px;line-height:1.5;
+}
+.notice-warn{border-color:var(--amber-ink);color:var(--amber-ink)}
+
+/* 盲评对照（S-04）：两栏等高、各自滚动。
+   高度用 min() 而不是 100vh：桌面端顶栏 + 面板标题会把它顶出视口。 */
+.blind-compare{
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;
+  margin:12px 0;
+}
+.blind-compare > article{
+  display:flex;flex-direction:column;gap:6px;min-width:0;
+  border:1px solid var(--rule);background:var(--paper-2);
+}
+.blind-compare > article > header{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:6px 10px;border-bottom:1px solid var(--rule);
+}
+.blind-compare__tag{
+  display:inline-flex;align-items:center;justify-content:center;
+  width:22px;height:22px;border:1px solid var(--rule-strong);
+  font-size:12px;color:var(--ink-2);
+}
+.blind-compare__text{
+  padding:10px 12px;font-size:15px;line-height:1.85;color:var(--ink-1);
+  white-space:pre-wrap;overflow-y:auto;max-height:min(56vh,560px);
+}
+@media (max-width: 900px){
+  .blind-compare{grid-template-columns:minmax(0,1fr)}
+  .blind-compare__text{max-height:34vh}
+}

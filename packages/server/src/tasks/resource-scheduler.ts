@@ -18,6 +18,8 @@
  */
 'use strict';
 
+import { isLocalChatBaseUrl, setLocalCallLeaseHook } from '@novel/ai-engine';
+
 export type ResourceKind = 'local_writer';
 
 export interface ResourceLease {
@@ -154,4 +156,67 @@ export function createResourceScheduler(deps: ResourceSchedulerDeps): ResourceSc
       }
     },
   };
+}
+
+/**
+ * 进程级共享调度器（S-02 的配套修正）。
+ *
+ * 审查发现：章节运行时与 authoring 运行时**各自 new 了一个调度器**，而调度器的状态
+ * （held/queues）是实例内的——「同一刻只放一条进模型」这条承诺在两个实例之间根本不成立：
+ * 一条档案抽取 + 一条单章生成会同时进模型，正是显存被挤掉的场景。
+ *
+ * 现在全局只有一个实例；让位实现（parkEmbedding）由先构造的运行时注册，
+ * 后构造的复用同一实例。测试仍可用 `createResourceScheduler` 造独立实例。
+ */
+let sharedScheduler: ResourceScheduler | null = null;
+let parkProvider: (() => Promise<{ readonly parked: boolean; readonly note: string }>) | null = null;
+
+export function setEmbeddingParkProvider(
+  provider: () => Promise<{ readonly parked: boolean; readonly note: string }>,
+): void {
+  parkProvider = provider;
+}
+
+export function getSharedResourceScheduler(): ResourceScheduler {
+  if (sharedScheduler === null) {
+    sharedScheduler = createResourceScheduler({
+      parkEmbedding: async () => {
+        if (parkProvider === null) return { parked: false, note: '未注册让位实现' };
+        return parkProvider();
+      },
+    });
+  }
+  return sharedScheduler;
+}
+
+/** 测试用：丢弃共享实例。 */
+export function resetSharedResourceScheduler(): void {
+  sharedScheduler?.dispose();
+  sharedScheduler = null;
+  parkProvider = null;
+}
+
+/**
+ * 把 `local_writer` 租约挂到模型网关的调用钩子上（S-02）。
+ *
+ * 为什么放在这里而不是各运行时里：租约要覆盖**每一次**本地模型调用（档案抽取、大纲候选、
+ * 单章生成、修订、巡检…），而构造网关的地方有十几处。逐个传调度器既漏又吵，所以在
+ * 网关的单一注入点上装一次钩子；两个运行时都调本函数（重复安装幂等，后装覆盖前装）。
+ *
+ * 远程模型不排队：`shouldLease` 只对回环/内网 baseUrl 返回 true，云端 BYOK 直接放行。
+ */
+export function installLocalWriterLeaseHook(): void {
+  setLocalCallLeaseHook({
+    shouldLease: isLocalChatBaseUrl,
+    withLease: async (meta, run) => {
+      const lease = await getSharedResourceScheduler().acquire('local_writer', {
+        scene: meta.scene,
+      });
+      try {
+        return await run();
+      } finally {
+        lease.release();
+      }
+    },
+  });
 }

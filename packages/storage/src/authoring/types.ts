@@ -85,7 +85,109 @@ export interface WorkSettingsRecord {
   readonly fusionPlanId: string | null;
   /** 大纲查资料辅助开关（FR-24）；默认 false，一期不做全局默认。 */
   readonly researchEnabled: boolean;
+  /** 风格预设 id（prompt-kit STYLE_PRESETS；fanqie/literary/suspense/gufeng/humor）；null = 不使用。 */
+  readonly stylePreset: string | null;
+  /**
+   * C1 两段式生成档位：`direct` = 单次直出（默认）；`refined` = 先规划拍点再写正文
+   * （+1 次轻量调用，规划失败自动降级直出）。
+   */
+  readonly beatMode: 'direct' | 'refined';
+  /**
+   * 实验开关（S-12）：键与取值都由服务端白名单固定（`authoring/experiments.ts`），
+   * 只有登记过的开关能打开。空对象 = 全按默认。
+   */
+  readonly experiments: Readonly<Record<string, string>>;
+  /**
+   * 作品自身的人类文风分位（D2；派生缓存，可由 rebuild 接口重建）。
+   * 没建过为 null——此时 voiceDrift 退化为全局口径。
+   */
+  readonly styleBaseline: WorkStyleBaselineRecord | null;
   readonly updatedAt: Date;
+}
+
+/**
+ * 每作品文风基线（D2）。
+ *
+ * 这是 `work_settings.style_baseline` 的 JSON 形状，结构与
+ * `@novel/ai-engine` 的 `AiStyleWorkBaseline` 一致；storage 不依赖 ai-engine，
+ * 所以这里独立声明一份（字段拼错会在服务端那侧的赋值处被类型检查抓住）。
+ */
+export interface WorkStyleBaselineRecord {
+  readonly version: string;
+  readonly method: string;
+  readonly workId: string;
+  readonly corpusHash: string;
+  readonly sampleCount: number;
+  readonly builtAt: string;
+  readonly featureQuantiles: Readonly<Record<string, readonly number[]>>;
+  /** 建基线时各来源章的分布（human/import/mixed），供界面说明「用了哪些章」。 */
+  readonly sources?: Readonly<Record<string, number>>;
+}
+
+/**
+ * 盲评单次判断（S-04，迁移 0062）。
+ *
+ * `leftLabel` / `rightLabel` 是样本侧的**事实**（ai / human），评分时不下发；
+ * 报告阶段才把它们与 `winner` 对上，算「作者稿被认出来的比例」。
+ * 存下来的理由是：同一条评分隔天重算时口径必须一致，不能靠当时的版本去猜。
+ */
+export interface QaRatingRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly pairId: string;
+  readonly leftRef: string;
+  readonly rightRef: string;
+  readonly winner: 'left' | 'right' | 'tie';
+  readonly confidence: 'low' | 'medium' | 'high';
+  readonly raterId: string;
+  readonly durationMs: number;
+  readonly leftLabel: string | null;
+  readonly rightLabel: string | null;
+  readonly leftScore: number | null;
+  readonly rightScore: number | null;
+  readonly createdAt: Date;
+}
+
+export interface SaveQaRatingInput {
+  readonly workId: string;
+  readonly pairId: string;
+  readonly leftRef: string;
+  readonly rightRef: string;
+  readonly winner: 'left' | 'right' | 'tie';
+  readonly confidence?: 'low' | 'medium' | 'high';
+  readonly raterId?: string;
+  readonly durationMs?: number;
+  readonly leftLabel?: string | null;
+  readonly rightLabel?: string | null;
+  readonly leftScore?: number | null;
+  readonly rightScore?: number | null;
+}
+
+/**
+ * D3 个人词表条目：从「AI 稿 → 作者合并稿」diff 回炼的短语候选 + 作者裁决。
+ * `proposed`（未确认）在检测侧只记 hint 不计 gate；`confirmed` 才参与门禁；
+ * `dismissed` 保留在表里（回炼任务不会再把它重新提出来烦作者）。
+ */
+export interface PersonalLexiconRecord {
+  readonly id: string;
+  readonly workId: string;
+  readonly phrase: string;
+  readonly tier: 'zero' | 'density' | 'exempt';
+  readonly status: 'proposed' | 'confirmed' | 'dismissed';
+  readonly deletedCount: number;
+  readonly keptCount: number;
+  readonly samples: readonly { readonly chapterNo: number | null; readonly excerpt: string }[];
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+export interface UpsertPersonalLexiconInput {
+  readonly workId: string;
+  readonly phrase: string;
+  readonly tier: 'zero' | 'density' | 'exempt';
+  readonly deletedCount: number;
+  readonly keptCount: number;
+  readonly samples?: readonly { readonly chapterNo: number | null; readonly excerpt: string }[];
 }
 
 export interface ListWorksInput {
@@ -110,6 +212,9 @@ export interface WorkListRecord {
   readonly wordCount: number;
   readonly chapterCount: number;
   readonly rowVersion: number;
+  /** 作品库列表直接可见的创作口径（FR：作者不用逐个进设置页确认每本书的文风/档位）。 */
+  readonly stylePreset: string | null;
+  readonly beatMode: 'direct' | 'refined';
   readonly createdAt: Date;
   readonly updatedAt: Date;
 }
@@ -132,6 +237,18 @@ export interface UpdateWorkSettingsPatch {
   readonly fusionPlanId?: string | null;
   /** 大纲查资料开关（FR-24）；不传不动。 */
   readonly researchEnabled?: boolean;
+  /**
+   * 风格预设 id；传 `null` 清掉，不传不动（与 fusionPlanId 同款守卫口径）。
+   * id 必须在 prompt-kit `STYLE_PRESETS` 内，校验在 authoring 层。
+   */
+  readonly stylePreset?: string | null;
+  /** C1 两段式生成档位；不传不动。 */
+  readonly beatMode?: 'direct' | 'refined';
+  /**
+   * 实验开关（S-12）：只接受白名单内的键与取值；**整体替换**而非合并，
+   * 免得关一个开关要先读一遍再回写（那正是「开关漂移」的来源）。
+   */
+  readonly experiments?: Readonly<Record<string, string>>;
 }
 
 export interface RefListRecord {
@@ -378,6 +495,12 @@ export interface ExtractionStepRecord {
   readonly tokensOut: number;
   readonly durationMs: number | null;
   readonly errorCode: string | null;
+  /**
+   * C6 增量抽取：本章抽取时的正文哈希与版本 id（0067；旧收据为 null）。
+   * 增量轮次用它判「这一章和上次抽过的一样」——哈希相同就复用旧档案，不再调模型。
+   */
+  readonly contentHash: string | null;
+  readonly versionId: string | null;
 }
 
 /** 实体提案（A-08 最小版）：审批后才写入设定圣经。 */
@@ -414,6 +537,10 @@ export interface RecordExtractionStepInput {
   readonly tokensOut?: number;
   readonly durationMs?: number | null;
   readonly errorCode?: string | null;
+  /** C6：本章正文哈希（增量判重用）；不传为 null。 */
+  readonly contentHash?: string | null;
+  /** C6：本章抽取时对应的版本 id；不传为 null。 */
+  readonly versionId?: string | null;
 }
 
 export interface CreateEntityProposalsInput {
@@ -437,6 +564,12 @@ export interface BibleCharacterRecord {
   readonly firstChapterNo: number | null;
   readonly status: 'active' | 'dead';
   readonly notes: string | null;
+  /**
+   * 角色声音指纹（D4，迁移 0058）：由正文台词统计出来的派生数据。
+   * 结构见 `ai-engine/style/voice.ts` 的 `CharacterVoice`；台词样本不足时为空。
+   * 存储层不校验内容（加字段不该要迁移），只保证「与人物一起被复制、不被 PATCH 覆盖」。
+   */
+  readonly voice: Readonly<Record<string, unknown>> | null;
 }
 
 export interface BibleWorldRecord {
@@ -490,6 +623,17 @@ export interface BibleRecord {
 }
 
 export type BibleEntity = 'characters' | 'world' | 'timeline' | 'foreshadows';
+
+/**
+ * 圣经版本复制后的「旧 id → 新 id」映射（S-07）。
+ *
+ * 为什么需要：`story_bible` 的写操作不是原地更新，而是复制出一整本新版本——
+ * 四张子表每一行都拿到新 uuid。界面手里那份 id 在 PATCH 的一瞬间全部过期，
+ * 连续改两个字段就会 409。以前只能回一句「请重新加载」，现在调用方拿这张表原地换掉即可。
+ *
+ * 四个键恒存在（没有该实体时为空对象），便于前端无条件遍历。
+ */
+export type BibleIdMap = Readonly<Record<BibleEntity, Readonly<Record<string, string>>>>;
 
 export interface OutlineChapterRecord {
   readonly id: string;
@@ -1013,6 +1157,32 @@ export interface AuthoringStore {
   getPipeline(workId: string): Promise<Record<string, unknown> | null>;
   putPipeline(workId: string, config: Record<string, unknown> | null): Promise<void>;
   updateWorkSettings(workId: string, patch: UpdateWorkSettingsPatch): Promise<WorkSettingsRecord>;
+  /**
+   * 写入/清空作品文风基线（D2）。
+   *
+   * 单独一个口子而不是并进 `updateWorkSettings`：这是**派生缓存**，
+   * 只能由 rebuild 流程按章重算，不能让界面 PATCH 进来（否则等于让作者手填分位数）。
+   */
+  putWorkStyleBaseline(workId: string, baseline: WorkStyleBaselineRecord | null): Promise<void>;
+  /** 盲评（S-04）：一次判断落一行；同一 pair 允许多次评分（重测 κ 需要）。 */
+  saveQaRating(input: SaveQaRatingInput): Promise<QaRatingRecord>;
+  listQaRatings(workId: string, input?: { readonly limit?: number }): Promise<readonly QaRatingRecord[]>;
+
+  /** D3 个人词表：回炼任务批量落候选（同 (work_id, phrase) 累计证据、不改 status）。 */
+  upsertPersonalLexiconProposals(
+    workId: string,
+    items: readonly UpsertPersonalLexiconInput[],
+  ): Promise<{ inserted: number; updated: number }>;
+  listPersonalLexicon(
+    workId: string,
+    input?: { readonly status?: 'proposed' | 'confirmed' | 'dismissed' },
+  ): Promise<readonly PersonalLexiconRecord[]>;
+  /** 作者一键裁决：确认（参与门禁）或驳回（不再提示）。短语不存在时静默跳过。 */
+  setPersonalLexiconStatus(
+    workId: string,
+    phrases: readonly string[],
+    status: 'confirmed' | 'dismissed',
+  ): Promise<{ updated: number }>;
 
   listRefs(workId: string): Promise<readonly RefListRecord[]>;
   countRefs(workId: string): Promise<number>;
@@ -1162,18 +1332,37 @@ export interface AuthoringStore {
   }>;
 
   getLatestBible(workId: string): Promise<BibleRecord | null>;
+  /**
+   * 写入角色声音指纹（D4）：**原地更新派生缓存，不复制圣经版本**。
+   *
+   * 声音是从正文统计出来的派生数据，不是作者写的内容。走 `updateBibleEntity`
+   * 会让每次重建都克隆一整本圣经、把界面手里的 id 全部作废，而重建是可以在
+   * 后台反复发生的事。因此单开一条通道，只动 `voice_json`。
+   *
+   * 传 `voice: null` 表示清空（台词样本掉到阈值以下时该人物的卡应当消失，
+   * 留着一张旧卡会继续按过时的腔调注入提示词）。
+   */
+  putCharacterVoices(
+    workId: string,
+    voices: readonly { readonly characterId: string; readonly voice: Readonly<Record<string, unknown>> | null }[],
+  ): Promise<{ updated: number }>;
+  /**
+   * 改一条圣经条目。**每次编辑都会复制出一整本新圣经**，所以四张子表所有行的 id 都会变；
+   * 返回值里的 `idMap` 就是「旧 id → 新 id」，让界面能继续用手里那份 id（S-07）。
+   * 传旧版本的 id 会 409（提示用 idMap 换新）。
+   */
   updateBibleEntity(
     workId: string,
     entity: BibleEntity,
     entityId: string,
     patch: Record<string, unknown>,
-  ): Promise<{ bible: BibleRecord; entity: Record<string, unknown> }>;
-  /** 新增圣经条目：同样复制出新版本，新条目只存在于新版本中。 */
+  ): Promise<{ bible: BibleRecord; entity: Record<string, unknown>; idMap: BibleIdMap }>;
+  /** 新增圣经条目：同样复制出新版本，新条目只存在于新版本中（其余行 id 也全变，见 `idMap`）。 */
   createBibleEntity(
     workId: string,
     entity: BibleEntity,
     input: Record<string, unknown>,
-  ): Promise<{ bible: BibleRecord; entity: Record<string, unknown> }>;
+  ): Promise<{ bible: BibleRecord; entity: Record<string, unknown>; idMap: BibleIdMap }>;
   /**
    * 批量写入线索草稿：**只产一个圣经版本**（逐条 `createBibleEntity` 会一条克隆一版）。
    *

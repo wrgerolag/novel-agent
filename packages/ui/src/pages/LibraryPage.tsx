@@ -5,6 +5,7 @@ import { api, ApiError, type WorkItem } from '../api/client';
 import { Button, Chip, Panel, Progress, Skeleton, StatStrip , Badge } from '../components';
 import { usePageCommands, useToast } from '../context';
 import { putWizardMode } from '../lib/wizard-draft';
+import { stylePresetLabel } from '../lib/style-presets';
 import { formatWords, progressPercent } from '../lib/word-count';
 
 /** PRD §9.2 的五个状态各有名字，不再把「规划中」和「创作中」糊成「连载中」。 */
@@ -27,6 +28,8 @@ export function LibraryPage(): ReactElement {
   const [includeArchived, setIncludeArchived] = useState(false);
   const [status, setStatus] = useState('');
   const [busyId, setBusyId] = useState('');
+  /** 备份健康度（S-11）：过期/从未备份时在首页顶部提示一行，非阻断。 */
+  const [backupNotice, setBackupNotice] = useState('');
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedQuery(query.trim()), 250);
@@ -53,6 +56,37 @@ export function LibraryPage(): ReactElement {
   useEffect(() => {
     void load();
   }, [load]);
+
+  /**
+   * S-11：备份是「只有在需要时才想起」的东西，所以提示要出现在打开应用的第一屏。
+   * 失败静默：首页不该因为读不到备份账本而报错（数据库不可用时另有提示）。
+   */
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getBackupHealth()
+      .then((health) => {
+        if (cancelled) return;
+        if (health.lastBackupAt === null) {
+          setBackupNotice('还没有任何备份。建议现在到「设置 → 数据」点一次「立即备份」，或先做一次恢复演练。');
+          return;
+        }
+        if (health.due) {
+          const days = Math.floor((health.ageHours ?? 0) / 24);
+          setBackupNotice(`上次备份在 ${String(days)} 天前（${health.lastBackupAt.slice(0, 10)}），已超过 ${String(health.dueAfterDays)} 天。`);
+          return;
+        }
+        if (health.lastDrill !== null && !health.lastDrill.ok) {
+          setBackupNotice(`上次恢复演练失败（${health.lastDrill.at.slice(0, 10)}）：这份备份可能不可用，请到「设置 → 数据」查看报告。`);
+          return;
+        }
+        setBackupNotice('');
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const commands = useMemo(
     () => [
@@ -141,6 +175,15 @@ export function LibraryPage(): ReactElement {
         </div>
       </header>
 
+      {backupNotice === '' ? null : (
+        <div className="notice notice-warn" role="status" data-testid="library-backup-notice">
+          <span>{backupNotice}</span>
+          <Button variant="ghost" onClick={() => { window.location.hash = '#/settings?tab=data'; }}>
+            去设置
+          </Button>
+        </div>
+      )}
+
       <StatStrip
         items={[
           { label: '进行中', value: stats.writing, hint: '含草稿与规划中' },
@@ -207,6 +250,21 @@ export function LibraryPage(): ReactElement {
                   <div className="book-meta">
                     {work.genre ?? '未设定类型'} · {formatWords(work.wordCount)}字 · {work.chapterCount} 章
                   </div>
+                  {/* 创作口径一眼可见（每本书配没配文风预设/什么档位，不用逐个进设置页确认）；
+                      「未配文风」给 amber 提示——这是上一轮实测翻车的根因（新作品默认无预设静默生效） */}
+                  <div className="row" style={{ marginTop: 8, gap: 6 }}>
+                    <Chip
+                      {...(work.beatMode === 'refined' ? { tone: 'green' as const } : {})}
+                      title="生成档位（设置 → 创作参数 可改）"
+                    >
+                      {work.beatMode === 'refined' ? '精修档' : '直出档'}
+                    </Chip>
+                    {work.stylePreset == null ? (
+                      <Chip tone="amber" title="还没有选文风预设（设置 → 创作参数 → 风格预设）">未配文风</Chip>
+                    ) : (
+                      <Chip tone="accent" title="文风预设（设置 → 创作参数 可改）">{stylePresetLabel(work.stylePreset)}</Chip>
+                    )}
+                  </div>
                   <div style={{ marginTop: 8 }}>
                     <Progress
                       variant="line"
@@ -229,7 +287,15 @@ export function LibraryPage(): ReactElement {
                           <Button size="sm" variant="ghost" onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/archive`; }}>档案</Button>
                           <Button size="sm" variant="ghost" onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/outline`; }}>大纲</Button>
                           <Button size="sm" variant="ghost" onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/workspace`; }}>打开</Button>
-                          <Button size="sm" variant="ghost" data-testid={`work-extend-${work.id}`} onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/extend`; }}>续写/仿写</Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            data-testid={`work-extend-${work.id}`}
+                            title="续写＝把参考书正文落地成前文、接着原书写；仿写＝不落地正文，借文风/结构写自己的新故事"
+                            onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/extend`; }}
+                          >
+                            续写与仿写
+                          </Button>
                           {/* 标记完成 / 重新打开：状态机里这两个用户动作此前没有界面，作品永远停在创作中 */}
                           {work.status === 'writing' && (
                             <Button size="sm" variant="ghost" data-testid={`work-complete-${work.id}`} onClick={() => void changeWorkStage(work, 'complete')} disabled={busyId === work.id}>标记完成</Button>

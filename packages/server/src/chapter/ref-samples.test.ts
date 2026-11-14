@@ -112,3 +112,88 @@ describe('buildStyleSamples', () => {
     expect(samples[0]).toContain('可用的一段');
   });
 });
+
+// ── C2：冲突检测 ────────────────────────────────────────────────────
+
+import {
+  archiveSentenceLenTarget,
+  filterConflictingSamples,
+  SAMPLE_DEVIATION_TOLERANCE,
+} from './ref-samples';
+
+const candidate = (chunkId: string, body: string) => ({ refId: 'r1', chunkId, body });
+
+describe('filterConflictingSamples（C2 L2/L3 冲突检测）', () => {
+  const shortSample = sentence(8).repeat(30); // 平均句长 ≈9 字的短句块
+  const longSample = `${'她的手指停在门框上，那半秒钟的犹豫像是从很远的地方赶来的，落在这个再普通不过的黄昏里。'.repeat(10)}`; // 平均句长 ≈40 字的长句块
+
+  it('样本含零容忍禁用表达 → 剔除并给出 reason=negative_hit', () => {
+    const poisoned = `${shortSample}他眼中闪过一丝惊讶。`;
+    const result = filterConflictingSamples([candidate('c1', poisoned), candidate('c2', longSample)], {
+      negativePhrases: ['眼中闪过一丝'],
+      targetAvgSentenceLen: null,
+    });
+    expect(result.samples).toHaveLength(1);
+    expect(result.samples[0]?.chunkId).toBe('c2');
+    expect(result.conflicts).toHaveLength(1);
+    expect(result.conflicts[0]?.reason).toBe('negative_hit');
+    expect(result.conflicts[0]?.detail).toContain('眼中闪过一丝');
+  });
+
+  it('句长偏离目标 >30% → 剔除（指令要长句、样本全是短句）', () => {
+    const result = filterConflictingSamples([candidate('short', shortSample)], {
+      negativePhrases: [],
+      targetAvgSentenceLen: 40,
+    });
+    expect(result.samples).toHaveLength(0);
+    expect(result.conflicts[0]?.reason).toBe('sentence_len');
+  });
+
+  it('句长在容忍区间内 → 保留', () => {
+    const mid = `${sentence(30)}${sentence(34)}`.repeat(15); // 平均句长 ≈31.5 字
+    const result = filterConflictingSamples([candidate('mid', mid)], {
+      negativePhrases: [],
+      targetAvgSentenceLen: 30,
+    });
+    // 31.5 vs 30 ≈ 5% 偏离，远小于 30%
+    expect(result.samples).toHaveLength(1);
+    expect(result.conflicts).toHaveLength(0);
+  });
+
+  it('没有目标句长（null）→ 只判禁词冲突，不凭空给分', () => {
+    const result = filterConflictingSamples([candidate('short', shortSample)], {
+      negativePhrases: [],
+      targetAvgSentenceLen: null,
+    });
+    expect(result.samples).toHaveLength(1);
+    expect(result.conflicts).toHaveLength(0);
+  });
+
+  it('全部候选都被剔除 → 返回空数组（调用方少注样本而不是注坏样本）', () => {
+    const result = filterConflictingSamples(
+      [candidate('a', `${shortSample}空气中仿佛凝固。`), candidate('b', `${shortSample}眼中闪过一丝犹豫。`)],
+      { negativePhrases: ['仿佛凝固', '眼中闪过一丝'], targetAvgSentenceLen: null },
+    );
+    expect(result.samples).toHaveLength(0);
+    expect(result.conflicts).toHaveLength(2);
+  });
+
+  it('偏离阈值默认 30%', () => {
+    expect(SAMPLE_DEVIATION_TOLERANCE).toBe(0.3);
+  });
+});
+
+describe('archiveSentenceLenTarget（C2 目标句长）', () => {
+  it('多本档案取均值', () => {
+    const target = archiveSentenceLenTarget([
+      { style: { avgSentenceLen: 20 } },
+      { style: { avgSentenceLen: 30 } },
+    ]);
+    expect(target).toBe(25);
+  });
+
+  it('没有档案给过该字段 → null（不下判断）', () => {
+    expect(archiveSentenceLenTarget([{ style: null }, { style: {} }])).toBeNull();
+    expect(archiveSentenceLenTarget([])).toBeNull();
+  });
+});

@@ -23,6 +23,7 @@ import type {
   AiStyleReport,
   AiStyleSample,
   AiStyleScoreThresholds,
+  AiStyleWorkBaseline,
 } from './types';
 import { AI_STYLE_FEATURE_SPECS, computeAiStyleRawFeatures } from './features';
 
@@ -38,6 +39,13 @@ const DIMENSION_WEIGHTS: Readonly<Record<string, number>> = {
 export interface AiStyleComputeOptions {
   readonly negativePhrases?: readonly string[];
   readonly modelPhrases?: readonly string[];
+  /**
+   * 每作品基线（D2）：给了就用它的分位算 `voiceDrift`（「像不像你」），
+   * `modelDrift` 始终用全局分位（「像不像模型」）。没给时两者退化为同一口径。
+   */
+  readonly workBaseline?: AiStyleWorkBaseline | null;
+  /** 主要人物名（D4）：给了才算 `dialogue_voice_separation`，见 features 同名选项。 */
+  readonly characterNames?: readonly string[];
 }
 
 function assertFinite(values: readonly number[]): number[] {
@@ -229,11 +237,25 @@ function clamp(value: number): number {
  */
 const MIN_CONCLUSIVE_CHARS = 350;
 
+/**
+ * 基线达到这个样本数才算「有结论」的基线（D1 冷启动降级）。
+ *
+ * 语料还没攒够时，分位本身是噪声：拿 40 段估的 P95 去判 90 分，等于把「基线没建好」
+ * 说成「这段文本很像模型」。所以样本不足时档位只降不升、封顶 watch，
+ * 并在 warnings 里挂 `baseline_provisional`——先让流程跑起来，但不假装有结论。
+ */
+export const PROVISIONAL_BASELINE_SAMPLE_COUNT = 300;
+
 function bandForScore(score: number, conclusive: boolean): AiStyleBand {
   if (score >= 80) return conclusive ? 'very_high' : 'watch';
   if (score >= 55) return conclusive ? 'high' : 'watch';
   if (score >= 45) return 'watch';
   return 'low';
+}
+
+/** 临时基线：只降不升（high/very_high → watch），low/watch 保持不变。 */
+function capForProvisionalBaseline(band: AiStyleBand): AiStyleBand {
+  return band === 'high' || band === 'very_high' ? 'watch' : band;
 }
 
 function confidenceFor(score: number, charCount: number, sampleCount: number): AiStyleConfidence {
@@ -260,7 +282,12 @@ function suggestionFor(id: string): string {
     case 'sentence_entropy':
     case 'same_len_run':
     case 'sentence_cv':
+    case 'narrative_sentence_cv':
       return '拆出 1–2 个短句，避免连续句长落在同一区间。';
+    case 'dialogue_sentence_cv':
+      return '让对话的句子长短拉开：留几个两三字的应对，别让每句都完整。';
+    case 'dialogue_voice_separation':
+      return '给每个人一句只有他会说的话（口头禅/句长/是否发问），别让他们共用一套腔调。';
     case 'paragraph_cv':
       return '合并一个过短段落，或把一个长段拆成两个不同节奏的段落。';
     case 'transition_density':
@@ -291,7 +318,10 @@ function evidenceKind(id: string): string {
     case 'sentence_cv':
     case 'sentence_entropy':
     case 'same_len_run':
+    case 'narrative_sentence_cv':
       return 'sentence_uniformity';
+    case 'dialogue_sentence_cv':
+      return 'dialogue_flatness';
     case 'transition_density':
     case 'abstract_emotion_density':
     case 'negative_density':
@@ -300,6 +330,7 @@ function evidenceKind(id: string): string {
       return 'summary_ending';
     case 'dialogue_full_sentence_rate':
     case 'dialogue_tag_diversity':
+    case 'dialogue_voice_separation':
       return 'dialogue_flatness';
     case 'sensory_nonvisual_share':
       return 'visual_only';
@@ -360,6 +391,12 @@ export function computeAiStyleReport(
   const baseline = calibration.band;
   const rawFeatures = computeAiStyleRawFeatures(text, options);
   const risk = rawRiskFromFeatures(rawFeatures.values, baseline.featureQuantiles);
+  // 作品基线只换「声音偏离」这把尺子，分数仍然只由全局基线锚定
+  const workBaseline = options.workBaseline ?? null;
+  const workRisk =
+    workBaseline === null
+      ? null
+      : rawRiskFromFeatures(rawFeatures.values, workBaseline.featureQuantiles);
   const useF1 = calibration.activeMethod === AI_STYLE_F1_METHOD && calibration.model !== null;
   const model = calibration.model;
   const score = useF1 && model !== null
@@ -367,13 +404,16 @@ export function computeAiStyleReport(
     : scoreFromIndex(risk.raw, baseline.scoreThresholds);
   const warnings: string[] = [];
   const conclusive = rawFeatures.charCount >= MIN_CONCLUSIVE_CHARS;
+  const provisional = baseline.sampleCount < PROVISIONAL_BASELINE_SAMPLE_COUNT;
   if (!conclusive) warnings.push('text_short');
-  if (baseline.sampleCount < 300) warnings.push('baseline_small');
-  if (baseline.sampleCount < 300 || !conclusive) warnings.push('confidence_low');
+  if (provisional) warnings.push('baseline_small', 'baseline_provisional');
+  if (provisional || !conclusive) warnings.push('confidence_low');
+  const band = bandForScore(score, conclusive);
+  const round3 = (value: number): number => Math.round(value * 1000) / 1000;
   return {
     version: AI_STYLE_VERSION,
     score,
-    band: bandForScore(score, conclusive),
+    band: provisional ? capForProvisionalBaseline(band) : band,
     confidence: confidenceFor(score, rawFeatures.charCount, baseline.sampleCount),
     calibration: {
       version: AI_STYLE_CALIBRATION_VERSION,
@@ -383,14 +423,24 @@ export function computeAiStyleReport(
       sampleCount: calibration.sampleCount,
     },
     profile: {
-      rhythm: Math.round(risk.profile.rhythm * 1000) / 1000,
-      lexicon: Math.round(risk.profile.lexicon * 1000) / 1000,
-      structure: Math.round(risk.profile.structure * 1000) / 1000,
-      narrative: Math.round(risk.profile.narrative * 1000) / 1000,
-      fingerprint: Math.round(risk.profile.fingerprint * 1000) / 1000,
-      voiceDrift: Math.round(risk.profile.voiceDrift * 1000) / 1000,
+      rhythm: round3(risk.profile.rhythm),
+      lexicon: round3(risk.profile.lexicon),
+      structure: round3(risk.profile.structure),
+      narrative: round3(risk.profile.narrative),
+      fingerprint: round3(risk.profile.fingerprint),
+      voiceDrift: round3((workRisk ?? risk).profile.voiceDrift),
+      // 「像不像模型」永远是全局口径：作品基线拿来看「像不像你」，不能兼任
+      modelDrift: round3(risk.profile.voiceDrift),
     },
     evidence: buildEvidence(text, risk.features, baseline, options),
     warnings,
+    workBaseline:
+      workBaseline === null
+        ? null
+        : {
+            sampleCount: workBaseline.sampleCount,
+            builtAt: workBaseline.builtAt,
+            corpusHash: workBaseline.corpusHash,
+          },
   };
 }

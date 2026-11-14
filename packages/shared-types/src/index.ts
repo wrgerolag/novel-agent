@@ -250,6 +250,14 @@ export const CHAPTER_WORD_TARGET_DEFAULT = 4000;
 export const CHAPTER_WORD_TARGET_MIN = 1000;
 export const CHAPTER_WORD_TARGET_MAX = 20000;
 
+/**
+ * 初稿字数下探系数（C4 实测 2026-11-11）：初稿对「4000 字」这类长目标的服从度
+ * 只有 55–80%（32 章批量里 25 章触发补足兜底，尾部拼接感强）。给模型的初稿
+ * 指令下探到设定目标的 85%，让「一次写成」可达；补足触发线（0.85×设定目标）
+ * 与字数验收（chapterWordTarget）不变——下探只影响指令，不影响验收口径。
+ */
+export const CHAPTER_DRAFT_TARGET_RATIO = 0.85;
+
 /** 章纲/模型输出的目标字数 → 项目口径的整数；缺失或越界回落 4000。 */
 export function normalizeChapterWordTarget(raw: unknown): number {
   const value = typeof raw === 'number' ? raw : Number(raw);
@@ -499,6 +507,12 @@ export type ContextSegmentKind = (typeof CONTEXT_SEGMENT_KINDS)[number];
  * 只做**预填**，不做强制：向导里可跳过模板。放在 shared-types 是因为 UI 只能依赖本包
  * （架构 §3.2 规则①），而 L5 负面清单的**条数**仍只在 prompt-kit 一处定义——
  * 这里只存仿写强度，版本由 `imitationStrength` 推出，避免两处口径。
+ *
+ * 2026-11-13 增补「性转」「变身」两条（第 17、18 条），二者按**转换对象**划边界、互不重叠：
+ * 性转 = 性别转换（人仍是人，张力在身心错位与社会关系重组）；变身 = 形态转换（人变成
+ * 异类/非人，张力在形态规则、非人感官与身份隐藏）。题材创作调研与语料抽样依据见
+ * `docs/research/genre-templates-genderswap-transformation-v1.md`；`taboos` 只写写作雷区，
+ * 不含任何内容审核口径。
  */
 export type ImitationStrengthKind = 'light' | 'medium' | 'heavy';
 
@@ -674,6 +688,26 @@ export const GENRE_TEMPLATES: readonly GenreTemplate[] = [
     audience: '看战力分层、越级战斗与体系推演的读者',
     taboos: '战力数值前后矛盾；越级不靠对手集体失智',
     imitationStrength: 'heavy',
+  },
+  {
+    id: 'genderswap',
+    label: '性转 · 身心错位',
+    genre: '性转',
+    pov: '第一人称',
+    lengthTarget: 600_000,
+    audience: '看身心错位、关系重组与身份认同张力的读者',
+    taboos: '内在性别认同不随剧情漂移；转换不写成一章就完全适应；不用性别刻板印象替代人物塑造',
+    imitationStrength: 'medium',
+  },
+  {
+    id: 'transformation',
+    label: '变身 · 异类形态',
+    genre: '变身',
+    pov: '第三人称限知',
+    lengthTarget: 800_000,
+    audience: '看形态规则、非人感官与身份隐藏的读者',
+    taboos: '形态条件与代价不中途改口；不把非人写成换皮人类；新能力不随手加设定',
+    imitationStrength: 'medium',
   },
 ] as const;
 
@@ -1117,3 +1151,28 @@ export interface DesktopWriterStatus {
 export interface DesktopPreferencesPatch {
   readonly closeAction?: DesktopCloseAction;
 }
+
+// ── 契约登记（审查 S-09：错误码与事件名的单一事实源）──
+export {
+  ERROR_CODES,
+  EVENT_NAMES,
+  isRegisteredEvent,
+  userMessageOf,
+  type ErrorCode,
+  type ErrorCodeSpec,
+  type EventName,
+} from './contracts/registry';
+
+// ── 提示词模板槽位默认选择（P0-3；UI 与服务端共用，避免按 layer 取第一条）──
+export { AB_TEMPLATE_KEY, DEFAULT_PROMPT_KEY_BY_LAYER } from './prompt-slots';
+export {
+  STYLE_PRESET_OVERRIDES,
+  STYLE_SLOT_LABELS,
+  stylePresetOverrideHint,
+  stylePresetOverrideSummary,
+} from './style-preset-overrides';
+export type { StylePresetOverrideSummary, StyleSlot } from './style-preset-overrides';
+
+// ── 仿写强度样本段数（P2-7；prompt-kit 映射表与 UI 文案共用）──
+export { IMITATION_SAMPLE_LIMITS } from './imitation-strength';
+export type { WorkImitationStrength } from './imitation-strength';

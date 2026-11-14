@@ -1,6 +1,14 @@
 import type { DomainId } from '@novel/core-domain';
 import type { PromptLayer } from '@novel/prompt-kit';
 import type { NovelId } from '@novel/shared-types';
+
+// S-02：本机模型调用的资源租约钩子（服务端在启动时注入调度器）
+export {
+  getLocalCallLeaseHook,
+  setLocalCallLeaseHook,
+  withLocalCallLease,
+  type LocalCallLeaseHook,
+} from './gateway/lease-hook';
 import type { RepoId } from '@novel/storage';
 
 /**
@@ -229,21 +237,50 @@ export type {
   TrimReason,
 } from './context/types';
 
-// ── 文风检测（S1-AI-07；QA-04 ⑥ 黄金值对拍） ──
+// ── 文风检测（S1-AI-07；QA-04 ⑥ 黄金值对拍；2026-11-08 加门禁判级） ──
 export {
   computeStyleMetrics,
   countCjk,
+  evaluateStyleGates,
   findNegativeHits,
+  META_NARRATIVE_PATTERNS,
   round4,
   splitSentences,
   StyleChecker,
 } from './style/metrics';
 export type {
+  DensityHitDetail,
+  DensityPhrase,
   NegativeHit,
   StyleCheckOptions,
+  StyleGateLevel,
+  StyleGateOptions,
+  StyleGateResult,
   StyleMetrics,
   StyleReport,
 } from './style/metrics';
+
+// ── 审查项定位失效判定（S-08：正文改过之后旧 span 会指错句子） ──
+export { checkFindingSpan, STALE_PREFIX_MATCH } from './style/finding-span';
+export type { FindingSpanCheck, FindingSpanCheckInput } from './style/finding-span';
+
+// ── 角色声音指纹（D4/C3）：抽取 → 注入 L4 → 检测区分度，三处共用一份 ──
+export {
+  CHARACTER_VOICE_VERSION,
+  VOICE_MIN_SAMPLES,
+  attributeDialogues,
+  collectDialogueTexts,
+  describeVoice,
+  dialogueVoiceSeparation,
+  extractCharacterVoices,
+  renderVoiceCards,
+} from './style/voice';
+export type {
+  CharacterVoice,
+  VoiceCardLine,
+  VoicePairDistance,
+  VoiceSeparation,
+} from './style/voice';
 
 // ── 单章规则层（S1-AI-07；四维确定性规则） ──
 export { checkChapterRules, RuleChecker } from './check/rule-checker';
@@ -265,6 +302,21 @@ export type {
   ChapterGenerationInput,
   ChapterGenerationResult,
 } from './chapter/generate';
+// C1 两段式生成（精修档）：拍点规划
+export {
+  BEAT_MAX_COUNT,
+  BEAT_MAX_TOKENS,
+  BEAT_MIN_COUNT,
+  BEAT_TEMPERATURE,
+  parseBeatsOutput,
+  planChapterBeats,
+  renderBeatBlock,
+} from './chapter/beats';
+export type {
+  ChapterBeat,
+  PlanChapterBeatsInput,
+  PlanChapterBeatsOutcome,
+} from './chapter/beats';
 export {
   detectManuscriptContradictions,
   type ManuscriptChapterInput,
@@ -319,6 +371,27 @@ export {
   trimConstraintBundle,
 } from './pipeline/constraint-bundle';
 export type { ConstraintBundle, ConstraintEvidence, ParseBundleOptions } from './pipeline/constraint-bundle';
+// P1-5：任务提示词的版本库解析钩子（server 注入；未注入回落内置常量）。
+export {
+  hasTaskPromptResolver,
+  resolveTaskPrompt,
+  setTaskPromptResolver,
+} from './prompts/task-prompt';
+export type { ResolvedTaskPrompt, TaskPromptResolver, TaskPromptVersion } from './prompts/task-prompt';
+// P1-3：全仓唯一的 JSON 抽取（围栏 / 括号配对 / 尾逗号 / 截断判定）。
+export {
+  JsonPayloadError,
+  extractJsonSlice,
+  parseJsonPayload,
+  stripJsonFence,
+  tryParseJsonObject,
+  tryParseJsonPayload,
+} from './util/json-payload';
+export type {
+  JsonExpect,
+  JsonPayloadErrorCode,
+  ParseJsonPayloadOptions,
+} from './util/json-payload';
 export { auditInterval, memoryInterval, shouldAudit, shouldCallMemory } from './pipeline/frequency';
 export { capabilityEnabled, checkRoleCapabilities, pickCapableRoleModel, validatePipelineRoles } from './pipeline/roles';
 export type { PipelineRolesInput, PipelineRolesValidation, RoleCapabilityInput } from './pipeline/roles';
@@ -391,8 +464,28 @@ export type { DomainId, PromptLayer, RepoId };
 // ── 档案抽取（S1-AI-04；FR-02） ──
 export { archiveMaxTokensFor, archiveSampling, extractArchive, chaptersFromBodies, splitForCalls } from './archive/extract';
 export { finalizeStyle, mergeExtraction } from './archive/merge';
+// C6 增量抽取：判重与抽样规划
+export {
+  REEXTRACT_CHANGE_RATIO,
+  STYLE_SAMPLE_STRIDE,
+  STYLE_SAMPLE_STRIDE_MIN_CHAPTERS,
+  changedRatio,
+  chapterBodyHash,
+  planIncrementalExtraction,
+  styleSampleStrideFor,
+} from './archive/incremental';
+export type {
+  IncrementalChapter,
+  IncrementalVerdict,
+  PreviousExtractionStep,
+} from './archive/incremental';
 export { parseArchiveJson } from './archive/parse';
 export { ARCHIVE_SYSTEM_PROMPT, buildArchiveUserPrompt } from './archive/prompts';
+// P2-3a：6 条任务提示词的内置兜底（与迁移 0070 的播种内容逐字一致，parity 测试会比对）
+export { MEMORY_SYSTEM_PROMPT } from './pipeline/memory';
+export { AUDIT_SYSTEM_PROMPT } from './pipeline/audit';
+export { RETRIEVAL_PLAN_SYSTEM_PROMPT } from './chapter/retrieval-plan';
+export { LLM_CHECK_SYSTEM_PROMPT } from './check/llm-checker';
 export {
   buildQuickArchiveUserPrompt,
   QUICK_ARCHIVE_CONFIDENCE_CAP,
@@ -477,12 +570,49 @@ export {
 } from './check/proofread';
 export type { ProofreadIssue, ProofreadKind, ProofreadOptions } from './check/proofread';
 
+// ── 本章兑现检查（C4）：防「空转章」，纯规则、不阻断 ──
+export {
+  buildCarryoverBlock,
+  CARRYOVER_MAX_CHAPTERS,
+  CARRYOVER_MIN_SCORE,
+  checkChapterFulfillment,
+  keyTerms,
+} from './check/chapter-fulfillment';
+export type {
+  ChapterFulfillmentInput,
+  ChapterFulfillmentResult,
+  FulfillmentCarryoverFinding,
+} from './check/chapter-fulfillment';
+
+// ── 叙事多样性（D7/C5）：跨章/跨候选对照，只提示不阻断 ──
+export {
+  candidateSimilarity,
+  classifyHook,
+  classifyOpening,
+  computeNarrativeDiversity,
+  topImagery,
+} from './style/diversity';
+export type {
+  CandidateSimilarity,
+  CandidateTerms,
+  DiversityChapterInput,
+  HookKind,
+  NarrativeDiversity,
+  OpeningKind,
+} from './style/diversity';
+
 // ── 文风自动修订（S2-AI-04；FR-08） ──
 export {
   checkPlotInvariant,
   extractPlotFacts,
   PLOT_INVARIANT_VERSION,
+  planRevisionWindows,
+  REVISION_WINDOW_CONTEXT,
+  REVISION_WINDOW_FULL_FALLBACK,
+  REVISION_WINDOW_MAX,
+  REVISION_WINDOW_MAX_CHARS,
   runStyleRevision,
+  runWindowedStyleRevision,
   summarizeRevisionDiff,
 } from './style/revise';
 export type {
@@ -490,12 +620,37 @@ export type {
   PlotFacts,
   PlotInvariantResult,
   RevisionDiff,
+  RevisionEvidenceSpan,
+  RevisionWindow,
   StyleRevisionInput,
   StyleRevisionOutcome,
 } from './style/revise';
 
+// ── D3：检测词典分离 + 个人词表回炼 ──
+export {
+  aggregateProposals,
+  alignDeletionPairs,
+  buildDetectorLexicon,
+  collectDeletionEvidence,
+  PERSONAL_EXEMPT_MIN_KEPT,
+  PERSONAL_LEXICON_VERSION,
+  PERSONAL_PROPOSE_MIN_DELETED,
+  PERSONAL_PROPOSE_MIN_RATE,
+  proposePersonalLexicon,
+} from './style/lexicon';
+export type {
+  DeletionEvidence,
+  DeletionPair,
+  DetectorEntry,
+  DetectorLexicon,
+  DetectorLexiconInput,
+  LexiconSource,
+  PersonalProposal,
+} from './style/lexicon';
+
 // ── AI 文风风险诊断（S3-AI-01；FR-23） ──
 export {
+  AI_STYLE_BAND_VERSION,
   AI_STYLE_CALIBRATION_VERSION,
   AI_STYLE_F1_FEATURE_IDS,
   AI_STYLE_F1_METHOD,
@@ -505,6 +660,9 @@ export {
   AI_STYLE_VERSION,
   buildAiStyleBaseline,
   buildAiStyleCalibration,
+  buildWorkBaseline,
+  WORK_BASELINE_MIN_SAMPLES,
+  PROVISIONAL_BASELINE_SAMPLE_COUNT,
   computeAiStyleRawFeatures,
   computeAiStyleReport,
   quickStyleSignals,
@@ -518,6 +676,7 @@ export {
   thresholdsFromIndices,
 } from './style/ai-style';
 export type {
+  AiStyleBand,
   AiStyleBaseline,
   AiStyleCalibration,
   AiStyleComputeOptions,
@@ -528,6 +687,7 @@ export type {
   AiStyleLabel,
   AiStyleProfile,
   AiStyleRawFeatures,
+  AiStyleWorkBaseline,
   QuickStyleSignals,
   AiStyleReport,
   AiStyleSample,

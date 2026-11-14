@@ -1,3 +1,4 @@
+import { asRecord, asRecords } from '../lib/as-record';
 /**
  * 导出/导入运行时（S1-API-03）。
  *
@@ -618,7 +619,7 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
           spanStart: issue.spanStart,
           spanEnd: issue.spanEnd,
           quote: issue.quote,
-          evidence: issue.evidence as unknown as Record<string, unknown>,
+          evidence: asRecord(issue.evidence),
           detectorVersion: 'import-rule-v1',
         };
       });
@@ -764,7 +765,7 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
           spanStart: issue.spanStart,
           spanEnd: issue.spanEnd,
           quote: issue.quote,
-          evidence: issue.evidence as unknown as Record<string, unknown>,
+          evidence: asRecord(issue.evidence),
           detectorVersion: 'sequel-materialize-v1',
         };
       });
@@ -803,7 +804,7 @@ export function createTransferRuntime(options: TransferRuntimeOptions): Transfer
 
     async listIssues(workId, input) {
       const items = await requireTransfers().listConsistencyIssues(workId, input);
-      return { items: items as unknown as Record<string, unknown>[] };
+      return { items: asRecords(items) };
     },
 
     async buildReadableArchive(workId, options) {

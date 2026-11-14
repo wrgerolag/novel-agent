@@ -5,7 +5,7 @@
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createRepositories, type RepositorySet } from '@novel/storage';
+import { createRepositories, EXPECTED_TABLE_COUNT, type RepositorySet } from '@novel/storage';
 import { withTestDb, type TestDb } from './index';
 
 let testDb: TestDb;
@@ -32,11 +32,11 @@ describe('withTestDb 隔离', () => {
     expect(proof.rows[0]?.port).toBe(5433);
   });
 
-  it('迁移 65 张表（64 业务 + 账本），新增表由 reset 自动纳入', async () => {
+  it('迁移表数 = EXPECTED_TABLE_COUNT（业务表 + 账本），新增表由 reset 自动纳入', async () => {
     const tables = await testDb.pool.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'",
     );
-    expect(tables.rows[0]?.n).toBe(65);
+    expect(tables.rows[0]?.n).toBe(EXPECTED_TABLE_COUNT);
     // 只核总数会漏掉"少了一张表又多了别的表"；新增的那张点名一次
     const research = await testDb.pool.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'research_verifications'",

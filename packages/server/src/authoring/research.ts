@@ -11,7 +11,7 @@
 'use strict';
 
 import { createHash } from 'node:crypto';
-import { estimateContextTokens } from '@novel/ai-engine';
+import { estimateContextTokens, tryParseJsonObject } from '@novel/ai-engine';
 import {
   RESEARCH_BRIEF_TOKEN_CAP,
   RESEARCH_DERIVED_QUERIES_MAX,
@@ -93,20 +93,8 @@ export function dedupeByUrl(hits: readonly ResearchSearchHit[]): ResearchSearchH
 
 /** 从模型输出里取 JSON 对象（容忍 Markdown 围栏与前后废话）；取不到返回 null。 */
 function extractJsonObject(text: string): Record<string, unknown> | null {
-  let candidate = text.trim();
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/u.exec(candidate);
-  if (fenced?.[1] !== undefined) candidate = fenced[1].trim();
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  try {
-    const parsed: unknown = JSON.parse(candidate.slice(start, end + 1));
-    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
+  // P1-3：统一抽取（括号配对，不再用 lastIndexOf 切尾）。
+  return tryParseJsonObject(text);
 }
 
 /** 解析查询推导输出 `{queries:[...]}`；sanitize 后限 RESEARCH_DERIVED_QUERIES_MAX 条。 */

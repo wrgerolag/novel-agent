@@ -231,7 +231,8 @@ describe('TaskRunner（S1-AI-08）', () => {
     store.onUnit = (_task, unitKey) => {
       if (unitKey === 'ch-1') {
         // 模拟用户在第一章生成期间点暂停：标记在章边界事务完成后消费
-        store.requestPause('task-pause');
+        // 立即置暂停标记（FakeStore 在第一个 await 之前就写入 status）
+        void store.requestPause('task-pause');
       }
     };
     const { runner, queue } = makeRunner(store);
@@ -246,7 +247,7 @@ describe('TaskRunner（S1-AI-08）', () => {
     const store = new FakeStore();
     store.addTask('task-resume', ['ch-1', 'ch-2', 'ch-3']);
     store.onUnit = (_task, unitKey) => {
-      if (unitKey === 'ch-1') store.requestPause('task-resume');
+      if (unitKey === 'ch-1') void store.requestPause('task-resume');
     };
     const { runner, queue } = makeRunner(store);
     expect((await runner.runOnce()).status).toBe('paused');

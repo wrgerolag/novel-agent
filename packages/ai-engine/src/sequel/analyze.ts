@@ -18,6 +18,7 @@
 import type { ChatSampling } from '@novel/shared-types';
 
 import type { ChatGateway } from '../gateway/types';
+import { parseJsonPayload } from '../util/json-payload';
 
 export const SEQUEL_THREADS_BATCH_CHAPTERS = 12;
 export const SEQUEL_RECAP_BATCH_CHAPTERS = 20;
@@ -109,30 +110,19 @@ export function chunkChapters(
   return out;
 }
 
-/** 与大纲候选同一手法：容忍 Markdown 围栏与前后废话，但核心必须是 JSON 对象。 */
+/**
+ * 与大纲候选同一手法：容忍 Markdown 围栏与前后废话，但核心必须是 JSON 对象。
+ * P1-3：抽取逻辑走 `parseJsonPayload`；这里只把错误码翻成面向作者的话
+ * （截断要指向输出预算，不是让人去改提示词）。
+ */
 function extractJsonObject(text: string, finishReason?: string | null): Record<string, unknown> {
-  let candidate = text.trim();
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/u.exec(candidate);
-  if (fenced?.[1] !== undefined) candidate = fenced[1].trim();
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start < 0 || end <= start) {
-    // 被 max_tokens 砍断的输出长得就是这样：有头没尾。
-    // 不能笼统报「不是 JSON 对象」——那会让人去改提示词，而真正该改的是输出预算。
-    if (finishReason === 'length') throw new Error('输出被 max_tokens 截断（finish_reason=length），JSON 不完整');
-    throw new Error('模型输出不是 JSON 对象');
-  }
   try {
-    const parsed = JSON.parse(candidate.slice(start, end + 1)) as unknown;
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      throw new Error('模型输出不是 JSON 对象');
-    }
-    return parsed as Record<string, unknown>;
+    return parseJsonPayload(text, { expect: 'object', finishReason }) as Record<string, unknown>;
   } catch (error) {
     if (finishReason === 'length') {
       throw new Error('输出被 max_tokens 截断（finish_reason=length），JSON 不完整');
     }
-    throw error;
+    throw error instanceof Error ? error : new Error(String(error));
   }
 }
 

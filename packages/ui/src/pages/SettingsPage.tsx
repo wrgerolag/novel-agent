@@ -25,6 +25,8 @@ import {
   RERANK_TIMEOUT_MAX_MS,
   RERANK_TIMEOUT_MIN_MS,
   RERANK_TIMEOUT_PER_CANDIDATE_MS,
+  AB_TEMPLATE_KEY,
+  DEFAULT_PROMPT_KEY_BY_LAYER,
   defaultEmbeddingTimeoutMs,
   isLocalBaseUrl,
 } from '@novel/shared-types';
@@ -35,6 +37,7 @@ import {
   type BackupView,
   type BudgetView,
   type ChapterItem,
+  type DrillReportView,
   type ModelConfigView,
   type PipelineView,
   type PromptTemplateView,
@@ -44,11 +47,14 @@ import { Button, Panel, Skeleton, Tabs , Badge } from '../components';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
 import { imitationStrengthLabel } from '../lib/imitation-strength';
+import { STYLE_PRESET_OPTIONS, stylePresetLabel } from '../lib/style-presets';
+import { stylePresetOverrideHint } from '@novel/shared-types';
 import { ModelSlotsPanel, WriterSamplingPanel } from './ModelSlotsPanel';
 import { desktopShell } from '../lib/desktop-shell';
 import { SEGMENT_LABELS } from '../lib/context-manifest';
 import { DesktopSettingsPanel } from './DesktopSettingsPanel';
 import { ResearchSettingsCard } from '../features/ResearchSettingsCard';
+import { StyleDashboardPanel } from '../features/StyleDashboardPanel';
 import {
   CAPABILITY_BADGES,
   REQUIRED_CAPABILITIES,
@@ -299,6 +305,8 @@ export function SettingsPage(): ReactElement {
   const [backups, setBackups] = useState<readonly BackupView[]>([]);
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupError, setBackupError] = useState('');
+  /** S-11 恢复演练：报告留在页面上，作者能看清「恢复到哪一步、临时库删没删」。 */
+  const [drillReport, setDrillReport] = useState<DrillReportView | null>(null);
   const [backupPassphrase, setBackupPassphrase] = useState('');
   const [restoreTarget, setRestoreTarget] = useState<BackupView | null>(null);
   const [restoreConfirm, setRestoreConfirm] = useState('');
@@ -307,6 +315,9 @@ export function SettingsPage(): ReactElement {
   const [strength, setStrength] = useState<'light' | 'medium' | 'heavy'>('medium');
   const [autonomy, setAutonomy] = useState<'step' | 'auto_after_outline' | 'checkpoint'>('auto_after_outline');
   const [autoRevise, setAutoRevise] = useState(true);
+  const [stylePreset, setStylePreset] = useState<string>('');
+  /** C1 精修档：direct = 直出；refined = 先规划拍点。 */
+  const [beatMode, setBeatMode] = useState<'direct' | 'refined'>('direct');
   const [paramError, setParamError] = useState('');
   const [budget, setBudget] = useState<BudgetView | null>(null);
   const [budgetLimitYuan, setBudgetLimitYuan] = useState('');
@@ -314,6 +325,8 @@ export function SettingsPage(): ReactElement {
   const [budgetError, setBudgetError] = useState('');
 
   const [promptLayer, setPromptLayer] = useState<'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'L6' | 'L7'>('L1');
+  /** P0-3：按 key 选中模板；空串表示该层用默认 key（L4 固定主笔模板）。 */
+  const [promptKey, setPromptKey] = useState('');
   const [prompts, setPrompts] = useState<readonly PromptTemplateView[]>([]);
   const [promptContent, setPromptContent] = useState('');
   const [promptError, setPromptError] = useState('');
@@ -434,6 +447,8 @@ export function SettingsPage(): ReactElement {
         setStrength(current.imitationStrength);
         setAutonomy(current.autonomyMode);
         setAutoRevise(current.autoRevise);
+        setStylePreset(current.stylePreset ?? '');
+        setBeatMode(current.beatMode === 'refined' ? 'refined' : 'direct');
         const savedBudget = await api.getBudget(work.id).catch(() => null);
         setBudget(savedBudget);
         setBudgetLimitYuan(
@@ -736,13 +751,17 @@ export function SettingsPage(): ReactElement {
         imitationStrength: strength,
         autonomyMode: autonomy,
         auto_revise: autoRevise,
+        // '' = 不使用预设（传 null 清掉），其余为预设 id
+        stylePreset: stylePreset === '' ? null : stylePreset,
+        beatMode,
       });
       setWorkSettings(result.settings);
+      setStylePreset(result.settings.stylePreset ?? '');
       notify('创作参数已保存', `参考书 ${String(count)} 本 · ${result.effectiveFrom}生效`);
     } catch (catchError) {
       setParamError(catchError instanceof ApiError ? catchError.message : '参数保存失败');
     }
-  }, [refCount, strength, autonomy, autoRevise, work.id, notify]);
+  }, [refCount, strength, autonomy, autoRevise, stylePreset, beatMode, work.id, notify]);
 
   const saveBudget = useCallback(async (): Promise<void> => {
     if (work.id === '') return;
@@ -764,23 +783,34 @@ export function SettingsPage(): ReactElement {
     }
   }, [budgetAction, budgetLimitYuan, notify, work.id]);
 
-  const selectedTemplate = useMemo(
-    () => prompts.find((item) => item.layer === promptLayer) ?? null,
+  const layerTemplates = useMemo(
+    () => prompts.filter((item) => item.layer === promptLayer),
     [prompts, promptLayer],
   );
 
+  // 按 key 选中，而不是按 layer 取 find 的第一条（L4 排序第一是拍点模板）。
+  const selectedTemplate = useMemo(() => {
+    if (layerTemplates.length === 0) return null;
+    return (
+      layerTemplates.find((item) => item.key === promptKey) ??
+      layerTemplates.find((item) => item.key === DEFAULT_PROMPT_KEY_BY_LAYER[promptLayer]) ??
+      layerTemplates[0] ??
+      null
+    );
+  }, [layerTemplates, promptKey, promptLayer]);
+
   useEffect(() => {
-    const current = prompts.find((item) => item.layer === promptLayer);
-    setPromptContent(current?.currentVersion?.content ?? '');
+    setPromptContent(selectedTemplate?.currentVersion?.content ?? '');
     setPromptError('');
     setCompareA('');
     setCompareB('');
-  }, [prompts, promptLayer]);
+  }, [selectedTemplate]);
 
+  // A/B 只对比章节主笔模板的版本；不再把拍点模板的版本喂给主笔链路。
   useEffect(() => {
-    const l4Versions = prompts.find((item) => item.layer === 'L4')?.versions ?? [];
-    setAbVersionA(l4Versions[0]?.id ?? '');
-    setAbVersionB(l4Versions[1]?.id ?? '');
+    const abVersions = prompts.find((item) => item.key === AB_TEMPLATE_KEY)?.versions ?? [];
+    setAbVersionA(abVersions[0]?.id ?? '');
+    setAbVersionB(abVersions[1]?.id ?? '');
   }, [prompts]);
 
   const versionOf = useCallback(
@@ -818,21 +848,25 @@ export function SettingsPage(): ReactElement {
       setPromptError('该层还没有模板，无法保存新版本');
       return;
     }
+    if (selectedTemplate.editable === false) {
+      setPromptError('该模板当前不参与生成，保存新版本不会改变生成结果，因此已停用编辑');
+      return;
+    }
     try {
       await api.createPromptVersion(selectedTemplate.id, promptContent);
       await loadPrompts(work.id);
-      notify('提示词已保存', `${promptLayer} 新版本已生效；后续章节使用新版本，历史章节仍关联旧版本`);
+      notify('提示词已保存', `${selectedTemplate.key} 新版本已生效；后续章节使用新版本，历史章节仍关联旧版本`);
     } catch (catchError) {
       setPromptError(catchError instanceof ApiError ? catchError.message : '提示词保存失败');
     }
-  }, [selectedTemplate, promptContent, loadPrompts, work.id, notify, promptLayer]);
+  }, [selectedTemplate, promptContent, loadPrompts, work.id, notify]);
 
   const rollbackPromptVersion = async (versionId: string): Promise<void> => {
     if (selectedTemplate === null) return;
     try {
       await api.rollbackPrompt(selectedTemplate.id, versionId);
       await loadPrompts(work.id);
-      notify('已回滚', `${promptLayer} 当前版本已切换；历史版本仍保留`);
+      notify('已回滚', `${selectedTemplate.key} 当前版本已切换；历史版本仍保留`);
     } catch (catchError) {
       setPromptError(catchError instanceof ApiError ? catchError.message : '回滚失败');
     }
@@ -930,6 +964,33 @@ export function SettingsPage(): ReactElement {
     }
   }, [backupPassphrase, notify]);
 
+  /**
+   * 恢复演练（S-11）：把最近一份备份恢复到一个临时库，校验后立刻删掉。
+   * 它要回答的问题是「这份备份到底能不能用」——而不是「点了没报错」。
+   */
+  const runDrill = useCallback(async (): Promise<void> => {
+    setBackupBusy(true);
+    setBackupError('');
+    setDrillReport(null);
+    try {
+      const report = await api.drillBackup({
+        ...(backupPassphrase.trim() === '' ? {} : { passphrase: backupPassphrase }),
+      });
+      setDrillReport(report);
+      notify(
+        report.ok ? '恢复演练通过' : '恢复演练失败',
+        report.ok
+          ? `恢复到临时库校验通过（${String(report.tables)} 张表 / ${String(report.works)} 部作品），已删除临时库`
+          : (report.failureReason ?? '未知原因'),
+        report.ok ? 'success' : 'error',
+      );
+    } catch (catchError) {
+      setBackupError(catchError instanceof ApiError ? catchError.message : '演练失败（正式库未被改动）');
+    } finally {
+      setBackupBusy(false);
+    }
+  }, [backupPassphrase, notify]);
+
   const runRestore = useCallback(async (): Promise<void> => {
     if (restoreTarget === null || restoreConfirm !== '恢复') return;
     setBackupBusy(true);
@@ -987,6 +1048,9 @@ export function SettingsPage(): ReactElement {
   const refWarning = Number(refCount) >= 6 && Number(refCount) <= 10
     ? `6–${String(MAX_REFS_PER_WORK)} 本参考书可能稀释本书文风，请确认质量影响；超过 ${String(MAX_REFS_PER_WORK)} 本会被接口拦截。`
     : '';
+
+  /** 风格预设的服务器保存值（workSettings 只在加载/保存成功后回写），用于与编辑值对比出「未保存」状态。 */
+  const savedId = workSettings?.stylePreset ?? '';
 
   return (
     <div className="page" data-testid="page-settings">
@@ -1481,6 +1545,55 @@ export function SettingsPage(): ReactElement {
                           <option value="off">关</option>
                         </select>
                       </div>
+                      <div className="field">
+                        <label htmlFor="style-preset">风格预设</label>
+                        <select
+                          id="style-preset"
+                          value={stylePreset}
+                          onChange={(event) => setStylePreset(event.target.value)}
+                        >
+                          {/* 预设与默认反AI味底线叠加生效；预设间互斥（古言禁现代词 vs 幽默流依赖现代梗） */}
+                          {STYLE_PRESET_OPTIONS.map((preset) => (
+                            <option key={preset.id} value={preset.id}>{preset.name}</option>
+                          ))}
+                        </select>
+                        {/* 保存状态回显：编辑值 vs 服务器值（workSettings 是保存成功后的回写），
+                            让「选了但没点保存」「已保存生效」两种状态都肉眼可辨——此前选完只能看到下拉变化，
+                            是否落库全靠猜（实测数据库里全是空，用户就是没点右上角保存）。 */}
+                        {workSettings === null ? null : savedId !== stylePreset ? (
+                          <span role="status" data-testid="style-preset-state" style={{ color: 'var(--amber-ink)' }}>
+                            已选「{stylePresetLabel(stylePreset)}」尚未保存——点击右上角「保存参数」后生效
+                          </span>
+                        ) : (
+                          <span role="status" data-testid="style-preset-state" className="muted">
+                            {savedId === '' ? '当前未使用预设（默认反AI味底线生效）' : `当前已保存生效：${stylePresetLabel(savedId)}`}
+                          </span>
+                        )}
+                        {stylePreset === '' ? null : (
+                          <span className="muted" data-testid="style-preset-overrides">
+                            {stylePresetOverrideHint(stylePreset)}
+                          </span>
+                        )}
+                      </div>
+                      {work.id === '' ? null : (
+                        <StyleDashboardPanel workId={work.id} />
+                      )}
+                      <div className="field">
+                        <label htmlFor="beat-mode">生成档位（C1 两段式）</label>
+                        <select
+                          id="beat-mode"
+                          value={beatMode}
+                          onChange={(event) => setBeatMode(event.target.value as 'direct' | 'refined')}
+                          data-testid="beat-mode"
+                        >
+                          <option value="direct">直出（默认，单次调用）</option>
+                          <option value="refined">精修档（先规划拍点再写，+1 次轻量调用）</option>
+                        </select>
+                        <span className="muted">
+                          精修档先让便宜模型规划 3–6 个拍点（每段必须改变什么），再按拍点写正文；
+                          规划失败自动降级直出，不会让章节失败。
+                        </span>
+                      </div>
                     </div>
 
                     <div className="field" data-testid="budget-field">
@@ -1526,29 +1639,57 @@ export function SettingsPage(): ReactElement {
                 label: '提示词',
                 content: (
                   <div className="stack">
-                    <div className="field">
-                      <label htmlFor="prompt-layer">层级（L1–L7）</label>
-                      <select
-                        id="prompt-layer"
-                        aria-label="提示词层级"
-                        value={promptLayer}
-                        onChange={(event) =>
-                          setPromptLayer(event.target.value as 'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'L6' | 'L7')
-                        }
-                      >
-                        {(['L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'L7'] as const).map((layer) => {
-                          const template = prompts.find((item) => item.layer === layer);
-                          return (
+                    <div className="form-grid">
+                      <div className="field">
+                        <label htmlFor="prompt-layer">层级（L1–L7）</label>
+                        <select
+                          id="prompt-layer"
+                          aria-label="提示词层级"
+                          value={promptLayer}
+                          onChange={(event) => {
+                            const next = event.target.value as 'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'L6' | 'L7';
+                            setPromptLayer(next);
+                            setPromptKey(DEFAULT_PROMPT_KEY_BY_LAYER[next] ?? '');
+                          }}
+                        >
+                          {(['L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'L7'] as const).map((layer) => (
                             <option key={layer} value={layer}>
-                              {layer}
-                              {template === undefined
-                                ? ' · 未配置模板'
-                                : ` · 当前 v${String(template.currentVersion?.versionNo ?? '?')}（${String(template.versions.length)} 个版本）`}
+                              {layer} · {String(prompts.filter((item) => item.layer === layer).length)} 个模板
                             </option>
-                          );
-                        })}
-                      </select>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="prompt-key">模板（按 key 选择）</label>
+                        <select
+                          id="prompt-key"
+                          aria-label="提示词模板"
+                          value={selectedTemplate?.key ?? ''}
+                          onChange={(event) => setPromptKey(event.target.value)}
+                        >
+                          {layerTemplates.length === 0 ? <option value="">（该层暂无模板）</option> : null}
+                          {layerTemplates.map((item) => (
+                            <option key={item.id} value={item.key}>
+                              {item.name ?? item.key} · {item.key}
+                              {item.participates === false
+                                ? ' · 当前不参与生成'
+                                : ` · ${item.taskKind ?? '生效中'}`}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
                     </div>
+                    {selectedTemplate !== null && selectedTemplate.participates === false ? (
+                      <p className="muted" data-testid="prompt-not-participating">
+                        {selectedTemplate.taskKind ?? '该模板当前不参与生成'}：保存新版本不会改变生成结果。
+                      </p>
+                    ) : null}
+                    {selectedTemplate !== null ? (
+                      <p className="muted" data-testid="prompt-selected-key">
+                        当前编辑 {selectedTemplate.key}
+                        {selectedTemplate.participates === false ? '（不参与生成）' : `（生效任务：${selectedTemplate.taskKind ?? '未登记'}）`}
+                      </p>
+                    ) : null}
 
                     {selectedTemplate === null ? (
                       <p className="muted" data-testid="prompt-empty">
@@ -1565,14 +1706,48 @@ export function SettingsPage(): ReactElement {
                             aria-label="模板内容"
                             rows={8}
                             value={promptContent}
+                            readOnly={selectedTemplate.editable === false}
                             onChange={(event) => setPromptContent(event.target.value)}
                           />
                         </div>
+                        {selectedTemplate.variables == null ? null : (
+                          <div className="field" data-testid="prompt-variables">
+                            <p className="muted">
+                              必需变量（{String(selectedTemplate.variables.requiredVars.length)}）：
+                              {selectedTemplate.variables.requiredVars.length === 0
+                                ? '无，该模板不使用占位符'
+                                : selectedTemplate.variables.requiredVars
+                                    .map((name) => `{{${name}}}`)
+                                    .join(' ')}
+                            </p>
+                            <details>
+                              <summary>可用变量（{String(selectedTemplate.variables.allowedVars.length)} 个）</summary>
+                              <p className="mono muted">
+                                {selectedTemplate.variables.allowedVars.map((name) => `{{${name}}}`).join(' ')}
+                              </p>
+                            </details>
+                            <details>
+                              <summary>样例渲染预览</summary>
+                              <pre className="mono" data-testid="prompt-preview" style={{ whiteSpace: 'pre-wrap' }}>
+                                {promptContent.replace(/\{\{(\w+)\}\}/g, '〔$1〕')}
+                              </pre>
+                              <p className="muted">
+                                预览只把占位符换成标记，实际值在生成时注入；保存时服务端会按变量契约校验，删除必需变量或写入未登记变量会返回 422。
+                              </p>
+                            </details>
+                          </div>
+                        )}
                         {promptError === '' ? null : (
                           <p role="alert" style={{ color: 'var(--accent-ink)' }}>{promptError}</p>
                         )}
                         <div className="row">
-                          <Button variant="primary" onClick={() => void savePrompt()}>保存为新版本</Button>
+                          <Button
+                            variant="primary"
+                            onClick={() => void savePrompt()}
+                            disabled={selectedTemplate.editable === false || selectedTemplate.participates === false}
+                          >
+                            保存为新版本
+                          </Button>
                         </div>
 
                         <h3>版本历史</h3>
@@ -1635,7 +1810,7 @@ export function SettingsPage(): ReactElement {
                       </>
                     )}
 
-                    <h3>A/B 对比（章节 L4 模板）</h3>
+                    <h3>A/B 对比（章节主笔模板 {AB_TEMPLATE_KEY}）</h3>
                     <div className="form-grid">
                       <div className="field">
                         <label htmlFor="ab-chapter">章节</label>
@@ -1654,7 +1829,8 @@ export function SettingsPage(): ReactElement {
                         </select>
                       </div>
                       {(['a', 'b'] as const).map((side) => {
-                        const versions = prompts.find((item) => item.layer === 'L4')?.versions ?? [];
+                        const abTemplate = prompts.find((item) => item.key === AB_TEMPLATE_KEY);
+                        const versions = abTemplate?.versions ?? [];
                         const value = side === 'a' ? abVersionA : abVersionB;
                         const setter = side === 'a' ? setAbVersionA : setAbVersionB;
                         return (
@@ -1666,10 +1842,10 @@ export function SettingsPage(): ReactElement {
                               value={value}
                               onChange={(event) => setter(event.target.value)}
                             >
-                              {versions.length === 0 ? <option value="">（L4 暂无版本）</option> : null}
+                              {versions.length === 0 ? <option value="">（该模板暂无版本）</option> : null}
                               {versions.map((version) => (
                                 <option key={version.id} value={version.id}>
-                                  v{String(version.versionNo)} {version.id === prompts.find((item) => item.layer === 'L4')?.currentVersionId ? '（当前）' : ''}
+                                  v{String(version.versionNo)} {version.id === abTemplate?.currentVersionId ? '（当前）' : ''}
                                 </option>
                               ))}
                             </select>
@@ -1798,7 +1974,32 @@ export function SettingsPage(): ReactElement {
                       >
                         加密备份
                       </Button>
+                      <Button
+                        variant="ghost"
+                        data-testid="backup-drill"
+                        disabled={backupBusy || backups.length === 0}
+                        onClick={() => void runDrill()}
+                        title="把最近一份备份恢复到一个临时库并校验，随后删除临时库；不会动正式数据"
+                      >
+                        {backupBusy ? '处理中…' : '恢复演练'}
+                      </Button>
                     </div>
+                    {drillReport === null ? null : (
+                      <div
+                        className={drillReport.ok ? 'notice' : 'notice notice-warn'}
+                        role="status"
+                        data-testid="backup-drill-report"
+                      >
+                        <span>
+                          {drillReport.ok ? '可恢复' : '不可用'}：{String(drillReport.tables)} /{' '}
+                          {String(drillReport.expectedTables)} 张表，{String(drillReport.works)} 部作品、
+                          {String(drillReport.chapters)} 章，耗时 {(drillReport.durationMs / 1000).toFixed(1)}s
+                          {drillReport.missingTables.length > 0 ? `；缺表：${drillReport.missingTables.join('、')}` : ''}
+                          {drillReport.failureReason === null ? '' : `；原因：${drillReport.failureReason}`}
+                          {drillReport.cleanedUp ? '；临时库已删除' : `；临时库残留：${drillReport.drillDatabase}`}
+                        </span>
+                      </div>
+                    )}
                     {backupError !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{backupError}</p> : null}
                     {backups.length === 0 ? (
                       <p className="muted">还没有备份记录。</p>

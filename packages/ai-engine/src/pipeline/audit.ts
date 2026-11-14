@@ -12,6 +12,8 @@
 import { z } from 'zod';
 
 import type { ChatGateway } from '../gateway/types';
+import { resolveTaskPrompt } from '../prompts/task-prompt';
+import { parseJsonPayload } from '../util/json-payload';
 
 export const AUDIT_DETECTOR_VERSION = 'fullbook-llm-v1';
 export const DEFAULT_AUDIT_TIMEOUT_MS = 45_000;
@@ -78,7 +80,8 @@ export interface FullbookAuditResult {
   readonly detail?: string;
 }
 
-const AUDIT_SYSTEM_PROMPT = [
+/** 巡检 system 提示词的内置兜底（与迁移 0070 的播种内容逐字一致）。 */
+export const AUDIT_SYSTEM_PROMPT = [
   '你是长篇小说的巡检官。阅读全书文件与给出的当前稿，找出**跨章**的人物、时间线、伏笔、大纲矛盾。',
   '只输出一个 JSON 对象：{"issues":[{"dimension":"char|timeline|foreshadow|outline","severity":"hint|warn","chapterNo":N或null,',
   '"quote":"当前稿中的原文短句","evidence":{"left":"一方的原文依据","right":"另一方的原文依据"}}],"summary":"一句话总览"}',
@@ -103,31 +106,9 @@ function buildUserPrompt(input: FullbookAuditInput): string {
   ].join('\n');
 }
 
-function extractJson(text: string): unknown {
-  let body = text.trim();
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/iu.exec(body);
-  if (fenced !== null && fenced[1] !== undefined) body = fenced[1].trim();
-  const start = body.indexOf('{');
-  if (start === -1) throw new Error('输出中没有 JSON 对象');
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let index = start; index < body.length; index += 1) {
-    const char = body[index]!;
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (char === '\\') escaped = true;
-      else if (char === '"') inString = false;
-      continue;
-    }
-    if (char === '"') inString = true;
-    else if (char === '{') depth += 1;
-    else if (char === '}') {
-      depth -= 1;
-      if (depth === 0) return JSON.parse(body.slice(start, index + 1)) as unknown;
-    }
-  }
-  throw new Error('JSON 对象不完整');
+function extractJson(text: string, finishReason?: string | null): unknown {
+  // P1-3：统一抽取；截断（finish_reason=length）由 util 直接说清，避免误判成提示词问题。
+  return parseJsonPayload(text, { expect: 'object', finishReason });
 }
 
 export async function runFullbookAudit(input: FullbookAuditInput): Promise<FullbookAuditResult> {
@@ -136,9 +117,11 @@ export async function runFullbookAudit(input: FullbookAuditInput): Promise<Fullb
   let timedOut = false;
   let timer: NodeJS.Timeout | null = null;
 
+  // P1-5：库里的当前版本优先，缺失才用常量（巡检提示词此前改一行等于发版）。
+  const auditSystem = (await resolveTaskPrompt('T.fullbook_audit', AUDIT_SYSTEM_PROMPT)).content;
   const request = input.gateway.streamChat({
     messages: [
-      { role: 'system', content: AUDIT_SYSTEM_PROMPT },
+      { role: 'system', content: auditSystem },
       { role: 'user', content: buildUserPrompt(input) },
     ],
     temperature: 0.1,
@@ -167,7 +150,7 @@ export async function runFullbookAudit(input: FullbookAuditInput): Promise<Fullb
     const { result } = raced;
     let parsed: z.infer<typeof auditResultSchema>;
     try {
-      parsed = auditResultSchema.parse(extractJson(result.text));
+      parsed = auditResultSchema.parse(extractJson(result.text, result.finishReason));
     } catch (error) {
       return {
         status: 'skipped',

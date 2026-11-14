@@ -43,9 +43,16 @@ import {
   buildQuickArchiveUserPrompt,
   QUICK_ARCHIVE_SYSTEM_PROMPT,
   parseArchiveJson,
+  parseJsonPayload,
+  resolveTaskPrompt,
   sampledExtraction,
   createFakeResearchSearcher,
   createResearchSearcher,
+  // C6 增量抽取：判重规划 + 文风抽样档位 + 正文哈希
+  chapterBodyHash,
+  planIncrementalExtraction,
+  styleSampleStrideFor,
+  type IncrementalVerdict,
   type ArchiveExtraction,
   type ChatGateway,
   type EmbeddingProvider,
@@ -65,7 +72,10 @@ import {
   L4_OUTLINE_REFINE_TEMPLATE_V1,
   L4_OUTLINE_TEMPLATE_V2,
   renderTemplate,
+  STYLE_PRESETS,
+  stylePresetById,
 } from '@novel/prompt-kit';
+import { buildStyleDashboard, type StyleDashboard } from './style-dashboard';
 import {
   MAX_REFS_PER_WORK,
   MODEL_SLOT_KIND,
@@ -134,16 +144,25 @@ import { callModel } from '../ai/model-call';
 import { resolveChatModel, resolveEmbeddingModel } from '../models/resolver';
 import { resolveEmbeddingProvider, embeddingTimeoutMs } from '../models/embedding-factory';
 import { backfillRefProfiles, buildRefProfile } from './ref-profile';
+import { runRefIngest } from './ref-ingest';
+import { asRecord, asRecords } from '../lib/as-record';
 import { ApiError, limitError, notFoundError, validationError } from '../api/errors';
 import { advanceWorkState } from './work-state';
 import { createTaskHeartbeat } from '../tasks/heartbeat';
-import { createResourceScheduler } from '../tasks/resource-scheduler';
+import {
+  getSharedResourceScheduler,
+  installLocalWriterLeaseHook,
+  setEmbeddingParkProvider,
+} from '../tasks/resource-scheduler';
+import { taskResumers } from '../tasks/task-resumers';
+import { parseExperiments } from './experiments';
 import { createTaskExecutor } from '../tasks/task-executor';
 import {
   generateOutline,
   levelShapeHint,
   missingFieldsHint,
   renderOutlineSystem,
+  type GeneratedOutline,
   type OutlineContextParts,
 } from './outline-job';
 import { recallReferencePassages } from '../chapter/ref-recall';
@@ -172,12 +191,20 @@ import {
   buildSequelBriefBlock,
   isEnglishOnlyOutlineOutput,
   normalizeOutlinePrompt,
+  outlineCandidateDiversity,
   pickOutlineAngles,
   resolveCandidateChapterCount,
   resolvePlannedChapterTotal,
   type OutlineLevel,
   type OutlineReferenceArchive,
 } from './outline-candidates';
+import {
+  mergeRefineResults,
+  outlineChaptersForPrompt,
+  planRefineBatches,
+  untouchedChaptersIdentical,
+  type RefineBatchUpdate,
+} from './outline-refine-batches';
 import type { FusionPlanItem, FusionPlanRecord } from '@novel/storage';
 import { runSequelAnalyze, SEQUEL_LEDGER_WINDOW, SEQUEL_SUMMARY_BATCH } from './sequel-analyze';
 import {
@@ -227,7 +254,7 @@ function renderRecapFor(recap: SequelRecap | null): string {
   return recap === null ? '' : renderRecap(recap);
 }
 
-export const MAX_REF_WORDS = 1_000_000;
+// MAX_REF_WORDS 已随 ref_parse 流水线搬到 authoring/ref-ingest.ts（唯一的字数上限事实源）。
 /** 单次档案抽取的章节上限（超出的章节留到下次运行，避免一次抽整本烧钱）。 */
 export const MAX_ARCHIVE_CHAPTERS = 200;
 /**
@@ -284,6 +311,8 @@ const OUTLINE_REFINE_MODE_DIRECTIVES: Readonly<Record<OutlineRefineMode, string>
   revise: '只改建议涉及的部分，其余保持原样；做最小改动。',
   elaborate: '落实建议，并在当前层级内补足因果与可执行细节（事件、信息增量、章功能与目标字数）；细化不是堆反转或堆事件。',
 };
+
+export type { StyleDashboard, StyleDashboardConflict, StyleDashboardFusionPlan } from './style-dashboard';
 
 export interface AuthoringRuntimeOptions {
   readonly config: AppConfig;
@@ -423,6 +452,11 @@ export interface AuthoringRuntime {
   }>;
   /** 方案现状：最近一批、当前生效的一份、真实参与集合与被截断的书。 */
   getFusionPlans(workId: string): Promise<Record<string, unknown>>;
+  /**
+   * 文风仪表盘（P0-1 / P1-4 / P1-5）：聚合「风格卡 / 仿写强度 / 检索规划 / 融合方案」
+   * 四套文风旋钮的当前生效态，并暴露冲突与 avoid 静默兜底两类告警。只读，不改生成行为。
+   */
+  resolveStyleDashboard(workId: string): Promise<StyleDashboard>;
   /** 采用某一份方案：同时把建议的仿写强度落进 `work_settings.imitation_strength`。 */
   adoptFusionPlan(
     planId: string,
@@ -440,10 +474,16 @@ export interface AuthoringRuntime {
   /**
    * 抽档案。`source='reference'`（默认）从参与融合的参考书抽；
    * `source='own'` 从本作品自己的章节（当前版本）抽——新写长篇时先给自己建档案，不必先挂参考书。
+   * `incremental`（C6）：只抽新增章与改动 >20% 的章，没变过的章复用上一轮档案（按收据上的
+   * 正文哈希/版本 id 判）；全部复用时本轮零模型调用、不产生新档案版本。
    */
   startArchiveExtraction(
     workId: string,
-    options?: { readonly source?: 'reference' | 'own'; readonly resumeRunId?: string },
+    options?: {
+      readonly source?: 'reference' | 'own';
+      readonly resumeRunId?: string;
+      readonly incremental?: boolean;
+    },
   ): Promise<{
     taskId: string;
     runId: string;
@@ -453,6 +493,8 @@ export interface AuthoringRuntime {
     batchChapters: number;
     source: 'reference' | 'own';
     resumed: boolean;
+    /** C6 增量：本轮判为「复用旧档案」的章数；非增量轮为 0。 */
+    reusedChapters: number;
   }>;
   /**
    * 抽样快速建档：只读画像原料（书名+章节标题+节选），每本书一次调用产出档案草案。
@@ -576,7 +618,12 @@ export interface AuthoringRuntime {
   startOutlineRefinement(
     outlineId: string,
     input: OutlineRefinementInput,
-  ): Promise<{ batchId: string; taskId: string }>;
+  ): Promise<{
+    batchId: string;
+    taskId: string;
+    /** 分批改纲（S-05）时本次会逐批改动的章号区间；单次调用没有这个字段。 */
+    batches?: readonly { readonly startNo: number; readonly endNo: number }[];
+  }>;
   listOutlineRefinements(outlineId: string): Promise<{ batch: OutlineCandidateBatchRecord | null }>;
   /** 把已确认的 L0/L1 展开为下一级（L1/L2）候选。 */
   startOutlineExpansion(
@@ -710,17 +757,8 @@ function errorMessageOf(error: unknown): string {
 }
 
 function parseJsonObject(text: string): Record<string, unknown> {
-  let candidate = text.trim();
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/u.exec(candidate);
-  if (fenced?.[1] !== undefined) candidate = fenced[1].trim();
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start >= 0 && end > start) candidate = candidate.slice(start, end + 1);
-  const parsed: unknown = JSON.parse(candidate);
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new Error('模型输出不是 JSON 对象');
-  }
-  return parsed as Record<string, unknown>;
+  // P1-3：统一抽取（旧实现用 lastIndexOf('}')，JSON 后跟解释时会切坏）。
+  return parseJsonPayload(text, { expect: 'object' }) as Record<string, unknown>;
 }
 
 function asStringArray(value: unknown): string[] {
@@ -1956,20 +1994,24 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
    * `yieldEmbedding` 是「把嵌入让出显存」的唯一入口——此前只有档案抽取在本地写死一次调用，
    * 现在谁需要让位都走这里，不再各写各的。
    */
-  const scheduler = createResourceScheduler({
-    parkEmbedding: async () => {
-      const embeddingConfig = await resolveEmbeddingConfig();
-      if (embeddingConfig === null) return { parked: false, note: '未配置嵌入模型，无需让位' };
-      return parkOllamaEmbedding({
-        embeddingBaseUrl: embeddingConfig.baseUrl,
-        model: embeddingConfig.modelName ?? '',
-      });
-    },
-    onEvent: (event) => {
-      if (event.level === 'warn') logger.warn(event.message, event.detail);
-      else logger.info(event.message, event.detail);
-    },
+  // S-02：进程级共享调度器（与章节运行时同一实例），这里只注册让位实现。
+  setEmbeddingParkProvider(async () => {
+    const embeddingConfig = await resolveEmbeddingModel(requireRepos(), options.vault ?? null, {
+      platformKeys: config.platformKeys,
+    }).catch(() => null);
+    if (embeddingConfig === null) return { parked: false, note: '未配置嵌入模型，无需让位' };
+    return parkOllamaEmbedding({
+      embeddingBaseUrl: embeddingConfig.config.baseUrl,
+      model: embeddingConfig.config.modelName ?? '',
+    });
   });
+  /**
+   * S-02：把「本机端点每次调用排队」接到网关层（实现见 resource-scheduler）。
+   * 只有回环地址才真排队；云端模型直接放行（没有本机显存争抢）。
+   * 租约 hold 期 = 一次 streamChat，流中断/异常都在网关的 finally 里释放。
+   * 章节运行时也装同一个钩子（幂等），所以两个运行时用的是**同一张** FIFO 队列。
+   */
+  installLocalWriterLeaseHook();
 
   /** 主笔路由是否指向本机：只有本机才需要为本机显存排队。 */
   async function isLocalWriterModel(): Promise<boolean> {
@@ -1987,12 +2029,12 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         const task = await requireRepos().tasks.getById(id).catch(() => null);
         return task === null ? null : { status: task.status, type: task.type };
       },
-      start: async (id) => requireRepos().tasks.start(id),
+      start: async (id, claim) => requireRepos().tasks.start(id, claim),
+      release: async (id) => requireRepos().tasks.release(id),
       complete: async (id) => requireRepos().tasks.complete(id),
       pause: async (id, input) => requireRepos().tasks.pause(id, input),
     },
     heartbeat,
-    scheduler,
     isLocalWriterModel,
     logger,
   });
@@ -2134,7 +2176,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
     };
   }
 
-  return {
+  const runtime: AuthoringRuntime = {
     store,
 
     async listWorks(input) {
@@ -2282,6 +2324,27 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
           throw validationError('embeddingMode 必须是 local/remote');
         }
         clean.embeddingMode = patch.embeddingMode;
+      }
+      if (patch.stylePreset !== undefined) {
+        // 风格预设：null = 清掉；非 null 必须是 prompt-kit 里已定义的预设 id。
+        if (patch.stylePreset !== null && stylePresetById(String(patch.stylePreset)) === null) {
+          throw validationError(
+            `stylePreset 必须是已知预设 id（${STYLE_PRESETS.map((preset) => preset.id).join('/')}）或 null`,
+          );
+        }
+        clean.stylePreset = patch.stylePreset;
+      }
+      if (patch.beatMode !== undefined) {
+        // C1 两段式生成档位：refined 会多一次轻量调用，取值必须显式白名单。
+        if (!['direct', 'refined'].includes(String(patch.beatMode))) {
+          throw validationError('beatMode 必须是 direct/refined');
+        }
+        clean.beatMode = patch.beatMode;
+      }
+      if (patch.experiments !== undefined) {
+        // S-12：键与取值都必须在白名单内（未登记 → 400，并列出可用键）。
+        // 整体替换而不是合并：关一个开关不必先读一遍再回写。
+        clean.experiments = parseExperiments(patch.experiments).value;
       }
       if (Object.keys(clean).length === 0) throw validationError('没有可更新的设置字段');
       const settings = await store.updateWorkSettings(workId, clean as never);
@@ -2583,75 +2646,37 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       });
       track(
         executeTask(task.id, null, async () => {
-          const outcome = await importReferenceBook(
-            { refs: repos.refs, uow: repos.uow },
+          // 主体流水线已搬到 `authoring/ref-ingest.ts`（P1-C C3）：四道关的失败语义
+          // （解析失败/超限/无嵌入/向量失败/画像降级）全部在模块内显式化，可单测。
+          await runRefIngest(
+            { workId, refId, filePath: ref.filePath, title: ref.title },
             {
-              workId,
-              filePath: ref.filePath,
-              refId,
-              ...(ref.title === '' ? {} : { title: ref.title }),
+              importBook: (entry) =>
+                importReferenceBook(
+                  { refs: repos.refs, uow: repos.uow },
+                  {
+                    workId,
+                    filePath: entry.filePath,
+                    refId: entry.refId,
+                    ...(entry.title === undefined ? {} : { title: entry.title }),
+                  },
+                ),
+              markFailed: (id, code, message) => repos.refs.markFailed(id, code, message),
+              resolveProvider: () => resolveEmbedding(),
+              embedChunks: (id, provider) => {
+                // 走到这里说明任务体已用 repos.tasks.create 建过任务 → repos 非空 → pool 必非空
+                if (pool === null) throw new Error('E_REF_EMBED_FAILED: 无数据库连接');
+                return embedRefChunks(asSqlDb(pool), { refId: id, provider, batchSize: 64, concurrency: 4 });
+              },
+              recordUsage: async (entryWorkId, tokensIn) => {
+                await repos.usage
+                  .record({ workId: entryWorkId, role: 'embedding', tokensIn, tokensOut: 0, costMicro: 0n })
+                  .catch(() => undefined);
+              },
+              buildProfile: (id, provider) => buildRefProfile({ store, provider, refId: id }),
+              warn: (message, meta) => logger.warn(message, meta),
             },
           );
-          if (!outcome.ok) {
-            await repos.refs.markFailed(refId, outcome.code, outcome.message);
-            throw new Error(`${outcome.code}: ${outcome.message}`);
-          }
-          if (outcome.wordCount > MAX_REF_WORDS) {
-            await repos.refs.markFailed(
-              refId,
-              'E_REF_TOO_LARGE',
-              `单本超过 ${String(MAX_REF_WORDS)} 字（当前 ${String(outcome.wordCount)} 字）`,
-            );
-            throw new Error(`E_LIMIT_EXCEEDED: 单本超过 ${String(MAX_REF_WORDS)} 字`);
-          }
-          const provider = await resolveEmbedding();
-          if (provider === null) {
-            // 不静默：书标成 ready 但库里没有它的向量，后续检索只能走词法+实体
-            logger.warn(`参考书 ${refId} 解析完成但未生成向量（无可用嵌入模型或维度不符）`);
-          } else if (pool !== null) {
-            try {
-              const embedded = await embedRefChunks(asSqlDb(pool), {
-                refId,
-                provider,
-                batchSize: 64,
-                concurrency: 4,
-              });
-              if (embedded.tokensIn > 0) {
-                await repos.usage
-                  .record({
-                    workId,
-                    role: 'embedding',
-                    tokensIn: embedded.tokensIn,
-                    tokensOut: 0,
-                    costMicro: 0n,
-                  })
-                  .catch(() => undefined);
-              }
-            } catch (error) {
-              // 解析本身成功但向量失败：不能把书留在 ready —— 否则 UI 显示可用，
-              // 检索却静默降级成词法+实体。标 failed 让人能看见并重试解析。
-              await repos.refs
-                .markFailed(
-                  refId,
-                  'E_REF_EMBED_FAILED',
-                  `解析完成但向量生成失败：${(error as Error).message}`,
-                )
-                .catch(() => undefined);
-              throw error;
-            }
-            // 画像：分块向量生成成功后顺手建（一条 ~3000 字文本的嵌入，相对整本书可忽略）。
-            // 失败只降级：画像缺失只影响推荐层，绝不能让解析任务标 failed。
-            try {
-              const profileOutcome = await buildRefProfile({ store, provider, refId });
-              if (profileOutcome.status !== 'built' && profileOutcome.status !== 'unchanged') {
-                logger.warn(`参考书 ${refId} 画像未建立：${profileOutcome.status}`);
-              }
-            } catch (profileError) {
-              logger.warn(`参考书 ${refId} 画像构建失败（推荐层降级）`, {
-                err: errorMessageOf(profileError),
-              });
-            }
-          }
         }),
       );
       return { taskId: task.id };
@@ -2942,6 +2967,28 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         imitationStrength: settings?.imitationStrength ?? 'medium',
         attachedCount: refs.length,
       };
+    },
+
+    async resolveStyleDashboard(workId) {
+      const store = requireStore();
+      // 四条读相互独立，一次并行取齐；任何一条失败都按缺省兜底（仪表盘只读，
+      // 不能因为 pipeline 表缺行就让整页打不开）。聚合口径全在纯函数里。
+      const [settings, pipeline, adopted, participating] = await Promise.all([
+        store.getWorkSettings(workId).catch(() => null),
+        store.getPipeline(workId).catch(() => null),
+        store.getAdoptedFusionPlan(workId).catch(() => null),
+        store.listParticipatingRefIds(workId).catch(() => [] as readonly string[]),
+      ]);
+      return buildStyleDashboard({
+        imitationStrength: settings?.imitationStrength ?? 'medium',
+        stylePresetId: settings?.stylePreset ?? null,
+        pipeline,
+        adopted:
+          adopted === null
+            ? null
+            : { plans: adopted.plans, selectedOrdinal: adopted.selectedOrdinal },
+        participatingRefIds: participating,
+      });
     },
 
     async startFusionPlans(workId, input) {
@@ -3246,6 +3293,8 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         chapter_no: number;
         title: string | null;
         body: string;
+        /** C6（0067）：own 分支的当前版本 id，增量判重用。 */
+        version_id?: string | null;
       }
       const executor = requireExecutor();
       const totalResult =
@@ -3268,13 +3317,13 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
               // 自有稿件：按章号取当前版本；`ref_id` 用 workId 占位（下游只拿它做分组键，
               // 真正的 ref_id 在 createArchive 时按 source 决定是 null 还是书 id）
               resume === null
-                ? `SELECT $1::uuid AS ref_id, c.chapter_no, c.title, v.body
+                ? `SELECT $1::uuid AS ref_id, c.chapter_no, c.title, v.body, v.id AS version_id
                      FROM chapters c
                      JOIN chapter_versions v ON v.id = c.current_version_id
                     WHERE c.work_id = $1 AND c.deleted_at IS NULL
                     ORDER BY c.chapter_no
                     LIMIT $2`
-                : `SELECT $1::uuid AS ref_id, c.chapter_no, c.title, v.body
+                : `SELECT $1::uuid AS ref_id, c.chapter_no, c.title, v.body, v.id AS version_id
                      FROM chapters c
                      JOIN chapter_versions v ON v.id = c.current_version_id
                     WHERE c.work_id = $1 AND c.deleted_at IS NULL
@@ -3335,15 +3384,95 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         );
       }
 
+      /**
+       * C6 增量抽取：own 来源 + 全新跑 + 显式开启时，先判「哪章不用重抽」。
+       * 口径：没变（哈希/版本一致）→ 复用；改动 ≤20%（句段 diff）→ 复用；
+       * 其余（新章/大改）照抽。参考书是死的（均匀抽一次就完）不做增量；
+       * 续跑是同一轮的继续，也不做。复用章在本轮补 skipped/E_ARCHIVE_UNCHANGED 收据，
+       * 档案与上一轮合并——复用章的实体不会从新档案里消失。
+       */
+      // 收据留痕要用「全部章」的哈希/版本（含被复用跳过的章），过滤前先留档
+      const chapterRowsBeforeIncremental = [...chapterRows.rows];
+      // 过滤不原地改 query 结果（rows 只读），用独立变量承载「本轮要抽的章」
+      let extractionRows: ExtractionSourceRow[] = [...chapterRows.rows];
+      const incrementalEnabled = source === 'own' && resume === null && options?.incremental === true;
+      const incrementalReused: { chapterNo: number; reason: string; changedRatio: number | null }[] = [];
+      let incrementalPlan: readonly IncrementalVerdict[] = [];
+      if (incrementalEnabled) {
+        const lastRun = await store.getLatestExtractionRun(workId).catch(() => null);
+        const lastDetail =
+          lastRun !== null && lastRun.status === 'completed' && lastRun.source === 'own'
+            ? await store.getExtractionRun(lastRun.id).catch(() => null)
+            : null;
+        const prevSteps = (lastDetail?.steps ?? []).filter((step) => step.status === 'done');
+        if (prevSteps.length > 0) {
+          // 只有版本不同的章才需要旧正文算 diff；哈希/版本一致在纯函数里就短路了
+          const oldVersionIds = [
+            ...new Set(
+              prevSteps
+                .map((step) => step.versionId)
+                .filter((id): id is string => id !== null),
+            ),
+          ];
+          const oldBodies = new Map<string, string>();
+          if (oldVersionIds.length > 0) {
+            const oldRows = await executor
+              .query<{ id: string; body: string }>(
+                'SELECT id, body FROM chapter_versions WHERE id = ANY($1::uuid[])',
+                [oldVersionIds],
+              )
+              .catch(() => ({ rows: [] as { id: string; body: string }[] }));
+            for (const row of oldRows.rows) oldBodies.set(row.id, row.body);
+          }
+          incrementalPlan = planIncrementalExtraction(
+            chapterRows.rows.map((row) => ({
+              chapterNo: row.chapter_no,
+              body: row.body,
+              versionId: row.version_id ?? null,
+            })),
+            prevSteps.map((step) => ({
+              chapterNo: step.chapterNo,
+              contentHash: step.contentHash,
+              versionId: step.versionId,
+              body: step.versionId !== null ? (oldBodies.get(step.versionId) ?? null) : null,
+            })),
+          );
+          for (const verdict of incrementalPlan) {
+            if (verdict.decision === 'reuse') {
+              incrementalReused.push({
+                chapterNo: verdict.chapterNo,
+                reason: verdict.reason ?? '',
+                changedRatio: verdict.changedRatio,
+              });
+            }
+          }
+          if (incrementalReused.length > 0) {
+            const reuseSet = new Set(incrementalReused.map((item) => item.chapterNo));
+            extractionRows = extractionRows.filter((row) => !reuseSet.has(row.chapter_no));
+            logger.info('增量抽取：跳过与上一轮一致的章节', {
+              workId,
+              reused: incrementalReused.length,
+              plannedBatch: extractionRows.length,
+            });
+          }
+        }
+      }
+      // 任务总量按「复用 + 抽取」合计：进度条把复用章也算作已处理，否则永远走不满。
+      const plannedBatchSize =
+        incrementalEnabled && incrementalReused.length > 0
+          ? extractionRows.length + incrementalReused.length
+          : chapterRows.rows.length;
+
       await prepareTask(workId, 'archive_extract');
       const task = await repos.tasks.create({
         workId,
         type: 'archive_extract',
-        totalUnits: chapterRows.rows.length,
+        totalUnits: plannedBatchSize,
         payload: {
           workId,
-          chapters: chapterRows.rows.length,
+          chapters: plannedBatchSize,
           source,
+          ...(incrementalEnabled ? { incremental: true, reused: incrementalReused.length } : {}),
           ...(resume === null ? {} : { resumeRunId: resume.run.id }),
         },
       });
@@ -3410,10 +3539,17 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
             })
           ) {
             // 让位统一走资源调度器的唯一入口（它内部负责解析嵌入配置与容错）
-            const parked = await scheduler.yieldEmbedding('档案抽取');
+            const parked = await getSharedResourceScheduler().yieldEmbedding('档案抽取');
             logger.info(`档案抽取开始前让嵌入让位：${parked.note}`, { workId, taskId: task.id });
           }
           try {
+            // C6：正文哈希与版本 id 的查表（增量收据留痕用，旧轮没有这两列时写 null）
+            const hashByChapter = new Map(
+              chapterRowsBeforeIncremental.map((row) => [row.chapter_no, chapterBodyHash(row.body)] as const),
+            );
+            const versionByChapter = new Map(
+              chapterRowsBeforeIncremental.map((row) => [row.chapter_no, row.version_id ?? null] as const),
+            );
             const onStep = async (receipt: ExtractionStepReceipt): Promise<void> => {
               await store.recordExtractionStep({
                 runId: run.id,
@@ -3431,6 +3567,8 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
                 tokensOut: receipt.tokensOut,
                 durationMs: receipt.durationMs,
                 errorCode: receipt.errorCode,
+                contentHash: hashByChapter.get(receipt.chapterNo) ?? null,
+                versionId: versionByChapter.get(receipt.chapterNo) ?? null,
               });
               const chapterSummary = receipt.summary?.trim() ?? '';
               // 只有参考书才有 ref_chapters.summary 可回填；自存稿件的章摘要在 chapters 侧，不在这里写
@@ -3466,10 +3604,31 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
              * 合并端 `merge.ts` 按同名去重：跨本一起抽会把 A 书的「沈砚」与 B 书的「沈砚」
              * 并成一条，文风特征与样本也被跨本平均——按书分档才能各本声线独立可溯。
              */
+            // C6 增量：复用章先补收据（skipped/E_ARCHIVE_UNCHANGED），任务进度同步推进；
+            // 复用章不进 extractArchive——它们的钱已经在上一轮付过。
+            for (const item of incrementalReused) {
+              await onStep({
+                refId: workId,
+                chapterNo: item.chapterNo,
+                status: 'skipped',
+                attempts: 0,
+                characters: 0,
+                relations: 0,
+                world: 0,
+                tokensIn: 0,
+                tokensOut: 0,
+                durationMs: 0,
+                errorCode: 'E_ARCHIVE_UNCHANGED',
+                summary: null,
+              });
+            }
+            if (incrementalReused.length > 0) {
+              skippedChapters += incrementalReused.length;
+            }
             // reference 一本一档；own 只有一组（用 workId 作分组键）
             const groups = source === 'own' ? [workId] : participating;
             for (const groupId of groups) {
-              const rows = chapterRows.rows.filter((row) => row.ref_id === groupId);
+              const rows = extractionRows.filter((row) => row.ref_id === groupId);
               if (rows.length === 0) continue;
               const result = await extractArchive({
                 gateway,
@@ -3482,22 +3641,31 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
                 onStep,
                 isAborted,
                 sampling: archiveSamplingOfRoute,
+                // C6 抽样：>100 章时文风样本按 1/5 收（结构化照常全量）
+                styleSampleStride: styleSampleStrideFor(totalChapters),
               });
 
               const extraction = result.extraction;
               // 续跑只抽剩余章节：新档案必须与「本次 run 已产出的上一版」合并，
               // 否则续跑会把前几批的人物/世界观冲掉（档案版本是增量，不是重放）。
+              // C6 增量同理：复用章的实体住在上一轮档案里，新档案必须合并它，
+              // 否则「这轮只抽了 3 个改动章」会产出一份只剩 3 章信息的残缺档案。
               const previous =
                 resume === null
-                  ? null
+                  ? // 增量分支的 source 必为 'own'（incrementalEnabled 的合取项），
+                    // 直接给 null——这里写 `source === 'reference' ? …` 会被 TS 判为死代码
+                    incrementalEnabled && incrementalReused.length > 0
+                    ? await store.getLatestArchive(workId, null).catch(() => null)
+                    : null
                   : await store.getLatestArchive(
                       workId,
                       source === 'reference' ? groupId : null,
                     );
               const baseExtraction =
                 previous !== null &&
-                resumeStartedAt !== null &&
-                previous.createdAt.getTime() >= resumeStartedAt
+                (resumeStartedAt !== null
+                  ? previous.createdAt.getTime() >= resumeStartedAt
+                  : incrementalEnabled && incrementalReused.length > 0)
                   ? archiveAsExtraction(previous)
                   : null;
               const combined =
@@ -3639,11 +3807,13 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         taskId: task.id,
         runId: run.id,
         totalChapters,
-        batchChapters: chapterRows.rows.length,
+        batchChapters: plannedBatchSize,
         source,
         resumed: resume !== null,
         // 作者该知道上一轮那些待裁决提案已经不作数了（不然他回头去批旧证据）
         expiredProposals,
+        // C6 增量：本轮复用旧档案的章数（0 = 非增量轮 / 全是新章）
+        reusedChapters: incrementalReused.length,
       };
     },
 
@@ -3721,6 +3891,10 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
               continue;
             }
             const userContent = buildQuickArchiveUserPrompt(source);
+            // P1-5：快抽提示词进版本库（库缺失回落常量）。
+            const quickSystem = (
+              await resolveTaskPrompt('T.archive_quick_extract', QUICK_ARCHIVE_SYSTEM_PROMPT)
+            ).content;
             let extraction: ArchiveExtraction | null = null;
             let lastFailure = '';
             // 解析失败重问一次（与逐章抽取同口径）；超时/上游失败不重问，重问只会再等一轮
@@ -3730,7 +3904,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
                   gateway,
                   {
                     messages: [
-                      { role: 'system', content: QUICK_ARCHIVE_SYSTEM_PROMPT },
+                      { role: 'system', content: quickSystem },
                       { role: 'user', content: userContent },
                     ],
                     temperature: 0.2,
@@ -3863,7 +4037,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
           (step.status === 'skipped' && step.errorCode === 'E_ARCHIVE_EMPTY'),
       ).length;
       return {
-        run: run as unknown as Record<string, unknown>,
+        run: asRecord(run),
         source,
         remainingChapters: Math.max(0, run.totalChapters - terminal),
       };
@@ -3873,24 +4047,24 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       const run = await requireStore().getExtractionRun(runId);
       if (run === null) throw notFoundError(`抽取运行 ${runId} 不存在`);
       return {
-        run: run.run as unknown as Record<string, unknown>,
-        steps: run.steps as unknown as readonly Record<string, unknown>[],
+        run: asRecord(run.run),
+        steps: asRecords(run.steps),
       };
     },
 
     async listEntityProposals(workId) {
       const items = await requireStore().listEntityProposals(workId, 'pending');
-      return { items: items as unknown as readonly Record<string, unknown>[] };
+      return { items: asRecords(items) };
     },
 
     async decideEntityProposal(id, decision, patch = {}) {
       const result = await requireStore().decideEntityProposal(id, decision, patch);
-      return result as unknown as Record<string, unknown>;
+      return asRecord(result);
     },
 
     async decideEntityProposals(ids, decision) {
       const result = await requireStore().decideEntityProposals(ids, decision);
-      return result as unknown as Record<string, unknown>;
+      return asRecord(result);
     },
 
     async getLatestArchive(workId, refId) {
@@ -4343,6 +4517,11 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
           if (candidates.length === 0) {
             throw new Error(`候选生成全部失败：${failures.join('；')}`);
           }
+          // C5：候选多样性闸门（纯统计，不调模型、不花预算）。
+          // 相似的两案照常入库给作者选——闸门是「看见」不是「封死」，但警告要跟批次走，
+          // 不然作者在三个长得一样的候选里挑半天，还以为是角度指令没起作用。
+          const diversity = outlineCandidateDiversity(candidates);
+          if (diversity.warnings.length > 0) seriesWarnings.push(...diversity.warnings);
           await store.updateOutlineCandidateBatch(batch.id, {
             candidates,
             source: {
@@ -4350,6 +4529,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
               generated: candidates.length,
               failures,
               ...(seriesWarnings.length === 0 ? {} : { warnings: [...new Set(seriesWarnings)] }),
+              ...(diversity.pairs.length === 0 ? {} : { diversity }),
               archiveIds: context.archiveIds,
               passageRefIds: context.passageRefIds,
               chapterCount: context.chapterCount,
@@ -4425,20 +4605,33 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       /**
        * 修订的基线是「当前大纲全文」：全书 L2（200 章上下）会超出单次上下文，
        * 截断后的基线再被模型整份返回，采用时就会把后半本书的章纲一起丢掉。
-       * 所以宁可明确拒绝，也不做静默截断。
+       *
+       * L2 超限时改走**分批**（S-05）：按 20 章切、不跨卷界，每批只把本批章纲当基线、
+       * 只接受本批区间内的章，最后合并成**一个**候选——「按建议修改」仍然只产生一个新版本。
+       * L0/L1 超限、或 L2 切完只剩一批仍超限时才明确拒绝：那两种情况切批没有意义。
        */
       const currentOutlineText = buildCurrentOutlineText(
         base,
         base.level === 'L2' ? OUTLINE_REFINE_L2_MAX_CHARS : 12_000,
       );
-      if (currentOutlineText.endsWith('…')) {
+      const overflows = currentOutlineText.endsWith('…');
+      const plannedVolumes = volumesOf(parent?.payload ?? null);
+      const batchPlan =
+        overflows && base.level === 'L2'
+          ? planRefineBatches({ chapters: base.chapters, volumeRanges: plannedVolumes })
+          : [];
+      /** 只有真的切成了多批才值得分批：单批仍超限说明单章章纲本身写得太长。 */
+      const batched = batchPlan.length > 1;
+      if (overflows && !batched) {
         throw new ApiError(
           409,
           'E_OUTLINE_TOO_LARGE',
           `章纲共 ${String(base.chapters.length)} 章，超出单次修订的上下文预算：整本修订会把后半部分丢掉。` +
+            (base.level === 'L2' ? '（按 20 章切批后单批仍超出，说明单章章纲本身写得过长。）' : '') +
             '请先按卷拆成小纲分别修订，或直接在大纲页逐章编辑。',
         );
       }
+      const batchSpans = batchPlan.map((item) => ({ startNo: item.startNo, endNo: item.endNo }));
       await prepareTask(base.workId, 'outline_refine_generate');
       const batch = await store.createOutlineCandidateBatch({
         workId: base.workId,
@@ -4457,13 +4650,22 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
           baseLevel: base.level,
           templateKey: 'L4.outline_refine',
           templateVersionId: template.versionId,
+          // 分批信息先落库：任务列表/候选卡片要能显示「本次将改第 1–20、21–40… 章」
+          batched,
+          ...(batched ? { batches: batchSpans } : {}),
         },
       });
       const task = await repos.tasks.create({
         workId: base.workId,
         type: 'outline_refine_generate',
-        totalUnits: 1,
-        payload: { batchId: batch.id, outlineId: base.id, mode, refIds },
+        totalUnits: batched ? batchPlan.length : 1,
+        payload: {
+          batchId: batch.id,
+          outlineId: base.id,
+          mode,
+          refIds,
+          ...(batched ? { batched, batches: batchSpans } : {}),
+        },
       });
       await store.updateOutlineCandidateBatch(batch.id, { taskId: task.id });
 
@@ -4487,62 +4689,178 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
             work,
             ...(baseSpan === undefined ? {} : { chapterSpan: baseSpan }),
           });
-          const systemContent = renderOutlineSystem(template.content, {
-            workTitle: work.title,
-            level: base.level,
-            mode: modeLabel,
-            modeDirective,
-            feedback: feedback === '' ? '（无具体建议，按模式补全缺失字段）' : feedback,
-            currentOutline: currentOutlineText,
-            referenceDigest: context.referenceDigest,
-            referenceExcerpts: context.referenceExcerpts,
-            parentOutline: context.parentOutline,
-          }, context);
-          // 三条大纲链共用同一执行内核（outline-job）：重试纪律、JSON 口径、校验与截断判定只有一份
-          const generated = await generateOutline({
-            gateway,
-            ...(sampling === undefined ? {} : { sampling }),
-            level: base.level,
-            context,
-            systemContent,
-            maxTokensCeiling: 32_000,
-            minL2Chapters: 1,
-            ...taskModelHooks({
-              scene: 'outline_refine_generate',
-              workId: base.workId,
-              taskId: task.id,
-              model: gateway.model,
-              repos,
-              logger,
-            }),
-            userContentForAttempt: (attempt, lastFailure) =>
-              attempt === 0
-                ? `请按「${modeLabel}」输出完整修订稿。只输出 JSON。`
-                : `上一次输出不合格（${lastFailure}）。请按「${modeLabel}」重新输出完整修订稿：只输出一个 JSON 对象，所有字符串值必须用双引号包住；` +
-                  (missingFieldsHint(lastFailure) === ''
-                    ? ''
-                    : `上一次缺少的字段是 ${missingFieldsHint(lastFailure)}，这次必须逐个写出来；`) +
-                  '不要解释、不要 Markdown 围栏。',
-          });
-          const candidate: OutlineCandidate = {
-            ordinal: 1,
-            angle: modeLabel,
-            angleDirective: modeDirective,
-            payload: generated.payload,
-            chapters: generated.chapters,
+          /**
+           * 一次修订调用。三条大纲链共用同一执行内核（outline-job）：重试纪律、JSON 口径、
+           * 校验与截断判定只有一份；分批时每批都走这里，只换基线文本、范围块与「本轮只改哪一段」。
+           */
+          const refineOnce = async (
+            baseline: string,
+            scoped: OutlineContextParts,
+            scopeNote: string,
+            forbidFinale?: boolean,
+          ): Promise<GeneratedOutline> => {
+            const systemContent = renderOutlineSystem(
+              template.content,
+              {
+                workTitle: work.title,
+                level: base.level,
+                mode: modeLabel,
+                modeDirective,
+                feedback: feedback === '' ? '（无具体建议，按模式补全缺失字段）' : feedback,
+                currentOutline: baseline,
+                referenceDigest: scoped.referenceDigest,
+                referenceExcerpts: scoped.referenceExcerpts,
+                parentOutline: scoped.parentOutline,
+              },
+              scoped,
+            );
+            return generateOutline({
+              gateway,
+              ...(sampling === undefined ? {} : { sampling }),
+              level: base.level,
+              context: scoped,
+              systemContent,
+              maxTokensCeiling: 32_000,
+              minL2Chapters: 1,
+              ...(forbidFinale === undefined ? {} : { forbidFinale }),
+              ...taskModelHooks({
+                scene: 'outline_refine_generate',
+                workId: base.workId,
+                taskId: task.id,
+                model: gateway.model,
+                repos,
+                logger,
+              }),
+              userContentForAttempt: (attempt, lastFailure) =>
+                attempt === 0
+                  ? `请按「${modeLabel}」输出完整修订稿。${scopeNote}只输出 JSON。`
+                  : `上一次输出不合格（${lastFailure}）。请按「${modeLabel}」重新输出完整修订稿` +
+                    (scopeNote === '' ? '' : `（${scopeNote.replace(/。$/u, '')}）`) +
+                    '：只输出一个 JSON 对象，所有字符串值必须用双引号包住；' +
+                    (missingFieldsHint(lastFailure) === ''
+                      ? ''
+                      : `上一次缺少的字段是 ${missingFieldsHint(lastFailure)}，这次必须逐个写出来；`) +
+                    '不要解释、不要 Markdown 围栏。',
+            });
           };
+
+          if (!batched) {
+            const generated = await refineOnce(currentOutlineText, context, '');
+            const candidate: OutlineCandidate = {
+              ordinal: 1,
+              angle: modeLabel,
+              angleDirective: modeDirective,
+              payload: generated.payload,
+              chapters: generated.chapters,
+            };
+            await store.updateOutlineCandidateBatch(batch.id, {
+              candidates: [candidate],
+              source: {
+                ...batch.source,
+                warnings: generated.warnings,
+                archiveIds: context.archiveIds,
+                passageRefIds: context.passageRefIds,
+              },
+            });
+            return;
+          }
+
+          /**
+           * 分批改纲（S-05）：串行逐批调用，回来只收本批区间内的章。
+           *
+           * 上下文只构建一次（参考书摘要/召回、续写块都是全书级的，逐批重算既慢又可能抖），
+           * 每批只换两样东西：基线（本批章纲）与末尾的范围硬约束块。
+           */
+          const updates: RefineBatchUpdate[] = [];
+          const warnings: string[] = [];
+          for (const [index, plan] of batchPlan.entries()) {
+            const count = plan.endNo - plan.startNo + 1;
+            const volumeInfo = volumeForBatch(plannedVolumes, plan.startNo, plan.endNo);
+            const scoped: OutlineContextParts = {
+              ...context,
+              rangeBlock: buildOutlineRangeBlock({
+                level: base.level,
+                startNo: plan.startNo,
+                count,
+                totalChapters: context.totalChapters,
+                lengthTarget: context.lengthTarget,
+                ...(volumeInfo === null
+                  ? {}
+                  : { volume: volumeInfo.volume, crossesInto: volumeInfo.crossesInto }),
+              }),
+            };
+            const baseline = JSON.stringify({
+              level: base.level,
+              payload: base.payload,
+              chapterRange: { from: plan.startNo, to: plan.endNo },
+              chapters: outlineChaptersForPrompt(plan.chapters),
+            });
+            const total = context.totalChapters ?? null;
+            const generated = await refineOnce(
+              baseline,
+              scoped,
+              `本轮只修订第 ${String(plan.startNo)}–${String(plan.endNo)} 章（共 ${String(count)} 章）：只输出这一段的章纲，不要输出其他章，也不要改动章号。`,
+              // forbidFinaleOf 按「起点 + 章数」算末尾，而分批的起点仍是全书起点，
+              // 不显式指定就会让每一批都以为自己是全书末尾、于是每批都想写大结局
+              total === null || total <= 0 ? true : plan.endNo < total,
+            );
+            updates.push({ startNo: plan.startNo, endNo: plan.endNo, chapters: generated.chapters });
+            warnings.push(
+              ...generated.warnings.map(
+                (item) => `第 ${String(plan.startNo)}–${String(plan.endNo)} 章：${item}`,
+              ),
+            );
+            // 进度按批推进：600 章 = 30 批，作者能看到「第 7/30 批」
+            await requireExecutor()
+              .query(
+                `UPDATE tasks
+                    SET total_units = $2, done_units = $3, current_unit = $4,
+                        heartbeat_at = now(), updated_at = now()
+                  WHERE id = $1`,
+                [task.id, batchPlan.length, index + 1, `ch${String(plan.endNo)}`],
+              )
+              .catch(() => undefined);
+          }
+          /**
+           * 合并成**一个**候选：越界章不采（模型顺手扩写下一批）、缺章记 warning、
+           * 未涉及的章保留原对象——所以「采用一次只产生一个新版本」仍然成立。
+           * payload 用基线那份：L2 的 payload 描述整本书的分卷与篇幅，单批看不到全局，
+           * 让模型的局部输出覆盖它等于用 20 章的视野改全书结构。
+           */
+          const merged = mergeRefineResults(base.chapters, updates);
+          const untouchedIdentical = untouchedChaptersIdentical(
+            base.chapters,
+            merged.chapters,
+            merged.touched,
+          );
           await store.updateOutlineCandidateBatch(batch.id, {
-            candidates: [candidate],
+            candidates: [
+              {
+                ordinal: 1,
+                angle: modeLabel,
+                angleDirective: modeDirective,
+                payload: base.payload,
+                chapters: [...merged.chapters],
+              },
+            ],
             source: {
               ...batch.source,
-              warnings: generated.warnings,
+              warnings: [...warnings, ...merged.problems],
               archiveIds: context.archiveIds,
               passageRefIds: context.passageRefIds,
+              batched: true,
+              batches: merged.touched,
+              payloadFrom: 'base',
+              untouchedIdentical,
             },
           });
         }),
       );
-      return { batchId: batch.id, taskId: task.id };
+      return {
+        batchId: batch.id,
+        taskId: task.id,
+        ...(batched ? { batches: batchSpans } : {}),
+      };
     },
 
     async listOutlineRefinements(outlineId) {
@@ -5412,7 +5730,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         affectedFromChapter: from,
         affectedToChapter: to,
       });
-      return created as unknown as Record<string, unknown>;
+      return asRecord(created);
     },
 
     async listOutlineChanges(workId, status) {
@@ -5425,7 +5743,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         workId,
         status as (typeof known)[number] | undefined,
       );
-      return { items: items as unknown as readonly Record<string, unknown>[] };
+      return { items: asRecords(items) };
     },
 
     async decideOutlineChange(id, decision, applied) {
@@ -5440,7 +5758,7 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
         decision,
         ...(applied === undefined ? {} : { applied }),
       });
-      return result as unknown as Record<string, unknown>;
+      return asRecord(result);
     },
 
     async clarify(workId, messages) {
@@ -6234,4 +6552,45 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       }
     },
   };
+
+  /**
+   * S-01：给「继续」一个真正的恢复入口。
+   *
+   * 档案抽取是耗时最长的任务（≤200 章 × 40–100s），也是作者最可能中途退出/被系统杀掉的
+   * 一类。它的续跑语义已经存在（`startArchiveExtraction` 带 resumeRunId 只补未抽的章），
+   * 这里把它接到 requeue 派发器上：先作废旧任务（否则同类型活跃任务会撞唯一索引），
+   * 再按上次的 run 续跑。其余类型没有干净入口，保持「不支持继续，请重新发起」。
+   *
+   * 两个坑：
+   * - `ux_active_task` 把 queued/running/paused 都算活跃，旧任务必须挪到 cancelled 才能建新任务；
+   * - 执行体被 kill 时 run 仍停在 running，而 `startArchiveExtraction` 见到 running 会 409，
+   *   所以先把这条死 run 收尾成 failed（已完成单元的收据不动，续跑只补未抽章）。
+   */
+  taskResumers.register('archive_extract', async (task) => {
+    const localStore = requireStore();
+    const repos = requireRepos();
+    const payload = (task.payload ?? {}) as Record<string, unknown>;
+    const source = payload['source'] === 'own' ? 'own' : 'reference';
+    const payloadRunId = typeof payload['resumeRunId'] === 'string' ? payload['resumeRunId'] : null;
+    // 优先用任务自己记的 run；没记（老任务）就退到作品最近一次运行。
+    const latest =
+      payloadRunId === null
+        ? await localStore.getLatestExtractionRun(task.workId)
+        : (await localStore.getExtractionRun(payloadRunId))?.run ?? null;
+    if (latest !== null && latest.status === 'running') {
+      await localStore.finishExtractionRun(latest.id, {
+        status: 'failed',
+        doneChapters: latest.doneChapters,
+        skippedChapters: latest.skippedChapters,
+        errorCode: 'E_QUEUE_LOST',
+      });
+    }
+    await repos.tasks.cancel(task.id);
+    await runtime.startArchiveExtraction(task.workId, {
+      source,
+      ...(latest === null ? {} : { resumeRunId: latest.id }),
+    });
+  });
+
+  return runtime;
 }

@@ -52,6 +52,12 @@ export interface ReconcileOptions {
 
 const MAX_DETAILS = 50;
 
+/**
+ * 执行体失联后自动重排的最大次数（S-01）。
+ * 用尽后置 paused 并带 E_QUEUE_LOST，交作者决定是否手动再继续——坏任务不能无限重试。
+ */
+export const MAX_TASK_REQUEUE = 3;
+
 async function audit(
   executor: Executor,
   action: string,
@@ -109,20 +115,39 @@ export async function reconcileOnBoot(
     });
   }
 
-  // ── 第 1 步：running 任务一律置 paused（上次进程未优雅退出） ──
-  const resetTasks = await executor.query<{ id: string }>(
+  // ── 第 1 步：running 任务退回 queued（上次进程未优雅退出） ──
+  //
+  // S-01：退回 queued 而不是直接 paused。启动时不存在任何执行体，所有 running 都是遗物；
+  // 交给派发器按「是否有对应 resumer」决定接手还是落 paused（E_TASK_NOT_RESUMABLE），
+  // 这样「继续」按钮在重启后仍然是有意义的动作。重试用尽仍然落 paused。
+  const resetTasks = await executor.query<{ id: string; requeued: boolean }>(
     `UPDATE tasks
-        SET status = 'paused', paused_at = now(), error_code = 'E_QUEUE_LOST',
+        SET status = CASE WHEN requeue_count < $1 THEN 'queued' ELSE 'paused' END,
+            requeue_count = CASE WHEN requeue_count < $1 THEN requeue_count + 1 ELSE requeue_count END,
+            runner_id = NULL,
+            lease_until = NULL,
+            error_code = CASE WHEN requeue_count < $1 THEN NULL ELSE 'E_QUEUE_LOST' END,
+            error_message_json = CASE
+              WHEN requeue_count < $1 THEN NULL
+              ELSE jsonb_build_object('failureReason', 'E_QUEUE_LOST: 进程重启且重试已用尽',
+                                      'actionsTaken', '已完成单元保留',
+                                      'resumeFrom', '重新发起任务', 'attempt', requeue_count + 1)
+            END,
+            paused_at = CASE WHEN requeue_count < $1 THEN NULL ELSE now() END,
             row_version = row_version + 1, updated_at = now()
       WHERE status = 'running'
-      RETURNING id`,
+      RETURNING id, (status = 'queued') AS requeued`,
+    [MAX_TASK_REQUEUE],
   );
   for (const row of resetTasks.rows) {
-    await audit(executor, 'task_reconciled', row.id, { reason: 'boot', mode: 'boot' });
+    await audit(executor, 'task_reconciled', row.id, {
+      reason: row.requeued ? 'boot_requeue' : 'boot_exhausted',
+      mode: 'boot',
+    });
   }
   details.push({
     step: '1/reset_running',
-    action: 'running → paused（E_QUEUE_LOST）',
+    action: 'running → queued（重试用尽 → paused，E_QUEUE_LOST）',
     drifted: resetTasks.rows.length,
     repaired: resetTasks.rows.length,
   });
@@ -223,27 +248,53 @@ export async function reconcileTick(
     ...(leaseMissing === leaseRepaired ? {} : { note: `${String(leaseMissing - leaseRepaired)} 个租约被其他执行者持有` }),
   });
 
-  // b) running 且 heartbeat 超时 → paused（执行者失联）
-  const stale = await executor.query<{ id: string }>(
+  // b) 执行体失联 → **退回 queued**（S-01），重试用尽才 paused
+  //
+  // 两种失联形态：
+  // - 有租约（S-01 之后的正常路径）：lease_until 过期即视为执行体已死，不必等心跳；
+  // - 无租约（历史调用方/直接 start 的路径）：退回看心跳阈值，避免把「刚启动还没写租约」误杀。
+  // 退回而不是直接 paused，是「继续」按钮能真正继续的前提：queued 才有执行器来领。
+  const stale = await executor.query<{ id: string; requeued: boolean }>(
     `UPDATE tasks
-        SET status = 'paused', paused_at = now(), error_code = 'E_QUEUE_LOST',
+        SET status = CASE WHEN requeue_count < $2 THEN 'queued' ELSE 'paused' END,
+            requeue_count = CASE WHEN requeue_count < $2 THEN requeue_count + 1 ELSE requeue_count END,
+            runner_id = NULL,
+            lease_until = NULL,
+            error_code = CASE WHEN requeue_count < $2 THEN NULL ELSE 'E_QUEUE_LOST' END,
+            error_message_json = CASE
+              WHEN requeue_count < $2 THEN NULL
+              ELSE jsonb_build_object('failureReason', 'E_QUEUE_LOST: 执行体失联且重试已用尽',
+                                      'actionsTaken', '已完成单元保留，可从断点继续',
+                                      'resumeFrom', '重新发起任务', 'attempt', requeue_count + 1)
+            END,
+            paused_at = CASE WHEN requeue_count < $2 THEN NULL ELSE now() END,
             row_version = row_version + 1, updated_at = now()
       WHERE status = 'running'
-        AND (heartbeat_at IS NULL OR heartbeat_at < now() - ($1::int * interval '1 millisecond'))
-      RETURNING id`,
-    [heartbeatTimeoutMs],
+        AND (
+          (lease_until IS NOT NULL AND lease_until < now())
+          OR (lease_until IS NULL
+              AND (heartbeat_at IS NULL OR heartbeat_at < now() - ($1::int * interval '1 millisecond')))
+        )
+      RETURNING id, (status = 'queued') AS requeued`,
+    [heartbeatTimeoutMs, MAX_TASK_REQUEUE],
   );
   for (const row of stale.rows) {
-    await audit(executor, 'task_reconciled', row.id, { reason: 'heartbeat_timeout', mode: 'tick' });
-    await queue.broadcast(row.id, { type: 'task_paused', reason: 'E_QUEUE_LOST' });
+    await audit(executor, 'task_reconciled', row.id, {
+      reason: row.requeued ? 'executor_lost' : 'requeue_exhausted',
+      mode: 'tick',
+    });
+    await queue.broadcast(row.id, {
+      type: row.requeued ? 'task_requeued' : 'task_paused',
+      reason: 'E_QUEUE_LOST',
+    });
     await queue.releaseLease(row.id);
   }
   details.push({
-    step: 'b/heartbeat_timeout',
-    action: 'running 且 heartbeat 超时 → paused',
+    step: 'b/executor_lost',
+    action: 'running 且租约过期（或心跳超时）→ queued（重试用尽才 paused）',
     drifted: stale.rows.length,
     repaired: stale.rows.length,
-    note: `阈值 ${String(heartbeatTimeoutMs)}ms`,
+    note: `lease/heartbeat 阈值 ${String(heartbeatTimeoutMs)}ms，最多重排 ${String(MAX_TASK_REQUEUE)} 次`,
   });
 
   // c) PG 说 queued 但唤醒队列条数不足 → 整体重建（「Redis 丢数据后自愈」的关键一条）

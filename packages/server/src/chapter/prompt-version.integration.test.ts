@@ -41,7 +41,11 @@ import { loadConfig } from '../config';
 import { createLogger } from '../logger';
 
 const logger = createLogger('prompt-it', 'error');
-const WRITER_TEXT = '雨落在旧档案馆的瓦上，林晚把最后一封信收进抽屉。'.repeat(20);
+const WRITER_TEXT = [
+  '雨落在旧档案馆的瓦上，林晚把最后一封信收进抽屉，纸角在袖口里硌着手腕。',
+  '她坐下。',
+  '茶凉了，她也没喝一口，只是把那张借阅单翻来覆去地看了好几遍，像是要从字缝里看出点别的什么来。',
+].join('').repeat(60);
 
 let db: TestDb;
 let repos: RepositorySet;
@@ -66,9 +70,9 @@ function writerGateway(): ChatGateway {
       writerRequests.push(request);
       const text = request.messages.map((message) => message.content).join('\n');
       const body = text.includes('版本甲')
-        ? '甲版本正文。'.repeat(20)
+        ? '甲版本正文。'.repeat(180)
         : text.includes('版本乙')
-          ? '乙版本正文。'.repeat(20)
+          ? '乙版本正文。'.repeat(180)
           : WRITER_TEXT;
       return {
         text: body,
@@ -226,10 +230,11 @@ describe('S2-AI-02 提示词版本库', () => {
       const item = view.items.find((entry) => entry.key === key);
       expect(item?.currentVersion?.versionNo, `${key} 0040 后应为 v2`).toBe(2);
     }
-    // L2 文风另有 0043 的正向句长锚（0040 只删了「短句为主」、没补正向落点）→ v3。
+    // L2 文风 0043 的正向句长锚 → v3；0056 追加「均匀性即失败」条款 → v4。
     const l2 = view.items.find((entry) => entry.key === 'L2.style');
-    expect(l2?.currentVersion?.versionNo, 'L2.style 0043 后应为 v3').toBe(3);
+    expect(l2?.currentVersion?.versionNo, 'L2.style 0056 后应为 v4').toBe(4);
     expect(l2?.currentVersion?.content).toContain('句长随场景走');
+    expect(l2?.currentVersion?.content).toContain('连续几段长短相近、密度相同就是失败');
     for (const key of ['L1.system', 'L4.chapter_draft']) {
       const item = view.items.find((entry) => entry.key === key);
       expect(item?.currentVersion?.versionNo, `${key} 未受 0039/0040 影响，仍是 v1`).toBe(1);
@@ -285,9 +290,11 @@ describe('S2-AI-02 提示词版本库', () => {
 
   it('A/B：两版本各生成一次，可对比并可选用（写 prompt_ab_tests）', async () => {
     const list = (await runtime.listPrompts(workId)) as {
-      items: { id: string; layer: string; currentVersionId: string }[];
+      items: { id: string; layer: string; key: string; currentVersionId: string }[];
     };
-    const l4 = list.items.find((item) => item.layer === 'L4');
+    // P0-3：A/B 只针对章节主笔模板；按 layer 取第一条会拿到拍点模板，
+    // 且其变量契约要求 6 个占位符，保存纯文本会被 422 拒绝。
+    const l4 = list.items.find((item) => item.key === 'L4.chapter_draft');
     const v1Id = l4?.currentVersionId as string;
     const vA = (await runtime.createPromptVersion(l4?.id as string, {
       content: '任务：写当前章节。（版本甲 A/B）',
@@ -334,9 +341,12 @@ describe('S2-AI-02 提示词版本库', () => {
   it('HTTP 契约：模板列表 / 版本 / 回滚 / 校准 / A/B 路由可用', async () => {
     const listRes = await app.inject({ method: 'GET', url: `/api/v1/works/${workId}/prompts` });
     expect(listRes.statusCode).toBe(200);
-    const body = JSON.parse(listRes.body) as { code: number; data: { items: { id: string; layer: string }[] } };
+    const body = JSON.parse(listRes.body) as {
+      code: number;
+      data: { items: { id: string; layer: string; key: string }[] };
+    };
     expect(body.code).toBe(0);
-    const l4 = body.data.items.find((item) => item.layer === 'L4');
+    const l4 = body.data.items.find((item) => item.key === 'L4.chapter_draft');
     expect(l4).toBeDefined();
 
     const versionRes = await app.inject({

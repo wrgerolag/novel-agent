@@ -36,6 +36,14 @@ export interface FusionEffect {
   readonly referenceRefIds: readonly string[];
   /** 因为被标成 avoid 而退出的书（界面/日志要说清，不能静默少一本）。 */
   readonly avoidedRefIds: readonly string[];
+  /**
+   * 全部参与书都被标成 avoid 时为真（P1-5）。
+   *
+   * 那时 `referenceRefIds` 会退回到完整参与集合——方案等于「没生效」，
+   * 但此前是静默退回、作者无从察觉。这个标记让界面能给出显式告警，
+   * 行为本身保持不变（宁可不生效也别把参考片段整段关掉）。
+   */
+  readonly avoidCollapsed: boolean;
 }
 
 export const NO_FUSION_EFFECT: FusionEffect = {
@@ -45,6 +53,7 @@ export const NO_FUSION_EFFECT: FusionEffect = {
   weightByRefId: new Map(),
   referenceRefIds: [],
   avoidedRefIds: [],
+  avoidCollapsed: false,
 };
 
 function selectedPlanItem(
@@ -88,6 +97,9 @@ export function computeFusionEffect(
     .filter((role) => role.role === 'style' && participatingRefIds.includes(role.refId))
     .sort((left, right) => right.weight - left.weight);
   const anchor = anchors[0] ?? null;
+  // 全参与集合都被标成 avoid：那等于方案写歪了，这里退回完整集合（见上面注释），
+  // 同时标记 avoidCollapsed 让界面告警，而不是静默装作正常。
+  const avoidCollapsed = avoided.size >= participatingRefIds.length && participatingRefIds.length > 0;
   return {
     plan,
     orientation: plan.orientation,
@@ -95,6 +107,7 @@ export function computeFusionEffect(
     weightByRefId,
     referenceRefIds,
     avoidedRefIds: participatingRefIds.filter((refId) => avoided.has(refId)),
+    avoidCollapsed,
   };
 }
 

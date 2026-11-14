@@ -19,7 +19,7 @@ import { WORD_COUNT_UNIT_VERSION, type ChatSampling } from '@novel/shared-types'
 import { assemblePrompt } from '@novel/prompt-kit';
 import type { PromptAssembleInput, PromptBundle } from '@novel/prompt-kit';
 import { buildContext, CONTEXT_SECTION_LABELS, ContextAssemblerError } from '../context/assembler';
-import { estimateTokens } from '../context/token-estimator';
+import { estimateTokens, DEFAULT_TOKEN_RATIO } from '../context/token-estimator';
 import type {
   ContextManifest,
   ContextPart,
@@ -177,7 +177,12 @@ export async function generateChapter(
      * （`BUDGET_SPECS.prompt`，受保护、不参与裁剪），只是从来没人喂它。
      * `messagesFromBundle` 会把 prompt 段从上下文里排除，提示词仍只经 bundle 发送一次。
      */
-    promptBundle = assemblePrompt(input.prompt);
+    promptBundle = assemblePrompt({
+      ...input.prompt,
+      // S-03：提示词与上下文必须用**同一把尺子**量 token（k 可来自模型能力表），
+      // 否则同一份 bundle 在两份报告里数不一样，预算判断就成了各说各话。
+      estimate: (text) => estimateTokens(text, input.context.k ?? DEFAULT_TOKEN_RATIO),
+    });
     context = buildContext({
       ...input.context,
       promptCore: [{ id: 'prompt-bundle', content: promptBundle.text }],

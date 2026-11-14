@@ -328,6 +328,59 @@ describe('S1-API-01 /api/v1（真库）', () => {
     expect(errorCode(invalid)).toBe('E_LIMIT_EXCEEDED');
   });
 
+  it('作品设置：风格预设与生成档位经 HTTP 层写入/清掉（路由映射表回归）', async () => {
+    // 2026-11-11 实测翻车：PATCH 路由的 camel/snake 映射表漏了 stylePreset/beatMode，
+    // UI 保存请求 200 但字段被静默丢弃，作品库「未配文风」永远不消失。
+    // 用例自建作品（不依赖其它用例的执行顺序），单跑 -t 也能过。
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/v1/works',
+      payload: { title: '预设映射回归', genre: '悬疑' },
+    });
+    expect(created.statusCode).toBe(201);
+    const presetWorkId = (dataOf(created) as { work: { id: string } }).work.id;
+
+    const save = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/works/${presetWorkId}/settings`,
+      payload: { stylePreset: 'gufeng', beatMode: 'refined' },
+    });
+    expect(save.statusCode).toBe(200);
+    const saved = (dataOf(save) as { settings: { stylePreset: string | null; beatMode: string } }).settings;
+    expect(saved.stylePreset).toBe('gufeng');
+    expect(saved.beatMode).toBe('refined');
+
+    const read = await app.inject({ method: 'GET', url: `/api/v1/works/${presetWorkId}/settings` });
+    expect(read.statusCode).toBe(200);
+    expect((dataOf(read) as { stylePreset: string | null }).stylePreset).toBe('gufeng');
+
+    // snake_case 同样能映射
+    const snake = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/works/${presetWorkId}/settings`,
+      payload: { style_preset: 'fanqie' },
+    });
+    expect(snake.statusCode).toBe(200);
+    expect((dataOf(snake) as { settings: { stylePreset: string | null } }).settings.stylePreset).toBe('fanqie');
+
+    // null = 清掉预设（?? 会把 null 吃成 undefined 的回归：清空操作必须能通过路由层）
+    const cleared = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/works/${presetWorkId}/settings`,
+      payload: { stylePreset: null },
+    });
+    expect(cleared.statusCode).toBe(200);
+    expect((dataOf(cleared) as { settings: { stylePreset: string | null } }).settings.stylePreset).toBeNull();
+
+    // 未知预设 id → 400（validationError 口径，与 runtime 层集成测试一致）
+    const invalid = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/works/${presetWorkId}/settings`,
+      payload: { stylePreset: 'nope' },
+    });
+    expect(invalid.statusCode).toBe(400);
+  });
+
   it('需求澄清：#19 出域未确认 409 → 确认后返回 questions；空消息 400', async () => {
     const unacked = await app.inject({
       method: 'POST',

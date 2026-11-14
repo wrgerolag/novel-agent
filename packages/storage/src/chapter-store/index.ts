@@ -28,6 +28,7 @@ export type {
   ManuscriptChapterRecord,
   ManuscriptVersionRecord,
   SavePendingVersionInput,
+  StyleBaselineSampleRecord,
   StyleFindingRecord,
   StyleRevisionRecord,
   SaveConstraintBundleInput,

@@ -18,6 +18,8 @@
 'use strict';
 
 import type { ChatGateway } from '../gateway/types';
+import { resolveTaskPrompt } from '../prompts/task-prompt';
+import { tryParseJsonPayload } from '../util/json-payload';
 
 /** 一次规划最多几条检索意图（再多就是拿规划当全库扫描）。 */
 export const RETRIEVAL_PLAN_MAX_QUERIES = 4;
@@ -55,7 +57,8 @@ export interface RetrievalPlanResult {
   readonly detail?: string;
 }
 
-const SYSTEM_PROMPT = [
+/** 检索规划 system 提示词的内置兜底（与迁移 0070 的播种内容逐字一致）。 */
+export const RETRIEVAL_PLAN_SYSTEM_PROMPT = [
   '你是长篇小说的资料检索规划员。作者正要动笔写下一章，你只决定「该去参考书里翻哪几处作参照」，不写正文、不改剧情。',
   '给你参考书的目录（书名 + 章节标题）与本章章纲。',
   '只输出一个 JSON 对象：{"queries":[{"book":"书名","keywords":["词1","词2"],"reason":"不超过 20 字的理由"}]}',
@@ -104,12 +107,6 @@ export function buildRetrievalUserPrompt(input: {
   ].join('\n\n');
 }
 
-function stripFence(text: string): string {
-  const trimmed = text.trim();
-  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/u.exec(trimmed);
-  return fenced?.[1] ?? trimmed;
-}
-
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -152,19 +149,15 @@ function asKeywords(value: unknown): string[] {
  * 规划本来就是可选增强，多丢一条的代价远小于整段降级。
  */
 export function parseRetrievalPlanText(text: string): RetrievalIntent[] {
-  const cleaned = stripFence(text);
-  const start = cleaned.indexOf('{');
-  const end = cleaned.lastIndexOf('}');
-  const arrayStart = cleaned.indexOf('[');
-  const arrayEnd = cleaned.lastIndexOf(']');
-  let raw: unknown;
-  if (start >= 0 && end > start) {
-    raw = JSON.parse(cleaned.slice(start, end + 1)) as unknown;
-  } else if (arrayStart >= 0 && arrayEnd > arrayStart) {
-    raw = JSON.parse(cleaned.slice(arrayStart, arrayEnd + 1)) as unknown;
-  } else {
+  // P1-3：统一抽取。对象优先（`{queries:[...]}`），退化形态才是裸数组——
+  // 与旧实现同序，只是把「取首尾括号切片」换成括号配对，JSON 后跟解释不再切坏。
+  const raw = ((): unknown => {
+    const object = tryParseJsonPayload(text, { expect: 'object' });
+    if (object !== null) return object;
+    const array = tryParseJsonPayload(text, { expect: 'array' });
+    if (array !== null) return array;
     throw new Error('输出中没有 JSON 对象');
-  }
+  })();
 
   const record = asRecord(raw);
   const list = Array.isArray(raw)
@@ -263,9 +256,13 @@ export async function planReferenceRetrieval(
   const timeoutMs = input.timeoutMs ?? RETRIEVAL_PLAN_TIMEOUT_MS;
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
+    // P1-5：检索规划提示词进版本库；库缺失回落常量。
+    const planSystem = (
+      await resolveTaskPrompt('T.retrieval_plan', RETRIEVAL_PLAN_SYSTEM_PROMPT)
+    ).content;
     const call = input.gateway.streamChat({
       messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'system', content: planSystem },
         {
           role: 'user',
           content: buildRetrievalUserPrompt({ catalog, outline: input.outline }),

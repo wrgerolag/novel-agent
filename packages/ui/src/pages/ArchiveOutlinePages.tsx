@@ -29,6 +29,7 @@ import { OutlineChangePanel } from '../features/OutlineChangePanel';
 import { OutlineRefinePanel } from '../features/OutlineRefinePanel';
 import { FusionPlansPanel } from '../features/FusionPlansPanel';
 import { SequelPanel } from '../features/SequelPanel';
+import { ImitationFlowIntro, SequelFlowIntro } from '../features/ExtendFlowIntro';
 import { usePageCommands, useToast } from '../context';
 import {
   ARCHIVE_POLL_MS,
@@ -387,6 +388,7 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
     source: 'reference' | 'own' = 'reference',
     resumeRunId?: string,
     mode: 'quick' | 'full' = 'full',
+    incremental?: boolean,
   ): Promise<void> => {
     if (resolved.id === '') return;
     setSaving(true);
@@ -401,6 +403,7 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
         source,
         resumeRunId,
         mode,
+        incremental,
       );
       archiveTaskId.current = started.taskId;
       const result = await watchArchiveTask({
@@ -684,6 +687,15 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
           </Button>
           <Button variant="ghost" onClick={() => void extract('own')} disabled={saving || extractPending}>
             从本书章节抽取
+          </Button>
+          <Button
+            variant="ghost"
+            data-testid="archive-incremental"
+            onClick={() => void extract('own', undefined, 'full', true)}
+            disabled={saving || extractPending}
+            title="只抽新增章和改动超过 20% 的章；没变过的章复用上一轮档案，不再花模型调用费"
+          >
+            增量抽取（C6）
           </Button>
           {extractPending ? (
             <Button variant="ghost" onClick={() => void cancelExtract()} data-testid="archive-extract-cancel">
@@ -1040,8 +1052,10 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
                   label: '续写 · 仿写',
                   content: (
                     <div className="stack">
+                      <SequelFlowIntro />
                       {/* full 变体：档案页正文来源早已定死——隐藏落地按钮、来源只读，只盯进度与账本 */}
                       <SequelPanel workId={resolved.id} refs={refs} variant="full" onChanged={() => void load()} />
+                      <ImitationFlowIntro />
                       <FusionPlansPanel workId={resolved.id} />
                     </div>
                   ),

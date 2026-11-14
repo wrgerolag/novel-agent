@@ -36,7 +36,7 @@ import { loadConfig } from '../config';
 import { createLogger } from '../logger';
 
 const logger = createLogger('pipeline-it', 'error');
-const WRITER_TEXT = '雨落在旧档案馆的瓦上，林晚把最后一封信收进抽屉。'.repeat(20);
+const WRITER_TEXT = '雨落在旧档案馆的瓦上，林晚把最后一封信收进抽屉。'.repeat(60);
 
 let db: TestDb;
 let repos: RepositorySet;
@@ -254,9 +254,9 @@ beforeAll(async () => {
     level: 'L2',
     parentId: l1.id,
     chapters: [
-      { chapterNo: 1, title: '雨停之后' },
-      { chapterNo: 2, title: '匿名档案' },
-      { chapterNo: 3, title: '第二封信' },
+      { chapterNo: 1, title: '雨停之后', wordTarget: 1000 },
+      { chapterNo: 2, title: '匿名档案', wordTarget: 1000 },
+      { chapterNo: 3, title: '第二封信', wordTarget: 1000 },
     ],
   });
   await authoring.confirmOutline(l2.id);

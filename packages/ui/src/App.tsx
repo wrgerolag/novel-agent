@@ -18,6 +18,7 @@ import { desktopShell } from './lib/desktop-shell';
 import { NAV_PAGES, parseRoute, routeFor, titleFor } from './navigation';
 import { ArchivePage, OutlinePage } from './pages/ArchiveOutlinePages';
 import { BiblePage } from './pages/BiblePage';
+import { BlindReviewPage } from './pages/BlindReviewPage';
 import { ComponentsPage, ComponentDemoPage } from './pages/ComponentsPages';
 import { ImportPage } from './pages/ImportPage';
 import { LibraryPage } from './pages/LibraryPage';
@@ -207,6 +208,9 @@ export default function App(): ReactElement {
     }
     if (route.page === 'works' && route.segments[1] === 'extend') {
       return <ExtendPage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;
+    }
+    if (route.page === 'works' && route.segments[1] === 'blind-review') {
+      return <BlindReviewPage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;
     }
     if (route.page === 'materials') {
       return <MaterialsPage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;

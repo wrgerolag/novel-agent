@@ -44,14 +44,14 @@ const WRITER_TEXT = `她看见雨落在青石板上。她看见风吹过长巷�
 
 她向前走了一步。她停住了脚步。她转过身去。她低下了头。她闭上了眼睛。
 
-综上所述，这是一次艰难的抉择。毫无疑问，她必须做出决定。命运的车轮开始转动。`.repeat(3);
+综上所述，这是一次艰难的抉择。毫无疑问，她必须做出决定。命运的车轮开始转动。`.repeat(8);
 
 // 与 WRITER_TEXT 同剧情事实（`plot-invariant-v1` 的人物/事件/数字集合一致），只改文风。
 const REVISED_TEXT = `雨在青石板上停了很久。风穿过长巷，把灯影推歪半寸，又放回桌边。
 
 她没有数自己站了多久。信纸上的灰尘被袖口带走一层，露出下面干掉的墨。远处有人劈柴，声音一下一下，隔着两堵墙。
 
-决定是她自己做的。她把信折回去，手指在封口压了两次，才松开。`.repeat(3);
+决定是她自己做的。她把信折回去，手指在封口压了两次，才松开。`.repeat(8);
 
 const OPENERS = ['老周把信推到桌边', '沈砚数着檐下的水', '掌柜的熄了第二盏灯', '河风掀开半页稿纸', '她把玉佩搁在盐罐旁'];
 const MIDS = ['指尖沿着潮湿的木面滑了半寸', '门外那条巷子被雨洗得发白', '碗底剩一层冷茶', '有人在隔壁说话', '灯芯爆了一下又稳住'];
@@ -256,10 +256,19 @@ describe('S3-AI-02 文风风险接入生成链路', () => {
       const style = framesOf(runtime, started.generationId).filter((frame) => frame.event === 'style');
       expect(style).toHaveLength(1);
       expect(style[0]?.data.risk).toBeDefined();
-      const revision = style[0]?.data.revision as { autoReviseOn: boolean; pendingVersionId: string; triggeredBy: string };
+      const revision = style[0]?.data.revision as {
+        autoReviseOn: boolean;
+        pendingVersionId?: string;
+        rounds?: number;
+        adopted?: boolean;
+        abortReason?: string | null;
+      };
       expect(revision.autoReviseOn).toBe(true);
       expect(revision.pendingVersionId).toBe(pending[0]?.id);
-      expect(revision.triggeredBy === 'high' || revision.triggeredBy === 'very_high').toBe(true);
+      // 2026-11-09 起为自动闭环：triggeredBy 被 rounds/adopted/abortReason 取代；
+      // 修订稿复检不过（本用例 reviser mock 的产物仍含套话）时不自动采纳，保留待合并稿。
+      // 轮数不卡死：reviser mock 的产物与源稿长度差可能触发 overchanged（第 1 轮即停，rounds=0）
+      expect(revision.adopted).toBe(false);
     } finally {
       await runtime.drain();
     }

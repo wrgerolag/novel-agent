@@ -10,7 +10,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
-import { summarizePool } from './ReferenceLibraryPage';
+import { needsVectors, statusLabelOf, summarizePool } from './ReferenceLibraryPage';
 import type { PoolRefItem } from '../api/client';
 
 const now = new Date().toISOString();
@@ -301,6 +301,7 @@ describe('参考书总览页', () => {
       ready: 2,
       failed: 1,
       processing: 1,
+      noVector: 0,
       words: 200_000,
       chapters: 200,
       vectors: 400,
@@ -308,4 +309,19 @@ describe('参考书总览页', () => {
     });
     expect(summarizePool([]).total).toBe(0);
   });
+
+  it('P0-B：解析成功但零向量 ≠「解析 + 向量完成」', () => {
+    const noVector = book(9, { status: 'ready', vectorChunks: 0 });
+    expect(volumeOf([noVector]).noVector).toBe(1);
+    expect(statusLabelOf(noVector)).toBe('已解析 · 未向量化');
+    expect(needsVectors(noVector)).toBe(true);
+    // 有向量的 ready 与其它状态文案不变
+    expect(statusLabelOf(book(10))).toBe('解析 + 向量完成');
+    expect(needsVectors(book(11, { status: 'parsing' }))).toBe(false);
+    expect(statusLabelOf(book(12, { status: 'failed' }))).toBe('解析失败');
+  });
 });
+
+function volumeOf(items: readonly PoolRefItem[]): ReturnType<typeof summarizePool> {
+  return summarizePool(items);
+}

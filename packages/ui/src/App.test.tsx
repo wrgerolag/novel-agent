@@ -46,6 +46,99 @@ async function press(target: EventTarget, key: string, options: KeyboardEventIni
   });
 }
 
+/**
+ * 全页遍历用的接口桩。
+ *
+ * 这里必须与真实响应**同构**：可选面板（声音卡、叙事多样性、盲评报告）都按
+ * 「有就渲染、形状不对就整块不显示」写，桩里少一个数组就会在遍历时炸掉，
+ * 而这类崩溃在单页测试里往往看不出来。
+ */
+function stubPayload(url: string): unknown {
+  if (url.includes('/voice-prints')) {
+    return { workId: 'w1', bibleId: null, minSamples: 5, characters: [], ready: 0, card: '' };
+  }
+  if (url.includes('/blind-review/report')) {
+    return {
+      workId: 'w1',
+      n: 0,
+      humanWins: 0,
+      aiWins: 0,
+      ties: 0,
+      point: 0,
+      wilsonLower: 0,
+      kappa: null,
+      retestPairs: 0,
+      aiScoreCorrelation: null,
+      scoredRatings: 0,
+      ignored: 0,
+      byConfidence: [],
+      targets: { n: 100, point: 0.6, wilsonLower: 0.5, kappa: 0.6 },
+      passes: { n: false, point: false, wilsonLower: false, kappa: null },
+      verdict: '还没有评分。',
+    };
+  }
+  if (url.includes('/blind-review')) {
+    return { workId: 'w1', total: 0, skippedShort: 0, ratedTotal: 0, ratingCount: 0, pairs: [] };
+  }
+  if (url.includes('/narrative-diversity')) {
+    return {
+      workId: 'w1',
+      chapters: 0,
+      openingEntropy: 0,
+      hookEntropy: 0,
+      imageryOverlap: 0,
+      openings: {},
+      hooks: {},
+      warnings: [],
+      chapterRange: null,
+    };
+  }
+  if (url.includes('/research/suggestions')) return { queries: [] };
+  if (url.includes('/style-lexicon')) {
+    return { workId: 'w1', items: [], counts: { proposed: 0, confirmed: 0, dismissed: 0 } };
+  }
+  if (url.includes('/research-verifications')) return { verification: null };
+  if (url.includes('/research-providers')) {
+    return { selected: 'none', defaultProvider: 'none', items: [] };
+  }
+  if (url.includes('/research')) return { batch: null };
+  if (url.includes('/stats')) {
+    return {
+      range: { from: null, to: null, volumeNo: null },
+      content: { chapterCount: 0, wordCount: 0, aiCharCount: 0, humanEditChars: 0, humanEditRatio: 0 },
+      duration: { generations: 0, avgDurationMs: null },
+      style: { clicheDensityAvg: 0, trend: [] },
+      byVolume: [],
+      usage: {
+        totals: { tokensIn: 0, tokensOut: 0, cacheHitTokens: 0, cacheMissTokens: 0, costMicro: '0', calls: 0 },
+        byRole: [],
+        byModel: [],
+        budget: {
+          hasBudget: false,
+          limitMicro: '0',
+          usedMicro: '0',
+          pct: 0,
+          level: 'ok',
+          action: 'warn',
+          blockNew: false,
+          alert80Sent: false,
+          alert100Sent: false,
+        },
+        cacheSavingsMicro: '0',
+      },
+    };
+  }
+  if (url.includes('/process-metrics')) {
+    return { daily: [], hours: [], chapters: [], editRatio: [], targetLength: null, writtenWords: 0 };
+  }
+  if (url.includes('/ref-library')) {
+    return { items: [], total: 0, attached: 0, limit: 10, refCount: 3, participating: 0 };
+  }
+  if (url.includes('/refs')) return { items: [], total: 0, count: 0, limit: 10 };
+  if (url.includes('/outlines')) return { items: [] };
+  return { items: [], nextCursor: null };
+}
+
 beforeEach(async () => {
   document.body.innerHTML = '<div id="root"></div>';
   document.title = '小说创作智能体';
@@ -59,40 +152,7 @@ beforeEach(async () => {
         headers: { 'content-type': 'application/json' },
       });
     }
-    const data = url.includes('/stats')
-      ? {
-          range: { from: null, to: null, volumeNo: null },
-          content: { chapterCount: 0, wordCount: 0, aiCharCount: 0, humanEditChars: 0, humanEditRatio: 0 },
-          duration: { generations: 0, avgDurationMs: null },
-          style: { clicheDensityAvg: 0, trend: [] },
-          byVolume: [],
-          usage: {
-            totals: { tokensIn: 0, tokensOut: 0, cacheHitTokens: 0, cacheMissTokens: 0, costMicro: '0', calls: 0 },
-            byRole: [],
-            byModel: [],
-            budget: {
-              hasBudget: false,
-              limitMicro: '0',
-              usedMicro: '0',
-              pct: 0,
-              level: 'ok',
-              action: 'warn',
-              blockNew: false,
-              alert80Sent: false,
-              alert100Sent: false,
-            },
-            cacheSavingsMicro: '0',
-          },
-        }
-      : url.includes('/process-metrics')
-        ? { daily: [], hours: [], chapters: [], editRatio: [], targetLength: null, writtenWords: 0 }
-        : url.includes('/ref-library')
-          ? { items: [], total: 0, attached: 0, limit: 10, refCount: 3, participating: 0 }
-          : url.includes('/refs')
-        ? { items: [], total: 0, count: 0, limit: 10 }
-        : url.includes('/outlines')
-          ? { items: [] }
-          : { items: [], nextCursor: null };
+    const data = stubPayload(url);
     return new Response(JSON.stringify({ code: 0, data, message: '' }), {
       status: 200,
       headers: { 'content-type': 'application/json' },
@@ -110,7 +170,7 @@ afterEach(async () => {
 });
 
 describe('S1-UI-01 无障碍与键盘流程', () => {
-  it('导航 11 页 + 13 组件页 + 向导/导入/档案/大纲 axe 0 critical', async () => {
+  it('导航 11 页 + 13 组件页 + 向导/导入/档案/大纲/盲评 axe 0 critical', async () => {
     await renderApp();
     const routes = [
       ...NAV_PAGES.map((page) => `#/${page.id}`),
@@ -119,6 +179,7 @@ describe('S1-UI-01 无障碍与键盘流程', () => {
       '#/import',
       '#/works/w1/archive',
       '#/works/w1/outline',
+      '#/works/w1/blind-review',
     ];
     const failures: string[] = [];
     for (const route of routes) {
@@ -139,7 +200,8 @@ describe('S1-UI-01 无障碍与键盘流程', () => {
     // 2026-10-29 批次 6 新增「参考书」总览页（11 导航页）→ 27；
     // 2026-11-05 B1 组件库移出主导航（路由保留，入口在设置页）→ 26。
     // 2026-11-07 新增 Progress（全站唯一进度条）→ 27。
-    expect(routes).toHaveLength(27);
+    // 2026-11-11 S-04 盲评页纳入遍历（PRD 唯一验收口径的采集界面）→ 28。
+    expect(routes).toHaveLength(28);
   });
 
   it('13 个组件各有独立示例页并逐一枚举', async () => {

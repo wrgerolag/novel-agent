@@ -19,6 +19,7 @@ import type {
   AiStyleCvFold,
   AiStyleF1Model,
   AiStyleSample,
+  AiStyleWorkBaseline,
 } from './types';
 import {
   AI_STYLE_F1_FEATURE_IDS,
@@ -117,6 +118,52 @@ export function fitNonNegativeLogistic(
 
 function usable(samples: readonly AiStyleSample[]): AiStyleSample[] {
   return samples.filter((sample) => (sample.label === 'human' || sample.label === 'ai') && sample.text.trim() !== '');
+}
+
+/** 建作品基线所需的最少章数（D2：≥20 章）。少于这个数分位不可靠，宁可建不出来。 */
+export const WORK_BASELINE_MIN_SAMPLES = 20;
+
+/**
+ * 每作品文风基线（D2）：用作者**自己写过的章**算分位。
+ *
+ * 与 `buildAiStyleCalibration` 的分工：那个回答「人类/模型之间的分界在哪」（跨作者），
+ * 这个回答「你自己的笔法是什么样」（同作者）。`profile.voiceDrift` 用后者才有意义——
+ * 否则作者爱用短句这件事，会被全局基线当成异常反复报警。
+ *
+ * 污染防护由调用方负责：`origin='ai'` 的章不得传进来（基线向模型收敛是最隐蔽的失败模式）。
+ */
+export function buildWorkBaseline(input: {
+  readonly workId: string;
+  readonly samples: readonly AiStyleSample[];
+  readonly corpusHash?: string;
+  readonly builtAt?: string;
+  readonly compute?: AiStyleComputeOptions;
+  readonly minSamples?: number;
+  readonly sources?: Readonly<Record<string, number>>;
+}): AiStyleWorkBaseline {
+  const minSamples = input.minSamples ?? WORK_BASELINE_MIN_SAMPLES;
+  const humans = input.samples.filter(
+    (sample) => sample.label === 'human' && sample.text.trim() !== '',
+  );
+  if (humans.length < minSamples) {
+    throw new Error(
+      `作品基线至少需要 ${String(minSamples)} 章作者原稿，当前只有 ${String(humans.length)} 章`,
+    );
+  }
+  const baseline = buildAiStyleBaseline(humans, {
+    corpusHash: input.corpusHash ?? `work:${input.workId}`,
+    compute: input.compute ?? {},
+  });
+  return {
+    version: baseline.version,
+    method: baseline.method,
+    workId: input.workId,
+    corpusHash: baseline.corpusHash,
+    sampleCount: humans.length,
+    builtAt: input.builtAt ?? new Date().toISOString(),
+    featureQuantiles: baseline.featureQuantiles,
+    ...(input.sources === undefined ? {} : { sources: input.sources }),
+  };
 }
 
 function riskVector(

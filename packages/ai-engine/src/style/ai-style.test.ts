@@ -11,8 +11,11 @@ import {
   AI_STYLE_F1_FEATURE_IDS,
   AI_STYLE_F1_MIN_GAIN,
   AI_STYLE_VERSION,
+  PROVISIONAL_BASELINE_SAMPLE_COUNT,
+  WORK_BASELINE_MIN_SAMPLES,
   buildAiStyleBaseline,
   buildAiStyleCalibration,
+  buildWorkBaseline,
   computeAiStyleRawFeatures,
   computeAiStyleReport,
 } from './ai-style';
@@ -208,12 +211,23 @@ describe('F1 校准 v1（S3-AI-02）', () => {
 
     // 分档断言必须用够长的样本：不足 350 字按 PRD FR-23 封顶为 watch（见上一条用例），
     // 拿短样本验 high 档会把「证据不足」和「风险低」混为一谈。
-    const ai = computeAiStyleReport(
-      Array.from({ length: 5 }, (_, k) => aiCorpusText(7 + k)).join('\n\n'),
-      calibration,
-    );
+    const aiText = Array.from({ length: 5 }, (_, k) => aiCorpusText(7 + k)).join('\n\n');
+    const ai = computeAiStyleReport(aiText, calibration);
     expect(ai.calibration.method).toBe('f1-logistic-v1');
-    expect(ai.band === 'high' || ai.band === 'very_high').toBe(true);
+    expect(ai.score).toBeGreaterThanOrEqual(80);
+    // 语料只有 60 段人类样本 → 基线是临时的，档位只降不升（D1 冷启动降级）
+    expect(calibration.band.sampleCount).toBeLessThan(PROVISIONAL_BASELINE_SAMPLE_COUNT);
+    expect(ai.band).toBe('watch');
+    expect(ai.warnings).toContain('baseline_provisional');
+
+    // 基线攒够之后同一条文本必须能升档：只降不升的那条规则不能顺便把高分也压平
+    const settled = {
+      ...calibration,
+      band: { ...calibration.band, sampleCount: PROVISIONAL_BASELINE_SAMPLE_COUNT + 20 },
+    };
+    const settledAi = computeAiStyleReport(aiText, settled);
+    expect(settledAi.band === 'high' || settledAi.band === 'very_high').toBe(true);
+    expect(settledAi.warnings).not.toContain('baseline_provisional');
 
     // 人类样本必须整体落在校准边界以下（45 = 人类 P95），且分数有真实展布而非退化常数。
     const humanScores = corpus
@@ -232,5 +246,75 @@ describe('F1 校准 v1（S3-AI-02）', () => {
       expect(report.score).toBeLessThanOrEqual(100);
     }
     expect(JSON.stringify(computeAiStyleReport(aiCorpusText(9), calibration))).not.toMatch(/aiProbability|aiRate|authorship/u);
+  });
+});
+
+describe('D8 度量分轨：叙述与对话分开量句长', () => {
+  it('两轨各自都很齐整时，混算的句长 CV 反而显得「很多变」', () => {
+    // 叙述三句 8–9 字、对话四句 4 字：每一轨都齐整，混在一起却被双峰拉开
+    const narrative = '他把灯芯剪短了一截。屋里暗下来一截半。影子跟着矮了半寸。';
+    const dialogue = '“你来了吗。”“我来了啊。”“那就坐吧。”“我这就坐。”';
+    const split = computeAiStyleRawFeatures(`${narrative}${dialogue}`);
+
+    expect(split.values.narrative_sentence_cv).toBeLessThan(0.15);
+    expect(split.values.dialogue_sentence_cv).toBeLessThan(0.05);
+    // 混算值高不是「有变化」，而是「两轨长短不同」——用它做节奏判据必然漏报
+    expect(split.values.sentence_cv).toBeGreaterThan(0.25);
+  });
+
+  it('没有对话时对话轨特征缺省（不给 0 分风险，交给 F1 按 0.5 中性填）', () => {
+    const onlyNarrative = '他把灯芯剪短了一截，屋里暗下来。窗外有人推车经过，木轮压过碎石。';
+    const features = computeAiStyleRawFeatures(onlyNarrative);
+    expect(features.values.dialogue_sentence_cv).toBeUndefined();
+  });
+});
+
+describe('D2 每作品基线', () => {
+  const workSamples = Array.from({ length: 24 }, (_, index) => ({
+    id: `w-${String(index)}`,
+    label: 'human' as const,
+    workId: 'work-self',
+    text: variedText(index + 1).repeat(3),
+  }));
+
+  it('章数不足时明确拒绝，不产出半成品基线', () => {
+    expect(() =>
+      buildWorkBaseline({ workId: 'work-self', samples: workSamples.slice(0, WORK_BASELINE_MIN_SAMPLES - 1) }),
+    ).toThrow(new RegExp(`至少需要 ${String(WORK_BASELINE_MIN_SAMPLES)} 章`, 'u'));
+  });
+
+  it('够章数即产出作品分位，并记录样本数与来源', () => {
+    const baseline = buildWorkBaseline({
+      workId: 'work-self',
+      samples: workSamples,
+      sources: { human: 20, import: 4 },
+      builtAt: '2026-11-09T00:00:00.000Z',
+    });
+    expect(baseline.workId).toBe('work-self');
+    expect(baseline.sampleCount).toBe(workSamples.length);
+    expect(baseline.builtAt).toBe('2026-11-09T00:00:00.000Z');
+    expect(Object.keys(baseline.featureQuantiles).length).toBeGreaterThan(5);
+    expect(baseline.sources).toEqual({ human: 20, import: 4 });
+  });
+
+  it('传了作品基线后 voiceDrift 走作品分位，modelDrift 仍走全局分位', () => {
+    const calibration = buildAiStyleCalibration(separableCorpus(30), {
+      corpusHash: 'sha256:work',
+      iterations: 200,
+      minGain: 0,
+    });
+    const baseline = buildWorkBaseline({
+      workId: 'work-A',
+      samples: workSamples.map((sample) => ({ ...sample, text: aiCorpusText(5) })),
+    });
+    const text = aiCorpusText(9);
+    const plain = computeAiStyleReport(text, calibration);
+    const scoped = computeAiStyleReport(text, calibration, { workBaseline: baseline });
+
+    // 换成「自己写过的东西都长这样」的基线后，同样文本的声音偏离必然不同
+    expect(scoped.profile.voiceDrift).not.toBe(plain.profile.voiceDrift);
+    // 「像不像模型」那把尺子不跟着换
+    expect(scoped.profile.modelDrift).toBe(plain.profile.modelDrift);
+    expect(scoped.workBaseline).toMatchObject({ sampleCount: workSamples.length });
   });
 });

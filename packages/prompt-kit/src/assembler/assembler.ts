@@ -17,11 +17,25 @@ import {
   isDynamicSegment,
   isPromptSegmentKey,
   isStableSegment,
+  RETIRED_PROMPT_LAYERS,
   type PromptLayer,
   type PromptSegmentKey,
 } from '../layers';
 
-export const PROMPT_TOKEN_RATIO = 1.7;
+/**
+ * 兜底字符→token 比例。**仅当调用方未注入 `estimate` 时使用**（S-03）。
+ *
+ * 真实口径由 `ai-engine/context` 的 `estimateTokens(text, k)` 注入：那里的 `k` 会按
+ * 实际用量校准（`calibrateTokenRatio`），而 prompt-kit 不能反向依赖 ai-engine。
+ * 两处各写一个常量时，同一个 bundle 的两份报告会给出不同 token 数——这正是 S-03 要消灭的。
+ */
+export const PROMPT_TOKEN_RATIO_FALLBACK = 1.7;
+
+/** @deprecated S-03：改用注入的 `estimate`；此常量只为兼容既有引用保留。 */
+export const PROMPT_TOKEN_RATIO = PROMPT_TOKEN_RATIO_FALLBACK;
+
+/** 字符 → token 估算函数（注入点，S-03）。 */
+export type PromptTokenEstimator = (text: string) => number;
 
 export type PromptVar = string | number | boolean | null;
 export type PromptVars = Readonly<Record<string, PromptVar>>;
@@ -48,7 +62,20 @@ export interface PromptAssembleInput {
   /** 测试/A-B 用；必须包含所有已提供的层且稳定层在动态层之前。 */
   readonly order?: readonly PromptSegmentKey[] | undefined;
   readonly vars?: PromptVars | undefined;
+  /**
+   * 窗口预算（`window` = 模型窗口，`reservedTokens` = 给输出留的量）。
+   * 传了就一定用**同一把尺子**算 token：注入的 `estimate` 优先，缺省才退到
+   * `PROMPT_TOKEN_RATIO_FALLBACK`。
+   */
   readonly budget?: PromptBudget | undefined;
+  /** token 估算注入点（S-03）。生产路径由 ai-engine 注入校准后的实现。 */
+  readonly estimate?: PromptTokenEstimator | undefined;
+  /**
+   * `fits === false` 时的行为（S-03）：
+   * - `throw`（默认）：抛 `E_PROMPT_BUDGET_EXCEEDED`，由调用方决定报错还是砍样本；
+   * - `report`：只把 `fits=false` 交给调用方（历史行为，给「先量后裁」的调用点用）。
+   */
+  readonly onOverflow?: 'throw' | 'report' | undefined;
 }
 
 export interface PromptSegment {
@@ -82,16 +109,28 @@ export interface PromptBundle {
   readonly cachePrefixHash: string;
 }
 
-export type PromptAssemblyErrorCode = 'E_PROMPT_ORDER_INVALID' | 'E_PROMPT_LAYER_INVALID';
+export type PromptAssemblyErrorCode =
+  | 'E_PROMPT_ORDER_INVALID'
+  | 'E_PROMPT_LAYER_INVALID'
+  | 'E_PROMPT_BUDGET_EXCEEDED';
 
 export class PromptAssemblyError extends Error {
   readonly code: PromptAssemblyErrorCode;
-  readonly httpStatus = 400;
+  readonly httpStatus: number;
+  /** 给前端的结构化细节（超预算时含 used/usable/超出量与最占位的层）。 */
+  readonly details: Record<string, unknown>;
 
-  constructor(code: PromptAssemblyErrorCode, message: string) {
+  constructor(
+    code: PromptAssemblyErrorCode,
+    message: string,
+    details: Record<string, unknown> = {},
+  ) {
     super(message);
     this.name = 'PromptAssemblyError';
     this.code = code;
+    this.details = details;
+    // 超预算是「内容装不进窗口」，属于冲突而不是入参非法
+    this.httpStatus = code === 'E_PROMPT_BUDGET_EXCEEDED' ? 409 : 400;
   }
 }
 
@@ -119,9 +158,9 @@ function normalize(value: unknown): unknown {
   return value;
 }
 
-export function estimatePromptTokens(text: string): number {
-  return Math.ceil(Array.from(text).length * PROMPT_TOKEN_RATIO);
-}
+/** 未注入时的兜底估算（见 `PROMPT_TOKEN_RATIO_FALLBACK` 的说明）。 */
+export const estimatePromptTokens: PromptTokenEstimator = (text) =>
+  Math.ceil(Array.from(text).length * PROMPT_TOKEN_RATIO_FALLBACK);
 
 function collectPresentLayers(layers: PromptLayerInputs): PromptSegmentKey[] {
   const keys: PromptSegmentKey[] = [];
@@ -138,6 +177,18 @@ function resolveOrder(
   present: readonly PromptSegmentKey[],
   order: readonly PromptSegmentKey[] | undefined,
 ): PromptSegmentKey[] {
+  // 退出默认装配的层（当前只有 L3）：不显式给 order 时给出可操作的解释，
+  // 而不是让「层数不匹配」这种内部校验话术冒到作者眼前（S-06）。
+  if (order === undefined) {
+    const retired = present.filter((key) => RETIRED_PROMPT_LAYERS.includes(key));
+    if (retired.length > 0) {
+      throw new PromptAssemblyError(
+        'E_PROMPT_ORDER_INVALID',
+        `${retired.join(',')} 已退出默认提示词装配：样本改由上下文 sample 段承载` +
+          `（按章召回、带来源、可裁剪）。若要做 A/B 对比，请显式传 order 明确包含它`,
+      );
+    }
+  }
   const resolved = order === undefined
     ? DEFAULT_PROMPT_ORDER.filter((key) => present.includes(key))
     : [...order];
@@ -197,6 +248,7 @@ export function assemblePrompt(input: PromptAssembleInput): PromptBundle {
     throw new PromptAssemblyError('E_PROMPT_LAYER_INVALID', '至少提供一个提示词层');
   }
   const order = resolveOrder(present, input.order);
+  const estimate = input.estimate ?? estimatePromptTokens;
 
   const segments: PromptSegment[] = [];
   const textParts: string[] = [];
@@ -216,7 +268,7 @@ export function assemblePrompt(input: PromptAssembleInput): PromptBundle {
     const stable = isStableSegment(key);
     const cacheable = resolveCacheable(key, layer);
     const contentHash = sha256Hex(layer.content);
-    const tokens = estimatePromptTokens(layer.content);
+    const tokens = estimate(layer.content);
     const textStart = cursor;
     const textEnd = textStart + layer.content.length;
     segments.push({
@@ -234,8 +286,44 @@ export function assemblePrompt(input: PromptAssembleInput): PromptBundle {
   }
 
   const text = textParts.join('\n\n');
+  const totalTokens = estimate(text);
   const budgetReport =
-    input.budget === undefined ? null : buildBudgetReport(input.budget, estimatePromptTokens(text));
+    input.budget === undefined ? null : buildBudgetReport(input.budget, totalTokens);
+
+  /**
+   * S-03：超预算不再只写进一个没人读的 `fits=false`。
+   * 提示词层是必需项（L1/L2/L5/L4 缺一不可），装不进窗口就是装不进——
+   * 报 409 并说清「哪层最占位、超出多少」，而不是等上下文装配完再由硬上限兜底。
+   */
+  if (budgetReport !== null && !budgetReport.fits && (input.onOverflow ?? 'throw') === 'throw') {
+    const heaviest = [...segments]
+      .sort((left, right) => right.tokens - left.tokens)
+      .slice(0, 3)
+      .map((segment) => `${segment.key}≈${String(segment.tokens)}`)
+      .join('、');
+    throw new PromptAssemblyError(
+      'E_PROMPT_BUDGET_EXCEEDED',
+      `提示词层占 ${String(budgetReport.usedTokens)} token，超出可用 ${String(budgetReport.usableTokens)}` +
+        `（窗口 ${String(budgetReport.window)}，为输出预留 ${String(budgetReport.reservedTokens)}），` +
+        `超出 ${String(budgetReport.usedTokens - budgetReport.usableTokens)}；占位最多：${heaviest}`,
+      {
+        usedTokens: budgetReport.usedTokens,
+        usableTokens: budgetReport.usableTokens,
+        window: budgetReport.window,
+        reservedTokens: budgetReport.reservedTokens,
+        overflowTokens: budgetReport.usedTokens - budgetReport.usableTokens,
+        heaviestSegments: [...segments]
+          .sort((left, right) => right.tokens - left.tokens)
+          .slice(0, 3)
+          .map((segment) => ({ key: segment.key, tokens: segment.tokens })),
+        hints: [
+          '缩短 L1/L2/L4/L5 模板，或换窗口更大的模型',
+          '降低本章输出上限（给提示词腾出窗口）',
+          '减少参与本章的参考书/素材条数',
+        ],
+      },
+    );
+  }
 
   const hashPayload = {
     v: 1,
@@ -266,7 +354,7 @@ export function assemblePrompt(input: PromptAssembleInput): PromptBundle {
     taskKind: input.taskKind,
     segments,
     text,
-    tokens: estimatePromptTokens(text),
+    tokens: totalTokens,
     budgetReport,
     bundleHash,
     cachePrefixHash,
@@ -294,7 +382,14 @@ function buildBudgetReport(budget: PromptBudget, usedTokens: number): PromptBudg
 }
 
 export class PromptAssembler {
+  /** 注入 token 估算（S-03）；不注入时退到 `estimatePromptTokens`。 */
+  constructor(private readonly options: { readonly estimate?: PromptTokenEstimator } = {}) {}
+
   assemble(input: PromptAssembleInput): PromptBundle {
-    return assemblePrompt(input);
+    // 单次调用显式传入的 estimate 优先（测试/A-B 用），否则用构造时注入的
+    if (input.estimate !== undefined || this.options.estimate === undefined) {
+      return assemblePrompt(input);
+    }
+    return assemblePrompt({ ...input, estimate: this.options.estimate });
   }
 }

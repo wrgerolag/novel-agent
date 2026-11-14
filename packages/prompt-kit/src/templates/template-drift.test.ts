@@ -11,7 +11,14 @@
 import { describe, expect, it } from 'vitest';
 
 import { assemblePrompt, estimatePromptTokens } from '../assembler/assembler';
-import { BUILT_IN_TEMPLATES, L4_CONTINUATION_TEMPLATE_V2, L4_OUTLINE_TEMPLATE_V2 } from './index';
+import {
+  BUILT_IN_L4_TASK_TEMPLATES,
+  BUILT_IN_TEMPLATES,
+  L4_CONTINUATION_TEMPLATE_V2,
+  L4_OUTLINE_TEMPLATE_V2,
+  L5_ANCHOR_PAIRS,
+  renderNegativeListByStrength,
+} from './index';
 
 /** 批次 3 之前线上在用的 v1 原文（历史基线，勿改）。 */
 const OUTLINE_V1 = `任务：为第{{chapterNo}}章生成章纲。
@@ -53,6 +60,49 @@ function chapterBundle(l4Content: string, versionId: string) {
     budget: { window: 128_000, reservedTokens: 10_000 },
   });
 }
+
+describe('P1-6 全量模板长度门禁（任一 key 超阈值即红）', () => {
+  /**
+   * 每层字符上限。取值口径不是「凑整数」，而是「这一层再长就该拆层」：
+   * - L1/L2 是稳定前缀，每加 100 字，全书每一章都多付一次（缓存命中也要传输）；
+   * - L4 任务模板可以长（要写清 JSON 契约），但超过 4000 字说明它在写教程；
+   * - L5 含负面清单 25 条 + 正向配额 + 正例锚，3500 是当前实测的 1.4 倍。
+   */
+  const LAYER_CHAR_CAPS: Readonly<Record<string, number>> = {
+    L1: 800,
+    L2: 800,
+    L3: 300,
+    L4: 4_000,
+    L5: 3_500,
+  };
+
+  it('内置 L1–L5 模板都在上限内', () => {
+    for (const [layer, template] of Object.entries(BUILT_IN_TEMPLATES)) {
+      const cap = LAYER_CHAR_CAPS[layer] ?? 4_000;
+      expect(template.content.length, `${layer} 模板 ${String(template.content.length)} 字 > ${String(cap)}`).toBeLessThanOrEqual(cap);
+    }
+  });
+
+  it('全部 L4 任务模板都在上限内（含大纲族与硬编码角色提示词）', () => {
+    for (const [kind, template] of Object.entries(BUILT_IN_L4_TASK_TEMPLATES)) {
+      expect(
+        template.content.length,
+        `${kind} 模板 ${String(template.content.length)} 字 > ${String(LAYER_CHAR_CAPS['L4'])}`,
+      ).toBeLessThanOrEqual(LAYER_CHAR_CAPS['L4'] ?? 4_000);
+    }
+  });
+
+  it('L5 三档渲染结果与正例锚都在上限内', () => {
+    for (const strength of ['light', 'mid', 'heavy'] as const) {
+      const rendered = renderNegativeListByStrength(strength);
+      expect(rendered.length, `L5/${strength}`).toBeLessThanOrEqual(LAYER_CHAR_CAPS['L5'] ?? 3_500);
+    }
+    for (const pair of L5_ANCHOR_PAIRS) {
+      expect(pair.before.length, '正例锚「改前」超过 80 字会变成新模板腔').toBeLessThanOrEqual(80);
+      expect(pair.after.length, '正例锚「改后」超过 80 字会变成新模板腔').toBeLessThanOrEqual(80);
+    }
+  });
+});
 
 describe('批次 3 模板膨胀门禁', () => {
   it('章纲 v2 相对 v1 的字符增量在上限内', () => {

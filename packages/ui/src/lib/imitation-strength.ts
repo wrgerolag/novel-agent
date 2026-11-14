@@ -5,9 +5,12 @@
  * 采用通知里裸露 `medium`、设置页写「中（样本 3 段）」。作者刚点完「采用」，
  * 通知里的英文和设置页的中文对不上，就没法确认自己到底选了哪一档。
  *
- * 样本段数是 `prompt-kit` 里 `L5` 的既定口径（轻 2 / 中 3 / 重 5），这里只做展示。
+ * 样本段数是 `prompt-kit` `STRENGTH_PROFILES.sampleLimit` 的既定口径（轻 2 / 中 3 / 重 5），
+ * P2-7 起两处都读 shared-types 的 `IMITATION_SAMPLE_LIMITS`，这里只做展示，不再本地抄一份。
  */
-export type ImitationStrength = 'light' | 'medium' | 'heavy';
+import { IMITATION_SAMPLE_LIMITS, type WorkImitationStrength } from '@novel/shared-types';
+
+export type ImitationStrength = WorkImitationStrength;
 
 const NAMES: Readonly<Record<ImitationStrength, string>> = {
   light: '轻',
@@ -15,11 +18,7 @@ const NAMES: Readonly<Record<ImitationStrength, string>> = {
   heavy: '重',
 };
 
-const SAMPLES: Readonly<Record<ImitationStrength, number>> = {
-  light: 2,
-  medium: 3,
-  heavy: 5,
-};
+const SAMPLES: Readonly<Record<ImitationStrength, number>> = IMITATION_SAMPLE_LIMITS;
 
 function isStrength(value: string): value is ImitationStrength {
   return value === 'light' || value === 'medium' || value === 'heavy';

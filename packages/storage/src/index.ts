@@ -40,17 +40,31 @@ export type {
   MigrateReport,
   MigrationFile,
 } from './migrator';
+// P2-5：迁移的可回滚块解析（ops/db-rollback 用）
+export { assertNoTransactionControl, extractDownBlock } from './migrations/down-block';
+export type { DownBlock } from './migrations/down-block';
 
 // ── 备份与恢复（FR-17 / §5.4-2） ──
 export {
   assertBackupableDatabase,
   backupFileName,
+  createDatabaseFrom,
   DEFAULT_PG_BIN_DIR,
+  drillDatabaseName,
+  dropDatabaseFrom,
   dumpDatabase,
+  inspectDrillDatabase,
   restoreDump,
   sha256File,
+  withDatabaseName,
 } from './backup';
-export type { BackupKind, DumpOptions, DumpResult, RestoreOptions } from './backup';
+export type {
+  BackupKind,
+  DrillInspection,
+  DumpOptions,
+  DumpResult,
+  RestoreOptions,
+} from './backup';
 
 // ── 仓储层（S1-DATA-02；ADR-21 接口 + PG 实现） ──
 export { createPoolExecutor, createRepositories } from './repositories';
@@ -151,6 +165,7 @@ export type {
   OutlineChapterRecord,
   OutlineDetailRecord,
   OutlineRecord,
+  OutlineVolumeRange,
   Page,
   PoolRefRecord,
   RefChapterRecord,
@@ -178,6 +193,11 @@ export type {
   WorkDetailRecord,
   WorkListRecord,
   WorkSettingsRecord,
+  WorkStyleBaselineRecord,
+  QaRatingRecord,
+  SaveQaRatingInput,
+  PersonalLexiconRecord,
+  UpsertPersonalLexiconInput,
 } from './authoring';
 
 // ── 章节/版本/生成/任务读取面（S1-API-02） ──
@@ -232,6 +252,7 @@ export type {
   WorkspaceStatsRecord,
   WorkspaceStylePoint,
   WorkspaceVolumeStats,
+  StyleBaselineSampleRecord,
 } from './chapter-store';
 
 // ── 导出/导入（S1-API-03） ──
@@ -336,3 +357,19 @@ export type {
 // ── 备份账本（S2-DATA-01） ──
 export { createBackupStore } from './backup-store';
 export type { BackupRecord, BackupStore } from './backup-store';
+
+// ── schema 规模单一常量（审查 S-10） ──
+export {
+  EXPECTED_BUSINESS_TABLE_COUNT,
+  EXPECTED_TABLE_COUNT,
+  LEDGER_TABLE,
+  TABLE_COUNT_NOTE,
+} from './schema-meta';
+
+// ── 迁移表集合比对（审查 S-10；ops/schema-drift 与单测共用） ──
+export {
+  diffSchemaTables,
+  readMigrationTableNames,
+  tableNamesInSql,
+  type SchemaDriftReport,
+} from './schema-tables';

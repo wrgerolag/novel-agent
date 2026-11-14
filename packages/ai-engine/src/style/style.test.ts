@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import {
   computeStyleMetrics,
   countCjk,
+  evaluateStyleGates,
   round4,
   splitSentences,
   StyleChecker,
@@ -101,5 +102,97 @@ describe('指标口径单测', () => {
     });
     expect(report.metrics.negativeHits).toBe(2);
     expect(report.hits[0]?.spans).toHaveLength(2);
+  });
+});
+
+describe('检测加固（2026-11-08）：分布特征 / 元叙述 / 密度级 / 门禁', () => {
+  it('新统计字段：短句占比、长句占比、句长标准差、破折号占比', () => {
+    // 9 句：5 短（≤5 字）+ 4 长（≥25 字）；标准差必然偏大
+    const text = [
+      '他跑了。',
+      '她笑了。',
+      '雨很大。',
+      '门开了。',
+      '灯亮了。',
+      '他沿着河边的小路一直往前走，走了很久也没有看到那座桥的影子。',
+      '屋子里静得可怕，连墙上挂钟的走针声都听得一清二楚，谁也没有先开口说话。',
+      '山路上的风卷着碎石扑过来，她把斗篷裹紧了些，低头继续朝垭口的方向走。',
+      '那封信在他口袋里搁了整整三天，纸角都被磨软了，他始终没有想好要怎么开口。',
+    ].join('\n');
+    const m = computeStyleMetrics(text).metrics;
+    expect(m.sentenceCount).toBe(9);
+    expect(m.shortSentenceRate).toBeCloseTo(5 / 9, 4);
+    expect(m.longSentenceRate).toBeCloseTo(4 / 9, 4);
+    expect(m.sentenceStdDev).toBeGreaterThan(5);
+    // 破折号占标点比：3 个 —— ÷ 全部标点
+    const dash = computeStyleMetrics('他来了——带着伞。她没走——也没说话——只是看着。').metrics;
+    expect(dash.dashRatio).toBeGreaterThan(0);
+  });
+
+  it('元叙述命中：正文出现作者工作台口吻即计数', () => {
+    const report = computeStyleMetrics(
+      '他想不明白。上一章明明还说好了一起去，这几章怎么就变了。她不知道，读者会发现问题所在。',
+      { metaPatterns: [] },
+    );
+    // metaPatterns 传 [] 可关闭默认词表——这里只为验证开关；真正计数用默认词表
+    expect(report.metrics.metaNarrativeHits).toBe(0);
+    const hits = computeStyleMetrics('他想不明白。上一章明明还说好了一起去。').metrics;
+    expect(hits.metaNarrativeHits).toBeGreaterThanOrEqual(1);
+  });
+
+  it('「不是A，而是B」否定铺垫计数', () => {
+    const report = computeStyleMetrics('他要的不是原谅，而是时间。这不是愤怒，而是疲惫。');
+    expect(report.metrics.notButCount).toBe(2);
+  });
+
+  it('密度级短语：perKilo 与明细返回', () => {
+    // 40 个 CJK，"缓缓"×2 → 每千字 50 次
+    const report = computeStyleMetrics('他缓缓地走，缓缓地说，其余的句子都在填补剩下的长度到四十个字为止。', {
+      densityPhrases: [{ phrase: '缓缓', perKiloCap: 2 }],
+    });
+    expect(report.metrics.densityHits).toBe(2);
+    const detail = report.density[0];
+    expect(detail?.phrase).toBe('缓缓');
+    expect(detail?.perKilo).toBeGreaterThan(2);
+  });
+
+  it('门禁：短文跳过（误报防护），长文按零容忍密度/密度超限/元叙述/电报体判级', () => {
+    const short = evaluateStyleGates(computeStyleMetrics('空气仿佛凝固。', {
+      negativePhrases: ['空气仿佛凝固'],
+    }));
+    expect(short.skipped).toBe(true);
+    expect(short.level).toBe('clear');
+
+    // 参差句长的干净基底（长短交替，避免触发电报体反向指纹）
+    const base =
+      '他往窗外看了一会儿，楼下的路灯亮着，风把树叶吹得响。他坐下。' +
+      '茶凉了，他也没喝一口，只是把那张纸条翻来覆去地看了好几遍，像是要从字缝里看出点别的什么来。';
+
+    // 造一篇 800+ 字、零容忍套话密集的文本 → high（>3 次/千字）
+    const heavyText = base.repeat(12) + '空气仿佛凝固。空气仿佛凝固。空气仿佛凝固。';
+    const heavyReport = computeStyleMetrics(heavyText, { negativePhrases: ['空气仿佛凝固'] });
+    const heavy = evaluateStyleGates(heavyReport);
+    expect(heavyReport.metrics.charCount).toBeGreaterThan(800);
+    expect(heavy.level).toBe('high');
+    expect(heavy.reasons.some((r) => r.startsWith('zero_phrases_per_kilo'))).toBe(true);
+
+    // 孤立一处零容忍 → warn 而不是 high（误报防护：孤立命中≠事故）
+    const mildText = base.repeat(12) + '空气仿佛凝固。';
+    const mild = evaluateStyleGates(computeStyleMetrics(mildText, { negativePhrases: ['空气仿佛凝固'] }));
+    expect(mild.level).toBe('warn');
+    expect(mild.reasons).toContain('zero_phrases=1');
+
+    // 干净文本 → clear
+    const clean = evaluateStyleGates(computeStyleMetrics(base.repeat(12)));
+    expect(clean.level).toBe('clear');
+  });
+
+  it('电报体反向指纹：短句占比过高 → warn（防「去AI删过头」）；小样本走低门槛参数', () => {
+    // 30 个 ≤5 字短句，标准差极小；总字数不足 800，用低 minChars 验证判级逻辑本身
+    const telegraphText = Array.from({ length: 30 }, (_, i) => `他走了${String(i % 10)}步。`).join('');
+    const report = computeStyleMetrics(telegraphText);
+    const gates = evaluateStyleGates(report, { minChars: 100 });
+    expect(gates.skipped).toBe(false);
+    expect(gates.reasons.some((reason) => reason.startsWith('telegraph_short'))).toBe(true);
   });
 });

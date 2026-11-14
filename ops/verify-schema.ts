@@ -22,6 +22,8 @@ import {
   restoreDump,
   runMigrations,
   SCHEMA_VERSION,
+  EXPECTED_TABLE_COUNT,
+  TABLE_COUNT_NOTE,
   type PgPool,
 } from '@novel/storage';
 import { resolveTargetUrl } from './lib/db-target';
@@ -34,13 +36,10 @@ interface CheckResult {
 }
 
 /**
- * 表数口径：62 张业务表 + `schema_migrations` 账本。
- * 历史增量：0024 增 `work_refs`、0032 增 `outline_candidate_batches`、
- * 0048 增 `fusion_plans`、0052 增 `ref_profiles`（书籍画像推荐层）、
- * 0053 增 `research_batches` / `research_items` / `research_providers`（大纲查资料）。
- * 0054 增 `research_verifications` / `verification_items`（大纲核实模式，FR-24.1）。
+ * 表数口径：由 `@novel/storage` 的 `EXPECTED_TABLE_COUNT` 单一维护（审查 S-10）。
+ * 这里不再手写数字——历史上「65 / 62 / 60」三种口径并存，改一张表要同步三处。
  */
-const EXPECTED_TABLES = 65;
+const EXPECTED_TABLES = EXPECTED_TABLE_COUNT;
 
 const results: CheckResult[] = [];
 function record(id: string, name: string, pass: boolean, detail: string): void {
@@ -151,9 +150,9 @@ async function main(): Promise<void> {
         `（口径：§5.4-3 一条文件一件事 → 账本行数 = 迁移文件数；变更边界最小、定位最快）`,
     );
 
-    // ── ② 表数（62 业务表 + schema_migrations 账本）──
+    // ── ② 表数（业务表 + 账本，口径见 TABLE_COUNT_NOTE）──
     const tables = await countTables(pool);
-    record('②', `表数 = ${EXPECTED_TABLES}（62 业务表 + schema_migrations）`, tables === EXPECTED_TABLES, `information_schema 计数=${tables}（已排除 __drizzle_migrations）`);
+    record('②', `表数 = ${EXPECTED_TABLES}（${TABLE_COUNT_NOTE}）`, tables === EXPECTED_TABLES, `information_schema 计数=${tables}（已排除 __drizzle_migrations）`);
 
     // ── ③ 索引逐条比对 ──
     const hnsw = await indexDef(pool, 'chunk_vec_hnsw');

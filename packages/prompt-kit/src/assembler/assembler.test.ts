@@ -21,7 +21,7 @@ function baseLayers(): PromptLayerInputs {
     L1: { versionId: 'v1-l1', content: 'L1 系统提示：只写当前章节。' },
     L2: { versionId: 'v1-l2', content: 'L2 风格档案：平均句长 18 字。' },
     L5: { versionId: 'v1-l5', content: 'L5 负面清单：避免套话。' },
-    L3: { versionId: 'v1-l3', content: 'L3 样本：雨落在瓦上。' },
+    // S-06 之后样本走上下文的 sample 段，默认层里不再有 L3
     L4: { versionId: 'v1-l4', content: 'L4 任务：写第 3 章。' },
   };
 }
@@ -105,23 +105,38 @@ describe('① 确定性哈希', () => {
     expect(b.cachePrefixHash).toBe(a.cachePrefixHash);
   });
 
-  it('动态层顺序调整（L3/L4 互换）→ bundleHash 变、cachePrefixHash 不变', () => {
+  it('动态层顺序调整（L6/L4 互换）→ bundleHash 变、cachePrefixHash 不变', () => {
     const a = assemblePrompt(baseInput());
     const b = assemblePrompt(
       baseInput({
-        order: ['L1', 'L2', 'L5', 'L4', 'L3'],
+        layers: {
+          ...baseLayers(),
+          L6: { versionId: 'v1-l6', content: 'L6 检测：句长分布。' },
+        },
+        order: ['L1', 'L2', 'L5', 'L6', 'L4'],
       }),
     );
     expect(b.bundleHash).not.toBe(a.bundleHash);
     expect(b.cachePrefixHash).toBe(a.cachePrefixHash);
-    expect(b.segments.map((segment) => segment.key)).toEqual(['L1', 'L2', 'L5', 'L4', 'L3']);
+    expect(b.segments.map((segment) => segment.key)).toEqual(['L1', 'L2', 'L5', 'L6', 'L4']);
+  });
+
+  it('S-06：L3 已退出默认装配，显式 order 仍是 A/B 逃生口', () => {
+    const withL3 = { ...baseLayers(), L3: { versionId: 'v1-l3', content: 'L3 样本：雨落在瓦上。' } };
+    // 默认路径直接给出可操作的解释，而不是「层数不匹配」
+    expect(() => assemblePrompt(baseInput({ layers: withL3 }))).toThrowError(/已退出默认提示词装配/u);
+    // 显式声明顺序时仍可用（历史数据/对照实验）
+    const bundle = assemblePrompt(
+      baseInput({ layers: withL3, order: ['L1', 'L2', 'L5', 'L4', 'L3'] }),
+    );
+    expect(bundle.segments.map((segment) => segment.key)).toEqual(['L1', 'L2', 'L5', 'L4', 'L3']);
   });
 
   it('稳定层顺序调整（L1/L2 互换）→ bundleHash 与 cachePrefixHash 都变', () => {
     const a = assemblePrompt(baseInput());
     const b = assemblePrompt(
       baseInput({
-        order: ['L2', 'L1', 'L5', 'L3', 'L4'],
+        order: ['L2', 'L1', 'L5', 'L4'],
       }),
     );
     expect(b.bundleHash).not.toBe(a.bundleHash);
@@ -147,18 +162,17 @@ describe('① 确定性哈希', () => {
 });
 
 describe('② 装配顺序与稳定前缀', () => {
-  it('默认顺序：L1→L2→L5→L3→L4；稳定层连续在前', () => {
+  it('默认顺序：L1→L2→L5→L4；稳定层连续在前', () => {
     const bundle = assemblePrompt(baseInput());
-    expect(bundle.segments.map((segment) => segment.key)).toEqual(['L1', 'L2', 'L5', 'L3', 'L4']);
-    expect(bundle.segments.map((segment) => segment.stable)).toEqual([true, true, true, false, false]);
-    expect(bundle.segments.map((segment) => segment.cacheable)).toEqual([true, true, true, false, false]);
+    expect(bundle.segments.map((segment) => segment.key)).toEqual(['L1', 'L2', 'L5', 'L4']);
+    expect(bundle.segments.map((segment) => segment.stable)).toEqual([true, true, true, false]);
+    expect(bundle.segments.map((segment) => segment.cacheable)).toEqual([true, true, true, false]);
     expect(bundle.text.indexOf('L1')).toBeLessThan(bundle.text.indexOf('L2'));
     expect(bundle.text.indexOf('L2')).toBeLessThan(bundle.text.indexOf('L5'));
-    expect(bundle.text.indexOf('L5')).toBeLessThan(bundle.text.indexOf('L3'));
-    expect(bundle.text.indexOf('L3')).toBeLessThan(bundle.text.indexOf('L4'));
+    expect(bundle.text.indexOf('L5')).toBeLessThan(bundle.text.indexOf('L4'));
   });
 
-  it('worldview 属于稳定前缀，位于 L5 与 L3 之间', () => {
+  it('worldview 属于稳定前缀，位于 L5 与 L4 之间', () => {
     const bundle = assemblePrompt(
       baseInput({
         layers: {
@@ -172,7 +186,6 @@ describe('② 装配顺序与稳定前缀', () => {
       'L2',
       'L5',
       'worldview',
-      'L3',
       'L4',
     ]);
     expect(bundle.segments.find((segment) => segment.key === 'worldview')?.stable).toBe(true);
@@ -208,11 +221,11 @@ describe('② 装配顺序与稳定前缀', () => {
   });
 
   it('order 漏层 / 重复层 → E_PROMPT_ORDER_INVALID', () => {
-    expect(() => assemblePrompt(baseInput({ order: ['L1', 'L2', 'L5', 'L3'] }))).toThrowError(
+    expect(() => assemblePrompt(baseInput({ order: ['L1', 'L2', 'L5'] }))).toThrowError(
       /必须包含且只包含/,
     );
     expect(() =>
-      assemblePrompt(baseInput({ order: ['L1', 'L2', 'L5', 'L3', 'L4', 'L4'] })),
+      assemblePrompt(baseInput({ order: ['L1', 'L2', 'L5', 'L4', 'L4'] })),
     ).toThrowError(/必须包含且只包含|重复/);
   });
 
@@ -246,9 +259,35 @@ describe('③ 预算报告、token 与规范化 JSON', () => {
     expect(bundle.budgetReport?.fits).toBe(true);
   });
 
-  it('极小窗口 → fits=false（装配器不抛错，由上下文预算决定）', () => {
-    const bundle = assemblePrompt(baseInput({ budget: { window: 100 } }));
+  it('极小窗口 → 抛 E_PROMPT_BUDGET_EXCEEDED（S-03：必需项装不进窗口不能静默）', () => {
+    expect(() => assemblePrompt(baseInput({ budget: { window: 100 } }))).toThrowError(
+      /超出可用/u,
+    );
+    try {
+      assemblePrompt(baseInput({ budget: { window: 100 } }));
+    } catch (error) {
+      const failure = error as PromptAssemblyError;
+      expect(failure.code).toBe('E_PROMPT_BUDGET_EXCEEDED');
+      expect(failure.httpStatus).toBe(409);
+      expect(failure.details['overflowTokens']).toBeGreaterThan(0);
+    }
+  });
+
+  it('onOverflow=report 时只报告不抛（给「先量后裁」的调用点留口）', () => {
+    const bundle = assemblePrompt(
+      baseInput({ budget: { window: 100 }, onOverflow: 'report' }),
+    );
     expect(bundle.budgetReport?.fits).toBe(false);
+  });
+
+  it('注入 estimate 后，bundle.tokens 与各段 token 之和用同一把尺子', () => {
+    const estimate = (text: string): number => Array.from(text).length * 2;
+    const bundle = assemblePrompt(baseInput({ estimate, budget: { window: 100_000 } }));
+    const sum = bundle.segments.reduce((total, segment) => total + segment.tokens, 0);
+    // 差值只应来自段间分隔符 "\n\n"：同一把尺子下它是可精确算出的，不是「大约」
+    const separatorCost = estimate('\n\n');
+    expect(bundle.tokens - sum).toBe((bundle.segments.length - 1) * separatorCost);
+    expect(bundle.budgetReport?.usedTokens).toBe(bundle.tokens);
   });
 
   it('无预算时 budgetReport=null', () => {

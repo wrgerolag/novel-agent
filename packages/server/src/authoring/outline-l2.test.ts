@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import type { OutlineChapterInput } from '@novel/storage';
 
 import {
+  batchEventRepeatWarnings,
   findChapterGap,
   mergeL2Chapters,
   OUTLINE_L2_BATCH_CHAPTERS,
@@ -96,5 +97,40 @@ describe('mergeL2Chapters / findChapterGap', () => {
   it('缺号能被找出来（取消/漏写时提示作者）', () => {
     expect(findChapterGap([chapter(1), chapter(3)], 1, 3)).toBe(2);
     expect(findChapterGap([chapter(1), chapter(2), chapter(3)], 1, 3)).toBeNull();
+  });
+});
+
+describe('C5：L2 批内事件重复检查', () => {
+  it('批内多数章都围绕同一个动作词 → 出警告', () => {
+    const chapters: OutlineChapterInput[] = Array.from({ length: 10 }, (_, i) => ({
+      chapterNo: i + 1,
+      title: `第${String(i + 1)}章`,
+      events: i < 8 ? ['林晚遭遇袭击，反击成功突破封锁', '林晚追查线索'] : ['林晚整理档案', '馆里来了新同事'],
+      infoGain: '信息',
+      hook: `钩子${String(i + 1)}`,
+    }));
+    const warnings = batchEventRepeatWarnings(chapters);
+    expect(warnings.length).toBeGreaterThan(0);
+    expect(warnings[0]).toContain('反击');
+  });
+
+  it('各章事件各讲各的 → 无警告', () => {
+    const words = ['追查线索', '整理档案', '新同事来访', '深夜复盘', '核对账册', '走访旧邻', '翻阅旧报', '雨夜守摊'];
+    const chapters: OutlineChapterInput[] = words.map((event, i) => ({
+      chapterNo: i + 1,
+      title: `第${String(i + 1)}章`,
+      events: [event],
+      infoGain: '信息',
+      hook: `钩子${String(i + 1)}`,
+    }));
+    expect(batchEventRepeatWarnings(chapters)).toHaveLength(0);
+  });
+
+  it('批太小（<5 章）不检查', () => {
+    const chapters: OutlineChapterInput[] = [1, 2, 3].map((no) => ({
+      chapterNo: no,
+      events: ['遭遇袭击反击突破'],
+    }));
+    expect(batchEventRepeatWarnings(chapters)).toHaveLength(0);
   });
 });

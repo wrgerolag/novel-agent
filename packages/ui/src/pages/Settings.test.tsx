@@ -23,7 +23,14 @@ let workSettings = {
 };
 const settingsPuts: Record<string, unknown>[] = [];
 let promptVersionPosts = 0;
-const promptTemplate: any = {
+/** 提示词模板 fixture：既要当响应体（松散字段），又要在 mock 里就地追加版本。 */
+interface PromptTemplateFixture extends Record<string, unknown> {
+  versions: Record<string, unknown>[];
+  currentVersionId?: string;
+  currentVersion?: Record<string, unknown>;
+}
+
+const promptTemplate: PromptTemplateFixture = {
   id: 't-L1',
   layer: 'L1',
   key: 'L1.system',
@@ -53,6 +60,68 @@ const promptTemplate: any = {
     },
   ],
 };
+/** P0-3：L4 两个同层模板 + 一个不参与生成的 L3，用来验证按 key 选择而非按 layer 取第一条。 */
+const version = (id: string, templateId: string, versionNo: number, content: string): Record<string, unknown> => ({
+  id,
+  templateId,
+  versionNo,
+  content,
+  contentHash: `h-${id}`,
+  createdBy: 'seed',
+  createdAt: new Date().toISOString(),
+});
+const chapterBeatTemplate: Record<string, unknown> = {
+  id: 't-L4-beat',
+  layer: 'L4',
+  key: 'L4.chapter_beat',
+  name: '章节拍点规划（精修档）',
+  scope: 'global',
+  workId: null,
+  status: 'active',
+  currentVersionId: 'pv-beat-1',
+  currentVersion: version('pv-beat-1', 't-L4-beat', 1, '只输出 JSON 数组。'),
+  versions: [version('pv-beat-1', 't-L4-beat', 1, '只输出 JSON 数组。')],
+  taskKind: '章节拍点规划（精修档）',
+  participates: true,
+  role: 'task',
+  editable: true,
+};
+const chapterDraftTemplate: Record<string, unknown> = {
+  id: 't-L4-draft',
+  layer: 'L4',
+  key: 'L4.chapter_draft',
+  name: '章节写作任务模板',
+  scope: 'global',
+  workId: null,
+  status: 'active',
+  currentVersionId: 'pv-draft-2',
+  currentVersion: version('pv-draft-2', 't-L4-draft', 2, '任务：写当前章节。'),
+  versions: [
+    version('pv-draft-2', 't-L4-draft', 2, '任务：写当前章节。'),
+    version('pv-draft-1', 't-L4-draft', 1, '写章节。'),
+  ],
+  taskKind: '章节主笔 · 写作任务',
+  participates: true,
+  role: 'assembled',
+  editable: true,
+};
+const retiredSampleTemplate: Record<string, unknown> = {
+  id: 't-L3',
+  layer: 'L3',
+  key: 'L3.samples',
+  name: '风格样本（few-shot）',
+  scope: 'global',
+  workId: null,
+  status: 'active',
+  currentVersionId: 'pv-l3-1',
+  currentVersion: version('pv-l3-1', 't-L3', 1, '占位'),
+  versions: [version('pv-l3-1', 't-L3', 1, '占位')],
+  taskKind: '风格样本（已停用）',
+  participates: false,
+  role: 'retired',
+  editable: false,
+};
+const promptVersionTargets: string[] = [];
 const workPatches: Record<string, unknown>[] = [];
 const modelTests: Record<string, unknown>[] = [];
 const modelPosts: Record<string, unknown>[] = [];
@@ -104,12 +173,31 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
         ...workSettings,
         ...(typeof body.ref_count === 'number' ? { refCount: body.ref_count } : {}),
         ...(typeof body.imitationStrength === 'string' ? { imitationStrength: body.imitationStrength } : {}),
+        // 风格预设回写：UI 用保存响应回显「已生效」状态，mock 必须同样合并
+        ...(body.stylePreset === null || typeof body.stylePreset === 'string' ? { stylePreset: body.stylePreset } : {}),
       };
     }
     return json({ settings: workSettings, effectiveFrom: '后续章节' });
   }
-  if (method === 'GET' && path === '/works/w1/prompts') return json({ items: [promptTemplate] });
+  if (method === 'GET' && path === '/works/w1/prompts') {
+    return json({
+      items: [promptTemplate, chapterBeatTemplate, chapterDraftTemplate, retiredSampleTemplate],
+    });
+  }
   if (method === 'GET' && path === '/works/w1/chapters') return json({ items: [], nextCursor: null });
+  if (
+    method === 'POST' &&
+    path.startsWith('/prompt-templates/') &&
+    path.endsWith('/versions') &&
+    !path.includes('t-L1')
+  ) {
+    const templateId = path.split('/')[2] ?? '';
+    promptVersionTargets.push(templateId);
+    return json(
+      { templateId, version: { id: 'pv-new', versionNo: 3, contentHash: 'h-new', createdAt: new Date().toISOString() } },
+      201,
+    );
+  }
   if (method === 'POST' && path === '/prompt-templates/t-L1/versions') {
     promptVersionPosts += 1;
     const content = String(body?.content ?? '');
@@ -287,6 +375,7 @@ beforeEach(() => {
     embeddingMode: 'remote',
   };
   settingsPuts.length = 0;
+  promptVersionTargets.length = 0;
   workPatches.length = 0;
   modelTests.length = 0;
   modelPosts.length = 0;
@@ -487,6 +576,36 @@ describe('S1-UI-05 设置页', () => {
     expect(workPatches[0]?.ref_count).toBe(6);
   });
 
+  it('风格预设：未保存给琥珀提示，保存后回显「已保存生效」（此前选完看不出是否落库）', async () => {
+    await renderSettings();
+    await click(buttonByText('创作参数'));
+    await waitFor(() => document.querySelector('#style-preset') !== null);
+    const state = (): string => document.querySelector('[data-testid="style-preset-state"]')?.textContent ?? '';
+
+    // 初始（服务器值为空）→ 明确「未使用」而不是空白
+    await waitFor(() => state().includes('未使用预设') === true);
+
+    // 只选择不保存 → 琥珀色「尚未保存」提示，指名保存按钮位置
+    const select = document.querySelector<HTMLSelectElement>('#style-preset') as HTMLSelectElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+    setter?.call(select, 'fanqie');
+    await act(async () => {
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      await Promise.resolve();
+    });
+    await flush();
+    expect(state()).toContain('尚未保存');
+    expect(state()).toContain('番茄短句流');
+    expect(state()).toContain('保存参数');
+    expect(workPatches).toHaveLength(0);
+
+    // 保存 → 请求带上预设 id，状态行回写为「已保存生效」
+    await click(buttonByText('保存参数'));
+    await waitFor(() => state().includes('当前已保存生效') === true);
+    expect(state()).toContain('番茄短句流');
+    expect(workPatches.at(-1)?.stylePreset).toBe('fanqie');
+  });
+
   it('提示词保存即出新版本并生效（版本库）', async () => {
     promptVersionPosts = 0;
     await renderSettings();
@@ -497,6 +616,54 @@ describe('S1-UI-05 设置页', () => {
     await waitFor(() => document.body.textContent?.includes('提示词已保存') === true);
     expect(promptVersionPosts).toBe(1);
     expect(document.body.textContent).toContain('当前 v2');
+  });
+
+  it('P0-3：L4 按 key 默认选中主笔模板，A/B 只列该 key 版本，保存落到该 id', async () => {
+    await renderSettings();
+    await click(buttonByText('提示词'));
+    await waitFor(() => document.querySelector('#prompt-key') !== null);
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+    const layerSelect = document.querySelector<HTMLSelectElement>('#prompt-layer') as HTMLSelectElement;
+    setter?.call(layerSelect, 'L4');
+    await act(async () => {
+      layerSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await Promise.resolve();
+    });
+    await flush();
+
+    // 同层有 chapter_beat 与 chapter_draft 两条；默认必须是主笔模板，而不是排序第一的拍点模板。
+    await waitFor(
+      () => document.querySelector<HTMLSelectElement>('#prompt-key')?.value === 'L4.chapter_draft',
+    );
+    expect(document.querySelector('[data-testid="prompt-selected-key"]')?.textContent).toContain(
+      'L4.chapter_draft',
+    );
+    expect(document.querySelector<HTMLTextAreaElement>('#prompt-content')?.value).toBe(
+      '任务：写当前章节。',
+    );
+
+    // A/B 下拉只列主笔模板的两个版本，拍点模板的版本不得混入。
+    const abOptions = [...document.querySelectorAll<HTMLOptionElement>('#ab-version-a option')].map(
+      (option) => option.value,
+    );
+    expect(abOptions).toEqual(['pv-draft-2', 'pv-draft-1']);
+
+    // 保存必须发往主笔模板的 id（呼应「映射漏键 = 200 假成功」的历史教训）。
+    await fill(document.querySelector<HTMLTextAreaElement>('#prompt-content') as HTMLTextAreaElement, '按主笔模板写一章。');
+    await click(buttonByText('保存为新版本'));
+    await waitFor(() => promptVersionTargets.length === 1);
+    expect(promptVersionTargets).toEqual(['t-L4-draft']);
+
+    // 切到 L3 停用模板：标注不参与生成、禁止编辑与保存。
+    setter?.call(layerSelect, 'L3');
+    await act(async () => {
+      layerSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await Promise.resolve();
+    });
+    await flush();
+    await waitFor(() => document.querySelector('[data-testid="prompt-not-participating"]') !== null);
+    expect(document.querySelector<HTMLTextAreaElement>('#prompt-content')?.readOnly).toBe(true);
+    expect(buttonByText('保存为新版本').disabled).toBe(true);
   });
 
   it('数据页清单与 manifest 段白名单一致；出域确认可保存', async () => {

@@ -16,6 +16,8 @@
  */
 'use strict';
 
+import { computeStyleMetrics } from '@novel/ai-engine';
+
 /** 单条样本上限（≈540 token @k=1.7，5 条正好落在 sample 段 3% 预算附近）。 */
 export const STYLE_SAMPLE_MAX_CHARS = 320;
 /** 太短的块撑不起声线，直接跳过。 */
@@ -103,4 +105,96 @@ export function buildStyleSamples(
     if (!advanced) break;
   }
   return picked;
+}
+
+// ── C2：L2/L3 冲突检测 ──────────────────────────────────────────────
+
+/** 样本与写作指令的偏离容忍度：句长偏离超过 30% 就算「指令说 A、样本是 B」。 */
+export const SAMPLE_DEVIATION_TOLERANCE = 0.3;
+
+export type SampleConflictReason = 'negative_hit' | 'sentence_len';
+
+export interface SampleConflict {
+  readonly chunkId: string;
+  readonly reason: SampleConflictReason;
+  readonly detail: string;
+}
+
+export interface ConflictFilterInput {
+  /** 作品的零容忍短语（L5 清单 + 风格预设专属禁词）。样本里出现就算冲突。 */
+  readonly negativePhrases: readonly string[];
+  /** 目标平均句长（作品档案的文风口径）；null = 没有基线，不判句长冲突。 */
+  readonly targetAvgSentenceLen: number | null;
+  /** 偏离阈值；缺省 0.3。 */
+  readonly deviationTolerance?: number;
+}
+
+export interface ConflictFilterResult {
+  /** 通过冲突检测的候选（顺序不变，仍按召回分值/书序）。 */
+  readonly samples: readonly StyleSampleCandidate[];
+  readonly conflicts: readonly SampleConflict[];
+}
+
+/**
+ * 从档案/参考书里取文风目标句长（各本档案 style.avgSentenceLen 的均值）。
+ * 没有任何档案给过该字段时返回 null——没有基线就不下判断。
+ */
+export function archiveSentenceLenTarget(
+  archives: readonly { readonly style?: { readonly avgSentenceLen?: number | null } | null }[],
+): number | null {
+  const values = archives
+    .map((archive) => archive.style?.avgSentenceLen)
+    .filter((value): value is number => typeof value === 'number' && value > 0);
+  if (values.length === 0) return null;
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+/**
+ * C2 冲突检测：把「与写作指令打架」的样本候选剔出注入队列。
+ *
+ * 两条判据（doc C2）：
+ * 1. **负短语命中**——L5/零容忍清单禁止的表达出现在样本里，等于一边说「别这么写」
+ *    一边把反例塞进上下文，模型会学着样本走；
+ * 2. **句长偏离 >30%**——指令要求长句铺陈、样本全是短句快节奏（或反之），声线锚与
+ *    指令互相抵消。目标取作品档案口径；没档案就不判（不凭空给分）。
+ *
+ * 判据只看候选块的前 1200 字（样本最多注入 320 字，评估整块是浪费）。
+ */
+export function filterConflictingSamples(
+  candidates: readonly StyleSampleCandidate[],
+  input: ConflictFilterInput,
+): ConflictFilterResult {
+  const tolerance = input.deviationTolerance ?? SAMPLE_DEVIATION_TOLERANCE;
+  const phrases = input.negativePhrases.filter((phrase) => phrase.trim() !== '');
+  const samples: StyleSampleCandidate[] = [];
+  const conflicts: SampleConflict[] = [];
+  for (const candidate of candidates) {
+    const probe = candidate.body.slice(0, 1200);
+    const hit = phrases.find((phrase) => probe.includes(phrase));
+    if (hit !== undefined) {
+      conflicts.push({
+        chunkId: candidate.chunkId,
+        reason: 'negative_hit',
+        detail: `样本含禁用表达「${hit}」——指令说别这么写，注入样本等于教模型反着来`,
+      });
+      continue;
+    }
+    if (input.targetAvgSentenceLen !== null) {
+      const metrics = computeStyleMetrics(probe).metrics;
+      const deviation =
+        input.targetAvgSentenceLen === 0
+          ? 0
+          : Math.abs(metrics.avgSentenceLen - input.targetAvgSentenceLen) / input.targetAvgSentenceLen;
+      if (deviation > tolerance) {
+        conflicts.push({
+          chunkId: candidate.chunkId,
+          reason: 'sentence_len',
+          detail: `样本平均句长 ${metrics.avgSentenceLen.toFixed(1)} 字，作品口径 ${input.targetAvgSentenceLen.toFixed(1)} 字，偏离 ${(deviation * 100).toFixed(0)}%`,
+        });
+        continue;
+      }
+    }
+    samples.push(candidate);
+  }
+  return { samples, conflicts };
 }

@@ -15,7 +15,9 @@ import {
   L4_OUTLINE_CANDIDATES_TEMPLATE_V1,
   L4_OUTLINE_EXPAND_TEMPLATE_V1,
   L4_OUTLINE_REFINE_TEMPLATE_V1,
+  L4_SUGGEST_TEMPLATES,
   L5_NEGATIVE_ITEMS,
+  L5_SEED_ITEMS,
   L5_VARIANT_COUNTS,
   negativeListForWorkSetting,
   renderNegativeListByStrength,
@@ -23,8 +25,11 @@ import {
   renderTemplate,
   resolveStrengthProfile,
   selectSamplesByStrength,
+  seedQuotaFor,
   STRENGTH_PROFILES,
   structureInstructionFor,
+  styleGuardForWorkSetting,
+  TEMPLATE_REGISTRY,
   TemplateRenderError,
 } from './index';
 
@@ -38,8 +43,38 @@ describe('L1–L5 内置模板', () => {
     expect(BUILT_IN_TEMPLATES.L4.cacheable).toBe(false);
   });
 
-  it('L4 任务模板集含 15 类，记忆/巡检/导入体检绑定 JSON Schema', () => {
-    expect(Object.keys(BUILT_IN_L4_TASK_TEMPLATES)).toHaveLength(15);
+  it('L4 任务模板集与注册表对齐，记忆/巡检/导入体检绑定 JSON Schema', () => {
+    // P2-3：不再写死「17 类」——种类数由注册表与内置表共同决定，
+    // 新增/删除一类时这里不该再手改一个数字（历史上有过 15/16/17 三次漂移）。
+    const taskKeys = Object.keys(BUILT_IN_L4_TASK_TEMPLATES);
+    expect(taskKeys.length).toBeGreaterThanOrEqual(17);
+    for (const key of taskKeys) {
+      const entry = BUILT_IN_L4_TASK_TEMPLATES[key as keyof typeof BUILT_IN_L4_TASK_TEMPLATES];
+      expect(entry.versionId.startsWith('builtin-l4-'), key).toBe(true);
+      expect(entry.content.length, key).toBeGreaterThan(20);
+      expect(entry.cacheable, key).toBe(false);
+    }
+    // 注册表里 role='task' 且已入库的 key 必须能在内置表里找到同名 taskKind
+    // （局部建议三条在独立的 L4_SUGGEST_TEMPLATES 里；source:'code' 的 6 条按设计与本表无关）
+    const builtinKeys = new Set([
+      ...taskKeys,
+      ...Object.keys(L4_SUGGEST_TEMPLATES).map((mode) =>
+        L4_SUGGEST_TEMPLATES[mode as keyof typeof L4_SUGGEST_TEMPLATES].key.replace(/^L4\./u, ''),
+      ),
+    ]);
+    for (const entry of TEMPLATE_REGISTRY.filter(
+      // T.* 是任务提示词（system 文案），不进「七层内置模板集」；其余 db 任务模板才对比
+      (item) => item.role === 'task' && item.source === 'db' && !item.key.startsWith('T.'),
+    )) {
+      const short = entry.key.replace(/^L4\./u, '').replace(/^T\./u, '');
+      expect(builtinKeys, `注册表任务 key 未落到内置表：${entry.key}`).toContain(short);
+    }
+    // D9/C1：文风修订与节拍精修进模板集（此前散在 revise.ts 与 runtime 的字符串里，
+    // 改了没版本、回滚不了，也无法在提示词管理页看到）
+    expect(BUILT_IN_L4_TASK_TEMPLATES.style_revision.versionId).toBe('builtin-l4-style-revision-v1');
+    expect(BUILT_IN_L4_TASK_TEMPLATES.chapter_beat.versionId).toBe('builtin-l4-chapter-beat-v1');
+    expect(BUILT_IN_L4_TASK_TEMPLATES.style_revision.jsonSchemaBound).toBe(false);
+    expect(BUILT_IN_L4_TASK_TEMPLATES.chapter_beat.jsonSchemaBound).toBe(false);
     expect(BUILT_IN_L4_TASK_TEMPLATES.chapter_draft.jsonSchemaBound).toBe(false);
     expect(BUILT_IN_L4_TASK_TEMPLATES.outline_candidates.jsonSchemaBound).toBe(false);
     expect(BUILT_IN_L4_TASK_TEMPLATES.outline_refine.jsonSchemaBound).toBe(false);
@@ -174,13 +209,22 @@ describe('仿写强度映射', () => {
     expect(() => resolveStrengthProfile('extreme')).toThrowError(/未知仿写强度/);
   });
 
-  it('L5 变体条数 8/12/15，清单按强度截断', () => {
-    expect(L5_VARIANT_COUNTS).toEqual({ basic: 8, standard: 12, strong: 15 });
-    expect(L5_NEGATIVE_ITEMS).toHaveLength(15);
+  it('L5 变体条数 8/15/25，清单按强度截断；正向配额全档渲染', () => {
+    expect(L5_VARIANT_COUNTS).toEqual({ basic: 8, standard: 15, strong: 25 });
+    expect(L5_NEGATIVE_ITEMS).toHaveLength(25);
     for (const strength of ['light', 'mid', 'heavy'] as const) {
       const content = renderNegativeListByStrength(strength);
-      const lines = content.split('\n');
-      expect(lines).toHaveLength(1 + L5_VARIANT_COUNTS[STRENGTH_PROFILES[strength].negativeListVariant]);
+      const [negativeBlock, rest] = content.split('本章配额（正向）：');
+      const negativeLines = (negativeBlock ?? '').split('\n').filter((line) => /^\d+\./u.test(line));
+      expect(negativeLines).toHaveLength(
+        L5_VARIANT_COUNTS[STRENGTH_PROFILES[strength].negativeListVariant],
+      );
+      const seedLines = (rest ?? '').split('\n').filter((line) => line.startsWith('- '));
+      expect(seedLines).toHaveLength(L5_SEED_ITEMS.length);
+      // P1-2：禁令要配「改前/改后」的落点，否则模型只知道避开什么
+      expect(content).toContain('对照写法（只学怎么落笔，一字不许照抄这些句子）：');
+      expect(content).toContain('改前：');
+      expect(content).toContain('改后：');
     }
     expect(renderNegativeListByStrength('mid')).toContain('避免用抽象情绪词代替具体感受');
     // 清单只收文学表达项：不出现任何拦截词表类措辞（本项目不做内容审核与词表拦截）
@@ -190,6 +234,79 @@ describe('仿写强度映射', () => {
         expect(item, `L5 清单不应出现「${word}」`).not.toContain(word);
       }
     }
+    for (const item of L5_SEED_ITEMS) {
+      for (const word of BLOCKLIST_WORDS) {
+        expect(item, `L5 配额不应出现「${word}」`).not.toContain(word);
+      }
+    }
+  });
+
+  it('P0-5 分级词表：zero/density 与渲染同源，告知条数 = 检测可见条数', () => {
+    for (const raw of ['light', 'medium', 'heavy'] as const) {
+      const guard = styleGuardForWorkSetting(raw);
+      expect(guard.zero.length).toBeGreaterThan(0);
+      // density 条目全部落在第 21–25 条（2026-11-08 追加段），所以只有 strong 档
+      // 既渲染也检测密度词；basic/standard 未告知，就不检测。
+      expect(guard.density.length > 0).toBe(guard.variant === 'strong');
+      for (const item of guard.density) {
+        expect(item.perKiloCap).toBeGreaterThan(0);
+        expect(typeof item.phrase).toBe('string');
+      }
+      // 同一短语不会同时出现在 zero 与 density（旧 15 条的“不禁/不由得”已归 density）
+      for (const phrase of guard.zero) {
+        expect(
+          guard.density.some((item) => item.phrase === phrase),
+          `「${phrase}」不应同时出现在 zero 与 density`,
+        ).toBe(false);
+      }
+    }
+    // P0-5：恒用全量会让 light 档被告知 8 条、却按 25 条扣分（「未告知规则」告警）。
+    const light = styleGuardForWorkSetting('light');
+    const medium = styleGuardForWorkSetting('medium');
+    const heavy = styleGuardForWorkSetting('heavy');
+    expect([light.ruleCount, medium.ruleCount, heavy.ruleCount]).toEqual([8, 15, 25]);
+    expect([light.variant, medium.variant, heavy.variant]).toEqual(['basic', 'standard', 'strong']);
+    for (const raw of ['light', 'medium', 'heavy'] as const) {
+      const guard = styleGuardForWorkSetting(raw);
+      // 渲染档位、检测档位、设置页展示的条数三者同源
+      expect(guard.ruleCount).toBe(negativeListForWorkSetting(raw).itemCount);
+      expect(renderNegativeListByWorkSetting(raw)).toContain(`${String(guard.ruleCount)}. `);
+      // 告警能指回被明确告知的规则编号
+      for (const phrase of guard.zero) {
+        const ruleNo = guard.phraseRuleNos[phrase];
+        expect(ruleNo, `「${phrase}」应有规则编号`).toBeGreaterThan(0);
+        expect(ruleNo).toBeLessThanOrEqual(guard.ruleCount);
+      }
+    }
+    // 高档是低档的超集，低档不再出现「从未告知」的短语
+    for (const phrase of light.zero) expect(heavy.zero).toContain(phrase);
+    expect(light.zero.length + light.density.length).toBeLessThan(
+      heavy.zero.length + heavy.density.length,
+    );
+  });
+
+  it('P1-1 覆盖：卡摘掉的 L5 条既不渲染也不检测（渲染与检测同源）', () => {
+    const excluded = ['density_sudden'];
+    const rendered = renderNegativeListByWorkSetting('heavy', { excludeRuleIds: excluded });
+    expect(rendered).not.toContain('转折靠事件本身，不靠副词报幕');
+    const guard = styleGuardForWorkSetting('heavy', excluded);
+    expect([...guard.zero, ...guard.density.map((item) => item.phrase)]).not.toContain('突然');
+    expect(guard.ruleCount).toBe(negativeListForWorkSetting('heavy', excluded).itemCount);
+    expect(guard.ruleCount).toBe(L5_VARIANT_COUNTS.strong - 1);
+    // 未被摘掉的档位照旧（摘除只作用于传了 id 的调用）
+    expect(negativeListForWorkSetting('heavy').itemCount).toBe(L5_VARIANT_COUNTS.strong);
+  });
+
+  it('P1-2 配额随目标字数折算，不写死「三处」', () => {
+    expect(seedQuotaFor(4000)).toEqual({ sense: 3, aside: 2, freshEvery: 500 });
+    expect(seedQuotaFor(1200).sense).toBe(3);
+    expect(seedQuotaFor(12000).sense).toBeGreaterThan(3);
+    expect(seedQuotaFor(12000).aside).toBeGreaterThan(2);
+    // 非法输入不炸，回落到基准档
+    expect(seedQuotaFor(Number.NaN)).toEqual(seedQuotaFor(4000));
+    const long = renderNegativeListByWorkSetting('mid', { wordTarget: 12000 });
+    expect(long).toContain(`至少 ${String(seedQuotaFor(12000).sense)} 处`);
+    expect(long).toContain(`全章放 ${String(12000 / 500)} 处`);
   });
 });
 
@@ -214,7 +331,8 @@ describe('内置模板装配', () => {
     structureInstruction: structureInstructionFor('mid'),
   };
 
-  function builtInLayers(): Record<'L1' | 'L2' | 'L3' | 'L4' | 'L5', { versionId: string; content: string }> {
+  // S-06：样本层 L3 已退出默认装配（样本走上下文 sample 段），这里只装 L1/L2/L5/L4
+  function builtInLayers(): Record<'L1' | 'L2' | 'L5' | 'L4', { versionId: string; content: string }> {
     return {
       L1: {
         versionId: BUILT_IN_TEMPLATES.L1.versionId,
@@ -223,10 +341,6 @@ describe('内置模板装配', () => {
       L2: {
         versionId: BUILT_IN_TEMPLATES.L2.versionId,
         content: renderTemplate(BUILT_IN_TEMPLATES.L2.content, styleVars),
-      },
-      L3: {
-        versionId: BUILT_IN_TEMPLATES.L3.versionId,
-        content: renderTemplate(BUILT_IN_TEMPLATES.L3.content, styleVars),
       },
       L4: {
         versionId: BUILT_IN_TEMPLATES.L4.versionId,
@@ -241,7 +355,7 @@ describe('内置模板装配', () => {
 
   it('稳定前缀不含当前章号；动态 L4 才含章号', () => {
     const bundle = assemblePrompt({ taskKind: 'chapter_draft', layers: builtInLayers(), vars: styleVars });
-    expect(bundle.segments.map((segment) => segment.key)).toEqual(['L1', 'L2', 'L5', 'L3', 'L4']);
+    expect(bundle.segments.map((segment) => segment.key)).toEqual(['L1', 'L2', 'L5', 'L4']);
     const stableText = bundle.segments
       .filter((segment) => segment.stable)
       .map((segment) => bundle.text.slice(segment.textStart, segment.textEnd))
@@ -286,7 +400,9 @@ describe('作品设置仿写强度 → L5 版本（S3-UI-03）', () => {
 
   it('渲染条数与映射条数一致（防两处各写一份数字）', () => {
     for (const raw of ['light', 'medium', 'heavy'] as const) {
-      const rendered = renderNegativeListByWorkSetting(raw).split('\n').filter((line) => /^\d+\./u.test(line));
+      // 只看负面清单段：正向配额与「改前/改后」对照也带编号，不能混进来
+      const negativeBlock = renderNegativeListByWorkSetting(raw).split('本章配额（正向）：')[0] ?? '';
+      const rendered = negativeBlock.split('\n').filter((line) => /^\d+\./u.test(line));
       expect(rendered).toHaveLength(negativeListForWorkSetting(raw).itemCount);
     }
   });

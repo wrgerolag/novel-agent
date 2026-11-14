@@ -17,6 +17,7 @@ import {
   type ContextView,
 } from '../lib/context-manifest';
 import { yuan } from '../lib/money';
+import { formatMs, summarizeStages } from '../lib/stage-timings';
 
 interface ContextManifestPanelProps {
   readonly generation: ChapterGenerationMeta;
@@ -58,6 +59,8 @@ function when(iso: string): string {
 
 export function ContextManifestPanel({ generation, view }: ContextManifestPanelProps): ReactElement {
   const createdAt = when(generation.createdAt);
+  const stages = summarizeStages(generation.stageTimings);
+  const promptVersions = Object.entries(generation.promptVersions ?? {});
 
   return (
     <div className="stack" data-testid="context-manifest">
@@ -87,8 +90,51 @@ export function ContextManifestPanel({ generation, view }: ContextManifestPanelP
         </div>
       </div>
 
+      {/* P0-C：阶段耗时。数据一直落在 generations.stage_timings_json 里，但此前没有任何界面读它，
+          作者只看到「这章慢」，看不出慢在记忆官、主笔还是自动修订。 */}
+      {stages.rows.length === 0 ? null : (
+        <>
+          <div className="ui-rule"><span>阶段耗时</span></div>
+          <ul className="list-plain" aria-label="阶段耗时" data-testid="stage-timings">
+            {stages.rows.map((row) => (
+              <li key={row.key} data-testid={`stage-${row.key}`}>
+                <span>
+                  {row.label}
+                  {row.dominant ? <span className="muted">（占大半）</span> : null}
+                </span>
+                <span className="mono" style={{ color: row.slowest ? 'var(--amber-ink)' : undefined }}>
+                  {formatMs(row.ms)} · {Math.round(row.share * 100)}%
+                </span>
+              </li>
+            ))}
+            <li>
+              <span>合计</span>
+              <span className="mono">{formatMs(stages.totalMs)}</span>
+            </li>
+          </ul>
+          {stages.unknownKeys.length === 0 ? null : (
+            <p className="muted" data-testid="stage-unknown">
+              未登记的阶段键：{stages.unknownKeys.join('、')}（耗时未计入合计）
+            </p>
+          )}
+        </>
+      )}
+
       <div className="ui-rule"><span>提示词与约束</span></div>
       <ul className="list-plain" aria-label="提示词与约束来源">
+        {promptVersions.length === 0 ? null : (
+          <li data-testid="prompt-versions">
+            <span>本次各层模板</span>
+            <span
+              className="mono"
+              title={promptVersions.map(([layer, versionId]) => `${layer}=${versionId}`).join('\n')}
+            >
+              {promptVersions
+                .map(([layer, versionId]) => `${layer}=${versionId.length > 16 ? `${versionId.slice(0, 14)}…` : versionId}`)
+                .join(' · ')}
+            </span>
+          </li>
+        )}
         <li>
           <span>提示词包</span>
           <span className="mono" title={generation.promptBundleHash ?? undefined}>{shortId(generation.promptBundleHash)}</span>

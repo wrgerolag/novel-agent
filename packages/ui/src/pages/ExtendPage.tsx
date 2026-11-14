@@ -14,6 +14,7 @@ import { Panel, Skeleton } from '../components';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
 import { FusionPlansPanel } from '../features/FusionPlansPanel';
 import { SequelPanel } from '../features/SequelPanel';
+import { ImitationFlowIntro, SequelFlowIntro } from '../features/ExtendFlowIntro';
 
 export function ExtendPage({ workId }: { readonly workId?: string } = {}): ReactElement {
   const resolved = useResolvedWorkId(workId);
@@ -34,7 +35,7 @@ export function ExtendPage({ workId }: { readonly workId?: string } = {}): React
       setWork(nextWork);
       setRefs(nextRefs.items);
     } catch (catchError) {
-      setError(catchError instanceof ApiError ? catchError.message : '续写/仿写数据读取失败');
+      setError(catchError instanceof ApiError ? catchError.message : '续写与仿写数据读取失败');
     } finally {
       setLoading(false);
     }
@@ -52,8 +53,8 @@ export function ExtendPage({ workId }: { readonly workId?: string } = {}): React
           <h1>续写与仿写</h1>
           <p>
             {work === null
-              ? '选一部作品后，这里可以随时落地前文、补跑续写分析、换融合方案——不必回到新建向导。'
-              : `《${work.title}》：落地前文 → 分析前情与线索 → 生成续写大纲；仿写则先定融合方案再出大纲。`}
+              ? '两条不同的流程：续写＝把参考书正文落地成前文、接着原书写；仿写＝不落地正文，借文风/结构写自己的新故事。'
+              : `《${work.title}》：续写落地前文 → 分析前情与线索 → 生成续写大纲；仿写不落地正文，先定融合方案再出大纲。`}
           </p>
         </div>
       </header>
@@ -72,13 +73,15 @@ export function ExtendPage({ workId }: { readonly workId?: string } = {}): React
 
       {!loading && resolved.id === '' ? (
         <Panel title="先选一部作品">
-          <p className="muted">作品库点「续写/仿写」，或先打开一部作品再回来。</p>
+          <p className="muted">作品库点「续写与仿写」，或先打开一部作品再回来。</p>
         </Panel>
       ) : null}
 
       {!loading && resolved.id !== '' ? (
         <>
+          <SequelFlowIntro />
           <SequelPanel workId={resolved.id} refs={refs} onChanged={() => void load()} />
+          <ImitationFlowIntro />
           <FusionPlansPanel workId={resolved.id} />
         </>
       ) : null}

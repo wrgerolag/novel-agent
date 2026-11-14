@@ -1,0 +1,326 @@
+{
+  "generatedAt": "2026-11-14T12:02:48.650Z",
+  "target": "dev",
+  "sourceWork": {
+    "id": "38bc8bb7-0763-4f8c-a2f5-fa55225f047f",
+    "title": "女尊，青楼长生客",
+    "availableUsableSegments": 146
+  },
+  "sampling": {
+    "method": "等距（按章号排序后等间隔取 50）",
+    "minChars": 2000,
+    "maxChars": 3000,
+    "requested": 50
+  },
+  "ai": {
+    "count": 50,
+    "files": [
+      {
+        "file": "ai-001.txt",
+        "versionId": "2cbd18f1-11c1-4a60-a944-3fa943f927c2",
+        "chapterNo": 1,
+        "chars": 2718
+      },
+      {
+        "file": "ai-002.txt",
+        "versionId": "a0c8a3d3-c0ff-4c35-a551-e155baf4bfd0",
+        "chapterNo": 1,
+        "chars": 2151
+      },
+      {
+        "file": "ai-003.txt",
+        "versionId": "e1731034-48c3-425b-9bdb-9f13e87a7bd7",
+        "chapterNo": 1,
+        "chars": 2084
+      },
+      {
+        "file": "ai-004.txt",
+        "versionId": "be110c59-5bca-4601-8b59-ff6ac419b3ea",
+        "chapterNo": 2,
+        "chars": 2448
+      },
+      {
+        "file": "ai-005.txt",
+        "versionId": "731f4695-cb54-460c-9ca4-f3cce0daf400",
+        "chapterNo": 3,
+        "chars": 2648
+      },
+      {
+        "file": "ai-006.txt",
+        "versionId": "85568106-22f2-4065-9adc-1fd57a356874",
+        "chapterNo": 4,
+        "chars": 2926
+      },
+      {
+        "file": "ai-007.txt",
+        "versionId": "f63a13dd-4bdd-43b4-91dc-874e3f489e00",
+        "chapterNo": 4,
+        "chars": 2298
+      },
+      {
+        "file": "ai-008.txt",
+        "versionId": "787cd1d2-d1f2-4757-9341-c1b156ca41a3",
+        "chapterNo": 11,
+        "chars": 2727
+      },
+      {
+        "file": "ai-009.txt",
+        "versionId": "3907d6be-cfe1-4f6d-8f3d-bcfbee29e5ca",
+        "chapterNo": 15,
+        "chars": 2611
+      },
+      {
+        "file": "ai-010.txt",
+        "versionId": "4da3b19d-d842-4293-9663-fdecea11a27e",
+        "chapterNo": 18,
+        "chars": 2981
+      },
+      {
+        "file": "ai-011.txt",
+        "versionId": "bf1cf96a-3103-4873-a657-67c071135cc5",
+        "chapterNo": 26,
+        "chars": 2203
+      },
+      {
+        "file": "ai-012.txt",
+        "versionId": "92e1f1f2-ac3d-4290-a046-06eba8b220db",
+        "chapterNo": 32,
+        "chars": 2712
+      },
+      {
+        "file": "ai-013.txt",
+        "versionId": "6125d8f9-a7ce-4f20-996c-6e15842dec0c",
+        "chapterNo": 44,
+        "chars": 2899
+      },
+      {
+        "file": "ai-014.txt",
+        "versionId": "83eed237-ee71-4351-8afe-f92f9cb9db19",
+        "chapterNo": 46,
+        "chars": 2992
+      },
+      {
+        "file": "ai-015.txt",
+        "versionId": "1b90a6a4-6b97-4dd8-b96b-4e62a77fc7bb",
+        "chapterNo": 55,
+        "chars": 2171
+      },
+      {
+        "file": "ai-016.txt",
+        "versionId": "1c8e9649-5927-4e8b-8972-79bc2f109fa8",
+        "chapterNo": 58,
+        "chars": 2928
+      },
+      {
+        "file": "ai-017.txt",
+        "versionId": "730d931b-4b84-4879-9c1f-f5bb555fcb27",
+        "chapterNo": 65,
+        "chars": 2765
+      },
+      {
+        "file": "ai-018.txt",
+        "versionId": "26c419c5-e76e-4462-b30a-4965c79921c9",
+        "chapterNo": 69,
+        "chars": 2893
+      },
+      {
+        "file": "ai-019.txt",
+        "versionId": "bd361b68-837a-4a3d-b1d5-4052c0a93a43",
+        "chapterNo": 72,
+        "chars": 2894
+      },
+      {
+        "file": "ai-020.txt",
+        "versionId": "9b7cc48b-7675-4959-bb81-80cbb9acd0fe",
+        "chapterNo": 75,
+        "chars": 2912
+      },
+      {
+        "file": "ai-021.txt",
+        "versionId": "b7299ce0-b3b2-4504-8834-c9553e15fa00",
+        "chapterNo": 79,
+        "chars": 2483
+      },
+      {
+        "file": "ai-022.txt",
+        "versionId": "8b5bce35-1905-461c-a1aa-aa2339b3751d",
+        "chapterNo": 83,
+        "chars": 2828
+      },
+      {
+        "file": "ai-023.txt",
+        "versionId": "d6dbc622-b603-4fbe-b943-3818cc2101b3",
+        "chapterNo": 88,
+        "chars": 2236
+      },
+      {
+        "file": "ai-024.txt",
+        "versionId": "a1791799-ae6f-430e-9136-5bef4108f1d7",
+        "chapterNo": 97,
+        "chars": 2803
+      },
+      {
+        "file": "ai-025.txt",
+        "versionId": "77dd4643-dfdf-43d6-833d-22c32a2ed730",
+        "chapterNo": 102,
+        "chars": 2571
+      },
+      {
+        "file": "ai-026.txt",
+        "versionId": "db4f0572-e6eb-4c20-91cc-1bd4701b0045",
+        "chapterNo": 108,
+        "chars": 2782
+      },
+      {
+        "file": "ai-027.txt",
+        "versionId": "d4f2f71e-64ec-41f9-917c-e2769990f2e2",
+        "chapterNo": 110,
+        "chars": 2896
+      },
+      {
+        "file": "ai-028.txt",
+        "versionId": "c695c533-d6b8-4cb9-9033-060b8c38da09",
+        "chapterNo": 116,
+        "chars": 2883
+      },
+      {
+        "file": "ai-029.txt",
+        "versionId": "187a6951-a4fb-4217-ba48-3487351a7513",
+        "chapterNo": 124,
+        "chars": 2586
+      },
+      {
+        "file": "ai-030.txt",
+        "versionId": "2f14d39b-5e7f-41b0-82df-dc9c9a917668",
+        "chapterNo": 135,
+        "chars": 2951
+      },
+      {
+        "file": "ai-031.txt",
+        "versionId": "36fc33e1-45de-40d7-aa9d-27dceb843422",
+        "chapterNo": 139,
+        "chars": 2931
+      },
+      {
+        "file": "ai-032.txt",
+        "versionId": "99738f8a-f5e2-4fce-ae92-28e68cb11890",
+        "chapterNo": 143,
+        "chars": 2749
+      },
+      {
+        "file": "ai-033.txt",
+        "versionId": "e6938155-f387-4a54-a586-80a9f2d6ed56",
+        "chapterNo": 146,
+        "chars": 2118
+      },
+      {
+        "file": "ai-034.txt",
+        "versionId": "13a59240-1360-403f-9344-a7787f675938",
+        "chapterNo": 152,
+        "chars": 2656
+      },
+      {
+        "file": "ai-035.txt",
+        "versionId": "2876c0a2-11bf-443b-a57d-7f98337670d3",
+        "chapterNo": 156,
+        "chars": 2626
+      },
+      {
+        "file": "ai-036.txt",
+        "versionId": "c2323f02-7768-4b3c-bed2-1448932a41c7",
+        "chapterNo": 162,
+        "chars": 2374
+      },
+      {
+        "file": "ai-037.txt",
+        "versionId": "a8675eec-e89b-41e5-940c-e193901c0787",
+        "chapterNo": 166,
+        "chars": 2147
+      },
+      {
+        "file": "ai-038.txt",
+        "versionId": "10dd921f-6e44-444e-9a19-ecc8f7f34acb",
+        "chapterNo": 172,
+        "chars": 2810
+      },
+      {
+        "file": "ai-039.txt",
+        "versionId": "a00510f9-05b1-4249-95b2-2047a8c2132c",
+        "chapterNo": 175,
+        "chars": 2884
+      },
+      {
+        "file": "ai-040.txt",
+        "versionId": "d549f093-7aba-4229-9489-97ba73c9e500",
+        "chapterNo": 179,
+        "chars": 2368
+      },
+      {
+        "file": "ai-041.txt",
+        "versionId": "e12e8f74-4306-4702-835b-62379a89ee50",
+        "chapterNo": 184,
+        "chars": 2306
+      },
+      {
+        "file": "ai-042.txt",
+        "versionId": "db0316aa-37ff-472b-8f3f-f318612c25b2",
+        "chapterNo": 188,
+        "chars": 2396
+      },
+      {
+        "file": "ai-043.txt",
+        "versionId": "6ced9e67-9849-46b8-b13e-d97463513643",
+        "chapterNo": 197,
+        "chars": 2373
+      },
+      {
+        "file": "ai-044.txt",
+        "versionId": "2caaaa40-4785-459b-8089-7007af9ce4ea",
+        "chapterNo": 200,
+        "chars": 2979
+      },
+      {
+        "file": "ai-045.txt",
+        "versionId": "b9304d82-810f-4c98-8e80-1f5f723a3419",
+        "chapterNo": 203,
+        "chars": 2829
+      },
+      {
+        "file": "ai-046.txt",
+        "versionId": "6bb584ee-25da-471e-9351-7a3333813609",
+        "chapterNo": 209,
+        "chars": 2980
+      },
+      {
+        "file": "ai-047.txt",
+        "versionId": "8f21fae1-eccd-4ee8-8c2a-8340d7e827d3",
+        "chapterNo": 212,
+        "chars": 2452
+      },
+      {
+        "file": "ai-048.txt",
+        "versionId": "d34e73c0-b21d-4a3d-9b2e-96f6972961a2",
+        "chapterNo": 214,
+        "chars": 2050
+      },
+      {
+        "file": "ai-049.txt",
+        "versionId": "5d695142-def2-4d90-99f4-325aea32ead2",
+        "chapterNo": 218,
+        "chars": 2974
+      },
+      {
+        "file": "ai-050.txt",
+        "versionId": "0273b998-1ab6-464d-89b2-a8734a4f8502",
+        "chapterNo": 222,
+        "chars": 2768
+      }
+    ]
+  },
+  "human": {
+    "count": 0,
+    "files": [],
+    "note": "仅 origin=human/import 且长度达标；参考书与 mixed 版本都不计入"
+  },
+  "ready": false
+}

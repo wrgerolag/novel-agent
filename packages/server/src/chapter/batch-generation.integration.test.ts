@@ -32,7 +32,7 @@ import { createLogger } from '../logger';
 
 const logger = createLogger('batch-it', 'error');
 const WRITER_TEXT =
-  '雨落在旧档案馆的瓦上，林晚把最后一封信收进抽屉。她记得这封信的字迹，却记不起写信的人。'.repeat(12);
+  '雨落在旧档案馆的瓦上，林晚把最后一封信收进抽屉。她记得这封信的字迹，'.repeat(120);
 
 /** 章号 → 章节 id */
 type IdMap = Record<number, string>;

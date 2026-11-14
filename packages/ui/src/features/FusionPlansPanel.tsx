@@ -25,6 +25,7 @@ import { imitationStrengthLabel, imitationStrengthShort } from '../lib/imitation
 import { ReferencePicker } from './ReferencePicker';
 import { useReferenceSelection } from './reference-selection';
 import { useInflightTask } from './use-inflight-task';
+import { StyleDashboardSummary } from './StyleDashboardPanel';
 
 const ROLE_LABELS: Readonly<Record<FusionRoleView, string>> = {
   style: '文风',
@@ -160,9 +161,12 @@ export function FusionPlansPanel({
   const [pendingAdopt, setPendingAdopt] = useState<number | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  /** 采用/放弃方案后 +1：让顶部文风紧凑条重取，否则显示的还是采用前的组合态。 */
+  const [styleSignal, setStyleSignal] = useState(0);
 
   const refresh = useCallback(async (): Promise<FusionPlansView | null> => {
     if (workId === '') return null;
+    setStyleSignal((value) => value + 1);
     try {
       const next = await api.getFusionPlans(workId);
       setView(next);
@@ -294,6 +298,10 @@ export function FusionPlansPanel({
       )}
     >
       <div className="stack">
+        {/* P0-2 / P0-1 / P1-5：作者配方案时就能看到当前风格卡、四旋钮组合，
+            以及「风格卡↔方案冲突」「avoid 全 avoid 未生效」两类告警，不必绕去设置页。 */}
+        <StyleDashboardSummary workId={workId} refreshSignal={styleSignal} />
+
         <div className="field">
           <label htmlFor="fusion-prompt">你的想法（决定借哪一维、换成什么）</label>
           <textarea
@@ -422,8 +430,9 @@ export function FusionPlansPanel({
         )}
 
         <p className="muted">
-          方案管"向谁仿哪一维"，设置页的仿写强度管"仿多深"，两件事互不覆盖；
-          采用后大纲提示词、文风样本取哪本书、参考片段的取舍都会按它走。
+          方案管「向谁仿哪一维」，仿写强度管「仿多深」，创作参数里的风格卡管「用什么口吻」——
+          三者分属不同旋钮，但风格卡若与带 style 角色的方案并存，会在句长/对话/比喻上重叠（上方会提示，建议只留其一）；
+          采用后大纲提示词、文风样本取哪本书、参考片段的取舍都会按方案走。
         </p>
       </div>
     </Panel>

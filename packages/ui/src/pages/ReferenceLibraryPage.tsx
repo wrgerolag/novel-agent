@@ -29,6 +29,8 @@ interface PoolSummary {
   readonly ready: number;
   readonly failed: number;
   readonly processing: number;
+  /** P0-B：解析成功但一个向量块都没有的书（检索只能走词法，必须让人看见）。 */
+  readonly noVector: number;
   readonly words: number;
   readonly chapters: number;
   readonly vectors: number;
@@ -43,6 +45,7 @@ export function summarizePool(items: readonly PoolRefItem[]): PoolSummary {
   let ready = 0;
   let failed = 0;
   let processing = 0;
+  let noVector = 0;
   let words = 0;
   let chapters = 0;
   let vectors = 0;
@@ -53,6 +56,7 @@ export function summarizePool(items: readonly PoolRefItem[]): PoolSummary {
       words += item.wordCount;
       chapters += item.chapterCount;
       vectors += item.vectorChunks;
+      if (item.vectorChunks === 0) noVector += 1;
     } else if (item.status === 'failed') {
       failed += 1;
     } else {
@@ -60,7 +64,7 @@ export function summarizePool(items: readonly PoolRefItem[]): PoolSummary {
     }
     if (item.workCount > 1) shared += 1;
   }
-  return { total: items.length, ready, failed, processing, words, chapters, vectors, shared };
+  return { total: items.length, ready, failed, processing, noVector, words, chapters, vectors, shared };
 }
 
 const STATUS_LABEL: Readonly<Record<PoolRefItem['status'], string>> = {
@@ -69,6 +73,23 @@ const STATUS_LABEL: Readonly<Record<PoolRefItem['status'], string>> = {
   ready: '解析 + 向量完成',
   failed: '解析失败',
 };
+
+/**
+ * P0-B：`ready` 只代表「解析完了」，不代表「有向量」。
+ *
+ * 无可用嵌入模型（或维度不符）时解析仍会成功，书被标成 ready 但库里一个向量都没有，
+ * 检索静默退化为词法+实体。此前界面把它显示成「解析 + 向量完成」，
+ * 等于把降级说成满配——作者不会想到要去补模型。
+ */
+export function statusLabelOf(item: Pick<PoolRefItem, 'status' | 'vectorChunks'>): string {
+  if (item.status === 'ready' && item.vectorChunks === 0) return '已解析 · 未向量化';
+  return STATUS_LABEL[item.status];
+}
+
+/** 该本是否「解析成功但没有向量」——界面据此给补向量入口与说明。 */
+export function needsVectors(item: Pick<PoolRefItem, 'status' | 'vectorChunks'>): boolean {
+  return item.status === 'ready' && item.vectorChunks === 0;
+}
 
 /** 桌面壳才有的「在文件夹中显示」；浏览器里没有这座桥，按钮随之消失。 */
 function revealBridge(): ((path: string) => Promise<string | null>) | null {
@@ -178,6 +199,28 @@ export function ReferenceLibraryPage(): ReactElement {
     }
   };
 
+  /**
+   * P0-B：补向量。没有「只补向量」的独立接口时走重新解析——
+   * 解析 → 分块 → 向量是一条链，重跑一次就把缺失的向量补齐（正文不用重传）。
+   */
+  const reparse = async (item: PoolRefItem): Promise<void> => {
+    if (workId === '') return;
+    setRowBusy(item.id);
+    setError('');
+    try {
+      const result = await api.parseRef(workId, item.id);
+      notify(
+        result.reused === true ? '这本书正在解析，已复用进行中的任务' : '已提交重新解析',
+        '解析完成后向量会一起补齐；进度看这一行的状态。',
+      );
+      await load(query.trim());
+    } catch (catchError) {
+      setError(errorText(catchError, '提交解析失败'));
+    } finally {
+      setRowBusy('');
+    }
+  };
+
   const copyPath = async (item: PoolRefItem): Promise<void> => {
     setError('');
     try {
@@ -221,7 +264,7 @@ export function ReferenceLibraryPage(): ReactElement {
             {
               label: '库中本数',
               value: String(summary.total),
-              hint: `解析完成 ${String(summary.ready)} · 处理中 ${String(summary.processing)} · 失败 ${String(summary.failed)}`,
+              hint: `解析完成 ${String(summary.ready)} · 未向量化 ${String(summary.noVector)} · 处理中 ${String(summary.processing)} · 失败 ${String(summary.failed)}`,
             },
             {
               label: '已解析字数',
@@ -340,9 +383,38 @@ export function ReferenceLibraryPage(): ReactElement {
                           在文件夹中显示
                         </Button>
                       )}
-                      <Badge tone={item.status === 'ready' ? 'green' : item.status === 'failed' ? 'amber' : 'accent'}>
-                        {STATUS_LABEL[item.status]}
+                      <Badge
+                        tone={
+                          item.status === 'failed' || needsVectors(item)
+                            ? 'amber'
+                            : item.status === 'ready'
+                              ? 'green'
+                              : 'accent'
+                        }
+                      >
+                        {statusLabelOf(item)}
                       </Badge>
+                      {needsVectors(item) ? (
+                        <>
+                          <span className="muted" data-testid={`ref-novector-hint-${item.id}`}>
+                            检索只能走关键词：配好嵌入模型后点「补向量」
+                          </span>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={workId === '' || rowBusy === item.id}
+                            data-testid={`ref-embed-${item.id}`}
+                            title={
+                              workId === ''
+                                ? '先选一部作品再补向量（解析入口挂在作品下）'
+                                : '重新解析这本书：会重新分块并生成向量'
+                            }
+                            onClick={() => void reparse(item)}
+                          >
+                            {rowBusy === item.id ? '提交中…' : '补向量'}
+                          </Button>
+                        </>
+                      ) : null}
                       {attached ? (
                         <>
                           <Badge tone="green">当前作品已挂</Badge>

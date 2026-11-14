@@ -17,7 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { FusionPlansPanel } from './FusionPlansPanel';
 import { SequelPanel } from './SequelPanel';
-import type { FusionPlanBatchView, FusionPlansView, RefItem, SequelProgressView } from '../api/client';
+import type { FusionPlanBatchView, FusionPlansView, RefItem, SequelProgressView, StyleDashboardView } from '../api/client';
 
 let root: Root | null = null;
 let container: HTMLElement;
@@ -114,28 +114,42 @@ function fusionPlan(ordinal: number, orientation: 'style' | 'structure' | 'world
   };
 }
 
-let fusionView: FusionPlansView = {
-  latest: {
-    id: 'p1',
-    workId: 'w1',
-    prompt: '写现代都市',
-    source: {},
-    plans: [fusionPlan(1, 'style'), fusionPlan(2, 'structure'), fusionPlan(3, 'world')],
-    status: 'proposed',
-    selectedOrdinal: null,
-    taskId: null,
-    adoptedAt: null,
-    createdAt: now,
-    updatedAt: now,
-  },
-  adopted: null,
-  effectiveRefIds: ['r1'],
-  excluded: [
-    { refId: 'r2', title: '还没解析完的书', reason: 'not_ready', hint: '尚未解析完成，先解析后才能参与融合' },
-  ],
-  refCount: 3,
+/** 每个用例前完整重置：`latest: null` 的污染用例不能把后续用例带崩。 */
+function makeFusionView(): FusionPlansView {
+  return {
+    latest: {
+      id: 'p1',
+      workId: 'w1',
+      prompt: '写现代都市',
+      source: {},
+      plans: [fusionPlan(1, 'style'), fusionPlan(2, 'structure'), fusionPlan(3, 'world')],
+      status: 'proposed',
+      selectedOrdinal: null,
+      taskId: null,
+      adoptedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    },
+    adopted: null,
+    effectiveRefIds: ['r1'],
+    excluded: [
+      { refId: 'r2', title: '还没解析完的书', reason: 'not_ready', hint: '尚未解析完成，先解析后才能参与融合' },
+    ],
+    refCount: 3,
+    imitationStrength: 'medium',
+    attachedCount: 2,
+  };
+}
+
+let fusionView: FusionPlansView = makeFusionView();
+
+/** 文风仪表盘聚合态（P0-1/P0-2/P1-5）：默认无冲突，单独用例里改成冲突+兜底态。 */
+let dashboardView: StyleDashboardView = {
+  stylePreset: null,
   imitationStrength: 'medium',
-  attachedCount: 2,
+  referencePlanning: 'auto',
+  fusionPlan: null,
+  styleConflicts: [],
 };
 
 const calls: { method: string; path: string; body: unknown }[] = [];
@@ -189,6 +203,7 @@ const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit
     );
   }
   if (method === 'GET' && path === '/works/w1/fusion-plans') return json(fusionView);
+  if (method === 'GET' && path === '/works/w1/style-dashboard') return json(dashboardView);
   if (method === 'POST' && path === '/works/w1/fusion-plans') {
     return json({ planId: 'p1', taskId: 't2', effectiveRefIds: ['r1'], excluded: fusionView.excluded }, 202);
   }
@@ -253,10 +268,13 @@ beforeEach(() => {
   container = document.createElement('div');
   document.body.appendChild(container);
   progress = { ...progress, threads: { total: 5, pending: 3 }, pendingSummaryChapters: 20, lastRun: null };
-  fusionView = {
-    ...fusionView,
-    adopted: null,
-    latest: { ...(fusionView.latest as FusionPlanBatchView), status: 'proposed', selectedOrdinal: null },
+  fusionView = makeFusionView();
+  dashboardView = {
+    stylePreset: null,
+    imitationStrength: 'medium',
+    referencePlanning: 'auto',
+    fusionPlan: null,
+    styleConflicts: [],
   };
 });
 
@@ -658,5 +676,36 @@ describe('② 仿写面板', () => {
     mount(<FusionPlansPanel workId="w1" />);
     await flush();
     expect(container.querySelector('[data-testid="fusion-empty"]')?.textContent).toContain('写清想法');
+  });
+
+  it('P0-2/P0-1/P1-5：仿写面板露出当前风格卡，并把冲突与 avoid 兜底告警摆在眼前', async () => {
+    dashboardView = {
+      stylePreset: { id: 'fanqie', name: '番茄短句流（快节奏网文）', overriddenSlots: ['sentence', 'dialogue', 'figures'] },
+      imitationStrength: 'heavy',
+      referencePlanning: 'auto',
+      fusionPlan: {
+        orientation: 'style',
+        hasStyleRole: true,
+        styleAnchorTitle: '夜航船',
+        avoidCollapsed: true,
+        avoidedRefTitles: ['夜航船'],
+      },
+      styleConflicts: [
+        {
+          presetId: 'fanqie',
+          presetName: '番茄短句流（快节奏网文）',
+          dimensions: ['sentence', 'dialogue', 'figures'],
+          message: '风格卡与融合方案在句长/对话/比喻上双重约束，建议只保留其一。',
+        },
+      ],
+    };
+    mount(<FusionPlansPanel workId="w1" />);
+    await flush();
+    await flush();
+    const summary = container.querySelector('[data-testid="style-dashboard-summary"]');
+    expect(summary?.textContent).toContain('番茄短句流');
+    expect(summary?.textContent).toContain('创作参数设置');
+    expect(container.querySelector('[data-testid="style-dashboard-conflict"]')?.textContent).toContain('双重约束');
+    expect(container.querySelector('[data-testid="style-dashboard-avoid"]')?.textContent).toContain('方案实际没有生效');
   });
 });

@@ -1,0 +1,46 @@
+# CI 门禁（P1-A）：lint + 类型/构建 + 单元测试。
+#
+# 为什么没有集成测试 job：集成测试需要 5433 独立 PG 集群，而 `test:env-up`
+# 依赖本机 PostgreSQL 二进制与 tempdir（Windows 路径），在托管 runner 上不可复现。
+# 宁可显式说明「集成测试在本地/自建 runner 跑」，也不做一个半残的 job 让人以为覆盖了。
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint（真会出事的规则：悬空 Promise / any / 空 catch）
+        run: pnpm lint
+
+      - name: 构建 + 全仓类型检查
+        run: pnpm build
+
+      - name: 单元测试（不需要数据库）
+        run: pnpm test:unit
+
+  # 集成测试（本地 / 自建 runner）：
+  #   pnpm test:env-up && pnpm test

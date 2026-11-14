@@ -109,6 +109,11 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
     return send(reply, request, await runtime.getChapterContext(params(request).id ?? ''));
   });
 
+  // P0-3 「像不像」贴合度（observe）：生成章 vs 文风锚参考书声线，纯统计、不阻断
+  app.get('/chapters/:id/style-closeness', async (request, reply) => {
+    return send(reply, request, await runtime.getStyleCloseness(params(request).id ?? ''));
+  });
+
   app.patch('/chapters/:id', async (request, reply) => {
     const body = bodyOf(request);
     const rowVersion = rowVersionOf(body);
@@ -542,6 +547,66 @@ export async function chapterRoutes(app: FastifyInstance, options: ChapterRoutes
 
   app.get('/works/:id/ai-style-trend', async (request, reply) => {
     return send(reply, request, await runtime.getStyleFindingTrend(params(request).id ?? ''));
+  });
+
+  /**
+   * 作品文风基线（D2）：voiceDrift 跟作者自己的章比。
+   * 读接口同时回答「能不能建」（eligibleChapters vs minChapters），
+   * 免得作者点一次重建才知道章数不够。
+   */
+  app.get('/works/:id/style-baseline', async (request, reply) => {
+    return send(reply, request, await runtime.getStyleBaseline(params(request).id ?? ''));
+  });
+
+  app.post('/works/:id/style-baseline/rebuild', async (request, reply) => {
+    return send(reply, request, await runtime.rebuildStyleBaseline(params(request).id ?? ''));
+  });
+
+  app.get('/works/:id/voice-prints', async (request, reply) => {
+    return send(reply, request, await runtime.getVoicePrints(params(request).id ?? ''));
+  });
+
+  app.post('/works/:id/voice-prints/rebuild', async (request, reply) => {
+    return send(reply, request, await runtime.rebuildVoicePrints(params(request).id ?? ''));
+  });
+
+  // 盲评（S-04）：配对里不含来源；标签由服务端按 ref 判定后落库
+  app.get('/works/:id/blind-review', async (request, reply) => {
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    return send(
+      reply,
+      request,
+      await runtime.listBlindReview(params(request).id ?? '', {
+        limit: query['limit'] ?? 20,
+        offset: query['offset'] ?? 0,
+      }),
+    );
+  });
+
+  app.post('/works/:id/blind-review/ratings', async (request, reply) => {
+    return send(reply, request, await runtime.saveBlindRating(params(request).id ?? '', bodyOf(request)));
+  });
+
+  app.get('/works/:id/blind-review/report', async (request, reply) => {
+    return send(reply, request, await runtime.getBlindReviewReport(params(request).id ?? ''));
+  });
+
+  // 叙事多样性（D7）：只提示不阻断
+  app.get('/works/:id/narrative-diversity', async (request, reply) => {
+    return send(reply, request, await runtime.getNarrativeDiversity(params(request).id ?? ''));
+  });
+
+  // D3 个人词表：回炼 / 列表 / 作者裁决（确认后并入门禁，驳回后不再提示）
+  app.get('/works/:id/style-lexicon', async (request, reply) => {
+    return send(reply, request, await runtime.listPersonalLexicon(params(request).id ?? ''));
+  });
+
+  app.post('/works/:id/style-lexicon/propose', async (request, reply) => {
+    return send(reply, request, await runtime.proposePersonalLexicon(params(request).id ?? ''));
+  });
+
+  app.post('/works/:id/style-lexicon/confirm', async (request, reply) => {
+    return send(reply, request, await runtime.decidePersonalLexicon(params(request).id ?? '', bodyOf(request)));
   });
 
   app.post('/style-findings/:id/feedback', async (request, reply) => {

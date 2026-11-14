@@ -11,7 +11,14 @@
  */
 'use strict';
 
-import type { OutlineChapterInput, OutlineDetailRecord } from '@novel/storage';
+import type { OutlineCandidate, OutlineChapterInput, OutlineDetailRecord } from '@novel/storage';
+import {
+  JsonPayloadError,
+  candidateSimilarity,
+  keyTerms,
+  parseJsonPayload,
+  stripJsonFence,
+} from '@novel/ai-engine';
 import { OUTLINE_CANDIDATE_COUNT_MAX, OUTLINE_CANDIDATE_COUNT_MIN, normalizeChapterWordTarget } from '@novel/shared-types';
 
 export const OUTLINE_PROMPT_MAX_CHARS = 4_000;
@@ -515,39 +522,146 @@ export function parseOutlineCandidateOutput(
   readonly chapters: readonly OutlineChapterInput[];
   readonly warnings: readonly string[];
 } {
-  let candidate = text.trim();
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/u.exec(candidate);
-  if (fenced?.[1] !== undefined) candidate = fenced[1].trim();
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start < 0 || end <= start) throw new Error('模型输出不是 JSON 对象');
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(candidate.slice(start, end + 1));
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    // 截断与语法错误的报错长得一模一样（都可能是 `Expected ',' or ']' after array element`），
-    // 只看 JSON.parse 会把「预算不够」误诊成「模型不会写 JSON」。finish_reason 是唯一可靠判据。
-    if (meta.finishReason === 'length') {
-      throw new Error(
-        `候选输出被截断：max_tokens=${String(meta.maxTokens ?? '?')} 已用尽（finish_reason=length），` +
-          `JSON 在末尾不完整。可以重试、把候选数调小，或换上下文更长的模型（原始报错：${detail}）`,
-      );
-    }
-    throw new Error(`模型输出不是合法 JSON：${detail}`);
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new Error('模型输出不是 JSON 对象');
-  }
+  const { parsed, repaired } = tryParseCandidate(text, meta);
   const row = parsed as Record<string, unknown>;
   const payload =
     typeof row['payload'] === 'object' && row['payload'] !== null && !Array.isArray(row['payload'])
       ? (row['payload'] as Record<string, unknown>)
       : null;
-  const warnings = Array.isArray(row['warnings'])
+  const modelWarnings = Array.isArray(row['warnings'])
     ? row['warnings'].filter((item): item is string => typeof item === 'string' && item.trim() !== '')
     : [];
+  const warnings = repaired
+    ? [
+        '模型输出被 max_tokens 截断：已自动保留完整的部分，截断处之后的内容丢失。建议重试或减小候选规模以获取完整结果。',
+        ...modelWarnings,
+      ]
+    : modelWarnings;
   return { payload, chapters: normalizeOutlineChapters(row['chapters']), warnings };
+}
+
+function toParseError(detail: string, meta: ParseOutlineMeta): Error {
+  // 截断与语法错误的报错长得一模一样（都可能是 `Expected ',' or ']' after array element`），
+  // 只看 JSON.parse 会把「预算不够」误诊成「模型不会写 JSON」。finish_reason 是唯一可靠判据。
+  if (meta.finishReason === 'length') {
+    return new Error(
+      `候选输出被截断：max_tokens=${String(meta.maxTokens ?? '?')} 已用尽（finish_reason=length），` +
+        `JSON 在末尾不完整。可以重试、把候选数调小，或换上下文更长的模型（原始报错：${detail}）`,
+    );
+  }
+  return new Error(`模型输出不是合法 JSON：${detail}`);
+}
+
+/**
+ * 截断自救（2026-11-09，作者 90 万字实测：L0 候选 max_tokens=3200 不够，角色表
+ * 写到一半撞预算，整单失败白白烧掉已生成的内容）。
+ *
+ * 从末尾往前找「括号平衡且能成功 parse」的截断点：截断发生在 chapters 数组或
+ * mainCharacters 数组中间时，丢掉最后半个条目、保留前面所有完整内容——
+ * 部分成果远好于整单失败（调用方会看到截断 warning 并可重试补全）。
+ * 最多回试 40 个候选点，足够回退到上一个完整对象；全部失败返回 null。
+ */
+export function repairTruncatedJson(text: string): Record<string, unknown> | null {
+  const start = text.indexOf('{');
+  if (start < 0) return null;
+  const body = text.slice(start);
+  const cutPoints: number[] = [];
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '{' || ch === '[') depth += 1;
+    else if (ch === '}' || ch === ']') {
+      depth -= 1;
+      if (depth >= 1) cutPoints.push(i);
+    }
+  }
+  for (let i = cutPoints.length - 1; i >= Math.max(0, cutPoints.length - 40); i -= 1) {
+    const cut = cutPoints[i];
+    // noUncheckedIndexedAccess：下标在循环界内仍被视为可能 undefined，显式挡一下
+    if (cut === undefined) continue;
+    const prefix = body.slice(0, cut + 1);
+    const stack: string[] = [];
+    let str = false;
+    let esc = false;
+    for (let j = 0; j < prefix.length; j += 1) {
+      const ch = prefix[j];
+      if (esc) {
+        esc = false;
+        continue;
+      }
+      if (ch === '\\') {
+        esc = true;
+        continue;
+      }
+      if (ch === '"') {
+        str = !str;
+        continue;
+      }
+      if (str) continue;
+      if (ch === '{' || ch === '[') stack.push(ch);
+      else if (ch === '}' || ch === ']') stack.pop();
+    }
+    if (str) continue;
+    const closers = stack
+      .slice()
+      .reverse()
+      .map((open) => (open === '{' ? '}' : ']'))
+      .join('');
+    try {
+      const parsed: unknown = JSON.parse(prefix + closers);
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // 该截断点悬空（如截在「"key":」后），往前试下一个
+    }
+  }
+  return null;
+}
+
+function tryParseCandidate(
+  text: string,
+  meta: ParseOutlineMeta,
+): { parsed: Record<string, unknown>; repaired: boolean } {
+  // P1-3：先用统一抽取（括号配对 + 尾逗号修复）；只有「被 max_tokens 截断」时
+  // 才进入本模块特有的截断自救（保留已生成的完整部分，丢最后半个条目）。
+  try {
+    const parsed = parseJsonPayload(text, {
+      expect: 'object',
+      finishReason: meta.finishReason,
+    });
+    return { parsed: parsed as Record<string, unknown>, repaired: false };
+  } catch (error) {
+    const code = error instanceof JsonPayloadError ? error.code : null;
+    if (meta.finishReason === 'length') {
+      const body = stripJsonFence(text);
+      const start = body.indexOf('{');
+      if (start >= 0) {
+        const repaired = repairTruncatedJson(body.slice(start));
+        if (repaired !== null) return { parsed: repaired, repaired: true };
+      }
+      throw toParseError('JSON 在第一个闭合括号之前就被截断', meta);
+    }
+    if (code === 'E_JSON_MISSING' || code === 'E_JSON_SHAPE') {
+      throw new Error('模型输出不是 JSON 对象');
+    }
+    throw toParseError(error instanceof Error ? error.message : String(error), meta);
+  }
 }
 
 function missingL0Fields(payload: Record<string, unknown> | null): string[] {
@@ -675,7 +789,78 @@ export function validateOutlineCandidate(
  * L0 十段 + 角色表 + 世界观描述很容易过 2k tokens，这里按实测放宽。
  */
 export function candidateMaxTokens(level: OutlineLevel, contextWindow: number): number {
-  const base = level === 'L0' ? 3_200 : level === 'L1' ? 5_000 : 9_000;
+  const base = level === 'L0' ? 8_000 : level === 'L1' ? 12_000 : 16_000;
   const cap = Math.max(600, Math.floor(contextWindow * 0.45));
   return Math.min(base, cap);
+}
+// ── C5：候选多样性闸门 ──────────────────────────────────────────────
+
+/** 两案结构相似度超过该值就提示换角度重跑（与 D7 口径一致）。 */
+export const CANDIDATE_SIMILARITY_GATE = 0.6;
+
+export interface CandidateDiversityReport {
+  readonly pairs: readonly { readonly a: string; readonly b: string; readonly similarity: number }[];
+  readonly max: number;
+  readonly warnings: readonly string[];
+}
+
+/** 章表 `characters` 字段是 unknown：既可能是 string[]，也可能是 [{name}]。两种都收。 */
+function candidateCharacters(candidate: OutlineCandidate): string[] {
+  const names = new Set<string>();
+  for (const chapter of candidate.chapters) {
+    const raw: unknown = chapter.characters;
+    if (!Array.isArray(raw)) continue;
+    for (const item of raw) {
+      if (typeof item === 'string' && item.trim() !== '') {
+        names.add(item.trim());
+        continue;
+      }
+      if (typeof item === 'object' && item !== null) {
+        const name = (item as Record<string, unknown>)['name'];
+        if (typeof name === 'string' && name.trim() !== '') names.add(name.trim());
+      }
+    }
+  }
+  return [...names];
+}
+
+/** 事件文本抽实词（复用 C4 的 keyTerms）：句子级 Jaccard 太严（永远 0），实词集合才比得出「讲了同一个故事」。 */
+function candidateEventTerms(candidate: OutlineCandidate): string[] {
+  const text = candidate.chapters
+    .map((chapter) =>
+      Array.isArray(chapter.events)
+        ? chapter.events.filter((event): event is string => typeof event === 'string').join(' ')
+        : '',
+    )
+    .join(' ');
+  return [...new Set(keyTerms(text))];
+}
+
+/**
+ * 候选两两相似度（C5，依赖 D7 的 candidateSimilarity）。
+ *
+ * 只比较 characters + events：候选章表没有结构化的「地点」字段，
+ * 空集对空集恒为 0，放进均值只会把真相似压到阈值以下（虚报「够多样」）。
+ *
+ * L0/L1 候选没有章表（chapters=[]），两个集合都为空 → 相似度 0 → 不出警告。
+ * 这是刻意的：没有数据就不下判断，不假装「这批候选很不一样」。
+ */
+export function outlineCandidateDiversity(candidates: readonly OutlineCandidate[]): CandidateDiversityReport {
+  if (candidates.length < 2) return { pairs: [], max: 0, warnings: [] };
+  const report = candidateSimilarity(
+    candidates.map((candidate) => ({
+      label: `#${String(candidate.ordinal)} ${candidate.angle}`,
+      characters: candidateCharacters(candidate),
+      places: [],
+      events: candidateEventTerms(candidate),
+    })),
+    { fields: ['characters', 'events'] },
+  );
+  const warnings = report.pairs
+    .filter((pair) => pair.similarity > CANDIDATE_SIMILARITY_GATE)
+    .map(
+      (pair) =>
+        `候选 ${pair.a} 与 ${pair.b} 的结构相似度 ${(pair.similarity * 100).toFixed(0)}%，可能讲了同一个故事——建议换角度重跑再选。`,
+    );
+  return { pairs: report.pairs, max: report.max, warnings };
 }

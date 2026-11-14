@@ -11,6 +11,8 @@
 import { z } from 'zod';
 
 import type { ChatGateway } from '../gateway/types';
+import { resolveTaskPrompt } from '../prompts/task-prompt';
+import { parseJsonPayload } from '../util/json-payload';
 
 export const LLM_CHECK_DETECTOR_VERSION = 'llm-semantic-v1';
 export const DEFAULT_LLM_CHECK_TIMEOUT_MS = 40_000;
@@ -51,7 +53,8 @@ export interface LlmCheckResult {
   readonly detail?: string;
 }
 
-const SYSTEM_PROMPT = [
+/** 单章语义校验 system 提示词的内置兜底（与迁移 0070 的播种内容逐字一致）。 */
+export const LLM_CHECK_SYSTEM_PROMPT = [
   '你是长篇小说的语义校验器。对照「设定圣经」与「上一章结尾」，检查「当前稿」是否存在人物、时间线、伏笔、与章纲的**实质矛盾**。',
   '只输出一个 JSON 对象：{"issues":[{"dimension":"char|timeline|foreshadow|outline","severity":"hint|warn",',
   '"quote":"当前稿中的原文短句","evidence":{"left":"一方的原文依据","right":"另一方的原文依据"}}]}',
@@ -70,19 +73,9 @@ function buildUserPrompt(input: LlmCheckInput): string {
   return parts.join('\n\n');
 }
 
-function stripFence(text: string): string {
-  const trimmed = text.trim();
-  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/u.exec(trimmed);
-  return fenced?.[1] ?? trimmed;
-}
-
-/** 从模型输出解析（容忍 markdown 围栏与前后解释文字）。 */
+/** 从模型输出解析（容忍 markdown 围栏与前后解释文字；P1-3 统一抽取）。 */
 export function parseLlmCheckText(text: string): LlmCheckIssue[] {
-  const cleaned = stripFence(text);
-  const start = cleaned.indexOf('{');
-  const end = cleaned.lastIndexOf('}');
-  if (start < 0 || end <= start) throw new Error('输出中没有 JSON 对象');
-  const raw = JSON.parse(cleaned.slice(start, end + 1)) as unknown;
+  const raw = parseJsonPayload(text, { expect: 'object' });
   const parsed = llmCheckResultSchema.safeParse(raw);
   if (!parsed.success) throw new Error(`JSON 不符合 schema：${parsed.error.issues[0]?.message ?? 'unknown'}`);
   return parsed.data.issues;
@@ -91,9 +84,11 @@ export function parseLlmCheckText(text: string): LlmCheckIssue[] {
 export async function runLlmConsistencyCheck(input: LlmCheckInput): Promise<LlmCheckResult> {
   const startedAt = Date.now();
   try {
+    // P1-5：校验提示词进版本库；库缺失回落常量。
+    const checkSystem = (await resolveTaskPrompt('T.llm_checker', LLM_CHECK_SYSTEM_PROMPT)).content;
     const result = await input.gateway.streamChat({
       messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'system', content: checkSystem },
         { role: 'user', content: buildUserPrompt(input) },
       ],
       temperature: 0.1,

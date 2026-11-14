@@ -41,7 +41,9 @@ function prompts(): readonly Record<string, unknown>[] {
     return {
       id: `t-${layer}`,
       layer,
-      key: `${layer}.demo`,
+      // P0-3：主笔槽位固定为 L4.chapter_draft——A/B 只对比这个 key 的版本，
+      // 用别的 key 会让「生成 A/B」按钮无版本可选（正是按 layer 取第一条的老缺陷）。
+      key: layer === 'L4' ? 'L4.chapter_draft' : `${layer}.demo`,
       name: `${layer} 模板`,
       scope: 'global',
       workId: null,
@@ -188,7 +190,12 @@ describe('S2-UI-02 提示词管理', () => {
       }
       await Promise.resolve();
     });
-    await waitFor(() => document.body.textContent?.includes('L4 · 当前 v2（2 个版本）') === true);
+    await waitFor(
+      () =>
+        document
+          .querySelector('[data-testid="prompt-selected-key"]')
+          ?.textContent?.includes('L4.chapter_draft') === true,
+    );
     expect(document.querySelector('[data-testid="prompt-version-1"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="prompt-version-2"]')).not.toBeNull();
   });
@@ -230,7 +237,8 @@ describe('S2-UI-02 提示词管理', () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     await waitFor(() => requested.some((line) => line === 'POST /prompt-templates/t-L4/rollback'));
-    await waitFor(() => document.body.textContent?.includes('L4 · 当前 v1') === true);
+    // 当前版本号显示在编辑框标签上（旧版是一行「L4 · 当前 v1」标题）
+    await waitFor(() => document.body.textContent?.includes('模板内容（当前 v1') === true);
   });
 
   it('保存为新版本：调用版本接口并提示成功', async () => {

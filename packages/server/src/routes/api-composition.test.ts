@@ -62,6 +62,22 @@ describe('API 插件组合', () => {
       ['GET', '/api/v1/works/:id/style-findings'],
       ['GET', '/api/v1/works/:id/ai-style-trend'],
       ['POST', '/api/v1/style-findings/:id/feedback'],
+      // D2 每作品基线：读状态 + 重建
+      ['GET', '/api/v1/works/:id/style-baseline'],
+      ['POST', '/api/v1/works/:id/style-baseline/rebuild'],
+      // D4 角色声音卡：读 + 重建
+      ['GET', '/api/v1/works/:id/voice-prints'],
+      ['POST', '/api/v1/works/:id/voice-prints/rebuild'],
+      // S-04 盲评：取配对 + 提交判断 + 报告
+      ['GET', '/api/v1/works/:id/blind-review'],
+      ['POST', '/api/v1/works/:id/blind-review/ratings'],
+      ['GET', '/api/v1/works/:id/blind-review/report'],
+      // D7 叙事多样性
+      ['GET', '/api/v1/works/:id/narrative-diversity'],
+      // D3 个人词表：回炼 / 列表 / 裁决
+      ['GET', '/api/v1/works/:id/style-lexicon'],
+      ['POST', '/api/v1/works/:id/style-lexicon/propose'],
+      ['POST', '/api/v1/works/:id/style-lexicon/confirm'],
     ] as const) {
       expect(app.hasRoute({ method: method as 'GET', url })).toBe(true);
     }

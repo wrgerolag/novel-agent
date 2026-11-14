@@ -8,7 +8,7 @@
 'use strict';
 
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
-import { api, ApiError, type ProcessMetricsView, type StatsView } from '../api/client';
+import { api, ApiError, type NarrativeDiversityView, type PersonalLexiconItemView, type ProcessMetricsView, type StatsView } from '../api/client';
 import { Button, Panel, Skeleton, StatStrip } from '../components';
 import { usePageCommands, useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
@@ -39,6 +39,7 @@ export function StatsPage(): ReactElement {
   const resolved = useResolvedWorkId();
   const [stats, setStats] = useState<StatsView | null>(null);
   const [process, setProcess] = useState<ProcessMetricsView | null>(null);
+  const [diversity, setDiversity] = useState<NarrativeDiversityView | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [volumeNo, setVolumeNo] = useState('');
@@ -65,6 +66,12 @@ export function StatsPage(): ReactElement {
           ...(volumeNo === '' ? {} : { volumeNo: Number(volumeNo) }),
         }).catch(() => null),
       ]);
+      // 叙事多样性同理：跨章统计，旧后端没有这个接口时整块不显示
+      const diversityView = await api.getNarrativeDiversity(resolved.id).catch(() => null);
+      // `chapters` 不是数字就别往下走：`undefined < 2` 是 false，会直接冲进 `.toFixed`
+      setDiversity(
+        diversityView !== null && Number.isFinite(diversityView.chapters) ? diversityView : null,
+      );
       setStats(view);
       // 形状不对（例如旧后端/代理兜底）时按「没有过程数据」处理，别让统计页整页崩掉
       setProcess(
@@ -195,6 +202,48 @@ export function StatsPage(): ReactElement {
             ]}
           />
 
+          {diversity === null || diversity.chapters < 2 ? null : (
+            <Panel title="叙事多样性（最近若干章）">
+              <StatStrip
+                items={[
+                  {
+                    label: '开场类型熵',
+                    value: diversity.openingEntropy.toFixed(2),
+                    hint: '1 = 四种开场轮换，0 = 每章一个样',
+                  },
+                  {
+                    label: '章末钩子熵',
+                    value: diversity.hookEntropy.toFixed(2),
+                    hint: '低 = 每章都靠同一种悬念收尾',
+                  },
+                  {
+                    label: '意象重合',
+                    value: `${(diversity.imageryOverlap * 100).toFixed(0)}%`,
+                    hint: '相邻章高频物象的 Jaccard',
+                  },
+                  {
+                    label: '覆盖章数',
+                    value: diversity.chapters,
+                    hint:
+                      diversity.chapterRange === null
+                        ? ''
+                        : `第 ${String(diversity.chapterRange.from)}–${String(diversity.chapterRange.to)} 章`,
+                  },
+                ]}
+              />
+              {diversity.warnings.length === 0 ? (
+                <p className="muted">最近这批章的开场与收尾换着来，没有明显同型。</p>
+              ) : (
+                <ul className="muted" data-testid="diversity-warnings">
+                  {diversity.warnings.map((warning) => (
+                    <li key={warning}>{warning}</li>
+                  ))}
+                </ul>
+              )}
+            </Panel>
+          )}
+
+          <PersonalLexiconPanel workId={resolved.id} />
           <Panel title="套话密度趋势（每千字）">
             {trend.length === 0 ? (
               <p className="muted">还没有文风检测记录。生成并采纳章节后会出现趋势。</p>
@@ -343,5 +392,121 @@ export function StatsPage(): ReactElement {
         </>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * D3 个人词表面板：把「作者在合并稿里反复删除的表达」回炼成候选，
+ * 作者一键确认后并入门禁零容忍清单；被作者反复加回的表达建议豁免。
+ *
+ * 放在统计页而不是设置页：它吃的是「最近若干章的 diff 证据」，跟内容统计是一路数据；
+ * 提案在作者确认前只记 hint 不参与判级——这里不确认，检测就不会用它扣分。
+ */
+function PersonalLexiconPanel({ workId }: { readonly workId: string }): ReactElement {
+  const { notify } = useToast();
+  const [items, setItems] = useState<PersonalLexiconItemView[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const load = useCallback((id: string): void => {
+    if (id === '') return;
+    api
+      .getPersonalLexicon(id)
+      .then((view) => {
+        setItems(Array.isArray(view.items) ? [...view.items] : []);
+        setError('');
+      })
+      .catch(() => {
+        // 旧后端没有这张表时整块静默：这是锦上添花的回炼入口，不该让统计页红屏
+        setItems(null);
+      });
+  }, []);
+
+  useEffect(() => {
+    load(workId);
+  }, [workId, load]);
+
+  const propose = (): void => {
+    if (workId === '' || busy) return;
+    setBusy(true);
+    api
+      .proposePersonalLexicon(workId)
+      .then((report) => {
+        notify(
+          `已扫描最近 ${String(report.scannedChapters)} 章：新提案 ${String(report.inserted)} 条，证据更新 ${String(report.updated)} 条`,
+          '确认后才会参与门禁；在作者点头之前只做提示，不扣分。',
+        );
+        load(workId);
+      })
+      .catch((cause: unknown) => {
+        setError(cause instanceof Error ? cause.message : '回炼失败');
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const decide = (phrase: string, status: 'confirmed' | 'dismissed'): void => {
+    if (workId === '' || busy) return;
+    setBusy(true);
+    api
+      .decidePersonalLexicon(workId, { phrases: [phrase], status })
+      .then(() => {
+        notify(status === 'confirmed' ? '已加入门禁词表' : '已驳回，不再提示', '');
+        load(workId);
+      })
+      .catch((cause: unknown) => {
+        setError(cause instanceof Error ? cause.message : '操作失败');
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const proposed = items?.filter((item) => item.status === 'proposed') ?? [];
+  const settled = items?.filter((item) => item.status !== 'proposed') ?? [];
+
+  return (
+    <Panel
+      title="个人词表（D3 回炼）"
+      actions={
+        <Button size="sm" disabled={busy || workId === ''} onClick={propose} data-testid="lexicon-propose">
+          {busy ? '处理中…' : '从最近 20 章回炼'}
+        </Button>
+      }
+    >
+      <p className="muted">
+        系统对比每章的 AI 初稿与你的合并稿：被你反复删掉的表达会成为候选（删除满 3 次、删除率 ≥80%）；
+        被你反复写回去的表达会成为豁免候选（门禁不再扣它）。确认之前一切候选都只是提示。
+      </p>
+      {error !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p> : null}
+      {items === null ? (
+        <p className="muted" data-testid="lexicon-empty">
+          还没有词表数据。写几章、合并几章之后点「回炼」，作者的真实删除行为会变成检测词表。
+        </p>
+      ) : null}
+      {proposed.length > 0 ? (
+        <ul className="stack" style={{ listStyle: 'none', padding: 0, margin: 0 }}>
+          {proposed.map((item) => (
+            <li key={item.id} data-testid="lexicon-row">
+              <strong>{item.tier === 'exempt' ? '豁免候选' : '零容忍候选'}</strong>
+              <span className="mono" style={{ marginLeft: 8 }}>{item.phrase}</span>
+              <span className="muted">
+                {` · 删 ${String(item.deletedCount)} 次${item.keptCount > 0 ? ` · 留 ${String(item.keptCount)} 次` : ''}`}
+              </span>
+              <span className="row" style={{ gap: 6, display: 'inline-flex', marginLeft: 10 }}>
+                <Button size="sm" variant="primary" disabled={busy} onClick={() => decide(item.phrase, 'confirmed')} data-testid="lexicon-confirm">
+                  确认
+                </Button>
+                <Button size="sm" disabled={busy} onClick={() => decide(item.phrase, 'dismissed')} data-testid="lexicon-dismiss">
+                  驳回
+                </Button>
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {settled.length > 0 ? (
+        <p className="muted" data-testid="lexicon-settled">
+          {`已生效 ${String(settled.filter((item) => item.status === 'confirmed').length)} 条、已驳回 ${String(settled.filter((item) => item.status === 'dismissed').length)} 条。`}
+        </p>
+      ) : null}
+    </Panel>
   );
 }

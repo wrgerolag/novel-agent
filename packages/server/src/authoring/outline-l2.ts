@@ -13,7 +13,7 @@
 'use strict';
 
 import type { ChatSampling } from '@novel/shared-types';
-import type { ChatGateway } from '@novel/ai-engine';
+import { keyTerms, type ChatGateway } from '@novel/ai-engine';
 import type { OutlineChapterInput } from '@novel/storage';
 
 import { buildOutlineRangeBlock, OUTLINE_L2_TOTAL_MAX, type OutlineLevel } from './outline-candidates';
@@ -138,6 +138,46 @@ export function findChapterGap(
   return null;
 }
 
+// ── C5：L2 批内事件动词去重检查 ─────────────────────────────────────
+
+/** 同一实词出现在批内超过该比例的章里就算「整批同型」的信号。 */
+export const BATCH_EVENT_REPEAT_GATE = 0.6;
+
+/** 少于这个章数的批谈不上「整批一个套路」，不做检查（单章批/3 章批必然互相像）。 */
+const BATCH_EVENT_REPEAT_MIN_CHAPTERS = 5;
+
+/**
+ * 批内事件重复检查（C5）：避免同批 20 章都是「遇袭—反击—突破」。
+ *
+ * 口径是**实词覆盖率**而不是语言学意义的动词判定——中文动词识别没有轻量可靠的
+ * 纯函数办法，而「反击」「突破」这类动作词本来也是 2 字实词，覆盖率口径能抓住同一件事：
+ * 某个动作/物件词反复成为本批每章的主事件。只报告不阻断：章纲是给作者看的，作者才是裁判。
+ */
+export function batchEventRepeatWarnings(chapters: readonly OutlineChapterInput[]): string[] {
+  if (chapters.length < BATCH_EVENT_REPEAT_MIN_CHAPTERS) return [];
+  const perChapter = chapters.map((chapter) =>
+    new Set(
+      Array.isArray(chapter.events)
+        ? keyTerms(chapter.events.filter((event): event is string => typeof event === 'string').join(' '))
+        : [],
+    ),
+  );
+  const coverage = new Map<string, number>();
+  for (const terms of perChapter) {
+    for (const term of terms) coverage.set(term, (coverage.get(term) ?? 0) + 1);
+  }
+  const total = perChapter.length;
+  const repeated = [...coverage.entries()]
+    .filter(([term, count]) => term.length >= 2 && count / total >= BATCH_EVENT_REPEAT_GATE)
+    .sort((left, right) => right[1] - left[1])
+    .slice(0, 3);
+  if (repeated.length === 0) return [];
+  const listed = repeated
+    .map(([term, count]) => `「${term}」（${String(count)}/${String(total)} 章）`)
+    .join('、');
+  return [`本批多个章的事件反复围绕 ${listed}，同批套路化风险高，采用前建议人工翻一遍。`];
+}
+
 export interface L2SeriesInput {
   readonly gateway: ChatGateway;
   readonly sampling?: ChatSampling;
@@ -248,5 +288,6 @@ export async function generateL2Series(input: L2SeriesInput): Promise<L2SeriesRe
     // 缺号不阻断（作者可以先看已有的），但必须显式告知——否则「全书都排好了」是错觉
     warnings.push(`第 ${String(gap)} 章缺少章纲（生成被中断或模型漏写），可重新生成补齐`);
   }
+  warnings.push(...batchEventRepeatWarnings(chapters));
   return { payload, chapters, warnings };
 }

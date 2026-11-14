@@ -113,7 +113,8 @@ describe('② 线索解析：模型不许造章号', () => {
 
   it('容忍 Markdown 围栏与前后废话；坏 JSON 抛错、截断另报', () => {
     expect(parseSequelThreadsOutput('这是结果：\n```json\n{"threads":[]}\n```\n以上。', range)).toEqual([]);
-    expect(() => parseSequelThreadsOutput('{"threads":', range)).toThrow(/不是合法 JSON|不是 JSON 对象/u);
+    // P1-3 起统一抽取的报错更具体：括号未闭合说「不完整」，不再笼统说「不是 JSON 对象」。
+    expect(() => parseSequelThreadsOutput('{"threads":', range)).toThrow(/不是合法 JSON|不是 JSON 对象|不完整/u);
     expect(() => parseSequelThreadsOutput('{"threads":[{"label":"a"', range, { finishReason: 'length' })).toThrow(
       /截断/u,
     );

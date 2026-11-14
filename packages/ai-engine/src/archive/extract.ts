@@ -15,6 +15,7 @@
 
 import { finalizeStyle, mergeExtraction } from './merge';
 import { parseArchiveJson } from './parse';
+import { resolveTaskPrompt } from '../prompts/task-prompt';
 import { ARCHIVE_SYSTEM_PROMPT, buildArchiveUserPrompt } from './prompts';
 import { resolveChatSampling, type ChatSampling } from '@novel/shared-types';
 import {
@@ -108,6 +109,11 @@ export async function extractArchive(options: ExtractArchiveOptions): Promise<Ex
   const maxChars = options.maxCharsPerCall ?? 6_000;
   const retries = Math.max(0, options.retries ?? 1);
   const temperature = options.temperature ?? 0.2;
+  // P1-5：档案抽取提示词进版本库（可回滚 / 可 A/B），库缺失回落常量。
+  const archiveSystem = (await resolveTaskPrompt('T.archive_extract', ARCHIVE_SYSTEM_PROMPT)).content;
+  // C6 抽样：默认 1 = 全收（行为不变）。只对「结构化抽取成功」的章收样本，
+  // 与原口径一致——失败章不产脏数据。
+  const styleStride = Math.max(1, options.styleSampleStride ?? 1);
 
   let extraction: ArchiveExtraction = EMPTY_EXTRACTION;
   const receipts: ExtractionStepReceipt[] = [];
@@ -160,7 +166,7 @@ export async function extractArchive(options: ExtractArchiveOptions): Promise<Ex
         try {
           const result = await options.gateway.streamChat({
             messages: [
-              { role: 'system', content: ARCHIVE_SYSTEM_PROMPT },
+              { role: 'system', content: archiveSystem },
               {
                 role: 'user',
                 content: buildArchiveUserPrompt({
@@ -192,7 +198,12 @@ export async function extractArchive(options: ExtractArchiveOptions): Promise<Ex
         break;
       }
       chapterAcc = mergeExtraction(chapterAcc, parsed);
-      if (parsed.style !== null && styleSamples.length < 20_000) {
+      if (
+        parsed.style !== null &&
+        styleSamples.length < 20_000 &&
+        // C6 抽样：每 stride 章收 1 章的片段。stride=1 时与原行为逐字一致。
+        chapter.chapterNo % styleStride === 0
+      ) {
         styleSamples += `${segment.slice(0, 800)}\n\n`;
       }
     }

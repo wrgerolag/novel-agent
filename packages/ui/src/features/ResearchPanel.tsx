@@ -179,14 +179,16 @@ export function ResearchPanel({ workId }: { readonly workId: string }): ReactEle
       api.getResearchProviders().catch(() => null),
     ]);
     if (settingsResult !== null) setSettings(settingsResult);
-    if (researchResult !== null) setBatch(researchResult.batch);
+    // `batch` 缺失按「还没有查资料批」处理：旧后端或代理兜底回来的空对象
+    // 会让 `batch.status` 直接抛错，把整个大纲页带崩。
+    if (researchResult !== null) setBatch(researchResult.batch ?? null);
     if (providersResult !== null) setProviders(providersResult);
   }, [workId]);
 
   const loadVerification = useCallback(async (): Promise<void> => {
     if (workId === '') return;
     const result = await api.getVerification(workId).catch(() => null);
-    if (result !== null) setVerification(result.verification);
+    if (result !== null) setVerification(result.verification ?? null);
   }, [workId]);
 
   const inflight = useInflightTask({

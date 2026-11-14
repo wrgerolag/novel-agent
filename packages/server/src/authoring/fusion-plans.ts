@@ -9,6 +9,7 @@
  */
 'use strict';
 
+import { parseJsonPayload } from '@novel/ai-engine';
 import type { FusionPlanItem, FusionRefExclusion, FusionRole } from '@novel/storage';
 
 export const FUSION_PLAN_COUNT = 3;
@@ -96,26 +97,13 @@ export function buildFusionCatalog(refs: readonly { readonly id: string; readonl
 }
 
 function parseJsonObject(text: string, finishReason?: string | null): Record<string, unknown> {
-  let candidate = text.trim();
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/u.exec(candidate);
-  if (fenced?.[1] !== undefined) candidate = fenced[1].trim();
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start < 0 || end <= start) {
-    if (finishReason === 'length') throw new Error('方案输出被 max_tokens 截断（finish_reason=length）');
-    throw new Error('模型输出不是 JSON 对象');
-  }
-  let parsed: unknown;
+  // P1-3：统一抽取；截断仍指向输出预算（这里的调用方据此调大 max_tokens）。
   try {
-    parsed = JSON.parse(candidate.slice(start, end + 1));
+    return parseJsonPayload(text, { expect: 'object', finishReason }) as Record<string, unknown>;
   } catch (error) {
     if (finishReason === 'length') throw new Error('方案输出被 max_tokens 截断（finish_reason=length）');
-    throw new Error(`模型输出不是合法 JSON：${(error as Error).message}`);
+    throw new Error(`模型输出不是合法 JSON：${error instanceof Error ? error.message : String(error)}`);
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new Error('模型输出不是 JSON 对象');
-  }
-  return parsed as Record<string, unknown>;
 }
 
 /**

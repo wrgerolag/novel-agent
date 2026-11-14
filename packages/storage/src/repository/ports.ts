@@ -104,6 +104,12 @@ export interface TaskRecord {
   readonly startedAt: Date | null;
   readonly pausedAt: Date | null;
   readonly finishedAt: Date | null;
+  /** 当前持有执行体的进程标识（S-01）；null = 无人执行。 */
+  readonly runnerId: string | null;
+  /** 执行体租约到期时间；过期由对账退回 queued。 */
+  readonly leaseUntil: Date | null;
+  /** 已自动退回队列的次数（resume 一次 +1），用尽后不再自动重试。 */
+  readonly requeueCount: number;
 }
 
 export interface TaskStepRecord {
@@ -233,8 +239,22 @@ export interface TasksRepository {
   findLatest(workId: string, type: string): Promise<TaskRecord | null>;
   /** 按状态批量取任务（runner 启动兜底轮询 / reconcile 用）。 */
   listByStatus(statuses: string | readonly string[], limit?: number): Promise<TaskRecord[]>;
-  /** queued → running；已在 running 时幂等返回。 */
-  start(id: string): Promise<TaskRecord>;
+  /**
+   * queued → running；已在 running 时幂等返回。
+   *
+   * `runnerId` / `leaseMs` 由执行器提供时同时写执行体租约（S-01）；不传则只改状态
+   * （历史调用方与测试用，行为与迁移前一致）。
+   */
+  start(id: string, claim?: { readonly runnerId: string; readonly leaseMs?: number }): Promise<TaskRecord>;
+  /**
+   * 原子领取**已重新入队**的任务（S-01）：只有 status='queued' 才能领到，
+   * 领到即写 runner_id + lease_until。领不到（别人已领/状态变了）返回 null。
+   */
+  claim(id: string, input: { readonly runnerId: string; readonly leaseMs?: number }): Promise<TaskRecord | null>;
+  /** 待执行器接手的任务：queued 且 requeue_count > 0（即被 resume/对账退回过的）。 */
+  listRequeued(limit?: number): Promise<TaskRecord[]>;
+  /** 交还执行体租约（正常结束/失败后清理，避免残留 lease 被误判为在跑）。 */
+  release(id: string): Promise<void>;
   /** 刷新 heartbeat_at（不 bump row_version）；任务已不在 running 时静默。 */
   heartbeat(id: string): Promise<void>;
   /** running → paused；errorMessageJson 由调用方构造（EX-12 四要素）。 */
@@ -247,10 +267,19 @@ export interface TasksRepository {
    * queued 直接置 paused（没有在跑的章）。章边界语义见 ADR-07。
    */
   requestPause(id: string): Promise<TaskRecord>;
-  /** paused/failed → running；清空 error_code/paused_at。 */
+  /**
+   * paused/failed → **queued**（S-01：resume 即重新入队，不再直接置 running）。
+   * 清空 error_code/paused_at、requeue_count+1；由执行器在下一个 tick 领取。
+   */
   resume(id: string): Promise<TaskRecord>;
   /** running → completed（已完成时幂等返回）。 */
   complete(id: string): Promise<TaskRecord>;
+  /**
+   * 任意未终结态 → cancelled（幂等）。
+   * 用途：续跑时**作废旧任务**——`ux_active_task` 把 queued/running/paused 也算活跃，
+   * 不先把它挪出去，同作品同类型的新任务插不进来。
+   */
+  cancel(id: string): Promise<TaskRecord>;
   addStep(input: { taskId: string; unitKey: string; status?: string }): Promise<TaskStepRecord>;
   getStep(taskId: string, unitKey: string): Promise<TaskStepRecord | null>;
   listSteps(taskId: string, statuses?: string | readonly string[]): Promise<TaskStepRecord[]>;

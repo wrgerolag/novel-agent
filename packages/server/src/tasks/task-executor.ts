@@ -9,12 +9,15 @@
  * 本执行器只负责四件所有任务都该一致的事；业务差异用回调注入，不复制生命周期：
  * - `onFailure`：失败落库的口径（authoring 的 EX-12 四要素与章节侧的 generation 回滚不同）；
  * - `isDone`：完成前是否已被取消（取消不能被写成失败）；
- * - `needsLocalWriter`：由需求表决定，决定要不要排队拿本地模型租约。
+ * - `runnerId`：领取任务时写执行体租约（S-01），对账据此判断「谁在跑、租约是否过期」。
+ *
+ * S-02：**不再在任务外层申请资源租约**。资源真正的持有期是单次模型调用，租约已下沉到
+ * 网关层（`gateway/lease-hook`）。任务级租约会让一条档案抽取（数小时）把单章生成饿死。
  */
 'use strict';
 
 import type { Logger } from '../logger';
-import type { ResourceLease, ResourceScheduler } from './resource-scheduler';
+import type { ResourceScheduler } from './resource-scheduler';
 import type { TaskHeartbeatRegistry } from './heartbeat';
 
 /** 需要本地主笔模型（= 争显存）的任务类型。解析只用嵌入，不进这张表。 */
@@ -44,7 +47,9 @@ export function needsLocalWriter(taskType: string): boolean {
 
 export interface ExecutorTaskPort {
   getById(id: string): Promise<{ readonly status: string; readonly type: string } | null>;
-  start(id: string): Promise<unknown>;
+  start(id: string, claim?: { readonly runnerId: string; readonly leaseMs?: number }): Promise<unknown>;
+  /** 清执行体租约（可选：老端口实现不提供也能工作）。 */
+  release?(id: string): Promise<void>;
   complete(id: string): Promise<unknown>;
   pause(id: string, input: { errorCode: string; errorMessageJson: Record<string, unknown> }): Promise<unknown>;
 }
@@ -52,9 +57,14 @@ export interface ExecutorTaskPort {
 export interface TaskExecutorDeps {
   readonly tasks: ExecutorTaskPort;
   readonly heartbeat: TaskHeartbeatRegistry;
-  readonly scheduler: ResourceScheduler;
-  /** 主笔路由是否指向本机（本机才需要租约排队）。 */
-  readonly isLocalWriterModel: () => Promise<boolean>;
+  /** @deprecated S-02 起任务层不再申请租约；保留字段仅为兼容既有测试装配。 */
+  readonly scheduler?: ResourceScheduler;
+  /** @deprecated 同上。 */
+  readonly isLocalWriterModel?: () => Promise<boolean>;
+  /** 进程标识，写入 tasks.runner_id；缺省用 pid。 */
+  readonly runnerId?: string;
+  /** 领取租约时长，默认 2 分钟（执行期由心跳续租）。 */
+  readonly leaseMs?: number;
   readonly logger: Logger;
 }
 
@@ -73,20 +83,15 @@ export interface TaskExecutor {
 export function createTaskExecutor(deps: TaskExecutorDeps): TaskExecutor {
   return {
     async run(input) {
-      const task = await deps.tasks.getById(input.taskId).catch(() => null);
-      await deps.tasks.start(input.taskId);
+      await deps.tasks.getById(input.taskId).catch(() => null);
+      // S-01：领取即写执行体租约（runner_id + lease_until），对账据此判定失联。
+      await deps.tasks.start(input.taskId, {
+        runnerId: deps.runnerId ?? `pid-${String(process.pid)}`,
+        ...(deps.leaseMs === undefined ? {} : { leaseMs: deps.leaseMs }),
+      });
       deps.heartbeat.register(input.taskId);
 
-      let lease: ResourceLease | null = null;
       try {
-        // 只有「本机主笔 + 该任务类型真的要调对话模型」才排队；
-        // 云端模型没有本机资源争抢，排队只会白白拖慢。
-        if (task !== null && needsLocalWriter(task.type) && (await deps.isLocalWriterModel())) {
-          lease = await deps.scheduler.acquire('local_writer', {
-            scene: input.scene,
-            taskId: input.taskId,
-          });
-        }
         await input.run();
         const current = await deps.tasks.getById(input.taskId).catch(() => null);
         // 取消的任务不盖章完成：cancelled 不是 running 的后继，写成 failed 会骗作者
@@ -112,7 +117,8 @@ export function createTaskExecutor(deps: TaskExecutorDeps): TaskExecutor {
           deps.logger.error('任务失败', { taskId: input.taskId, scene: input.scene, err: message });
         }
       } finally {
-        if (lease !== null) lease.release();
+        // 任务落定后清租约：残留 runner_id 会让任务中心显示「有人在跑」的假象。
+        await deps.tasks.release?.(input.taskId).catch(() => undefined);
         deps.heartbeat.unregister(input.taskId);
       }
     },

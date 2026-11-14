@@ -30,6 +30,8 @@ import { createTransferRuntime } from './transfer/runtime';
 import { createBackupRuntime } from './backup/runtime';
 import { startDailyBackupScheduler } from './backup/scheduler';
 import { resolveChatModel } from './models/resolver';
+import { createRequeueDispatcher } from './tasks/requeue-dispatcher';
+import { taskResumers } from './tasks/task-resumers';
 
 /** PG 探测重试参数（§11：≤10 次 × 500ms；单次 2s 超时）。 */
 const PG_PROBE_ATTEMPTS = 10;
@@ -228,9 +230,50 @@ async function main(): Promise<void> {
   }
   logger.info(`服务已监听 http://${config.host}:${config.port}`, { doctor: '/doctor' });
 
+  /**
+   * S-01 续跑派发器：`resume` 只把任务改回 queued，执行体活在发起它的进程里，
+   * 没人消费就会 60s 后被对账按 `E_QUEUE_LOST` 按回去。这里是**唯一**的消费方
+   * （启动期对账退回来的 running 任务、以及作者点「继续」的任务都从这走）。
+   * listen 之后再起：`archive_extract` 的恢复入口要调服务端自己的编排逻辑。
+   */
+  const requeueDispatcher =
+    dbAvailable && doctor.pool !== null
+      ? createRequeueDispatcher({
+          tasks: createRepositories(doctor.pool, { dataDir: config.dataDir }).tasks,
+          resumers: taskResumers,
+          logger,
+          runnerId: `pid-${process.pid}`,
+        })
+      : null;
+  requeueDispatcher?.start();
+  if (requeueDispatcher === null) logger.warn('数据库不可用：续跑派发器未启动');
+
   // 批次 7.3：每日备份调度（listen 之后才起，避免与启动迁移的 pre_upgrade 备份撞车）
   const backupScheduler = dbAvailable ? startDailyBackupScheduler({ runtime: backup, logger }) : null;
   if (backupScheduler === null) logger.warn('数据库不可用：每日备份调度未启动');
+
+  /**
+   * S-11：启动时看一眼「上次备份是多久以前」。
+   * 只有调度器能跑（PG 可达）时才检查：不可达时 daily 备份本来就跑不了，
+   * 再报「很久没备份」只会把数据库不可用的问题搅浑。
+   */
+  if (dbAvailable) {
+    const health = await backup.health().catch(() => null);
+    if (health?.due === true) {
+      logger.warn('备份已过期：建议在设置页点一次「立即备份」', {
+        lastBackupAt: health.lastBackupAt,
+        ageHours: health.ageHours,
+        dueAfterDays: health.dueAfterDays,
+      });
+    } else if (health !== null && health.lastBackupAt === null) {
+      logger.warn('还没有任何备份：建议在设置页点一次「立即备份」（首页也会提示）');
+    }
+    if (health?.lastDrill !== null && health?.lastDrill !== undefined && !health.lastDrill.ok) {
+      logger.warn('上次恢复演练失败：备份可能不可用，请查看备份页报告', {
+        at: health.lastDrill.at,
+      });
+    }
+  }
 
   const summary = await doctor.runDoctor();
   logger.info('/doctor 摘要', {
@@ -246,6 +289,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string): Promise<void> => {
     logger.info('收到退出信号，正在关闭', { signal });
     reconcileLoop?.stop();
+    requeueDispatcher?.stop();
     backupScheduler?.stop();
     await app.close().catch(() => undefined);
     await ops.dispose().catch(() => undefined);

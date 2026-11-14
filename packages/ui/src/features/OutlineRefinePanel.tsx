@@ -286,6 +286,8 @@ export function OutlineRefinePanel({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  /** 长篇分批改纲（S-05）：本次会逐批改动的章号区间；单次调用时为空。 */
+  const [batchSpans, setBatchSpans] = useState<readonly { startNo: number; endNo: number }[]>([]);
   const { refs, selectedRefIds, toggleRef } = useReferenceSelection(workId);
 
   const current = latestOf(outlines, level);
@@ -407,6 +409,7 @@ export function OutlineRefinePanel({
     }
     setError('');
     setNotice('');
+    setBatchSpans([]);
     try {
       const started =
         intent === 'expand'
@@ -419,6 +422,8 @@ export function OutlineRefinePanel({
               mode,
               refIds: selectedRefIds,
             });
+      // 分批改纲先告诉作者「这次会动哪几段」，跑起来之后也能对照进度看
+      if ('batches' in started && Array.isArray(started.batches)) setBatchSpans(started.batches);
       // 挂上任务就返回：作者可以先去别的页面，回来仍显示「处理中」
       inflight.attach(started.taskId);
     } catch (catchError) {
@@ -562,6 +567,14 @@ export function OutlineRefinePanel({
 
         {error !== '' ? <p role="alert" style={{ color: 'var(--accent-ink)' }}>{error}</p> : null}
         {notice !== '' ? <p role="status" style={{ color: 'var(--green)' }}>{notice}</p> : null}
+        {batchSpans.length > 1 ? (
+          <p className="muted" data-testid="outline-refine-batches">
+            {`本次分 ${String(batchSpans.length)} 批改纲：${batchSpans
+              .slice(0, 4)
+              .map((span) => `第 ${String(span.startNo)}–${String(span.endNo)} 章`)
+              .join('、')}${batchSpans.length > 4 ? ` 等 ${String(batchSpans.length)} 段` : ''}；采用后仍只产生一个新版本，未涉及的章逐字不变。`}
+          </p>
+        ) : null}
         {loading ? <p className="muted">正在加载当前大纲…</p> : null}
 
         {batch === null || candidate === null ? null : (

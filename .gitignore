@@ -60,6 +60,7 @@ fixtures/bad/
 # QA-04 盲评原文与片段（个人作品，只留本机；工作表/答案键/汇总输入是证据，可入库）
 bench/qa/raw/
 bench/qa/qa04-segments/
+bench/qa/判读工作台.html
 apps/desktop/release/
 bench/tmp-desktop-build/
 

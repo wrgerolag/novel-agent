@@ -9,11 +9,13 @@ import { describe, expect, it } from 'vitest';
 import { GENRE_TEMPLATES, TEMPLATE_GENRES } from './index';
 
 describe('GENRE_TEMPLATES', () => {
-  it('16 条：原有 13 条 + 女尊 / 武侠 / 高武', () => {
-    expect(GENRE_TEMPLATES).toHaveLength(16);
+  it('18 条：原有 13 条 + 女尊 / 武侠 / 高武 + 性转 / 变身', () => {
+    expect(GENRE_TEMPLATES).toHaveLength(18);
     const ids = GENRE_TEMPLATES.map((item) => item.id);
     expect(new Set(ids).size).toBe(ids.length);
-    expect(ids).toEqual(expect.arrayContaining(['matriarchy', 'wuxia', 'gaowu']));
+    expect(ids).toEqual(
+      expect.arrayContaining(['matriarchy', 'wuxia', 'gaowu', 'genderswap', 'transformation']),
+    );
   });
 
   it('每条字段齐全、篇幅为正、仿写强度只在三档内', () => {
@@ -29,8 +31,8 @@ describe('GENRE_TEMPLATES', () => {
     }
   });
 
-  it('类型候选由模板派生：去重且包含三条新题材', () => {
+  it('类型候选由模板派生：去重且包含历史新增与本次新增题材', () => {
     expect(new Set(TEMPLATE_GENRES).size).toBe(TEMPLATE_GENRES.length);
-    expect(TEMPLATE_GENRES).toEqual(expect.arrayContaining(['女尊', '武侠', '高武']));
+    expect(TEMPLATE_GENRES).toEqual(expect.arrayContaining(['女尊', '武侠', '高武', '性转', '变身']));
   });
 });

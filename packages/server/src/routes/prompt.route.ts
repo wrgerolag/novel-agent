@@ -9,8 +9,9 @@
 'use strict';
 
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { validateTemplateContent } from '@novel/prompt-kit';
 
-import { success, toApiError, validationError } from '../api/errors';
+import { ApiError, success, toApiError, validationError } from '../api/errors';
 import type { ChapterRuntime } from '../chapter/runtime';
 import type { Logger } from '../logger';
 
@@ -54,9 +55,22 @@ export async function promptRoutes(app: FastifyInstance, options: PromptRoutesOp
 
   app.post('/prompt-templates/:id/versions', async (request, reply) => {
     const body = bodyOf(request);
+    const templateId = params(request).id ?? '';
+    // P0-4：在 HTTP 边界就按 key 校验变量契约，避免「保存 200 但资料变量被静默删掉」。
+    // runtime 内部还有同一份校验（覆盖 ops / 脚本调用）。
+    const key = await runtime.promptKeyOf(templateId).catch(() => null);
+    if (key !== null && typeof body.content === 'string') {
+      const violation = validateTemplateContent(key, body.content);
+      if (!violation.valid) {
+        throw new ApiError(422, violation.code, violation.message, {
+          unknownVars: [...violation.unknownVars],
+          missingVars: [...violation.missingVars],
+        });
+      }
+    }
     return reply
       .status(201)
-      .send(success(await runtime.createPromptVersion(params(request).id ?? '', body), request.id));
+      .send(success(await runtime.createPromptVersion(templateId, body), request.id));
   });
 
   app.post('/prompt-templates/:id/rollback', async (request, reply) => {

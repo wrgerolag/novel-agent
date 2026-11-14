@@ -10,7 +10,7 @@
 
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
 
-import { api, ApiError, type BibleView, type ChapterItem, type EntityImpactView } from '../api/client';
+import { api, ApiError, type BibleView, type ChapterItem, type EntityImpactView, type VoicePrintsView } from '../api/client';
 import { Button, Panel, Skeleton, StatStrip, Tabs } from '../components';
 import { useToast } from '../context';
 import { useResolvedWorkId } from '../hooks/useResolvedWorkId';
@@ -67,6 +67,18 @@ const ENTITY_FIELDS: Readonly<Record<'characters' | 'world' | 'timeline', readon
   ],
 };
 
+/**
+ * 声音卡是**派生**接口：老服务、代理兜底、测试桩都可能回一个形状不符的 200。
+ * 只要 `characters` 不是数组，就当作"这一版还没有声音卡"整块不渲染——
+ * 不能让一个可选的附加面板把整页设定圣经带崩。
+ */
+function asVoicePrints(value: unknown): VoicePrintsView | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const candidate = value as Partial<VoicePrintsView>;
+  if (!Array.isArray(candidate.characters)) return null;
+  return value as VoicePrintsView;
+}
+
 export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactElement {
   const resolved = useResolvedWorkId(workId);
   const { notify } = useToast();
@@ -81,13 +93,22 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
   const [impact, setImpact] = useState<Readonly<Record<string, EntityImpactView['items'][number]>>>({});
   const [impactBusy, setImpactBusy] = useState(false);
   const [impactError, setImpactError] = useState('');
+  /** D4：角色声音卡（从正文统计出来，不复制圣经版本）。 */
+  const [voices, setVoices] = useState<VoicePrintsView | null>(null);
+  const [voiceBusy, setVoiceBusy] = useState(false);
 
   const load = useCallback((id: string) => {
     setLoading(true);
-    Promise.all([api.getBible(id), api.listAllChapters(id)])
-      .then(([nextBible, nextChapters]) => {
+    Promise.all([
+      api.getBible(id),
+      api.listAllChapters(id),
+      // 声音卡是派生数据，接口还没有时不该拖垮整页
+      api.getVoicePrints(id).catch(() => null),
+    ])
+      .then(([nextBible, nextChapters, nextVoices]) => {
         setBible(nextBible);
         setChapters(nextChapters);
+        setVoices(asVoicePrints(nextVoices));
         setError(null);
       })
       .catch((cause: unknown) => {
@@ -153,6 +174,16 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
           const message = cause instanceof ApiError ? cause.message : String(cause);
           setError(message);
           notify('保存失败', message, 'error');
+          // S-07：409 = 手里那份 id 已失效（每次写都会复制整本圣经）。
+          // 不刷新的话作者只能靠手动重进页面恢复，所以这里顺手拉一次最新版本。
+          if (cause instanceof ApiError && cause.status === 409) {
+            void api
+              .getBible(resolved.id)
+              .then((fresh) => {
+                if (fresh !== null) setBible(fresh);
+              })
+              .catch(() => undefined);
+          }
         })
         .finally(() => setBusy(false));
     },
@@ -374,6 +405,32 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
   const world = bible?.world ?? [];
   const timeline = bible?.timeline ?? [];
 
+  /**
+   * 声音卡重建。它是派生缓存重建，不会产生新圣经版本——
+   * 所以这里不需要像 `run()` 那样整本覆盖，只要把状态读回来。
+   */
+  const rebuildVoices = (): void => {
+    if (resolved.id === '') return;
+    setVoiceBusy(true);
+    api
+      .rebuildVoicePrints(resolved.id)
+      .then(async (report) => {
+        const next = asVoicePrints(await api.getVoicePrints(resolved.id).catch(() => null));
+        if (next !== null) setVoices(next);
+        notify(
+          report.reason === 'ok'
+            ? `已从 ${String(report.scannedChapters)} 章正文重建 ${String(report.characters.length)} 张声音卡`
+            : report.reason === 'no_chapters'
+              ? '还没有正文可统计：先写几章再回来重建'
+              : '台词样本还不够：主要人物各自有 5 句以上对话后才有声音卡',
+        );
+      })
+      .catch((cause: unknown) => {
+        notify('重建失败', cause instanceof Error ? cause.message : String(cause), 'error');
+      })
+      .finally(() => setVoiceBusy(false));
+  };
+
   if (resolved.loading) {
     return (
       <Panel title="设定圣经">
@@ -425,6 +482,40 @@ export function BiblePage({ workId }: { readonly workId?: string } = {}): ReactE
               {error}
             </p>
           ) : null}
+          {voices === null ? null : (
+            <Panel
+              title="角色声音卡"
+              actions={
+                <Button size="sm" disabled={voiceBusy || busy} onClick={rebuildVoices} data-testid="voice-rebuild">
+                  {voiceBusy ? '重建中…' : '从正文重建'}
+                </Button>
+              }
+            >
+              <p className="muted" data-testid="voice-summary">
+                {voices.characters.length === 0
+                  ? '还没有人物可统计。'
+                  : `${String(voices.ready)} / ${String(voices.characters.length)} 人已有声音卡（每人 ${String(voices.minSamples)} 句台词起建）。` +
+                    '生成时会按卡上的说法写台词；重建只更新这张缓存，不会产生新的圣经版本。'}
+              </p>
+              {voices.characters.filter((item) => item.ready).length === 0 ? null : (
+                <ul className="stack" style={{ listStyle: 'none', padding: 0, margin: 0 }}>
+                  {voices.characters
+                    .filter((item) => item.ready)
+                    .map((item) => (
+                      <li key={item.characterId} data-testid="voice-row">
+                        <strong>{item.name}</strong>
+                        <span className="muted">
+                          {` · ${String(item.sampleCount)} 句 · 平均 ${String(Math.round(item.avgSentenceLen ?? 0))} 字`}
+                          {item.catchphrases.length > 0
+                            ? ` · 口头禅${item.catchphrases.map((phrase) => `「${phrase}」`).join('')}`
+                            : ''}
+                        </span>
+                      </li>
+                    ))}
+                </ul>
+              )}
+            </Panel>
+          )}
           <Tabs
             label="设定分类"
             activeId={tab}

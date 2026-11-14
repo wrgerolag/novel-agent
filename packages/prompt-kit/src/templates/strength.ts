@@ -9,6 +9,8 @@
  */
 'use strict';
 
+import { IMITATION_SAMPLE_LIMITS } from '@novel/shared-types';
+
 export type ImitationStrength = 'light' | 'mid' | 'heavy';
 export type NegativeListVariant = 'basic' | 'standard' | 'strong';
 
@@ -19,22 +21,27 @@ export interface StrengthProfile {
   readonly negativeListVariant: NegativeListVariant;
 }
 
+/**
+ * 样本段数从 shared-types 的 `IMITATION_SAMPLE_LIMITS` 读（P2-7）：
+ * 作品设置口径 `medium` 对应本包历史档位名 `mid`，这里做一次显式取键，
+ * 不再各写一份 2/3/5。契约测试会钉住两份表不漂移。
+ */
 export const STRENGTH_PROFILES: Readonly<Record<ImitationStrength, StrengthProfile>> = {
   light: {
     strength: 'light',
-    sampleLimit: 2,
+    sampleLimit: IMITATION_SAMPLE_LIMITS.light,
     includeStructure: false,
     negativeListVariant: 'basic',
   },
   mid: {
     strength: 'mid',
-    sampleLimit: 3,
+    sampleLimit: IMITATION_SAMPLE_LIMITS.medium,
     includeStructure: true,
     negativeListVariant: 'standard',
   },
   heavy: {
     strength: 'heavy',
-    sampleLimit: 5,
+    sampleLimit: IMITATION_SAMPLE_LIMITS.heavy,
     includeStructure: true,
     negativeListVariant: 'strong',
   },

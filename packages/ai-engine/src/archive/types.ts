@@ -106,6 +106,12 @@ export interface ExtractArchiveOptions {
    */
   readonly isAborted?: () => boolean | Promise<boolean>;
   readonly onStep?: (receipt: ExtractionStepReceipt) => void | Promise<void>;
+  /**
+   * C6 抽样：文风样本按 1/N 章收集（只影响 style 样本收集，不影响结构化抽取——
+   * 人物/世界观漏一条就是档案缺设定；文风是统计口径，1/5 足够稳定）。
+   * 1 = 全收（默认，行为不变）；>100 章时调用方传 `styleSampleStrideFor(total)` 的值。
+   */
+  readonly styleSampleStride?: number;
 }
 
 export interface ExtractArchiveResult {

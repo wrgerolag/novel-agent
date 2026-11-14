@@ -1,3 +1,4 @@
+import { asRecord as asRecordBridge } from '../lib/as-record';
 /**
  * 多模型流水线编排（S2-AI-06；PRD FR-22 / ADR-22）。
  *
@@ -506,10 +507,10 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
     // 能力位先行校验：不通过直接 409，**绝不部分落库**（S2-API-03）。
     await assertRoleCapabilities(parsed.roles);
     // bigint 不能进 JSON：库里统一存十进制字符串，读取时由 normalize 转回 bigint。
-    await requireAuthoring().putPipeline(workId, {
+    await requireAuthoring().putPipeline(workId, asRecordBridge({
       ...parsed,
       memoryCostCapMicro: parsed.memoryCostCapMicro.toString(),
-    } as unknown as Record<string, unknown>);
+    }));
     return getPipeline(workId);
   }
 
@@ -1022,7 +1023,7 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
       await chapterStore
         .saveConstraintBundle({
           chapterId: input.chapterId,
-          bundle: result.bundle as unknown as Record<string, unknown>,
+          bundle: asRecordBridge(result.bundle),
           hash: result.hash,
           ...(input.generationId === null || input.generationId === undefined
             ? {}
@@ -1160,7 +1161,7 @@ export function createPipelineRuntime(options: PipelineRuntimeOptions) {
               dimension: issue.dimension,
               severity: issue.severity,
               quote: issue.quote,
-              evidence: issue.evidence as unknown as Record<string, unknown>,
+              evidence: asRecordBridge(issue.evidence),
               ...(input.auditRunId === null || input.auditRunId === undefined
                 ? {}
                 : { auditRunId: input.auditRunId }),
