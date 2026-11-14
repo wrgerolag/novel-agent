@@ -75,7 +75,10 @@ p{color:var(--ink-2)}
   background:var(--paper-2);padding:1px 6px;font-family:var(--mono);font-size:11px;color:var(--ink-2);
 }
 .content{flex:1;overflow:auto;padding:26px 30px 60px;display:flex;flex-direction:column}
-.page{max-width:1180px;margin:0 auto;display:flex;flex-direction:column;gap:20px;flex:1 1 auto;min-height:0}
+/* flex-shrink 必须为 0：`.content` 是定高的 flex 列，页面比视口高一点时
+   子元素会被压缩——作品库统计条曾因此被裁掉一半（2026-11-14 实测 45px/96px），
+   卡片一多也会被挤扁。让页面按内容长高、交给 `.content{overflow:auto}` 滚动。 */
+.page{max-width:1180px;margin:0 auto;display:flex;flex-direction:column;gap:20px;flex:1 0 auto;min-height:0}
 .page-header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap}
 .page-header h1{font-size:26px}
 .kicker{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--accent-ink);font-family:var(--mono)}
