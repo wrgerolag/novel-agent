@@ -299,14 +299,25 @@ export function LibraryPage(): ReactElement {
                           <Button size="sm" variant="ghost" onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/archive`; }}>档案</Button>
                           <Button size="sm" variant="ghost" onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/outline`; }}>大纲</Button>
                           <Button size="sm" variant="ghost" onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/workspace`; }}>打开</Button>
+                          {/* 两条流程两个入口：续写会落地正文，仿写不落地。合并成一个按钮时
+                              作者点进去分不清自己进了哪条流程（2026-11-14 反馈）。 */}
                           <Button
                             size="sm"
                             variant="ghost"
-                            data-testid={`work-extend-${work.id}`}
-                            title="续写＝把参考书正文落地成前文、接着原书写；仿写＝不落地正文，借文风/结构写自己的新故事"
+                            data-testid={`work-sequel-${work.id}`}
+                            title="续写＝把参考书正文落地成本书前文，再接着原书往下写（同人 / 续作 / 补完结局）"
                             onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/extend`; }}
                           >
-                            续写与仿写
+                            续写
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            data-testid={`work-imitation-${work.id}`}
+                            title="仿写＝不落地原书正文，只借文风/结构/设定写自己的新故事"
+                            onClick={() => { localStorage.setItem('novel:lastWorkId', work.id); window.location.hash = `#/works/${work.id}/extend/imitation`; }}
+                          >
+                            仿写
                           </Button>
                           {/* 标记完成 / 重新打开：状态机里这两个用户动作此前没有界面，作品永远停在创作中 */}
                           {work.status === 'writing' && (

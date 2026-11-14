@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 /**
- * 作品级「续写与仿写」页（B 项）。
+ * 作品级「续写 / 仿写」页（B 项）。
  *
  * 这条页面的意义只有一个：离开新建向导之后还能回来落地、跑第二轮分析、换方案。
- * 所以这里断的是「两个面板都挂上了、读的是同一部作品」，不是面板内部行为。
+ * 续写与仿写是两条流程，各占一个地址：这里断的是「一条地址只挂自己那条流程的面板」，
+ * 不是面板内部行为。
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -103,19 +104,40 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('作品级续写与仿写页', () => {
-  it('两个面板都挂上，并且都读同一部作品', async () => {
+describe('作品级续写 / 仿写页', () => {
+  it('默认落在续写：只挂续写面板，仿写面板不出现', async () => {
     const paths = installFetch();
     mount(<ExtendPage workId="w1" />);
     await flush();
     await flush();
+    expect(container.querySelector('[data-testid="page-extend"]')?.getAttribute('data-extend-mode')).toBe('sequel');
     expect(document.body.textContent).toContain('《夜航船续写》');
-    expect(document.body.textContent).toContain('续写：把这本书接着写下去');
-    expect(document.body.textContent).toContain('仿写：先定融合方案，再生成大纲');
-    // P2-6：两个入口不能再是一个按钮两种语义，各自要说清「落地正文」还是「写新故事」。
+    // 续写：落地正文那条流程自己的面板与判词
+    expect(container.querySelector('[data-testid="extend-panel-sequel"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="extend-flow-sequel-hint"]')?.textContent).toContain('落地成本书的前文章节');
-    expect(container.querySelector('[data-testid="extend-flow-imitation-hint"]')?.textContent).toContain('不落地原书正文');
+    // 续写面板自己的标题（面板内部行为另有 SequelFusionPanels.test.tsx 覆盖）
+    expect(document.body.textContent).toContain('续写：把这本书接着写下去');
+    // 仿写不在这一页：另一条流程的表单不能混进来
+    expect(container.querySelector('[data-testid="extend-panel-imitation"]')).toBeNull();
+    expect(container.querySelector('[data-testid="fusion-prompt"]')).toBeNull();
     expect(paths).toContain('/works/w1/sequel');
+    expect(paths).not.toContain('/works/w1/fusion-plans');
+  });
+
+  it('仿写走独立地址：只挂融合方案面板，续写面板不出现', async () => {
+    const paths = installFetch();
+    mount(<ExtendPage workId="w1" mode="imitation" />);
+    await flush();
+    await flush();
+    expect(container.querySelector('[data-testid="page-extend"]')?.getAttribute('data-extend-mode')).toBe('imitation');
+    expect(document.body.textContent).toContain('《夜航船续写》');
+    expect(container.querySelector('[data-testid="extend-panel-imitation"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="extend-flow-imitation-hint"]')?.textContent).toContain('不落地原书正文');
+    expect(container.querySelector('[data-testid="fusion-prompt"]')).not.toBeNull();
+    // 续写面板不在这条路上
+    expect(container.querySelector('[data-testid="extend-panel-sequel"]')).toBeNull();
+    expect(container.querySelector('[data-testid="sequel-ledger"]')).toBeNull();
     expect(paths).toContain('/works/w1/fusion-plans');
+    expect(paths).not.toContain('/works/w1/sequel');
   });
 });

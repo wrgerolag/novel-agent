@@ -52,7 +52,10 @@ export function titleFor(route: AppRoute): string {
   if (route.page === 'works' && route.segments[1] === 'outline') return '大纲';
   if (route.page === 'works' && route.segments[1] === 'workspace') return '工作台';
   if (route.page === 'works' && route.segments[1] === 'read') return '通读';
-  if (route.page === 'works' && route.segments[1] === 'extend') return '续写与仿写';
+  // 续写与仿写是两个地址、两条流程：`extend` 是续写，`extend/imitation` 是仿写。
+  if (route.page === 'works' && route.segments[1] === 'extend') {
+    return route.segments[2] === 'imitation' ? '仿写' : '续写';
+  }
   if (route.page === 'works' && route.segments[1] === 'blind-review') return '盲评';
   if (route.page === 'import') return '导入旧稿';
   if (route.page === 'components' && route.segments[0] !== undefined) {

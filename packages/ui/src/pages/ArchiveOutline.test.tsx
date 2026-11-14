@@ -69,7 +69,7 @@ let archiveTaskCursor = 0;
 function advanceArchiveTask(): void {
   archiveTaskCursor += 1;
 }
-/** 「续写 · 仿写」tab 的两个面板桩数据：切 tab 才会挂载，路由见 fetchMock 末段。 */
+/** 「续写」/「仿写」两个标签的桩数据：切标签才会挂载对应面板，路由见 fetchMock 末段。 */
 let sequelProgress: Record<string, unknown>;
 let fusionPlansView: Record<string, unknown>;
 let workRow: Record<string, unknown>;
@@ -621,20 +621,22 @@ describe('S1-UI-03 档案页 / 大纲页', () => {
     await waitFor(() => document.querySelector('[data-testid="archive-status"]')?.textContent === '待校正');
   });
 
-  it('续写 · 仿写 tab 可见且可切：两个面板都渲染；full 变体来源只读、无落地按钮', async () => {
+  it('续写与仿写是两个标签：各自只挂自己的面板；full 变体来源只读、无落地按钮', async () => {
     await renderApp('#/works/w1/archive');
     await waitFor(() => (document.querySelector<HTMLTextAreaElement>('#archive-plot')?.value ?? '') === '初始梗概');
-    const tab = buttonByText('续写 · 仿写');
-    await click(tab);
-    await waitFor(() => document.querySelector('[data-testid="fusion-prompt"]') !== null);
-    // 续写面板：账本 + 只读来源 + 分轮控件
+    // 续写标签：账本 + 只读来源 + 分轮控件，且不混进仿写表单
+    await click(buttonByText('续写'));
+    await waitFor(() => document.querySelector('[data-testid="sequel-ledger"]') !== null);
     expect(document.querySelector('[data-testid="sequel-ledger"]')?.textContent).toContain('4');
     expect(document.querySelector('[data-testid="sequel-source-fixed"]')?.textContent).toContain('续写来源未定');
     expect(document.querySelector('[data-testid="sequel-round"]')).not.toBeNull();
     expect([...document.querySelectorAll('button')].some((node) => node.textContent?.includes('落地成正文'))).toBe(false);
-    // 仿写面板：prompt 必填、参与集合摊开
+    expect(document.querySelector('[data-testid="fusion-prompt"]')).toBeNull();
+    // 仿写标签：只有 prompt 必填与参与集合，续写账本不在这一屏
+    await click(buttonByText('仿写'));
+    await waitFor(() => document.querySelector('[data-testid="fusion-prompt"]') !== null);
     expect(document.querySelector('[data-testid="fusion-participation"]')?.textContent).toContain('参考书数量');
-    expect(document.querySelector('[data-testid="fusion-prompt"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="sequel-ledger"]')).toBeNull();
     const generate = [...document.querySelectorAll('button')].find((node) => node.textContent?.includes('生成三份方案'));
     expect(generate).toBeDefined();
   });

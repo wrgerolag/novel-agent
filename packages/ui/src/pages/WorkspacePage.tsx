@@ -2769,7 +2769,7 @@ export function WorkspacePage({
                     variant="ghost"
                     onClick={openContinuation}
                     disabled={detail === null || chapterLocked}
-                    title="接着写本章正文（段落级）；整本书的续写在作品库的「续写与仿写」里做"
+                    title="接着写本章正文（段落级）；整本书的续写在作品库的「续写」入口里做"
                   >
                     接着写
                   </Button>

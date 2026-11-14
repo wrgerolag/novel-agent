@@ -207,7 +207,13 @@ export default function App(): ReactElement {
       return <ReadingPage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;
     }
     if (route.page === 'works' && route.segments[1] === 'extend') {
-      return <ExtendPage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;
+      // 续写与仿写各占一个地址：`extend` = 续写，`extend/imitation` = 仿写。
+      return (
+        <ExtendPage
+          {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })}
+          mode={route.segments[2] === 'imitation' ? 'imitation' : 'sequel'}
+        />
+      );
     }
     if (route.page === 'works' && route.segments[1] === 'blind-review') {
       return <BlindReviewPage {...(route.segments[0] === undefined ? {} : { workId: route.segments[0] })} />;

@@ -1049,12 +1049,21 @@ export function ArchivePage({ workId }: { readonly workId?: string }): ReactElem
                 },
                 {
                   id: 'sequel',
-                  label: '续写 · 仿写',
+                  label: '续写',
                   content: (
                     <div className="stack">
                       <SequelFlowIntro />
                       {/* full 变体：档案页正文来源早已定死——隐藏落地按钮、来源只读，只盯进度与账本 */}
                       <SequelPanel workId={resolved.id} refs={refs} variant="full" onChanged={() => void load()} />
+                    </div>
+                  ),
+                },
+                {
+                  // 仿写不落地正文，跟续写不是同一条流程：分成两个标签，各自只挂自己的面板。
+                  id: 'imitation',
+                  label: '仿写',
+                  content: (
+                    <div className="stack">
                       <ImitationFlowIntro />
                       <FusionPlansPanel workId={resolved.id} />
                     </div>
