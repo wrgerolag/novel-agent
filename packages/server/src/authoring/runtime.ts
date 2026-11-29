@@ -4222,18 +4222,35 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
             { workTitle: work.title, level: input.level, previousHook: '（暂无，按开篇处理）' },
             { strict: false },
           );
-          const result = await gateway.streamChat({
-            messages: [
-              { role: 'system', content: systemContent },
-              {
-                role: 'user',
-                content: `作品：${work.title}；层级：${input.level}；父大纲：${input.baseOn ?? '自动取已确认上级'}`,
-              },
-            ],
-            temperature: 0.4,
-            sampling,
-          });
-          const parsed = parseJsonObject(result.text);
+          // 本机小模型 JSON 输出易被截断（llama n_predict 上限），解析失败重试一次再放弃。
+          let parsed: Record<string, unknown> | null = null;
+          let outlineParseError: unknown = null;
+          for (let attemptNo = 0; attemptNo < 2; attemptNo += 1) {
+            try {
+              const result = await gateway.streamChat({
+                messages: [
+                  { role: 'system', content: systemContent },
+                  {
+                    role: 'user',
+                    content: `作品：${work.title}；层级：${input.level}；父大纲：${input.baseOn ?? '自动取已确认上级'}`,
+                  },
+                ],
+                temperature: 0.4,
+                maxTokens: 8_192,
+                sampling,
+              });
+              parsed = parseJsonObject(result.text);
+              outlineParseError = null;
+              break;
+            } catch (error) {
+              outlineParseError = error;
+            }
+          }
+          if (parsed === null) {
+            throw new ApiError(422, 'E_JSON_TRUNCATED', '生成大纲：模型输出的 JSON 不完整，请重试或更换模型', {
+              cause: outlineParseError instanceof Error ? outlineParseError.message : String(outlineParseError),
+            });
+          }
           const payload =
             typeof parsed.payload === 'object' && parsed.payload !== null && !Array.isArray(parsed.payload)
               ? (parsed.payload as Record<string, unknown>)
@@ -5780,19 +5797,36 @@ export function createAuthoringRuntime(options: AuthoringRuntimeOptions): Author
       }
       const { gateway, sampling } = resolvedClarify;
       await requireExfiltrationAck();
-      const result = await gateway.streamChat({
-        messages: [
-          {
-            role: 'system',
-            content:
-              '你是小说创作需求澄清助手。问题优先问主角的独特欲望、人物关系与限制条件，不问泛泛的题材偏好。只输出 JSON：{"questions":[最多3条]} 或 {"proposal":{"logline","coreConflict","protagonist","pacing","lengthTarget","referenceStrategy"}}。单轮问题不超过 3 条。',
-          },
-          ...messages.map((message) => ({ role: message.role, content: message.content })),
-        ],
-        temperature: 0.5,
-        sampling,
-      });
-      const parsed = parseJsonObject(result.text);
+      // 本机小模型 JSON 输出易被截断（llama n_predict 上限），解析失败重试一次再放弃。
+      let parsed: Record<string, unknown> | null = null;
+      let clarifyParseError: unknown = null;
+      for (let attemptNo = 0; attemptNo < 2; attemptNo += 1) {
+        try {
+          const result = await gateway.streamChat({
+            messages: [
+              {
+                role: 'system',
+                content:
+                  '你是小说创作需求澄清助手。问题优先问主角的独特欲望、人物关系与限制条件，不问泛泛的题材偏好。只输出 JSON：{"questions":[最多3条]} 或 {"proposal":{"logline","coreConflict","protagonist","pacing","lengthTarget","referenceStrategy"}}。单轮问题不超过 3 条。',
+              },
+              ...messages.map((message) => ({ role: message.role, content: message.content })),
+            ],
+            temperature: 0.5,
+            maxTokens: 8_192,
+            sampling,
+          });
+          parsed = parseJsonObject(result.text);
+          clarifyParseError = null;
+          break;
+        } catch (error) {
+          clarifyParseError = error;
+        }
+      }
+      if (parsed === null) {
+        throw new ApiError(422, 'E_JSON_TRUNCATED', '需求澄清：模型输出的 JSON 不完整，请重试或更换模型', {
+          cause: clarifyParseError instanceof Error ? clarifyParseError.message : String(clarifyParseError),
+        });
+      }
       if (Array.isArray(parsed.questions)) {
         return { questions: asStringArray(parsed.questions).slice(0, 3) };
       }

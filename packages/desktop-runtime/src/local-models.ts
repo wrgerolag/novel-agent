@@ -685,6 +685,13 @@ export const LOCAL_WRITER_DEFAULTS = Object.freeze({
   model: 'local-writer',
   /** 与 §8.4 实测一致：8GB 显存 + 32GB 内存下 24K 是能稳跑的档位。 */
   ctx: 24_576,
+  /**
+   * 服务端默认生成上限（llama.cpp `-n` / `--n-predict`）。
+   * 不传则 llama.cpp 用构建默认（本机实测约 1024 token 就停），结构化 JSON 输出会被掐断 →
+   * 主笔/大纲/澄清在 1024 token 处 JSON 括号没闭合，前端误报「服务内部出错」。
+   * 这里显式抬到 8K：既覆盖请求未带 `max_tokens` 的调用，也给带 `max_tokens` 的调用留足上限。
+   */
+  maxPredict: 8_192,
   /** 27B 冷载入实测数分钟，给 5 分钟上限。 */
   readyTimeoutMs: 300_000,
   /** 单次调用超时：27B 一章实测 21–28 分钟，60 秒默认值必被掐断。 */
@@ -735,6 +742,8 @@ export interface EnsureWriterDeps {
   readonly port?: number;
   readonly model?: string;
   readonly ctx?: number;
+  /** 服务端默认生成上限（llama.cpp `-n` / `--n-predict`）；不传用 LOCAL_WRITER_DEFAULTS.maxPredict。 */
+  readonly maxPredict?: number;
   /** `memory` = 不碰显卡（慢约 4 倍，但不触发驱动看门狗）。 */
   readonly device?: LocalWriterDevice;
   readonly threads?: number;
@@ -766,11 +775,14 @@ export function localWriterServerArgs(input: {
   readonly modelPath: string;
   readonly port: number;
   readonly ctx: number;
+  /** 服务端默认生成上限（llama.cpp `-n` / `--n-predict`）。默认 8K，覆盖构建默认的 ~1K 截断。 */
+  readonly maxPredict?: number;
   readonly cpuMoe?: boolean;
   readonly device?: LocalWriterDevice;
   /** 内存模式下的 CPU 线程数（默认 8；机器还要给人用的话给一半核心）。 */
   readonly threads?: number;
 }): readonly string[] {
+  const nPredict = String(input.maxPredict ?? LOCAL_WRITER_DEFAULTS.maxPredict);
   if (input.device === 'memory') {
     // 不给 `--device`、不给 `-fa/-ctk/-ctv`（那些是显存侧的省法），并把层数压到 0。
     return [
@@ -783,6 +795,8 @@ export function localWriterServerArgs(input: {
       '--jinja',
       '-c',
       String(input.ctx),
+      '-n',
+      nPredict,
       '--host',
       LOCAL_WRITER_DEFAULTS.host,
       '--port',
@@ -806,6 +820,8 @@ export function localWriterServerArgs(input: {
     'q8_0',
     '-ctv',
     'q8_0',
+    '-n',
+    nPredict,
     '--host',
     LOCAL_WRITER_DEFAULTS.host,
     '--port',
@@ -911,6 +927,7 @@ export async function ensureLocalWriterService(deps: EnsureWriterDeps): Promise<
       modelPath,
       port,
       ctx,
+      ...(deps.maxPredict === undefined ? {} : { maxPredict: deps.maxPredict }),
       ...(deps.cpuMoe === true ? { cpuMoe: true } : {}),
       ...(deps.device === undefined ? {} : { device: deps.device }),
       ...(deps.threads === undefined ? {} : { threads: deps.threads }),

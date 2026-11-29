@@ -186,6 +186,13 @@ function mapKnownCode(code: string): { status: number; code: string } | null {
       return { status: 413, code: 'E_CONTEXT_OVERFLOW' };
     case 'E_EXFIL_UNACKED':
       return { status: 409, code: 'E_EXFIL_UNACKED' };
+    // P1-3：模型 JSON 输出不完整/非法（多因本机小模型 max_tokens 截断或格式不稳）。
+    // 统一映射成 422 E_JSON_TRUNCATED 友好提示，避免兜底成「服务内部错误」掩盖真因。
+    case 'E_JSON_TRUNCATED':
+    case 'E_JSON_MISSING':
+    case 'E_JSON_INVALID':
+    case 'E_JSON_SHAPE':
+      return { status: 422, code: 'E_JSON_TRUNCATED' };
     default:
       return null;
   }

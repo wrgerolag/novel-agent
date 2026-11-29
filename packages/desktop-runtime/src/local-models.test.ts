@@ -496,6 +496,22 @@ describe('本机主笔：显卡 / 内存两种算力', () => {
     expect(args).not.toContain('-ngl');
   });
 
+  it('两种模式都显式带 -n（服务端默认生成上限），覆盖构建默认的 ~1K 截断', () => {
+    const gpu = localWriterServerArgs({ ...base });
+    const mem = localWriterServerArgs({ ...base, device: 'memory', threads: 4 });
+    for (const args of [gpu, mem]) {
+      const n = args.indexOf('-n');
+      expect(n).toBeGreaterThan(-1);
+      expect(args[n + 1]).toBe('8192');
+    }
+  });
+
+  it('maxPredict 可被调用方覆盖', () => {
+    const args = localWriterServerArgs({ ...base, maxPredict: 16384 });
+    const n = args.indexOf('-n');
+    expect(args[n + 1]).toBe('16384');
+  });
+
   it('内存模式不带任何设备指定、层数压到 0，但仍带 --jinja 与 --reasoning off', () => {
     const args = localWriterServerArgs({ ...base, device: 'memory', threads: 4 });
     expect(args).not.toContain('--device');
