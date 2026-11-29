@@ -2349,7 +2349,7 @@ export function WorkspacePage({
   const firstChapterId = treeRows.find((row) => row.kind === 'chapter')?.chapter.id ?? '';
 
   return (
-    <div className="page" data-testid="page-workspace">
+    <div className="page page--fill" data-testid="page-workspace">
       {focusMode ? null : (
         <header className="page-header">
           <div>

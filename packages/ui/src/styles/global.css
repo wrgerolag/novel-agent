@@ -79,6 +79,12 @@ p{color:var(--ink-2)}
    子元素会被压缩——作品库统计条曾因此被裁掉一半（2026-11-14 实测 45px/96px），
    卡片一多也会被挤扁。让页面按内容长高、交给 `.content{overflow:auto}` 滚动。 */
 .page{max-width:1180px;margin:0 auto;display:flex;flex-direction:column;gap:20px;flex:1 0 auto;min-height:0}
+/* 工作台这类「App 页」必须填满视口且**不随内容长高**：它内部自带滚动（章节树/正文各自滚）。
+   若沿用 .page 的 flex:1 0 auto，页面会被内部内容顶长——而章节树的视口高度又来自
+   ResizeObserver 实测值（回灌成 VirtualList 的固定高度，外加 .ui-virtual 的 2px 边框），
+   于是每轮测量都把容器再撑高 2px，形成「页面自己一直往下滑、停不住」的死循环
+   （2026-11-15 实测 2 秒涨 596px）。这里恢复可收缩，把高度锁回视口。 */
+.page--fill{flex:1 1 auto;min-height:0}
 .page-header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap}
 .page-header h1{font-size:26px}
 .kicker{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--accent-ink);font-family:var(--mono)}

@@ -423,11 +423,15 @@ export function VirtualList<T>({
   const slice = useMemo(() => items.slice(start, end), [items, start, end]);
 
   return (
-    <div className="ui-virtual">
+    /* 高度必须落在**外框**上：外框有 1px 上下边框，若把 height 给内层视口，
+       外框实际高度 = height + 2px。调用方常拿「外层容器实测高度」回灌这个 height
+       （工作台章节树就是），于是每轮测量都 +2px → 容器无限长高 → 页面自己一直往下滑。
+       box-sizing 全局为 border-box，给外框 height 才能让「传多少就是多少」。 */
+    <div className="ui-virtual" style={{ height }}>
       <div
         className="ui-virtual__viewport"
         ref={viewport}
-        style={{ height }}
+        style={{ height: '100%' }}
         onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
         tabIndex={0}
         role="list"
